@@ -1,12 +1,13 @@
 import { arcadeApi } from './arcadeLane'
+import { drawProofFor } from './drawProof'
 import { guestRequest } from './guestRequest'
 import type { Wallet } from '@arkade-os/sdk'
 import type { BeaconAdmission, BeaconReceiptEvidence } from 'arkade-coinflip/beacon-vault'
 import { timeOfRound } from '@arkade-os/spellbook/quicknet-clock'
 import { gameForBet, MAX_BATCH, MIN_STAKE, type FlipReceipt } from 'arkade-coinflip/beacon-market'
 
-type Observations = Pick<BeaconReceiptEvidence, 'headTxid' | 'orderedAt' | 'admittedAt'>
-export type WagerTimelineData = Observations & { round: number; drawAt: number }
+type Observations = Pick<BeaconReceiptEvidence, 'headTxid' | 'orderedAt' | 'admittedAt'> & { drawProof?: unknown }
+export type WagerTimelineData = Observations & { round: number; drawAt: number; drawProof?: ReturnType<typeof drawProofFor> }
 type ReceiptStatus = { status: 'pending'; admission?: BeaconAdmission; timeline?: WagerTimelineData } |
   { status: 'refunded' } | { status: 'settled'; receipt: FlipReceipt; evidence?: BeaconReceiptEvidence }
 
@@ -27,7 +28,8 @@ function pending(orderTxid: string, details?: BeaconAdmission, observations?: Ob
       [orderedAt, admittedAt].some(t => t !== null && (!Number.isSafeInteger(t) || t <= 0 || t > 8640000000000))) {
     throw new Error('Invalid wager timeline.')
   }
-  return { status: 'pending', admission, timeline: { headTxid, orderedAt, admittedAt, round, drawAt: timeOfRound(round) } }
+  const drawProof = drawProofFor(round, observations.drawProof)
+  return { status: 'pending', admission, timeline: { headTxid, orderedAt, admittedAt, round, drawAt: timeOfRound(round), drawProof } }
 }
 
 export async function checkReceiptDraw(receipt: FlipReceipt) {

@@ -1,3 +1,5 @@
+import { reactive } from 'vue'
+import { QUICKNET } from '@arkade-os/spellbook/quicknet-clock'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 const round = 34757129
@@ -22,6 +24,19 @@ beforeEach(() => {
 afterEach(() => vi.unstubAllGlobals())
 
 describe('Quicknet proofs in a tab', () => {
+  it('sends a plain record to the worker without claimed results or reactive proxies', async () => {
+    const { requestRoundProof } = await import('./roundProof')
+    const record = { version: 1 as const, chainHash: QUICKNET.chainHash, round, signature: 'aa'.repeat(48) }
+    const candidate = reactive({ ...record, payoutSats: 990, randomness })
+    const done = vi.fn()
+    requestRoundProof(round, done, candidate)
+    const [worker] = ProofWorker.instances
+    expect(structuredClone(worker.postMessage.mock.calls[0][0])).toEqual({ round, proofRecord: record })
+    expect(done).not.toHaveBeenCalled()
+    worker.reply()
+    expect(done).toHaveBeenCalledExactlyOnceWith(randomness)
+  })
+
   it('shares one worker and allows either use of the same callback to cancel independently', async () => {
     const { requestRoundProof } = await import('./roundProof')
     const done = vi.fn()

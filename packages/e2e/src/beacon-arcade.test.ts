@@ -352,8 +352,10 @@ it('settles six arcade games, isolates a stalled batch and recovers its original
       save: async (proof: QuicknetProofRecord) => { stored = JSON.stringify(proof) },
       load: jest.fn(async (_round: number) => stored && JSON.parse(stored)),
     }
-    const refunded = await executeBeaconStep(keeper, descriptor, { onSettlement, proofStore }).finally(() => rejectSettlement.mockRestore())
+    const onDrawProof = jest.fn()
+    const refunded = await executeBeaconStep(keeper, descriptor, { onSettlement, onDrawProof, proofStore }).finally(() => rejectSettlement.mockRestore())
     expect(JSON.parse(stored!)).toMatchObject({ version: 1, round: queuedRound })
+    expect(onDrawProof).toHaveBeenCalledWith({ ...attempted, signature: JSON.parse(stored!).signature })
     expect(onSettlement).toHaveBeenLastCalledWith({ ...attempted, issue: 'unsupported-proof', outcome: 'unsupported-proof' })
     expect(refunded.action).toBe('refunded')
     expect((await head(queuedHead.coin)).state).toEqual(queuedHead.state)

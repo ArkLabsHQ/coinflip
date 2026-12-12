@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict'
 import { chromium } from 'playwright-core'
+import { QUICKNET, QUICKNET_RELAYS, timeOfRound } from '@arkade-os/spellbook/quicknet-clock'
+import { encodeTicket } from 'arkade-coinflip/beacon-receipt'
+import { POOL_RESERVE_SATS } from 'arkade-coinflip/dist/pool-protocol.js'
 import { checkProject, stack } from './beacon-regtest.mjs'
 
 const port = Number(process.env.COINFLIP_BEACON_PORT || 49113)
@@ -85,12 +88,90 @@ async function check(path, expected, ready) {
   }
 }
 
+async function checkPoolDrawProof(valid) {
+  const round = 34757129
+  const drawAt = timeOfRound(round)
+  const signature = 'ac48459506b9f66fc959d1fe70d2d07cc9e692e6788bd48610fc47513239d7ed28e8c394129efd2ef35535773c068d3c'
+  const stake = 500
+  const script = Uint8Array.of(0x51, 32, ...new Uint8Array(32).fill(1))
+  const ticket = encodeTicket(script, stake, 'heads', drawAt + 30, new Uint8Array(16))
+  const funded = {
+    ...state,
+    status: 'delayed',
+    settlementIssue: 'unsupported-proof',
+    recent: [],
+    snapshot: {
+      ...state.snapshot,
+      phase: 'funded',
+      valueSats: String(BigInt(state.snapshot.navSats) + POOL_RESERVE_SATS + BigInt(stake)),
+      batch: { round, ticketsHex: Buffer.from(ticket).toString('hex') },
+    },
+    drawProof: {
+      version: 1,
+      chainHash: QUICKNET.chainHash,
+      round,
+      // Negate the compressed BLS point without changing the signature length.
+      signature: valid ? signature : '8c' + signature.slice(2),
+    },
+  }
+  const context = await browser.newContext({
+    viewport: { width: 390, height: 844 }, locale: 'en-US', serviceWorkers: 'block',
+  })
+  const relayReads = []
+  const workers = []
+  const writes = []
+  const errors = []
+  try {
+    await context.route('**/*', route => {
+      const request = route.request()
+      const url = new URL(request.url())
+      if (!['GET', 'HEAD', 'OPTIONS'].includes(request.method())) {
+        writes.push(request.method() + ' ' + url.pathname)
+        return route.abort()
+      }
+      if (url.origin !== app) {
+        if (request.method() === 'GET' && QUICKNET_RELAYS.includes(url.origin)) relayReads.push(url.pathname)
+        return route.abort()
+      }
+      if (url.pathname === statePath) return route.fulfill({ json: funded })
+      if (url.pathname === '/api/lanes') return route.fulfill({ json: { lanes: ['primary'] } })
+      if (url.pathname === statePath + '/activity') return route.fulfill({ status: 503 })
+      return route.continue()
+    })
+    const page = await context.newPage()
+    page.on('worker', worker => workers.push(new URL(worker.url()).pathname))
+    page.on('pageerror', error => errors.push(error.message))
+    await page.clock.setFixedTime(new Date((drawAt + 20) * 1000))
+    await page.goto(app + '/pool', { waitUntil: 'domcontentloaded', timeout })
+    const proof = page.locator('.batch-proof[data-round="' + round + '"]')
+    const verified = proof.getByText('Quicknet proof verified', { exact: true })
+    if (valid) {
+      await verified.waitFor({ timeout })
+      assert.deepEqual(relayReads, [], 'Valid proof still contacted Quicknet relays')
+    } else {
+      await proof.getByRole('button', { name: 'Retry proof', exact: true }).waitFor({ timeout })
+      assert.equal(await verified.count(), 0, 'Tampered proof was accepted')
+      assert(relayReads.length > 0, 'Tampered proof did not try the Quicknet relays')
+      assert(relayReads.every(path => path === '/' + QUICKNET.chainHash + '/public/' + round),
+        'Fallback requested a different draw')
+    }
+    assert(workers.some(path => /\/wagerProof\.worker[-.]/.test(path)), 'No real proof worker started')
+    assert.deepEqual(errors, [], 'Browser errors during proof verification')
+    assert.deepEqual(writes, [], 'Unexpected writes during proof verification')
+    console.log(valid ? 'Verified pool draw proof without relay reads' : 'Rejected tampered pool draw proof with relays offline')
+  } finally {
+    await context.close()
+  }
+}
+
 try {
   await check('/', [statePath], page => page.getByRole('heading', { name: 'Triple Spin', exact: true }))
   await check('/pool', [statePath, statePath + '/activity'], page => page.locator('.pool-performance .performance-result'))
   await check('/#receipt/' + order, [statePath, receiptPath],
     page => page.locator('.casino-lookup').getByRole('button', { name: 'View receipt', exact: true }))
   await check('/how-it-works', [], page => page.getByRole('heading', { name: 'How it works', exact: true }))
+  await checkPoolDrawProof(true)
+  await checkPoolDrawProof(false)
 } finally {
   await browser.close()
 }

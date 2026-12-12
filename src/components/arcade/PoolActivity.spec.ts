@@ -1,9 +1,10 @@
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createApp, h, nextTick, ref } from 'vue'
 import PoolActivity from './PoolActivity.vue'
 
-const firstHead = 'aa'.repeat(32)
-const nextHead = 'bb'.repeat(32)
+let firstHead: string
+let nextHead: string
+let sequence = 0
 const activity = (head: string) => ({
   head, initialSupply: '100000000000', supply: '100000000000', initialSats: '100000', depositsSats: '200', withdrawalsSats: '100', feesSats: '3',
   stakedSats: '500', paidSats: '750', gamePnlSats: '-250', lockedStakeSats: '550',
@@ -29,9 +30,18 @@ function mount(waiting = false) {
   return { head, view }
 }
 
+beforeEach(() => {
+  // The cache belongs to the document. Use new output IDs to isolate each case.
+  firstHead = (++sequence).toString(16).padStart(64, '0')
+  nextHead = (++sequence).toString(16).padStart(64, '0')
+  vi.spyOn(document, 'hidden', 'get').mockReturnValue(false)
+})
+
 afterEach(() => {
   dispose?.()
   dispose = undefined
+  vi.useRealTimers()
+  vi.restoreAllMocks()
   vi.unstubAllGlobals()
 })
 
@@ -49,13 +59,91 @@ describe('Pool activity', () => {
   })
 
   it('refetches once if the preloaded history is behind the snapshot', async () => {
+    vi.useFakeTimers()
     const fetch = vi.fn().mockResolvedValueOnce(Response.json(activity(nextHead)))
       .mockResolvedValueOnce(Response.json(activity(firstHead)))
     vi.stubGlobal('fetch', fetch)
     const { head, view } = mount(true)
     head.value = firstHead
-    await vi.waitFor(() => expect(view.textContent).toContain('-250'))
+    await vi.advanceTimersByTimeAsync(500)
+    expect(view.textContent).toContain('-250')
     expect(fetch).toHaveBeenCalledTimes(2)
+  })
+
+  it('reuses history on a return visit only after the current snapshot matches', async () => {
+    const fetch = vi.fn().mockResolvedValueOnce(Response.json(activity(firstHead)))
+      .mockResolvedValueOnce(Response.json({ ...activity(nextHead), gamePnlSats: '200', paidSats: '300' }))
+    vi.stubGlobal('fetch', fetch)
+    const cold = mount()
+    await vi.waitFor(() => expect(cold.view.textContent).toContain('-250'))
+    dispose?.()
+
+    const warm = mount(true)
+    expect(warm.view.querySelector('.pool-performance')).toBeNull()
+    expect(fetch).toHaveBeenCalledOnce()
+    warm.head.value = firstHead
+    await nextTick()
+    expect(warm.view.textContent).toContain('-250')
+    expect(fetch).toHaveBeenCalledOnce()
+
+    warm.head.value = nextHead
+    await nextTick()
+    expect(warm.view.textContent).not.toContain('-250')
+    await vi.waitFor(() => expect(warm.view.textContent).toContain('+200'))
+    expect(fetch).toHaveBeenCalledTimes(2)
+  })
+
+  it('recovers from a transient 503 and a stale history at the same current head', async () => {
+    vi.useFakeTimers()
+    const fetch = vi.fn().mockResolvedValueOnce(new Response(null, { status: 503 }))
+      .mockResolvedValueOnce(Response.json(activity(nextHead)))
+      .mockResolvedValueOnce(Response.json(activity(firstHead)))
+    vi.stubGlobal('fetch', fetch)
+    const { view } = mount()
+    await vi.advanceTimersByTimeAsync(500)
+    expect(fetch).toHaveBeenCalledTimes(2)
+    expect(view.querySelector('.performance-result')).toBeNull()
+    await vi.advanceTimersByTimeAsync(1200)
+    expect(fetch).toHaveBeenCalledTimes(3)
+    expect(view.textContent).toContain('-250')
+  })
+
+  it('does not cache a wrong head and cancels its retry once a fresh snapshot replaces it', async () => {
+    vi.useFakeTimers()
+    const next = { ...activity(nextHead), gamePnlSats: '200', paidSats: '300' }
+    const fetch = vi.fn().mockResolvedValueOnce(Response.json(next)).mockResolvedValueOnce(Response.json(next))
+    vi.stubGlobal('fetch', fetch)
+    const { head, view } = mount(true)
+    head.value = firstHead
+    await vi.advanceTimersByTimeAsync(0)
+    expect(view.querySelector('.performance-result')).toBeNull()
+    head.value = nextHead
+    await vi.advanceTimersByTimeAsync(3_000)
+    expect(fetch).toHaveBeenCalledTimes(2)
+    expect(view.textContent).toContain('+200')
+  })
+
+  it('bounds retries and cancels a scheduled retry on unmount or when hidden', async () => {
+    vi.useFakeTimers()
+    const fetch = vi.fn(async () => new Response(null, { status: 503 }))
+    vi.stubGlobal('fetch', fetch)
+    const { view } = mount()
+    await vi.advanceTimersByTimeAsync(5_000)
+    expect(fetch).toHaveBeenCalledTimes(3)
+    view.querySelector('button')?.click()
+    await vi.advanceTimersByTimeAsync(0)
+    expect(fetch).toHaveBeenCalledTimes(4)
+    vi.spyOn(document, 'hidden', 'get').mockReturnValue(true)
+    await vi.advanceTimersByTimeAsync(5_000)
+    expect(fetch).toHaveBeenCalledTimes(4)
+    view.querySelector('button')?.click()
+    vi.spyOn(document, 'hidden', 'get').mockReturnValue(false)
+    await vi.advanceTimersByTimeAsync(0)
+    expect(fetch).toHaveBeenCalledTimes(5)
+    dispose?.()
+    dispose = undefined
+    await vi.advanceTimersByTimeAsync(5_000)
+    expect(fetch).toHaveBeenCalledTimes(5)
   })
 
   it.each([{ paidSats: '749' }, { depositsSats: '750' }, { supply: '99999999999' }, { initialSupply: '0' }])('withholds inconsistent totals %j', async patch => {
@@ -112,6 +200,7 @@ describe('Pool activity', () => {
   })
 
   it('offers retry for an unavailable or mismatched history and shows empty activity on recovery', async () => {
+    vi.useFakeTimers()
     const fetch = vi.fn().mockResolvedValueOnce(new Response(null, { status: 503 }))
       .mockResolvedValueOnce(Response.json(activity(nextHead)))
       .mockResolvedValueOnce(Response.json({ ...activity(firstHead), events: [] }))
@@ -119,12 +208,14 @@ describe('Pool activity', () => {
     const { view } = mount()
     const button = () => view.querySelector<HTMLButtonElement>('button')
     for (let attempts = 0; attempts < 2; attempts++) {
-      await vi.waitFor(() => expect(button()?.textContent).toBe('Retry history'))
+      await vi.advanceTimersByTimeAsync(0)
+      expect(button()?.textContent).toBe('Retry history')
       expect(view.querySelector('.performance-result')).toBeNull()
       button()?.click()
       await nextTick()
     }
-    await vi.waitFor(() => expect(view.textContent).toContain('No pool activity yet.'))
+    await vi.advanceTimersByTimeAsync(0)
+    expect(view.textContent).toContain('No pool activity yet.')
     expect(fetch).toHaveBeenCalledTimes(3)
   })
 })

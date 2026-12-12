@@ -1,5 +1,5 @@
 import { arkade, type Wallet } from '@arkade-os/sdk'
-import { verifyStoredQuicknetProof } from '@arkade-os/spellbook/quicknet'
+import { QUICKNET, verifyStoredQuicknetProof, type QuicknetProofRecord } from '@arkade-os/spellbook/quicknet'
 import { readPoolActivity } from 'arkade-coinflip/dist/pool-activity.js'
 import { poolRenewalSchedule, type PoolGameDescriptor, type PoolGameSnapshot } from 'arkade-coinflip'
 import { executeBeaconStep, recoverBeaconReceipt, settlementDelayed, type BeaconAdmission, type BeaconReceiptEvidence, type BeaconSettlementAttempt, type FlipReceipt } from 'arkade-coinflip/dist/beacon-vault.js'
@@ -15,6 +15,7 @@ export interface BeaconPublicState {
   snapshot: PoolGameSnapshot | null
   recent: FlipReceipt[]
   status: 'unconfigured' | 'ready' | 'busy' | 'delayed' | 'unavailable'
+  drawProof?: QuicknetProofRecord
   settlementIssue?: BeaconSettlementAttempt['issue']
   settlementIssueAt?: number
   error?: string
@@ -22,7 +23,7 @@ export interface BeaconPublicState {
 
 export type BeaconReceiptState =
   | { status: 'settled'; receipt: FlipReceipt }
-  | { status: 'pending'; admission?: BeaconAdmission; timeline?: Pick<BeaconReceiptEvidence, 'orderedAt' | 'admittedAt' | 'headTxid'> }
+  | { status: 'pending'; admission?: BeaconAdmission; timeline?: Pick<BeaconReceiptEvidence, 'orderedAt' | 'admittedAt' | 'headTxid'> & { drawProof?: QuicknetProofRecord } }
   | { status: 'refunded' }
 
 export class BeaconService {
@@ -33,6 +34,7 @@ export class BeaconService {
   private priorError?: string
   private nextMaintenance = 0
   private drawAtMs?: number
+  private verifiedDraw?: { txid: string; record: QuicknetProofRecord }
   private lastAttempt?: BeaconSettlementAttempt & { observedAt: number }
   private ledger?: { head: string; result: ReturnType<typeof readPoolActivity> }
   private registering = false
@@ -80,6 +82,12 @@ export class BeaconService {
     return view.result
   }
 
+  // Share only the signature checked by the keeper for this funded output. Never expose a raw storage row.
+  private drawProof(txid: string, round: number) {
+    const draw = this.verifiedDraw
+    return draw && draw.txid === txid && draw.record.round === round ? draw.record : undefined
+  }
+
   private async readState(): Promise<BeaconPublicState> {
     const descriptor = await this.descriptor()
     if (!descriptor) return { status: 'unconfigured', descriptor: null, snapshot: null, recent: [] }
@@ -95,7 +103,9 @@ export class BeaconService {
         const settlementIssue = outcome === 'unsupported-proof' || outcome === 'proof-unavailable' ? outcome : undefined
         const status = snapshot.phase === 'idle' ? 'ready'
           : settlementIssue === 'unsupported-proof' || (snapshot.batch && settlementDelayed(snapshot.batch.round)) ? 'delayed' : 'busy'
-        return { status, descriptor, snapshot, recent, settlementIssue,
+        const drawProof = snapshot.phase === 'funded' && snapshot.batch && snapshot.outpoint.vout === 0
+          ? this.drawProof(snapshot.outpoint.txid, snapshot.batch.round) : undefined
+        return { status, descriptor, snapshot, recent, drawProof, settlementIssue,
           settlementIssueAt: settlementIssue ? this.lastAttempt?.observedAt ?? saved?.lastAt : undefined }
       }
     } catch (error) {
@@ -141,7 +151,7 @@ export class BeaconService {
     if (!recovered) {
       if (evidence && admission && evidence.round === admission.round && evidence.slot === admission.slot) {
         const { orderedAt, admittedAt, headTxid } = evidence
-        return { status: 'pending', admission, timeline: { orderedAt, admittedAt, headTxid } }
+        return { status: 'pending', admission, timeline: { orderedAt, admittedAt, headTxid, drawProof: this.drawProof(headTxid, admission.round) } }
       }
       return { status: 'pending', admission }
     }
@@ -165,6 +175,11 @@ export class BeaconService {
       if (this.executor) this.registerRenewals(descriptor, this.executor)
       const result = await executeBeaconStep(await this.connect(), descriptor, {
         proofStore: this.receipts.proofStore,
+        onDrawProof: ({ txid, vout, round, signature }) => {
+          if (vout !== 0 || this.drawProof(txid, round)) return
+          this.verifiedDraw = { txid, record: { version: 1, chainHash: QUICKNET.chainHash, round, signature } }
+          this.view = undefined
+        },
         onSettlement: attempt => {
           const observedAt = Math.floor(Date.now() / 1000)
           this.lastAttempt = { ...attempt, observedAt }

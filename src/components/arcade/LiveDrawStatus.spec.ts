@@ -29,6 +29,23 @@ afterEach(() => {
 })
 
 describe('Live draw status', () => {
+  it('checks a newly supplied signature after a relay failure without retriggering on an identical refresh', async () => {
+    const { draw, view } = mount({ round, delayed: true })
+    requestProof.mock.calls[0][1]()
+    await nextTick()
+    const drawProof = { version: 1 as const, chainHash: 'ab'.repeat(32), round, signature: 'bb'.repeat(48) }
+    draw.value = { ...draw.value, drawProof }
+    await nextTick()
+    expect(requestProof).toHaveBeenLastCalledWith(round, expect.any(Function), drawProof)
+    expect(view.textContent).not.toContain('Quicknet proof verified')
+    draw.value = { ...draw.value, drawProof: { ...drawProof } }
+    await nextTick()
+    expect(requestProof).toHaveBeenCalledTimes(2)
+    requestProof.mock.calls[1][1]('ab'.repeat(32))
+    await nextTick()
+    expect(view.textContent).toContain('Quicknet proof verified')
+  })
+
   it('keeps the proof on the same round across keeper retries and clears it on a new draw', async () => {
     vi.spyOn(document, 'hidden', 'get').mockReturnValue(false)
     vi.spyOn(Date, 'now').mockReturnValue((admittedAt + 60) * 1000)
@@ -38,7 +55,7 @@ describe('Live draw status', () => {
     })
     expect(Array.from(view.querySelectorAll('.batch-totals dd'), el => el.textContent)).toEqual(['500 sats', '990 sats', '490 sats'])
     expect(view.querySelector('.batch-games')?.textContent).toContain('Coinflip × 1')
-    expect(requestProof).toHaveBeenCalledWith(round, expect.any(Function))
+    expect(requestProof).toHaveBeenCalledWith(round, expect.any(Function), undefined)
     draw.value = { ...draw.value, issueAt: admittedAt + 20 }
     await nextTick()
     expect(view.querySelectorAll('time')[2].dateTime).toBe('2026-12-12T11:26:06.000Z')

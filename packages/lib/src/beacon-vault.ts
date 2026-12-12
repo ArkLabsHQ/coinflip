@@ -474,7 +474,11 @@ export interface BeaconSettlementAttempt {
 }
 
 export async function executeBeaconStep(client: Client, descriptor: PoolGameDescriptor,
-  relayOptions?: QuicknetReadOptions & { expectedRound?: number; onSettlement?: (attempt: BeaconSettlementAttempt) => void }): Promise<Step> {
+  relayOptions?: QuicknetReadOptions & {
+    expectedRound?: number
+    onSettlement?: (attempt: BeaconSettlementAttempt) => void
+    onDrawProof?: (head: { txid: string; vout: number; round: number; signature: string }) => void
+  }): Promise<Step> {
   relayOptions?.signal?.throwIfAborted()
   const vault = createPoolGameVault(client, descriptor)
   const head = await readPoolGamePosition(vault, descriptor, index(client), { includeExpired: true })
@@ -494,6 +498,7 @@ export async function executeBeaconStep(client: Client, descriptor: PoolGameDesc
       })
       relayOptions?.signal?.throwIfAborted()
       failure = 'build-failed'
+      relayOptions?.onDrawProof?.({ ...attempt, signature })
       const { builder } = buildBeaconSettlement(client, descriptor, head, signature)
       failure = 'submission-failed'
       settled = await builder.send()

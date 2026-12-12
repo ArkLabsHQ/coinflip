@@ -1,4 +1,5 @@
 import { arcadeApi } from './arcadeLane'
+import { drawProofFor } from './drawProof'
 import { guestRequest } from './guestRequest'
 import { poolRenewalSchedule } from 'arkade-coinflip'
 import { fundedBeaconExposure, gameForBet, maxBeaconStake, MIN_STAKE, settlementDelayed, type FlipReceipt } from 'arkade-coinflip/beacon-market'
@@ -32,6 +33,7 @@ export interface TableStatus {
   draw?: {
     round: number
     admittedAt?: number
+    drawProof?: ReturnType<typeof drawProofFor>
     issue?: BeaconSettlementIssue
     issueAt?: number
     delayed: boolean
@@ -58,6 +60,7 @@ export interface TableStatus {
   liquidityPending?: boolean
 }
 export interface PublicState {
+  drawProof?: unknown
   settlementIssue?: BeaconSettlementIssue
   settlementIssueAt?: number
   status?: 'unconfigured' | 'ready' | 'busy' | 'delayed' | 'unavailable'
@@ -137,7 +140,8 @@ export function projectTable(state: PublicState, snapshot = state.snapshot, acco
     renewal: inconsistent ? undefined : renewalInfo(snapshot),
     poolEvidence: snapshot.outpoint && !inconsistent ? { descriptor, snapshot } : undefined,
     available: snapshot.readyForOperations && !delayed && !inconsistent, settlementDelayed: delayed,
-    draw: round ? { round, admittedAt: snapshot.admittedAt, issue, issueAt, delayed, exposure } : undefined,
+    draw: round ? { round, admittedAt: snapshot.admittedAt, issue, issueAt, delayed, exposure,
+      drawProof: sameBatch && snapshot.outpoint?.vout === 0 ? drawProofFor(round, state.drawProof) : undefined } : undefined,
     reason: inconsistent ? 'The pending stakes could not be reconciled. Saved wagers can still be checked.'
       : delayed ? reason : snapshot.recoveryReason ??
       (direct ? 'Using your saved vault. Your wallet connects directly to Arkade.' : undefined),

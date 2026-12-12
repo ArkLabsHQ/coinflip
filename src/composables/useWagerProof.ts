@@ -1,10 +1,11 @@
 import { onScopeDispose, ref, watch, type Ref } from 'vue'
+import type { QuicknetProofRecord } from '@arkade-os/spellbook/quicknet'
 import { requestRoundProof } from '@/services/roundProof'
 
 type ProofState = 'scheduled' | 'checking' | 'verified' | 'unavailable'
 
 /** A proof is bound to the round. A refreshed snapshot or renewed head need not repeat the BLS check. */
-export function useWagerProof(timeline: Ref<{ round: number; drawAt: number } | undefined>, open: Ref<boolean>, retry = ref(0)) {
+export function useWagerProof(timeline: Ref<{ round: number; drawAt: number; drawProof?: QuicknetProofRecord } | undefined>, open: Ref<boolean>, retry = ref(0)) {
   const proof = ref<ProofState>('scheduled')
   const visible = ref(!document.hidden)
   const update = () => { visible.value = !document.hidden }
@@ -12,7 +13,7 @@ export function useWagerProof(timeline: Ref<{ round: number; drawAt: number } | 
   onScopeDispose(() => document.removeEventListener('visibilitychange', update))
 
   let verified: number | undefined
-  const sources = [() => timeline.value?.round, () => timeline.value?.drawAt, open, visible, retry] as const
+  const sources = [() => timeline.value?.round, () => timeline.value?.drawAt, open, visible, retry, () => timeline.value?.drawProof?.signature] as const
   watch(sources, ([round, drawAt, expanded, foreground], _, cleanup) => {
     proof.value = 'scheduled'
     if (round === undefined || drawAt === undefined || !expanded || !foreground) return
@@ -43,7 +44,7 @@ export function useWagerProof(timeline: Ref<{ round: number; drawAt: number } | 
         return
       }
       proof.value = 'checking'
-      cancel = requestRoundProof(round, randomness => finish(!!randomness))
+      cancel = requestRoundProof(round, randomness => finish(!!randomness), timeline.value?.drawProof)
     }
     check()
   }, { immediate: true })

@@ -147,6 +147,9 @@ for (const { createQuicknetVerifier, verifyStoredQuicknetProof, fetchRound: fetc
   const recovered = await readRound(proofRound, { ...disconnected, proofStore })
   assert.deepEqual(verifyStoredQuicknetProof(proofRound, JSON.parse(json)), remote)
   assert.equal(verifyStoredQuicknetProof(proofRound + 1, JSON.parse(json)), undefined)
+  const proofRecord = { ...JSON.parse(json), randomness: 'ignore' }
+  assert.deepEqual(await waitForQuicknetRound(proofRound, { ...disconnected, proofRecord }), remote)
+  await assert.rejects(waitForQuicknetRound(proofRound + 1, { ...disconnected, proofRecord }), QuicknetProofUnavailableError)
   const cold = createQuicknetVerifier()
   assert.deepEqual(await cold.readRound(proofRound, { ...disconnected, proofStore }), remote)
   json = JSON.stringify({ ...JSON.parse(json), signature: '00'.repeat(48) })

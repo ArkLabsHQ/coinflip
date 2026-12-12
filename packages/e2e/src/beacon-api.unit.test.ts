@@ -1,7 +1,7 @@
 import Database from 'better-sqlite3'
 import express from 'express'
 import request from 'supertest'
-import { QUICKNET } from '@arkade-os/spellbook/quicknet'
+import { QUICKNET, timeOfRound } from '@arkade-os/spellbook/quicknet'
 import { arkade, type Wallet } from '@arkade-os/sdk'
 import type { PoolGameDescriptor, PoolGameSnapshot } from 'arkade-coinflip'
 import { executeBeaconStep, recoverBeaconReceipt, type FlipReceipt } from 'arkade-coinflip/dist/beacon-vault.js'
@@ -432,6 +432,73 @@ describe('Beacon server lifecycle', () => {
     expect(await receipts.recent()).toEqual([])
     jest.mocked(recoverBeaconReceipt).mockResolvedValueOnce(receipt)
     await request(publicApi).get('/api/beacon/receipts/' + orderTxid).expect(200, { status: 'settled', receipt })
+  })
+
+  it('only publishes the keeper-verified proof for the matching funded head and pending timeline', async () => {
+    await pool.beginBootstrap(setup)
+    await pool.finishBootstrap(descriptor)
+    const round = 34752452
+    const signature = '85e83d64a1bfb4f8bf12723554487d114b59d033c223224fdce3bef878e67d50938c996fd2f466cdef9a9bad34a4aa5a'
+    const proof = { version: 1 as const, chainHash: QUICKNET.chainHash, round, signature }
+    const funded = { ...snapshot, phase: 'funded', batch: { round, ticketsHex: receipt.ticketHex } }
+    const head = { ...funded.outpoint, round }
+    adapter.read.mockResolvedValue(funded)
+    const state = () => request(publicApi).get('/api/beacon').expect(200)
+    const { orderTxid, code, stakeSats, slot } = receipt
+    const pending = (headTxid = head.txid, admittedRound = round, publishedProof?: typeof proof) => {
+      const admission = { orderTxid, code, stakeSats, slot, round: admittedRound }
+      const drawAt = timeOfRound(admittedRound)
+      const timeline = { headTxid, orderedAt: drawAt - 9, admittedAt: drawAt - 5 }
+      jest.mocked(recoverBeaconReceipt).mockImplementationOnce(async (_client, _d, _id, report, observe) => {
+        observe?.({
+          ...admission, ...timeline, admissionTxid: headTxid, settlementTxid: null, settledAt: null,
+          drawAt, orderToAdmissionSec: 4, admissionToDrawSec: 5, drawToSettlementSec: null, orderToSettlementSec: null,
+        })
+        report?.({ phase: 'admitted', round: admittedRound, headTxid, admission })
+        return undefined
+      })
+      return request(publicApi).get('/api/beacon/receipts/' + orderTxid).expect(200, {
+        status: 'pending', admission, timeline: publishedProof ? { ...timeline, drawProof: publishedProof } : timeline,
+      })
+    }
+
+    await receipts.proofStore.save({ ...proof, signature: '00'.repeat(48) })
+    await state().expect(({ body }) => { expect(body).not.toHaveProperty('drawProof') })
+    await pending()
+
+    const rejection = new Error('Temporary private operator error')
+    jest.mocked(executeBeaconStep).mockImplementationOnce(async (_client, _descriptor, options) => {
+      options?.onDrawProof?.({ ...head, vout: 1, signature })
+      await state().expect(({ body }) => { expect(body).not.toHaveProperty('drawProof') })
+      options?.onDrawProof?.({ ...head, signature })
+      await state().expect(({ body }) => {
+        expect(body.drawProof).toEqual(proof)
+        expect(body.recent).toEqual([])
+      })
+      await pending(head.txid, round, proof)
+      options?.onSettlement?.({ ...head, outcome: 'submission-failed' })
+      throw rejection
+    })
+    await expect(beacon.tick()).rejects.toBe(rejection)
+    await state().expect(({ body, text }) => {
+      expect(body.drawProof).toEqual(proof)
+      expect(body.recent).toEqual([])
+      expect(text).not.toContain(rejection.message)
+    })
+    await pending('bc'.repeat(32))
+    await pending(head.txid, round + 1)
+
+    for (const other of [
+      { ...funded, outpoint: { ...funded.outpoint, txid: 'bc'.repeat(32) } },
+      { ...funded, outpoint: { ...funded.outpoint, vout: 1 } },
+      { ...funded, batch: { ...funded.batch, round: round + 1 } },
+      snapshot,
+    ]) {
+      adapter.read.mockResolvedValue(other)
+      await beacon.state(true)
+      await state().expect(({ body }) => { expect(body).not.toHaveProperty('drawProof') })
+    }
+    expect(await receipts.recent()).toEqual([])
   })
 
   it('reconstructs an indexed receipt missing from the database and persists it', async () => {

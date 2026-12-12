@@ -73,13 +73,19 @@
   </section>
 </template>
 
+<script lang="ts">
+import type { PoolActivityReport as Activity } from 'arkade-coinflip/dist/pool-activity.js'
+
+// Keep one reconciled report for a return visit in this document.
+let cached: { url: string; vault?: string; nav: number; supply: bigint; report: Activity } | undefined
+</script>
+
 <script setup lang="ts">
 import { arcadeApi } from '@/services/arcadeLane'
 import { guestRequest } from '@/services/guestRequest'
 import { computed, onScopeDispose, ref, shallowRef, watch } from 'vue'
 import { POOL_SHARE_UNITS_PER_SAT } from 'arkade-coinflip'
 import { assertVaultActivityTotals, vaultSharePerformance, type TokenVaultActivityTotals } from '@arkade-os/spellbook/token-vault'
-import type { PoolActivityReport as Activity } from 'arkade-coinflip/dist/pool-activity.js'
 import type { PoolEvidence } from '@/services/poolCheck'
 import PoolIndexCheck from './PoolIndexCheck.vue'
 
@@ -140,51 +146,84 @@ function isEvent(value: unknown): value is ActivityEvent {
     (row.round === undefined || (Number.isSafeInteger(row.round) && row.round > 0))
 }
 
-function isActivity(value: unknown, head: string): value is Activity {
+function isActivity(value: unknown): value is Activity {
   const data = value as Partial<Activity> | null
-  return !!data && data.head === head && isAmount(data.initialSupply) && BigInt(data.initialSupply) > 0n &&
+  return !!data && typeof data.head === 'string' && /^[a-f0-9]{64}$/.test(data.head) &&
+    isAmount(data.initialSupply) && BigInt(data.initialSupply) > 0n &&
     isAmount(data.supply) && BigInt(data.supply) > 0n && totals.every(key => isAmount(data[key], key === 'gamePnlSats')) &&
     Array.isArray(data.events) && data.events.length <= 60 && data.events.every(isEvent)
 }
 
-async function readHistory(signal: AbortSignal): Promise<unknown> {
-  const response = await guestRequest(arcadeApi + '/api/beacon/activity', signal)
-  if (!response.ok) throw new Error('Pool history unavailable')
-  return response.json()
+const historyUrl = arcadeApi + '/api/beacon/activity'
+const retryDelays = [400, 1000]
+type HistoryRead = { data: unknown } | { transient: boolean }
+
+async function readHistory(signal: AbortSignal): Promise<HistoryRead> {
+  let response: Response
+  try { response = await guestRequest(historyUrl, signal) }
+  catch { return { transient: true } }
+  if (!response.ok) return { transient: response.status === 503 }
+  try { return { data: await response.json() } }
+  catch { return { transient: false } }
 }
 
-// Start both reads on navigation. A response cannot be shown until the
-// snapshot names the same vault output and its equity reconciles.
+// On a cold visit, start with the snapshot read. On a return visit, wait for
+// the fresh snapshot to determine whether there is anything to fetch.
 const first = new AbortController()
-let initial = props.head ? undefined : readHistory(first.signal).catch(() => undefined)
+let initial = props.head || cached?.url === historyUrl ? undefined : readHistory(first.signal)
 onScopeDispose(() => first.abort())
 
-watch([() => props.head, () => props.navSats, () => props.supply, retry], async ([head, nav, supply], _, cleanup) => {
+const vaultId = () => props.evidence?.descriptor.controlAssetId
+watch([() => props.head, () => props.navSats, () => props.supply, vaultId, retry], ([head, nav, supply, vault], _, cleanup) => {
   activity.value = undefined
   failed.value = false
   loading.value = true
   visible.value = pageSize
   if (!head || nav === undefined || supply === undefined) return
+  if (cached?.url === historyUrl && cached.vault === vault && cached.report.head === head &&
+      cached.nav === nav && cached.supply === supply) {
+    activity.value = cached.report
+    loading.value = false
+    return
+  }
+
   const started = initial
   initial = undefined
   const controller = started ? first : new AbortController()
-  cleanup(() => controller.abort())
-  const current = () => !controller.signal.aborted && props.head === head && props.navSats === nav && props.supply === supply
-  try {
-    let data = await (started ?? readHistory(controller.signal))
+  let timer: ReturnType<typeof setTimeout>
+  cleanup(() => {
+    controller.abort()
+    clearTimeout(timer)
+  })
+  const current = () => !controller.signal.aborted && props.head === head && props.navSats === nav &&
+    props.supply === supply && vaultId() === vault
+
+  const load = async (attempt: number, preloaded?: Promise<HistoryRead>) => {
+    const result = await (preloaded ?? readHistory(controller.signal))
     if (!current()) return
-    if (started && data && (data as Partial<Activity>).head !== head) {
-      data = await readHistory(controller.signal)
+    const report = 'data' in result && isActivity(result.data) ? result.data : undefined
+    if (report?.head === head) {
+      try {
+        if (!Number.isSafeInteger(nav) || report.supply !== String(supply)) throw new Error('Pool history has changed')
+        const amounts = Object.fromEntries(totals.map(key => [key, BigInt(report[key])])) as TokenVaultActivityTotals
+        assertVaultActivityTotals(amounts, BigInt(nav))
+        cached = { url: historyUrl, vault, nav, supply, report }
+        activity.value = report
+        failed.value = false
+        loading.value = false
+        return
+      } catch { /* Leave a malformed or unreconciled report unavailable. */ }
     }
-    if (!isActivity(data, head) || !Number.isSafeInteger(nav) || data.supply !== String(supply)) throw new Error('Pool history has changed')
-    const amounts = Object.fromEntries(totals.map(key => [key, BigInt(data[key])])) as TokenVaultActivityTotals
-    assertVaultActivityTotals(amounts, BigInt(nav))
-    if (current()) activity.value = data
-  } catch {
-    if (current()) failed.value = true
-  } finally {
-    if (current()) loading.value = false
+    failed.value = true
+    loading.value = false
+    const transient = 'transient' in result ? result.transient : report && report.head !== head
+    if (transient && !document.hidden && attempt < retryDelays.length) {
+      timer = setTimeout(() => {
+        if (current() && !document.hidden) void load(attempt + 1)
+      }, retryDelays[attempt])
+    }
   }
+  void load(0, started)
 }, { immediate: true })
 </script>
 

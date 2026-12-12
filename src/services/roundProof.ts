@@ -1,3 +1,6 @@
+import type { QuicknetProofRecord } from '@arkade-os/spellbook/quicknet'
+import { drawProofFor } from './drawProof'
+
 type Listener = (randomness?: string) => void
 interface PendingProof {
   listeners: Set<Listener>
@@ -14,8 +17,8 @@ function remember(round: number, randomness: string) {
   if (recent.size > capacity) recent.delete(recent.keys().next().value!)
 }
 
-/** Only the requested round goes to the verifier. All ticket data stays in the page. */
-export function requestRoundProof(round: number, done: Listener) {
+/** Only a public round and an optional signature record go to the verifier. */
+export function requestRoundProof(round: number, done: Listener, proofRecord?: QuicknetProofRecord) {
   let active = true
   const notify: Listener = randomness => {
     if (!active) return
@@ -32,7 +35,7 @@ export function requestRoundProof(round: number, done: Listener) {
   let request = pending.get(round)
   if (!request) {
     const listeners = new Set([notify])
-    request = startRoundProof(round, listeners)
+    request = startRoundProof(round, listeners, proofRecord)
   } else {
     request.listeners.add(notify)
   }
@@ -43,7 +46,7 @@ export function requestRoundProof(round: number, done: Listener) {
   }
 }
 
-function startRoundProof(round: number, listeners: Set<Listener>): PendingProof {
+function startRoundProof(round: number, listeners: Set<Listener>, proofRecord?: QuicknetProofRecord): PendingProof {
   let worker: Worker | undefined
   const request = { listeners, stop }
   pending.set(round, request)
@@ -78,7 +81,8 @@ function startRoundProof(round: number, listeners: Set<Listener>): PendingProof 
       else finish()
     }
     worker.onerror = worker.onmessageerror = () => finish()
-    worker.postMessage(round)
+    const record = drawProofFor(round, proofRecord)
+    worker.postMessage(record ? { round, proofRecord: record } : round)
   } catch {
     queueMicrotask(() => finish())
   }

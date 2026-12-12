@@ -1,3 +1,4 @@
+import { QUICKNET } from '@arkade-os/spellbook/quicknet-clock'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { Wallet } from '@arkade-os/sdk'
 import { lookupBeaconReceipt } from './beaconReceiptLookup'
@@ -30,6 +31,19 @@ describe('pending receipt lookup', () => {
       await expect(lookupBeaconReceipt(orderTxid)).rejects.toThrow()
     },
   )
+
+  it('accepts a bounded proof candidate only for the admitted round and strips outcome fields', async () => {
+    const drawProof = { version: 1, chainHash: QUICKNET.chainHash, round: admission.round, signature: 'aa'.repeat(48) }
+    const candidate = { ...drawProof, payoutSats: 990, randomness: 'claimed' }
+    vi.stubGlobal('fetch', async () => Response.json({
+      status: 'pending', admission, timeline: { ...timeline, drawProof: candidate },
+    }))
+    const result = await lookupBeaconReceipt(orderTxid)
+    expect(result.status === 'pending' && result.timeline?.drawProof).toEqual(drawProof)
+    candidate.round++
+    const mismatch = await lookupBeaconReceipt(orderTxid)
+    expect(mismatch.status === 'pending' && mismatch.timeline?.drawProof).toBeUndefined()
+  })
 
   it('derives the schedule from the round and excludes unverified fields from the timeline', async () => {
     vi.stubGlobal('fetch', async () => Response.json({

@@ -88,7 +88,7 @@ const activeGames = computed(() => menu.filter(game => props.draw.exposure?.game
 const retry = ref(0)
 const drawSchedule = computed(() => {
   const { round } = props.draw
-  try { return { round, drawAt: timeOfRound(round) } }
+  try { return { round, drawAt: timeOfRound(round), drawProof: props.draw.drawProof } }
   catch { return undefined }
 })
 const proof = useWagerProof(drawSchedule, ref(true), retry)

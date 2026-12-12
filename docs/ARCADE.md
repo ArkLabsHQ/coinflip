@@ -77,6 +77,22 @@ The optional fourth argument to `recoverBeaconReceipt(client, descriptor, orderT
 
 The same Arkade operator key authorizes contract execution and cosigns native spends. Correct enforcement depends on that signer running the contract checks. The Executor watches the particular derived vault, order and member scripts so its publisher can renew pending obligations without changing their terms.
 
+## Verify draws without a wallet
+
+**Recent plays** checks up to 30 public receipts in a background worker. Practice games, wallet actions and verified results from your own wagers remain available while those checks run. Each public row must match the current table edge, round signature, randomness, ticket, game code, stake, roll and quoted payout. A changed receipt must pass the checks again even if its order ID stays the same. If verification stalls, the page keeps unchecked results hidden and retries on refresh.
+
+A browser worker or Node application can use the same verifier without loading the wallet SDK or vault contracts. The `arkade-coinflip/beacon-receipt` entry point uses Spellbook's Quicknet verifier, ticket decoder and fixed-odds quotes for the Arcade v2 ticket layout and the `coinflip/quicknet/v1` draw domain.
+
+```ts
+import { verifyTableReceipt, type FlipReceipt } from 'arkade-coinflip/beacon-receipt'
+
+function checkedDraws(recent: FlipReceipt[], expectedEdgeBps: number) {
+  return recent.filter(receipt => verifyTableReceipt(receipt, expectedEdgeBps))
+}
+```
+
+Supply the edge from the vault descriptor you expect. A losing ticket has zero payout at every edge, so checking the arithmetic alone cannot detect an altered edge. The verifier checks the format of both transaction IDs. Proving that those transactions included the ticket, committed it before the draw and paid the right address requires indexed replay with `recoverBeaconReceipt`. Connect a wallet and select **Verify the draw** to run that check in the Arcade.
+
 ## Regtest validation
 
 The [funded Arcade suite](../packages/e2e/src/beacon-arcade.test.ts) stages a mixed batch across independent wallets, including a split-funded ticket. It checks both SDK and signer rejection above the exposure limit, verifies receipts against a real Quicknet round and reconciles each winning output with the vault's new balance. It also checks that the keeper admits a fresh wager ahead of an expired lottery order and returns the full lottery stake to its original payout address. Follow [the local regtest guide](REGTEST_BEACON.md) to start the operator and configure the environment.

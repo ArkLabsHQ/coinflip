@@ -32,6 +32,7 @@ export interface TableStatus {
   busy: boolean
   shareAssetId: string
   expiresAt?: number
+  /** Public candidates only. Check the draw and edge before displaying any result. */
   recent: FlipReceipt[]
   funding?: { fresh: number[]; renewable: number[] }
   pending?: string

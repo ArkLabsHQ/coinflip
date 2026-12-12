@@ -25,7 +25,7 @@ node scripts/beacon-local.mjs
 
 Open [the local Arcade](http://127.0.0.1:49113/). The preview reuses or creates an isolated Quicknet-compatible regtest operator and uses public drand relays for signed rounds.
 
-With Chrome installed and the preview running, use `npm run test:arcade` for the six-game browser walkthrough, `npm run test:duel` for two browsers with a simulated relay outage and `npm run test:arcade:latency` for the desktop and throttled mobile responsiveness checks. [Regtest setup and funded tests](docs/REGTEST_BEACON.md)
+With Chrome installed and the preview running, use `npm run test:arcade` for the six-game browser walkthrough, `npm run test:duel` for two browsers with a simulated relay outage and `npm run test:arcade:latency` for the desktop and throttled mobile responsiveness checks. After the funded walkthrough, use `npm run test:recent-plays` to check the feed against modified receipts while its verifier is stalled. [Regtest setup and funded tests](docs/REGTEST_BEACON.md)
 
 ## Install and build
 
@@ -64,6 +64,8 @@ Use a single replica with stop-first updates and rollbacks. Keep the two HTTPS d
 For delegated renewal, set both `BEACON_EXECUTOR_URL` and `BEACON_EXECUTOR_ADMIN_URL` in the server's runtime environment. Both must match the configured operator. The coordinator registers the vault, orders and member watches after bootstrap. [Renewal requirements and failure modes](docs/BEACON.md)
 
 Mount a dedicated persistent volume at `/app/data` to retain the vault wallet and database. Stop the previous service before running the new service against that volume. Keep the network pointed at the same Arkade operator. Startup imports active Arcade state into the current tables and keeps pre-existing database rows on disk. A configured vault keeps its original rules and share series.
+
+The [standalone receipt verifier](docs/ARCADE.md#verify-draws-without-a-wallet) checks a Quicknet draw and quoted payout in a worker. For a wager's actual settlement, use a connected wallet to replay the indexed transactions.
 
 The public API serves network configuration at `GET /api/network`, vault state and recent results at `GET /api/beacon`, and result lookup at `GET /api/beacon/receipts/:orderTxid`. The admin console uses the following routes.
 

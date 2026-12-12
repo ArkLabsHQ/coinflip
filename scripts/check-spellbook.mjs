@@ -4,6 +4,32 @@ import { createRequire } from 'node:module'
 
 // Exercise the actual npm archive as installed, including both module formats.
 const require = createRequire(import.meta.url)
+const receiptModule = 'arkade-coinflip/beacon-receipt'
+const beforeReceipt = new Set(Object.keys(require.cache))
+const receipt = {
+  round: 34_740_468, slot: 0, edgeBps: 100, code: 1, roll: 34, stakeSats: 1000, payoutSats: 0,
+  side: 'tails', result: 'heads',
+  ticketHex: '0ac7bd9e1b9eb861ce57ec8d911d91142db33b2e7abc1d3e1933a7c3e8ca916ee803000001256c1c6b0086db974319aae26057295fea485ba31d',
+  orderTxid: 'f4153ef0a1b1ba7e675d0ea6b40dad933828cdda6c690aad93d223e9b858d9f7',
+  txid: 'cf8fed796ab9d1756d9bab26f5ea4c41a15376c0aedaec990cf9bdac99cff529',
+  signature: '8479b599b87c4313dce6768e8a04a84710a0f15091ef6f452790f39d43427cf3a088217f15c7a8dec98cd675747ccc35',
+  randomness: '45b4da8373d1efa946021d6d501f6896e3f0f0b16e8e098f7e70fbeae6824d7b',
+}
+const receiptApis = [await import(receiptModule), require(receiptModule)]
+for (const { verifyFlipReceipt, verifyTableReceipt } of receiptApis) {
+  assert.equal(verifyTableReceipt(receipt, 100), true)
+  assert.equal(verifyTableReceipt(receipt, 101), false)
+  assert.equal(verifyTableReceipt({ ...receipt, txid: 'missing' }, 100), false)
+  assert.equal(verifyFlipReceipt(receipt), true)
+  for (const change of [{ roll: 35 }, { stakeSats: 999 }, { payoutSats: 1 }, { signature: '00' + receipt.signature.slice(2) }]) {
+    assert.equal(verifyFlipReceipt({ ...receipt, ...change }), false)
+  }
+}
+const receiptDependencies = Object.keys(require.cache).filter(path => !beforeReceipt.has(path))
+assert.ok(receiptDependencies.some(path => path === require.resolve(receiptModule)))
+assert.deepEqual(receiptDependencies.filter(path => /[\\/]@arkade-os[\\/]sdk[\\/]|[\\/]dist[\\/](?:artifact[\\/]|beacon-vault\.js$)/.test(path)), [])
+assert.equal(require('arkade-coinflip/beacon-vault').verifyFlipReceipt, receiptApis[1].verifyFlipReceipt)
+
 const name = '@arkade-os/spellbook'
 const entrypoints = {
   quicknet: ['verifyQuicknet', 'createQuicknetVerifier', 'deriveQuicknetDraw', 'fetchRound'],
@@ -115,4 +141,4 @@ for (const select of [selectPagesEsm, selectPagesCjs]) {
   assert.deepEqual(await select([pagedQueue.slice(0, 4)], pageLimits), [pagedQueue[0], ...pagedQueue.slice(2, 4)])
   assert.deepEqual(await select([pagedQueue.slice(0, 4), pagedQueue.slice(4)], pageLimits), preferred)
 }
-console.log('Verified Spellbook ESM, CommonJS, Quicknet proof verification, cross-format tickets, renewal history, paged batch selection and six compiler sources')
+console.log('Verified standalone Arcade receipts, Spellbook ESM and CommonJS, Quicknet proofs, cross-format tickets, renewal history, paged batch selection and six compiler sources')

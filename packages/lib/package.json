@@ -26,6 +26,11 @@
       "import": "./dist/beacon-vault.js",
       "require": "./dist/beacon-vault.js"
     },
+    "./beacon-receipt": {
+      "types": "./dist/beacon-receipt.d.ts",
+      "import": "./dist/beacon-receipt.js",
+      "require": "./dist/beacon-receipt.js"
+    },
     "./beacon-executor": {
       "types": "./dist/beacon-executor.d.ts",
       "import": "./dist/beacon-executor.js",

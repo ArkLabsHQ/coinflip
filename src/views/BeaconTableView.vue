@@ -148,7 +148,7 @@
       <div class="casino-section-heading">
         <div>
           <h2 id="receipt-heading">Recent plays</h2>
-          <p>Open any play to verify its draw and payout.</p>
+          <p>Draws and quoted payouts are checked in your browser. A connected wallet can verify settlement.</p>
         </div>
         <RouterLink class="casino-link" to="/how-it-works">How verification works</RouterLink>
       </div>
@@ -172,12 +172,15 @@
           </dl>
           <div class="casino-proof-action">
             <button type="button" class="casino-text-button" @click="verifyProof(item)">Verify the draw</button>
-            <span v-if="proofResult && proofResult.txid === item.orderTxid" aria-live="polite">{{ proofResult.label }}</span>
+            <span v-if="proofResult && proofResult.receipt === item" aria-live="polite">{{ proofResult.label }}</span>
           </div>
         </details>
         <p v-if="copied" class="casino-muted casino-copy-status" aria-live="polite">{{ copied }}</p>
       </div>
-      <p v-else class="casino-empty">Settled beacon wagers will appear here with their round and transaction details.</p>
+      <p v-if="feedPhase !== 'ready'" class="casino-muted" role="status">
+        {{ feedPhase === 'checking' ? 'Checking recent draws…' : 'Recent draws could not be checked. Retrying on refresh.' }}
+      </p>
+      <p v-else-if="!receipts.length" class="casino-empty">Verified draws will appear here with their round and transaction details.</p>
       <details class="casino-lookup">
         <summary>Find a receipt by transaction ID</summary>
         <form @submit.prevent="lookup">
@@ -193,11 +196,12 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onBeforeUnmount, watch, ref } from 'vue'
+import { computed, onBeforeUnmount, watch, ref, shallowRef } from 'vue'
 import CoinDuel from '@/components/arcade/CoinDuel.vue'
 import { useRouter } from 'vue-router'
 import WalletRenewal from '@/components/arcade/WalletRenewal.vue'
 import { formatAmount, needsCoinRenewal, parseSats, useBeaconTable } from '@/composables/useBeaconTable'
+import { useRecentPlays } from '@/composables/useRecentPlays'
 import { useArcadeTicket } from '@/composables/useArcadeTicket'
 import type { FlipReceipt } from '@/services/beaconTable'
 import RoundClock from '@/components/arcade/RoundClock.vue'
@@ -256,7 +260,7 @@ function cancelPracticeDraw() {
 onBeforeUnmount(cancelPracticeDraw)
 const demoResult = ref<{ code: number; roll: number; payout: number }>()
 const recovered = ref('')
-const proofResult = ref<{ txid: string; label: string }>()
+const proofResult = shallowRef<{ receipt: FlipReceipt; label: string }>()
 const lookedUp = ref<FlipReceipt>()
 const lookupInput = ref('')
 const lookupBusy = ref(false)
@@ -390,8 +394,9 @@ function restoreWager(pick: number, sats: number) {
     void router.replace({ query: { ...router.currentRoute.value.query, game: game.value } })
   }
 }
+const { plays, phase: feedPhase } = useRecentPlays(status)
 const receipts = computed(() => {
-  const found = [lookedUp.value, lastReceipt.value, ...(status.value?.recent ?? [])]
+  const found = [lookedUp.value, lastReceipt.value, ...plays.value]
   const seen = new Set<string>()
   return found.filter(item => {
     if (!item || seen.has(item.orderTxid)) return false
@@ -435,14 +440,14 @@ function proofFields(item: FlipReceipt) {
 async function verifyProof(item: FlipReceipt) {
   const txid = item.orderTxid
   if (!verifyFlipReceipt(item)) {
-    proofResult.value = { txid, label: 'The receipt did not verify.' }
+    proofResult.value = { receipt: item, label: 'The receipt did not verify.' }
     return
   }
   if (!wallet.value) {
-    proofResult.value = { txid, label: 'Signature, draw and quoted payout match. Connect a wallet to check the settlement.' }
+    proofResult.value = { receipt: item, label: 'Signature, draw and quoted payout match. Connect a wallet to check the settlement.' }
     return
   }
-  const checking = { txid, label: 'Checking the indexed settlement…' }
+  const checking = { receipt: item, label: 'Checking the indexed settlement…' }
   proofResult.value = checking
   const current = proofResult.value
   try {
@@ -452,10 +457,10 @@ async function verifyProof(item: FlipReceipt) {
       found.receipt.ticketHex === item.ticketHex && found.receipt.slot === item.slot &&
       found.receipt.txid === item.txid && found.receipt.edgeBps === item.edgeBps &&
       found.receipt.round === item.round && found.receipt.signature === item.signature
-    proofResult.value = { txid, label: match ? 'Verified the signature, ticket, draw and settlement outputs.'
+    proofResult.value = { receipt: item, label: match ? 'Verified the signature, ticket, draw and settlement outputs.'
       : 'The receipt does not match an indexed settlement.' }
   } catch {
-    if (current === proofResult.value) proofResult.value = { txid, label: 'The draw matches. Settlement verification is unavailable.' }
+    if (current === proofResult.value) proofResult.value = { receipt: item, label: 'The draw matches. Settlement verification is unavailable.' }
   }
 }
 

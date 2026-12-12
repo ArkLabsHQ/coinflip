@@ -3,44 +3,29 @@ import {
   type VirtualCoin, type Wallet,
 } from '@arkade-os/sdk'
 import { base64, hex } from '@scure/base'
-import { encodeBeaconTicket, decodeBeaconTicket, encodeBeaconBatch, decodeBeaconBatch } from '@arkade-os/spellbook/beacon-order'
+import { encodeBeaconBatch, decodeBeaconBatch } from '@arkade-os/spellbook/beacon-order'
 import { traceRenewalChain, traceRenewalOrigin } from '@arkade-os/spellbook/renewal'
 import { selectWagerBatch, selectWagerBatchFromPages, type WagerCandidate } from '@arkade-os/spellbook/odds'
 import { selectFunding, maxFundingAmount } from '@arkade-os/spellbook/funding'
-import { createQuicknetVerifier, deriveQuicknetDraw, futureRound, quicknetRandomness, timeOfRound, type QuicknetFetchOptions } from './beacon'
+import { futureRound, quicknetRandomness, timeOfRound, type QuicknetFetchOptions } from './beacon'
 import {
   assetFields, createPoolGameVault, poolGameSnapshot, poolInputPolicy, poolStatePackets, readPoolGamePosition, readPoolGamePositionAt,
   signPoolWalletStage, submitPoolWalletStage, verifyPoolBootstrap, type PoolBootstrapStage,
   type PoolGameDescriptor, type PoolGamePosition,
 } from './pool-game-vault'
-import { betCode, maxBeaconStake, quoteBeaconBet, winsBeaconBet, type Side } from './beacon-games'
+import { betCode, maxBeaconStake, quoteBeaconBet, type Side } from './beacon-games'
+import {
+  MAX_BATCH, MIN_STAKE, decodeArcadeTicket, drawFlip, encodeTicket,
+  fetchArcadeRound, verifyArcadeRound, type FlipReceipt,
+} from './beacon-receipt'
 export * from './beacon-games'
+export { MAX_BATCH, MIN_STAKE, drawFlip, encodeTicket, verifyFlipReceipt, type FlipReceipt } from './beacon-receipt'
 import orderArtifact from './artifact/beacon_order.json'
 
 const orderProgram = arkade.programFromArtifact(orderArtifact, { singleOperatorKey: true })
-const { verify: verifyRound, fetchRound } = createQuicknetVerifier()
-const domain = new TextEncoder().encode('coinflip/quicknet/v1')
 const clock = () => Math.floor(Date.now() / 1000)
-export const MAX_BATCH = 6
-export const MIN_STAKE = 500
 export const MAX_BEACON_FUNDING_INPUTS = 8
 const MIN_CHANGE = 330
-export interface FlipReceipt {
-  round: number
-  signature: string
-  randomness: string
-  txid: string
-  orderTxid: string
-  stakeSats: number
-  payoutSats: number
-  side?: Side
-  result?: Side
-  code: number
-  roll: number
-  slot: number
-  ticketHex: string
-  edgeBps: number
-}
 export interface BeaconOrder {
   coin: arkade.Utxo
   ticket: Uint8Array
@@ -57,42 +42,12 @@ function fixed(n: number, length: number) {
   if (!Number.isSafeInteger(n) || n < 0 || n >= 2 ** (8 * length - 1)) throw new Error('Invalid ticket number')
   return Uint8Array.from({ length }, (_, i) => Math.floor(n / 256 ** i) % 256)
 }
-function decode(ticket: Uint8Array) {
-  const { stakeSats, expires, code, script } = decodeBeaconTicket(ticket)
-  if (stakeSats < MIN_STAKE || stakeSats > 1_000_000) throw new Error('Invalid beacon order')
-  return { stakeSats, expires, code: betCode(code), script }
-}
-export function encodeTicket(script: Uint8Array, stake: number, side: Side | number, expires: number, id: Uint8Array) {
-  const ticket = encodeBeaconTicket(script, stake, betCode(side), expires, id)
-  decode(ticket)
-  return ticket
-}
-export function drawFlip(signature: Uint8Array, ticket: Uint8Array, slot: number, edgeBps: number) {
-  if (!Number.isInteger(slot) || slot < 0 || slot >= MAX_BATCH || !Number.isInteger(edgeBps) || edgeBps < 0 ||
-    edgeBps > 1000 || signature.length !== 48) throw new Error('Invalid draw parameters')
-  const { code, stakeSats, script } = decode(ticket)
-  const roll = deriveQuicknetDraw(signature, domain, ticket, slot)[0] % 64
-  const side = (value: number): Side => value % 2 ? 'tails' : 'heads'
-  const coin = code < 2 ? { side: side(code), result: side(roll) } : {}
-  const quote = quoteBeaconBet(stakeSats, code, edgeBps)
-  return { ...coin, code, roll, stakeSats, script, payoutSats: winsBeaconBet(code, roll) ? quote.payoutSats : 0 }
-}
-export function verifyFlipReceipt(receipt: FlipReceipt): boolean {
-  try {
-    const { round, signature, randomness, slot, ticketHex, edgeBps } = receipt
-    if (!verifyRound(round, signature) || randomness !== hex.encode(quicknetRandomness(signature))) return false
-    const draw = drawFlip(hex.decode(signature), hex.decode(ticketHex), slot, edgeBps)
-    return receipt.code === draw.code && receipt.roll === draw.roll &&
-      draw.payoutSats === receipt.payoutSats && draw.result === receipt.result &&
-      draw.side === receipt.side && draw.stakeSats === receipt.stakeSats
-  } catch { return false }
-}
 export function beaconOrderContract(client: Client, descriptor: PoolGameDescriptor): arkade.ArkadeContract {
   if (descriptor.beacon?.games !== 2) throw new Error('Expected a Beacon Arcade vault')
   return new arkade.ArkadeContract(client, orderProgram, { operatorKey: client.operatorKey, controlId: assetFields(descriptor.controlAssetId), recoveryMargin: poolInputPolicy(client).recoveryMarginSeconds })
 }
 function exposure(descriptor: PoolGameDescriptor, ticket: Uint8Array) {
-  const { code, stakeSats } = decode(ticket)
+  const { code, stakeSats } = decodeArcadeTicket(ticket)
   const quote = quoteBeaconBet(stakeSats, code, descriptor.minHouseEdgeBps)
   if (quote.payoutSats <= stakeSats) throw new Error('Choose a wager with a positive winning return')
   return quote.exposureSats
@@ -219,7 +174,7 @@ async function* orderPages(client: Client, descriptor: PoolGameDescriptor, first
       const tx = byId.get(coin.txid)
       if (!tx) continue
       try {
-        const ticket = packet(tx, 44), terms = decode(ticket)
+        const ticket = packet(tx, 44), terms = decodeArcadeTicket(ticket)
         if (terms.stakeSats !== coin.value || tx.getOutput(0).amount !== BigInt(coin.value) ||
             hex.encode(tx.getOutput(0).script!) !== script) continue
         found.push({ coin: { ...coin, sourceTx: tx.toBytes() }, ticket, expires: terms.expires })
@@ -255,7 +210,7 @@ export function buildBeaconAdmission(client: Client, descriptor: PoolGameDescrip
     throw new Error('Invalid batch')
   }
   const vault = createPoolGameVault(client, descriptor), order = beaconOrderContract(client, descriptor)
-  const stakes = orders.reduce((n, o) => n + decode(o.ticket).stakeSats, 0)
+  const stakes = orders.reduce((n, o) => n + decodeArcadeTicket(o.ticket).stakeSats, 0)
   const risk = orders.reduce((n, o) => n + exposure(descriptor, o.ticket), 0)
   const limits = batchLimits(descriptor, Number(position.state.navSats))
   if (risk > limits.exposureSats || stakes > limits.capacitySats) throw new Error('Batch exceeds vault exposure')
@@ -267,7 +222,7 @@ export function buildBeaconAdmission(client: Client, descriptor: PoolGameDescrip
 }
 function draws(position: PoolGamePosition, signature: string, edgeBps: number) {
   const batch = position.state.batch
-  if (!batch || !verifyRound(batch.round, signature)) throw new Error('Proof is invalid for this funded round')
+  if (!batch || !verifyArcadeRound(batch.round, signature)) throw new Error('Proof is invalid for this funded round')
   const bytes = hex.decode(batch.ticketsHex)
   return decodeBeaconBatch(bytes, MAX_BATCH).map((ticket, slot) => {
     return { ...drawFlip(hex.decode(signature), ticket, slot, edgeBps), ticketHex: hex.encode(ticket), slot }
@@ -407,7 +362,7 @@ async function indexedReceipt(client: Client, descriptor: PoolGameDescriptor, or
   const vault = createPoolGameVault(client, descriptor)
   const ticket = packet(original, 44)
   if (admission.inputsLength === 1) {
-    if (admission.getOutput(0).amount !== BigInt(order.value) || hex.encode(admission.getOutput(0).script!) !== hex.encode(decode(ticket).script)) throw new Error('Mismatched refund')
+    if (admission.getOutput(0).amount !== BigInt(order.value) || hex.encode(admission.getOutput(0).script!) !== hex.encode(decodeArcadeTicket(ticket).script)) throw new Error('Mismatched refund')
     return 'refunded'
   }
   const initial = await readPoolGamePositionAt(vault, descriptor, { txid: admission.id, vout: 0 }, index(client))
@@ -431,7 +386,7 @@ function refundable(order: BeaconOrder) {
 
 async function sendRefund(client: Client, descriptor: PoolGameDescriptor, order: BeaconOrder): Promise<Step> {
   const contract = beaconOrderContract(client, descriptor)
-  const tx = contract.functions.refund().from(order.coin).to(decode(order.ticket).script, BigInt(order.coin.value))
+  const tx = contract.functions.refund().from(order.coin).to(decodeArcadeTicket(order.ticket).script, BigInt(order.coin.value))
   return { action: 'refunded', txid: (await tx.send()).txid }
 }
 
@@ -441,7 +396,7 @@ export async function refundExpiredBeaconOrder(client: Client, descriptor: PoolG
   const coin = await followBeaconRenewals(client, { txid: orderTxid, vout: 0 }, script, [44])
   if (isVtxoSpent(coin)) return { action: 'waiting' }
   const tx = await source(client, coin.txid)
-  const ticket = packet(tx, 44), { stakeSats, expires } = decode(ticket)
+  const ticket = packet(tx, 44), { stakeSats, expires } = decodeArcadeTicket(ticket)
   if (stakeSats !== coin.value || coin.assets?.length || Extension.fromTx(tx).getAssetPacket()) throw new Error('Invalid refund source')
   if (expires > clock()) return { action: 'waiting' }
   return sendRefund(client, descriptor, { coin: { ...coin, sourceTx: tx.toBytes() }, ticket, expires })
@@ -453,7 +408,7 @@ export async function executeBeaconStep(client: Client, descriptor: PoolGameDesc
   const batch = head?.state.batch
   if (head && batch && timeOfRound(batch.round) <= clock() && !head.coin.isSwept) {
     let signature: string
-    try { signature = (await fetchRound(batch.round, relayOptions)).signature }
+    try { signature = (await fetchArcadeRound(batch.round, relayOptions)).signature }
     catch (error) {
       relayOptions?.signal?.throwIfAborted()
       const expired = await firstRefund(client, descriptor)

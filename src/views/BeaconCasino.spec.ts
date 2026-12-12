@@ -1,5 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createApp, nextTick } from 'vue'
+import { verifyTableReceipt } from 'arkade-coinflip/beacon-receipt'
+import type { CheckedPlays, ReceiptCheck } from '@/services/recentPlays.worker'
 import { createMemoryHistory, createRouter } from 'vue-router'
 import { createStore } from 'vuex'
 import BeaconTableView from './BeaconTableView.vue'
@@ -274,11 +276,23 @@ describe('Beacon casino', () => {
       signature: '8479b599b87c4313dce6768e8a04a84710a0f15091ef6f452790f39d43427cf3a088217f15c7a8dec98cd675747ccc35',
       randomness: '45b4da8373d1efa946021d6d501f6896e3f0f0b16e8e098f7e70fbeae6824d7b',
     }
-    api.readTable.mockResolvedValue({ ...ready, recent: [receipt] })
+    vi.stubGlobal('Worker', class {
+      onmessage!: (event: { data: CheckedPlays }) => void
+      postMessage({ revision, edgeBps, rows }: ReceiptCheck) {
+        const accepted = rows.filter(row => verifyTableReceipt(row, edgeBps))
+        this.onmessage({ data: { revision, accepted, done: true } })
+      }
+      terminate() {}
+    })
+    api.readTable.mockResolvedValue({ ...ready, recent: [
+      { ...receipt, payoutSats: 9999 }, { ...receipt, edgeBps: 0 }, receipt,
+    ] })
     api.indexedTableReceipt.mockResolvedValueOnce(receipt).mockResolvedValueOnce({ ...receipt, txid: 'a'.repeat(64) })
     const table = await mount(BeaconTableView)
     await table.submit('Verify the draw')
     await vi.waitFor(() => expect(table.text()).toContain('Verified the signature, ticket, draw and settlement outputs.'))
+    expect(table.view.querySelectorAll('.casino-receipts details')).toHaveLength(1)
+    expect(table.text()).not.toContain('9,999 sats')
     expect(api.indexedTableReceipt).toHaveBeenCalledWith(wallet, receipt.orderTxid)
     await table.submit('Verify the draw')
     await vi.waitFor(() => expect(table.text()).toContain('does not match an indexed settlement'))

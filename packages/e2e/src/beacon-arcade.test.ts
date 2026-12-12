@@ -55,7 +55,14 @@ it('settles six arcade games, isolates a stalled batch and recovers its original
     const split = await createTestWallet(SingleKey.fromRandomBytes())
     wallets.push(split)
     const splitAddress = await split.getAddress()
-    await b.send({ recipients: [{ address: splitAddress, amount: 700 }] })
+    // Fund the independent founder with the other fixtures. No extra boarding round
+    // or funding delay is needed while the first vault is intentionally jammed.
+    const spareFounder = await createTestWallet(SingleKey.fromRandomBytes())
+    wallets.push(spareFounder)
+    const spareNav = 15_000
+    await b.send({ recipients: [
+      { address: splitAddress, amount: 700 }, { address: await spareFounder.getAddress(), amount: 20_000 },
+    ] })
     await b.send({ recipients: [{ address: splitAddress, amount: 700 }] })
     let journal: PoolBootstrapJournal | undefined
     const { descriptor, snapshot } = await bootstrapPool(founder, {
@@ -343,10 +350,6 @@ it('settles six arcade games, isolates a stalled batch and recovers its original
     expect(refunded.action).toBe('refunded')
     expect((await head(queuedHead.coin)).state).toEqual(queuedHead.state)
 
-    const spareFounder = await createTestWallet(SingleKey.fromRandomBytes())
-    wallets.push(spareFounder)
-    const spareNav = 100_000
-    await fundWallet(spareFounder, spareNav * 2)
     let spareJournal: PoolBootstrapJournal | undefined
     const { descriptor: spare, snapshot: spareGenesis } = await bootstrapPool(spareFounder, {
       name: 'Independent arcade regtest vault', network: 'regtest', operatorUrl: url, initialNavSats: String(spareNav),

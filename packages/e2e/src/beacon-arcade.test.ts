@@ -147,8 +147,19 @@ it('settles six mixed arcade games, enforces exposure and admits a live wager ah
       expect(renewed.nextHead.txid).not.toBe(funded.coin.txid)
     }
 
-    await sleep(Math.max(0, timeOfRound(acceptedRound) * 1000 - Date.now() + 1400))
-    const settled = await executeBeaconStep(keeper, descriptor)
+    const drawAtMs = timeOfRound(acceptedRound) * 1000
+    const nearDraw = process.env.BEACON_TEST_RENEWAL !== '1' && Date.now() + 1000 < drawAtMs
+    if (nearDraw) expect(await executeBeaconStep(keeper, descriptor)).toMatchObject({ action: 'waiting', drawAtMs })
+    await sleep(Math.max(0, drawAtMs - Date.now() + (nearDraw ? 100 : 1400)))
+    const unpublished = new Set<string>()
+    const settled = await executeBeaconStep(keeper, descriptor, nearDraw ? {
+      fetch: async (url, init) => {
+        if (unpublished.has(String(url))) return fetch(url, init)
+        unpublished.add(String(url))
+        return new Response(null, { status: 404 })
+      },
+    } : undefined)
+    if (nearDraw) expect(unpublished.size).toBeGreaterThan(0)
     expect(settled.action).toBe('settled')
     expect(settled.receipts).toHaveLength(6)
     const payoutTx = await waitForIndexedResult(`settlement transaction ${settled.txid}`, async () => {
@@ -184,12 +195,36 @@ it('settles six mixed arcade games, enforces exposure and admits a live wager ah
     }
     const read = createBeaconReceiptReader(bettorA)
     const txPages = jest.spyOn(a.indexerProvider, 'getVirtualTxs')
+    const getCoins = a.indexerProvider.getVtxos.bind(a.indexerProvider)
     const coinPages = jest.spyOn(a.indexerProvider, 'getVtxos')
     try {
+      const standard = process.env.BEACON_TEST_RENEWAL !== '1'
+      if (standard) coinPages.mockImplementation(async options => {
+        const page = getCoins(options)
+        await Promise.resolve()
+        expect(txPages).toHaveBeenCalledTimes(coinPages.mock.calls.length - 1)
+        return page
+      })
       expect(await Promise.all(ids.map(id => read(descriptor, id)))).toEqual(settled.receipts)
-      if (process.env.BEACON_TEST_RENEWAL !== '1') {
+      if (standard) {
         expect(coinPages).toHaveBeenCalledTimes(3)
-        expect(txPages).toHaveBeenCalledTimes(3)
+        expect(txPages).toHaveBeenCalledTimes(2)
+        expect(txPages.mock.calls[1][0]).toHaveLength(1 + plays.length)
+        expect(txPages.mock.calls[1][0]).toContain(settled.txid)
+        const [orders, admissions, settlements] = await Promise.all(coinPages.mock.results.map(row => row.value))
+        const [sources, proofs] = await Promise.all(txPages.mock.results.map(row => row.value))
+        coinPages.mockImplementation(getCoins)
+        for (const missing of ['output', 'signature', 'checkpoint']) {
+          const txs = (proofs.txs as string[]).filter(encoded => {
+            const id = Transaction.fromPSBT(base64.decode(encoded)).id
+            return missing === 'output' || (missing === 'signature' ? id !== settled.txid : id === settled.txid)
+          })
+          coinPages.mockResolvedValueOnce(orders).mockResolvedValueOnce(admissions)
+            .mockResolvedValueOnce(missing === 'output' ? { vtxos: [] } : settlements)
+          txPages.mockResolvedValueOnce(sources).mockResolvedValueOnce({ txs })
+          expect(await Promise.all(ids.map(id => read(descriptor, id)))).toEqual(ids.map(() => undefined))
+        }
+        expect(await Promise.all(ids.map(id => read(descriptor, id)))).toEqual(settled.receipts)
       }
     } finally {
       txPages.mockRestore()
@@ -244,13 +279,18 @@ it('settles six mixed arcade games, enforces exposure and admits a live wager ah
       txReads.mockRestore()
       coinReads.mockRestore()
     }
-    const queuedSettlement = await executeBeaconStep(keeper, descriptor)
+    const fetchWrongDraw = jest.fn()
+    expect(await executeBeaconStep(keeper, descriptor, { expectedRound: queuedRound + 1, fetch: fetchWrongDraw }))
+      .toEqual({ action: 'waiting' })
+    expect(fetchWrongDraw).not.toHaveBeenCalled()
+    const queuedSettlement = await executeBeaconStep(keeper, descriptor, { expectedRound: queuedRound })
     expect(queuedSettlement.action).toBe('settled')
     expect(queuedSettlement.receipts).toHaveLength(1)
     const queuedReceipt = queuedSettlement.receipts![0]
     expect(queuedReceipt).toMatchObject({ orderTxid: queued, round: queuedRound, ticketHex: queuedTicket, stakeSats: queuedStake })
     expect(verifyFlipReceipt(queuedReceipt)).toBe(true)
     expect(await receiptFor(bettorB, queued)).toEqual(queuedReceipt)
+    expect(await executeBeaconStep(keeper, descriptor, { expectedRound: queuedRound })).toEqual({ action: 'waiting' })
     const settledHead = await head({ txid: queuedSettlement.txid!, vout: 0 })
     expect(settledHead.state.navSats).toBe(current.state.navSats + BigInt(queuedStake - queuedReceipt.payoutSats))
 

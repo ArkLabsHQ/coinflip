@@ -37,7 +37,7 @@ export interface BeaconOrder {
   expires: number
 }
 type Client = arkade.Arkade
-type Step = { action: 'waiting' | 'admitted' | 'settled' | 'refunded'; txid?: string; receipts?: FlipReceipt[] }
+type Step = { action: 'waiting' | 'admitted' | 'settled' | 'refunded'; txid?: string; receipts?: FlipReceipt[]; drawAtMs?: number }
 
 function index(client: Client) {
   if (!client.indexer) throw new Error('An indexer is required for coinflip')
@@ -315,15 +315,18 @@ function transactionReader(client: Client) {
   }, tx => tx.id, 24)
 }
 
+function readCheckpoints(admission: Transaction, count: number, readTx: ReturnType<typeof transactionReader>) {
+  const ids = Array.from({ length: count }, (_, slot) => hex.encode(admission.getInput(1 + slot).txid!))
+  return Promise.all(ids.map(readTx))
+}
+
 async function receipts(client: Client, descriptor: PoolGameDescriptor, head: PoolGamePosition, settlement: Transaction,
-  verifiedAdmission?: PoolGamePosition, readTx = transactionReader(client)): Promise<FlipReceipt[]> {
+  indexedCheckpoints?: (Transaction | undefined)[]): Promise<FlipReceipt[]> {
   const signature = hex.encode(packet(settlement, 45)), edgeBps = descriptor.minHouseEdgeBps
   const results = draws(head, signature, edgeBps)
   // Replay already walked forward from the admission. Only a keeper starting at the head needs its ancestry.
-  const original = verifiedAdmission ?? await traverseRenewals(client, descriptor, head, false)
-  const admission = Transaction.fromRaw(original.sourceTx)
-  const ids = results.map(r => hex.encode(admission.getInput(1 + r.slot).txid!))
-  const checkpoints = await Promise.all(ids.map(readTx))
+  const checkpoints = indexedCheckpoints ?? await readCheckpoints(
+    Transaction.fromRaw((await traverseRenewals(client, descriptor, head, false)).sourceTx), results.length, transactionReader(client))
   const orderScript = hex.encode(beaconOrderContract(client, descriptor).pkScript)
   if (!head.coin.script) throw new Error('Missing funded vault script')
   assertBeaconSettlement({ script: hex.decode(head.coin.script), amount: BigInt(head.coin.value) },
@@ -376,10 +379,8 @@ async function indexedReceipt(client: Client, resolve: ReceiptVault, orderTxid: 
   if (first.script !== hex.encode(script)) throw new Error('Not a vault order')
   const order = first.settledBy && !first.arkTxId ? await followBeaconRenewals(client, { txid: orderTxid, vout: 0 }, script, [44]) : first
   if (!order.arkTxId) return undefined
-  const indexed = await load(order.arkTxId)
-  if (!indexed) return undefined
-  const [admission, original] = await Promise.all([readTx(order.arkTxId), readTx(orderTxid)])
-  if (!admission || !original) return undefined
+  const [indexed, admission, original] = await Promise.all([load(order.arkTxId), readTx(order.arkTxId), readTx(orderTxid)])
+  if (!indexed || !admission || !original) return undefined
   const vault = createPoolGameVault(client, descriptor)
   const ticket = packet(original, 44)
   if (payoutScripts && !payoutScripts.has(hex.encode(decodeArcadeTicket(ticket).script))) {
@@ -391,17 +392,20 @@ async function indexedReceipt(client: Client, resolve: ReceiptVault, orderTxid: 
   }
   const initial = poolGamePositionFromSource(vault, descriptor, { txid: admission.id, vout: 0 }, admission, indexed)
   const batch = initial.state.batch
-  if (!batch || !decodeBeaconBatch(hex.decode(batch.ticketsHex), MAX_BATCH).some(item => hex.encode(item) === hex.encode(ticket))) {
+  const tickets = batch && decodeBeaconBatch(hex.decode(batch.ticketsHex), MAX_BATCH)
+  if (!batch || !tickets?.some(item => hex.encode(item) === hex.encode(ticket))) {
     throw new Error('Ticket is missing from admission')
   }
   report?.({ phase: 'admitted', round: batch.round })
   const head = await traverseRenewals(client, descriptor, initial, true)
   const spent = head.coin as VirtualCoin
-  if (!spent?.arkTxId || !await load(spent.arkTxId)) return undefined
+  if (!spent?.arkTxId) return undefined
   report?.({ phase: 'verifying', round: batch.round })
-  const settlement = await readTx(spent.arkTxId)
-  if (!settlement) return undefined
-  const record = (await receipts(client, descriptor, head, settlement, initial, readTx)).find(r => r.orderTxid === order.txid)
+  const [indexedSettlement, settlement, checkpoints] = await Promise.all([
+    load(spent.arkTxId), readTx(spent.arkTxId), readCheckpoints(admission, tickets.length, readTx),
+  ])
+  if (!indexedSettlement || !settlement || checkpoints.some(checkpoint => !checkpoint)) return undefined
+  const record = (await receipts(client, descriptor, head, settlement, checkpoints)).find(r => r.orderTxid === order.txid)
   if (!record || record.ticketHex !== hex.encode(ticket)) throw new Error('Ticket is missing from settlement')
   return { ...record, orderTxid }
 }
@@ -428,18 +432,29 @@ export async function refundExpiredBeaconOrder(client: Client, descriptor: PoolG
   return sendRefund(client, descriptor, { coin: { ...coin, sourceTx: tx.toBytes() }, ticket, expires })
 }
 
-export async function executeBeaconStep(client: Client, descriptor: PoolGameDescriptor, relayOptions?: QuicknetFetchOptions): Promise<Step> {
+export async function executeBeaconStep(client: Client, descriptor: PoolGameDescriptor,
+  relayOptions?: QuicknetFetchOptions & { expectedRound?: number }): Promise<Step> {
+  relayOptions?.signal?.throwIfAborted()
   const vault = createPoolGameVault(client, descriptor)
   const head = await readPoolGamePosition(vault, descriptor, index(client), { includeExpired: true })
+  relayOptions?.signal?.throwIfAborted()
   const batch = head?.state.batch
-  if (head && batch && timeOfRound(batch.round) <= clock() && !head.coin.isSwept) {
+  const drawAtMs = batch && !head.coin.isSwept ? timeOfRound(batch.round) * 1000 : undefined
+  const expected = relayOptions?.expectedRound
+  if (expected !== undefined && expected !== batch?.round) return { action: 'waiting' }
+  const now = Date.now()
+  if (head && batch && drawAtMs !== undefined && drawAtMs <= now) {
     let settled
     try {
-      const { signature } = await fetchArcadeRound(batch.round, relayOptions)
+      const { signature } = await fetchArcadeRound(batch.round, {
+        retryNotFound: now - drawAtMs < 3000, ...relayOptions,
+      })
+      relayOptions?.signal?.throwIfAborted()
       const { builder } = buildBeaconSettlement(client, descriptor, head, signature)
       settled = await builder.send()
     } catch (error) {
       relayOptions?.signal?.throwIfAborted()
+      if (expected !== undefined) throw error
       // An operator rejecting settlement must not strand unadmitted orders behind it.
       const expired = await firstRefund(client, descriptor)
       if (expired) return sendRefund(client, descriptor, expired)
@@ -447,6 +462,7 @@ export async function executeBeaconStep(client: Client, descriptor: PoolGameDesc
     }
     return { action: 'settled', txid: settled.txid, receipts: await receipts(client, descriptor, head, Transaction.fromPSBT(base64.decode(settled.signedArkTx))) }
   }
+  if (expected !== undefined) return { action: 'waiting', drawAtMs }
   let expired: BeaconOrder | undefined
   if (head && !batch && poolGameSnapshot(head).readyForOperations) {
     const plan = await chooseOrders(client, descriptor, Number(head.state.navSats))
@@ -459,5 +475,5 @@ export async function executeBeaconStep(client: Client, descriptor: PoolGameDesc
       return { action: 'admitted', txid: result.txid }
     }
   } else expired = await firstRefund(client, descriptor)
-  return expired ? sendRefund(client, descriptor, expired) : { action: 'waiting' }
+  return expired ? sendRefund(client, descriptor, expired) : { action: 'waiting', drawAtMs }
 }

@@ -27,7 +27,7 @@
   "dependencies": {
     "@arkade-os/lnurl-client": "0.9.4",
     "@arkade-os/sdk": "0.5.22",
-    "@arkade-os/spellbook": "file:vendor/arkade-os-spellbook-0.1.0-d8213cb6fd00.tgz",
+    "@arkade-os/spellbook": "file:vendor/arkade-os-spellbook-0.1.0-9e0ece14e59d.tgz",
     "@arkade-os/swap": "0.1.24",
     "@fontsource-variable/outfit": "5.3.1",
     "@fontsource/barlow-condensed": "5.3.1",

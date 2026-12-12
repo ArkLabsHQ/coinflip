@@ -124,6 +124,17 @@ try {
   assert.equal(initial.round, null)
 
   let blockedRelays = 0
+  const publishing = new Set()
+  let retries = 0
+  await hostContext.route(proofPath, route => {
+    const url = route.request().url()
+    if (publishing.has(url)) {
+      retries++
+      return route.continue()
+    }
+    publishing.add(url)
+    return route.fulfill({ status: 404, headers: { 'Access-Control-Allow-Origin': '*' } })
+  })
   await guestContext.route(proofPath, route => {
     blockedRelays++
     return route.abort('failed')
@@ -156,6 +167,9 @@ try {
     deniedProof,
   ])
   assert(blockedRelays > 0, 'Expected the guest to request a proof during the relay outage')
+  assert(retries > 0, 'Host should retry an unpublished round')
+  assert([...publishing].every(url => url.endsWith('/public/' + matched.round)))
+  await hostContext.unroute(proofPath)
   assert.equal(await guestDuel.locator('.duel-result').count(), 0, 'Results require a verified signature')
   await guestContext.unroute(proofPath)
 

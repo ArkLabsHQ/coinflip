@@ -48,14 +48,24 @@ for (const [path, primitives] of Object.entries(entrypoints)) {
 // Published proof for the pinned Quicknet chain, round 34739869.
 const proofRound = 34_739_869
 const proofSignature = 'b4e8d7936bbd0a2b935855bc4bff29855c95ad2e4ec86d19474f959e518af12227cbf88be4cdd70c22d7752ed4e22438'
+const proofRandomness = 'b094366724aaa3f95d3d5ece2e7734615fed4a115bf3ba75510cdada9e30d6ce'
 const quicknetId = name + '/quicknet'
-for (const { createQuicknetVerifier } of [await import(quicknetId), require(quicknetId)]) {
+for (const { createQuicknetVerifier, QUICKNET } of [await import(quicknetId), require(quicknetId)]) {
   const { verify, fetchRound } = createQuicknetVerifier(2)
+  const relay = 'https://fixture.invalid'
+  const requests = []
   const remote = await fetchRound(proofRound, {
-    relays: ['https://fixture.invalid'],
-    fetch: async () => Response.json({ round: proofRound, signature: proofSignature }),
+    relays: [relay],
+    retryNotFound: true,
+    fetch: async url => {
+      requests.push(url)
+      if (requests.length === 1) return new Response(null, { status: 404 })
+      return Response.json({ round: proofRound, signature: proofSignature, randomness: 'untrusted' })
+    },
   })
-  assert.equal(remote.signature, proofSignature)
+  const roundUrl = `${relay}/${QUICKNET.chainHash}/public/${proofRound}`
+  assert.deepEqual(requests, [roundUrl, roundUrl])
+  assert.deepEqual(remote, { round: proofRound, signature: proofSignature, randomness: proofRandomness })
   const proofBytes = Uint8Array.from(Buffer.from(proofSignature, 'hex'))
   assert.equal(verify(proofRound, proofSignature), true)
   assert.equal(verify(proofRound, proofBytes), true)

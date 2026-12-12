@@ -9,16 +9,10 @@ self.onmessage = async ({ data: room }: MessageEvent<DuelRoom>) => {
     if (!room.round) throw new Error('Missing round')
     const delay = timeOfRound(room.round) * 1000 - Date.now()
     if (delay > 30_000) throw new Error('Check the local clock')
-    if (delay > 0) await wait(delay + 150)
-    for (let attempt = 0; attempt < 4; attempt++) {
-      try {
-        const proof = await fetchRound(room.round)
-        self.postMessage(duelSide(room, proof.signature))
-        return
-      } catch {
-        if (attempt < 3) await wait(400 * (attempt + 1))
-      }
-    }
+    if (delay > 0) await wait(delay)
+    const proof = await fetchRound(room.round, { retryNotFound: true })
+    self.postMessage(duelSide(room, proof.signature))
+    return
   } catch { /* No result before proof verification. */ }
   self.postMessage(null)
 }

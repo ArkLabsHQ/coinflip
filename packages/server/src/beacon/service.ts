@@ -27,6 +27,7 @@ export class BeaconService {
   private stopped = true
   private priorError?: string
   private nextMaintenance = 0
+  private drawAtMs?: number
   private registering = false
   private nextRegistration = 0
   private registrationDelay = 5000
@@ -113,6 +114,7 @@ export class BeaconService {
   async tick(): Promise<boolean> {
     if (this.running) return false
     this.running = true
+    this.drawAtMs = undefined
     try {
       const descriptor = await this.descriptor()
       if (!descriptor) return false
@@ -123,6 +125,7 @@ export class BeaconService {
       if (await this.pool.activeRenewal()) return false
       if (this.executor) this.registerRenewals(descriptor, this.executor)
       const result = await executeBeaconStep(await this.connect(), descriptor)
+      this.drawAtMs = result.drawAtMs
       if (result.receipts?.length) await this.receipts.save(result.receipts)
       if (result.action !== 'waiting') this.view = undefined
       this.priorError = undefined
@@ -184,6 +187,7 @@ export class BeaconService {
       let delay = 1000
       try {
         if (await this.tick()) delay = 100
+        else if (this.drawAtMs !== undefined) delay = Math.min(delay, Math.max(20, this.drawAtMs - Date.now()))
       } catch (error) {
         delay = 3000
         this.logError(error)

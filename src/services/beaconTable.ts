@@ -224,6 +224,23 @@ async function finish(wallet: Wallet, client: arkade.Arkade, key: string, progre
     })
   }
   releaseFundedPoolInput(wallet, key)
+  const assist = new AbortController()
+  try { return await observeOrder(wallet, client, key, order, progress, assist.signal) }
+  finally { assist.abort() }
+}
+
+async function assistDraw(wallet: Wallet, descriptor: PoolGameDescriptor, expectedRound: number, signal: AbortSignal) {
+  await scanBeaconQueue(descriptor, async () => {
+    if (signal.aborted) return
+    const helper = await connect(wallet)
+    try { await executeBeaconStep(helper, descriptor, { expectedRound, signal }) }
+    finally { helper.dispose() }
+  })
+}
+
+async function observeOrder(wallet: Wallet, client: arkade.Arkade, key: string, order: SavedOrder,
+  progress: (text: string) => void, signal: AbortSignal) {
+  const { descriptor, stage } = order
   const start = Date.now()
   let lastAttempt = start
   let round: number | undefined, assistedRound: number | undefined
@@ -245,11 +262,16 @@ async function finish(wallet: Wallet, client: arkade.Arkade, key: string, progre
     if (shouldAssistQueue(lastAttempt, roundAt, Date.now())) {
       lastAttempt = Date.now()
       assistedRound = round
-      try {
-        if (roundAt !== undefined || (await refundExpiredBeaconOrder(client, descriptor, stage.arkTxid)).action === 'waiting') {
-          await scanBeaconQueue(descriptor, () => executeBeaconStep(client, descriptor))
-        }
-      } catch { /* Check the index again if another keeper spent the order first. */ }
+      if (round !== undefined) {
+        // A slow relay or competing submit must not hold up the indexed receipt.
+        void assistDraw(wallet, descriptor, round, signal).catch(() => {})
+      } else {
+        try {
+          if ((await refundExpiredBeaconOrder(client, descriptor, stage.arkTxid)).action === 'waiting') {
+            await scanBeaconQueue(descriptor, () => executeBeaconStep(client, descriptor))
+          }
+        } catch { /* Check the index again if another keeper spent the order first. */ }
+      }
     }
     const delay = nextReceiptCheckMs(start, roundAt, Date.now())
     await new Promise(resolve => setTimeout(resolve, delay))

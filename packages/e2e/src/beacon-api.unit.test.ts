@@ -178,6 +178,39 @@ describe('Beacon server lifecycle', () => {
     expect(recoverBeaconReceipt).not.toHaveBeenCalled()
   })
 
+  it('wakes for the funded draw and backs off after a signer failure', async () => {
+    await pool.beginBootstrap(setup)
+    await pool.finishBootstrap(descriptor)
+    jest.useFakeTimers()
+    const execute = jest.mocked(executeBeaconStep)
+    const error = jest.spyOn(console, 'error').mockImplementation(() => {})
+    execute.mockImplementationOnce(async () => ({ action: 'waiting', drawAtMs: Date.now() + 320 }))
+      .mockRejectedValueOnce(new Error('Signer refused settlement'))
+      .mockResolvedValue({ action: 'waiting' })
+    try {
+      beacon.start()
+      await jest.advanceTimersByTimeAsync(0)
+      expect(execute).toHaveBeenCalledTimes(1)
+      await jest.advanceTimersByTimeAsync(319)
+      expect(execute).toHaveBeenCalledTimes(1)
+      await jest.advanceTimersByTimeAsync(1)
+      expect(execute).toHaveBeenCalledTimes(2)
+      expect(error).toHaveBeenCalledWith('[beacon]', 'Signer refused settlement')
+      await jest.advanceTimersByTimeAsync(2999)
+      expect(execute).toHaveBeenCalledTimes(2)
+      await jest.advanceTimersByTimeAsync(1)
+      expect(execute).toHaveBeenCalledTimes(3)
+      await jest.advanceTimersByTimeAsync(999)
+      expect(execute).toHaveBeenCalledTimes(3)
+      await jest.advanceTimersByTimeAsync(1)
+      expect(execute).toHaveBeenCalledTimes(4)
+    } finally {
+      beacon.stop()
+      jest.useRealTimers()
+      execute.mockReset()
+    }
+  })
+
   it('reconstructs an indexed receipt missing from the database and persists it', async () => {
     await pool.beginBootstrap(setup)
     await pool.finishBootstrap(descriptor)

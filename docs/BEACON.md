@@ -94,7 +94,11 @@ On the Games page, a confirmed saved order triggers a read-only check when its w
 
 Both construction and replay use `@arkade-os/spellbook/beacon-order`. After verifying the Quicknet proof, CoinFlip derives each slot’s gross payout. `planBeaconSettlement` builds the vault continuation and the winning tickets’ outputs in order. `assertBeaconSettlement` compares these amounts and scripts against the indexed transaction, excluding the two trailing Arkade outputs. CoinFlip separately checks the original orders, checkpoints and ticket bytes.
 
-The keeper settles a batch when its Quicknet proof becomes available. When the vault is ready for a new batch, it admits eligible tickets before processing expired orders. It processes refunds while waiting for the draw, when no relay supplies the proof, or when no eligible batch can be admitted.
+The keeper shortens its next scan to wake at the scheduled draw. During the first three seconds after publication, it enables Spellbook's `retryNotFound` option. A relay returning HTTP 404 gets up to three more attempts for the same round within the original timeout. The first verified proof cancels the other reads. Signing failures still use the keeper's three-second backoff.
+
+When the vault is ready for a new batch, the keeper admits eligible tickets before processing expired orders. It processes refunds while waiting for the draw, when no relay supplies the proof, or when no eligible batch can be admitted.
+
+After admission, the browser checks the index independently of settlement assistance. It passes `expectedRound` to `executeBeaconStep` so this helper can only settle that draw. The helper exits if the keeper has already advanced the vault. On the ordinary path without renewals, receipt verification reads the order, then reads admission data and its indexed output together, then reads the settlement output alongside the settlement transaction and admission checkpoints. A missing proof leaves the ticket pending.
 
 During active play or a manual resume, the browser can advance the queue directly through Arkade. Tabs on the same origin use a Web Lock for each vault and share a 3.5-second scan interval when browser storage is available. Each pending wager continues checking its own indexed outcome and can request its own refund. The original vault in the saved wager determines which queue to advance, including during a casino API outage. Separate browser profiles and the server keeper can still scan independently.
 

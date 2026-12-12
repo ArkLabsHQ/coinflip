@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { arkade, type Wallet } from '@arkade-os/sdk'
-import { checkSavedWager } from './beaconTable'
+import { timeOfRound } from '@arkade-os/spellbook/quicknet'
+import { checkSavedWager, resumeTable } from './beaconTable'
 import { readWagerHistory, wagerHistoryKey } from './wagerHistory'
 
 const api = vi.hoisted(() => ({
@@ -104,5 +105,62 @@ describe('saved wager background checks', () => {
     expect(api.verifyFlipReceipt).not.toHaveBeenCalled()
     expect(readWagerHistory(key)).toEqual([orderTxid])
     expect(localStorage.getItem(key)).toBeNull()
+  })
+})
+
+describe('resuming a confirmed wager', () => {
+  it('can finish verifying while its settlement assist is still in flight', async () => {
+    vi.resetAllMocks()
+    const round = 34757129
+    vi.useFakeTimers({ now: timeOfRound(round) * 1000 + 2000 })
+    localStorage.setItem(key, raw)
+    const helper = { dispose: vi.fn() }
+    vi.spyOn(arkade.Arkade, 'connect')
+      .mockResolvedValueOnce(client as unknown as arkade.Arkade)
+      .mockResolvedValueOnce(helper as unknown as arkade.Arkade)
+    const assist = Promise.withResolvers<void>()
+    const receipt = { orderTxid }
+    api.verifyFlipReceipt.mockReturnValue(true)
+    api.executeBeaconStep.mockReturnValue(assist.promise)
+    api.recoverBeaconReceipt.mockImplementation(async (_client, _descriptor, _order, report) => {
+      report({ phase: 'admitted', round })
+      if (api.executeBeaconStep.mock.calls.length) return receipt
+    })
+    const outcome = vi.fn()
+    const resume = resumeTable(wallet, vi.fn()).then(outcome, outcome)
+    try {
+      await vi.advanceTimersByTimeAsync(4500)
+      expect(api.executeBeaconStep).toHaveBeenCalledExactlyOnceWith(helper, descriptor, {
+        expectedRound: round, signal: expect.any(AbortSignal),
+      })
+      const { signal } = api.executeBeaconStep.mock.calls[0][2]
+      expect(signal.aborted).toBe(false)
+      expect(localStorage.getItem(key)).toBe(raw)
+      expect(outcome).not.toHaveBeenCalled()
+
+      await vi.advanceTimersByTimeAsync(1000)
+      expect(outcome).toHaveBeenCalledExactlyOnceWith(receipt)
+      expect(api.verifyFlipReceipt).toHaveBeenCalledExactlyOnceWith(receipt)
+      expect(api.submitPoolWalletStage).not.toHaveBeenCalled()
+      expect(api.refundExpiredBeaconOrder).not.toHaveBeenCalled()
+      expect(localStorage.getItem(key)).toBeNull()
+      expect(readWagerHistory(key)).toEqual([orderTxid])
+      expect(signal.aborted).toBe(true)
+      expect(client.dispose).toHaveBeenCalledOnce()
+
+      assist.resolve()
+      await vi.advanceTimersByTimeAsync(0)
+      expect(helper.dispose).toHaveBeenCalledOnce()
+    } finally {
+      assist.resolve()
+      try {
+        await vi.runAllTimersAsync()
+        await resume
+      } finally {
+        vi.useRealTimers()
+        vi.restoreAllMocks()
+        localStorage.clear()
+      }
+    }
   })
 })

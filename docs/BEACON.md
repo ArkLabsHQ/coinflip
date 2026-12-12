@@ -106,6 +106,14 @@ During active play or a manual resume, the browser can advance the queue directl
 
 An unfilled ticket can also be returned directly with `refundExpiredBeaconOrder(client, descriptor, orderTxid)` after its deadline. This returns the full stake to the ticket's original payout script without spending the vault.
 
+## Public vault history
+
+`GET /api/beacon/activity` returns the active vault's control transaction ID in `head`, decimal strings for satoshi totals and up to 60 events in reverse order. Match `head` against `snapshot.outpoint.txid` before using the numbers. A missing snapshot, an ambiguous chain or a missing checkpoint yields HTTP 503. Retry after the index catches up. The overview loads separately.
+
+The [reader](../packages/lib/src/pool-activity.ts) checks the bootstrap, follows the unique control asset, reads source transactions, checks continuation checkpoints and treats same-state renewals as transfers of zero economic value. It excludes the 330-sat control reserve. Spellbook's `summarizeVaultActivity` matches changes in supply and equity to the vault's fixed fee quotes. It records locked stakes separately until settlement. The service reuses a verified prefix only for the same descriptor and matching indexed outputs.
+
+The report covers the active vault through its current control output. It does not reconstruct a retired vault after a final burn. The activity API exposes aggregate economics and transaction IDs without identifying share owners. Verify particular wagers with the receipt tools below.
+
 ## Receipt recovery across renewals
 
 A proof renewal replaces an outpoint while retaining its value and contract state. For a wager lookup, CoinFlip follows the funded vault forward from the original admission with Spellbook's `traceRenewalChain`. It keeps that admission to verify the order checkpoints against the settlement. A keeper starting from a renewed vault instead uses `traceRenewalOrigin` to find the original admission. Both paths check the control asset, supply, funding phase, round and ordered ticket bytes. Every renewal must carry a proof input.

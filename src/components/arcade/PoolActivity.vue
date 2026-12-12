@@ -1,0 +1,208 @@
+<template>
+  <section class="casino-ledger pool-performance" aria-label="Pool performance">
+    <header class="casino-section-heading">
+      <div>
+        <h2>Pool performance</h2>
+        <p>Settled games and liquidity transfers since the pool opened.</p>
+      </div>
+    </header>
+
+    <p v-if="loading" class="casino-empty" role="status">Reading pool history…</p>
+    <div v-else-if="failed" class="activity-unavailable" role="status">
+      <p>Pool history is unavailable or still syncing.</p>
+      <button type="button" class="casino-secondary" @click="retry++">Retry history</button>
+    </div>
+    <template v-else-if="activity">
+      <div class="performance-grid">
+        <dl class="performance-result">
+          <div>
+            <dt>Game profit or loss</dt>
+            <dd :class="resultColor(activity.gamePnlSats)">{{ signed(activity.gamePnlSats) }} <small>sats</small></dd>
+          </div>
+          <div><dt>Settled stakes</dt><dd>{{ sats(activity.stakedSats) }}</dd></div>
+          <div><dt>Paid to players</dt><dd>{{ sats(activity.paidSats) }}</dd></div>
+          <div><dt>Awaiting settlement</dt><dd>{{ sats(activity.lockedStakeSats) }}</dd></div>
+        </dl>
+        <dl class="performance-transfers">
+          <div><dt>Opening equity</dt><dd>{{ sats(activity.initialSats) }}</dd></div>
+          <div><dt>Deposits</dt><dd>{{ sats(activity.depositsSats) }}</dd></div>
+          <div><dt>Paid on withdrawals</dt><dd>{{ sats(activity.withdrawalsSats) }}</dd></div>
+          <div><dt>Fees kept by pool</dt><dd>{{ sats(activity.feesSats) }}</dd></div>
+        </dl>
+      </div>
+      <h3>Recent pool activity</h3>
+      <p v-if="!activity.events.length" class="casino-empty">No pool activity yet.</p>
+      <div v-else class="activity-entries">
+        <details v-for="event in activity.events.slice(0, visible)" :key="event.txid">
+          <summary>
+            <span>
+              <strong>{{ labels[event.kind] }}</strong>
+              <small>{{ event.round !== undefined ? 'Round ' + amount.format(event.round) + ' · ' : '' }}{{ event.txid.slice(0, 8) }}…</small>
+            </span>
+            <span class="activity-amount" :class="event.kind === 'settlement' ? resultColor(event.amountSats) : undefined">
+              {{ event.kind === 'settlement' ? signed(event.amountSats) + ' sats' : event.kind === 'renewal' ? '—' : sats(event.amountSats) }}
+            </span>
+          </summary>
+          <dl class="activity-details">
+            <template v-if="event.kind === 'settlement'">
+              <div><dt>Stakes</dt><dd>{{ sats(event.stakeSats) }}</dd></div>
+              <div><dt>Payouts</dt><dd>{{ sats(event.payoutSats) }}</dd></div>
+            </template>
+            <div v-if="event.kind === 'deposit' || event.kind === 'withdrawal'">
+              <dt>Fee kept by pool</dt><dd>{{ sats(event.feeSats) }}</dd>
+            </div>
+            <div><dt>Transaction ID</dt><dd><code>{{ event.txid }}</code></dd></div>
+          </dl>
+        </details>
+        <button v-if="visible < activity.events.length" type="button" class="casino-secondary activity-more"
+          @click="visible += pageSize">Show older activity</button>
+      </div>
+    </template>
+  </section>
+</template>
+
+<script setup lang="ts">
+import { ref, shallowRef, watch } from 'vue'
+
+const props = defineProps<{ head: string }>()
+const amount = new Intl.NumberFormat()
+const pageSize = 6
+const labels = {
+  seed: 'Pool opened',
+  deposit: 'Deposit',
+  withdrawal: 'Withdrawal paid',
+  admission: 'Stakes accepted',
+  settlement: 'Game settlement',
+  renewal: 'Pool renewed',
+} as const
+const totals = ['initialSats', 'depositsSats', 'withdrawalsSats', 'feesSats', 'stakedSats', 'paidSats', 'gamePnlSats', 'lockedStakeSats'] as const
+type ActivityEvent = {
+  txid: string
+  kind: keyof typeof labels
+  amountSats: string
+  feeSats: string
+  stakeSats: string
+  payoutSats: string
+  round?: number
+}
+type Activity = { head: string; events: ActivityEvent[] } & Record<typeof totals[number], string>
+const activity = shallowRef<Activity>()
+const retry = ref(0)
+const failed = ref(false)
+const loading = ref(true)
+const visible = ref(pageSize)
+const sats = (value: string) => amount.format(BigInt(value)) + ' sats'
+const signed = (value: string) => (BigInt(value) > 0n ? '+' : '') + amount.format(BigInt(value))
+const resultColor = (value: string) => BigInt(value) > 0n ? 'is-profit' : BigInt(value) < 0n ? 'is-loss' : undefined
+
+function isAmount(value: unknown, allowNegative = false): value is string {
+  return typeof value === 'string' && (allowNegative ? /^-?\d{1,32}$/ : /^\d{1,32}$/).test(value)
+}
+
+function isEvent(value: unknown): value is ActivityEvent {
+  const row = value as Partial<ActivityEvent> | null
+  return !!row && typeof row.txid === 'string' && /^[a-f0-9]{64}$/.test(row.txid) &&
+    typeof row.kind === 'string' && Object.hasOwn(labels, row.kind) &&
+    isAmount(row.amountSats, row.kind === 'settlement') && isAmount(row.feeSats) &&
+    isAmount(row.stakeSats) && isAmount(row.payoutSats) &&
+    (row.round === undefined || (Number.isSafeInteger(row.round) && row.round > 0))
+}
+
+function isActivity(value: unknown, head: string): value is Activity {
+  const data = value as Partial<Activity> | null
+  return !!data && data.head === head && totals.every(key => isAmount(data[key], key === 'gamePnlSats')) &&
+    Array.isArray(data.events) && data.events.length <= 60 && data.events.every(isEvent)
+}
+
+watch([() => props.head, retry], async ([head], _, cleanup) => {
+  const controller = new AbortController()
+  cleanup(() => controller.abort())
+  activity.value = undefined
+  failed.value = false
+  loading.value = true
+  visible.value = pageSize
+  try {
+    const response = await fetch((process.env.VUE_APP_API_URL || '') + '/api/beacon/activity', {
+      cache: 'no-store', signal: AbortSignal.any([controller.signal, AbortSignal.timeout(8000)]),
+    })
+    if (!response.ok) throw new Error('Pool history unavailable')
+    const data: unknown = await response.json()
+    if (!isActivity(data, head)) throw new Error('Pool history has changed')
+    if (!controller.signal.aborted && props.head === head) activity.value = data
+  } catch {
+    if (!controller.signal.aborted && props.head === head) failed.value = true
+  } finally {
+    if (!controller.signal.aborted && props.head === head) loading.value = false
+  }
+}, { immediate: true })
+</script>
+
+<style scoped>
+.performance-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr);
+  gap: 12px;
+  margin-top: 14px;
+}
+.performance-grid dl {
+  display: grid;
+  align-content: start;
+  margin: 0;
+  padding: 14px 18px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--surface);
+}
+.performance-grid dl > div {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 2px 8px;
+  padding-block: 7px;
+}
+.performance-grid dt, .activity-details dt, .activity-entries small, .performance-result small {
+  color: var(--muted);
+  font-size: .86rem;
+}
+.performance-grid dd, .activity-details dd { margin: 0; overflow-wrap: anywhere; }
+.performance-grid dd, .activity-amount { font-variant-numeric: tabular-nums; }
+.performance-result > div:first-child {
+  display: grid;
+  padding-bottom: 12px;
+  margin-bottom: 5px;
+  border-bottom: 1px solid var(--line);
+}
+.performance-result > div:first-child dd { font-size: clamp(1.7rem, 5vw, 2.45rem); font-weight: 650; }
+.is-profit { color: var(--green-lit); }
+.is-loss { color: #ff9aab; }
+.pool-performance h3 { margin: 21px 0 7px; font-size: 1.03rem; font-weight: 650; }
+.activity-entries { border-top: 1px solid var(--line); }
+.activity-entries details { border-bottom: 1px solid var(--line); }
+.activity-entries summary {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, auto) auto;
+  align-items: center;
+  gap: 9px;
+  list-style: none;
+  cursor: pointer;
+  padding: 11px 8px;
+}
+.activity-entries summary:hover { background: var(--surface); }
+.activity-entries summary::-webkit-details-marker { display: none; }
+.activity-entries summary::after { content: '+'; color: var(--brass); }
+.activity-entries details[open] summary::after { content: '−'; }
+.activity-entries small { display: block; }
+.activity-amount { text-align: right; overflow-wrap: anywhere; }
+.activity-details { display: grid; gap: 8px; margin: 0; padding: 4px 8px 13px; }
+.activity-details > div { display: grid; grid-template-columns: minmax(100px, 1fr) minmax(0, 4fr); gap: 8px; }
+.activity-details code { user-select: all; }
+.activity-more { margin-top: 12px; }
+.activity-unavailable { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; padding-block: 12px; }
+.activity-unavailable p { margin: 0; color: var(--muted); }
+@media (max-width: 700px) {
+  .performance-grid { grid-template-columns: minmax(0, 1fr); gap: 8px; }
+  .performance-grid dl { padding: 10px 14px; }
+  .activity-details > div { grid-template-columns: minmax(0, 1fr); gap: 2px; }
+}
+</style>

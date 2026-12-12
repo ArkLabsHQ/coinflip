@@ -19,6 +19,7 @@ import { releaseFundedPoolInput, reserveFundedPoolInputs, type FundedPoolContext
 export type { FlipReceipt }
 type ShareLot = ShareLotOutpoint & { shares: bigint; ready: boolean }
 export interface TableStatus {
+  poolHead?: string
   available: boolean
   settlementDelayed?: boolean
   missingSnapshot?: 'unconfigured' | 'offline' | 'indexing'
@@ -182,7 +183,7 @@ export async function readTable(wallet?: Wallet): Promise<TableStatus> {
     : issue === 'proof-unavailable' ? 'Waiting for a verified draw from Quicknet. The original round stays locked.'
       : 'Settlement is delayed. New wagers and pool transfers are paused. Saved tickets can still be checked.'
   return {
-    available: snapshot.readyForOperations && !delayed, settlementDelayed: delayed,
+    poolHead: snapshot.outpoint?.txid, available: snapshot.readyForOperations && !delayed, settlementDelayed: delayed,
     reason: delayed ? reason : snapshot.recoveryReason ??
       (direct ? 'Using your saved vault. Your wallet connects directly to Arkade.' : undefined),
     navSats, maxStakeSats, minStakeSats: MIN_STAKE, maxStakeBps: descriptor.maxStakeBps,

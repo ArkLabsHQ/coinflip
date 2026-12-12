@@ -5,6 +5,7 @@ import { arkade, type Wallet } from '@arkade-os/sdk'
 import type { PoolGameDescriptor, PoolGameSnapshot } from 'arkade-coinflip'
 import { executeBeaconStep, recoverBeaconReceipt, type FlipReceipt } from 'arkade-coinflip/dist/beacon-vault.js'
 import { registerBeaconRenewals } from 'arkade-coinflip/dist/beacon-executor.js'
+import { readPoolActivity } from 'arkade-coinflip/dist/pool-activity.js'
 import {
   BEACON_SCHEMA, BeaconService, POOL_SCHEMA, PoolService, SQLiteBeaconReceipts, SQLitePoolRepository,
   createBeaconAdminRoutes, createBeaconRoutes,
@@ -17,6 +18,7 @@ jest.mock('arkade-coinflip/dist/beacon-vault.js', () => ({
   recoverBeaconReceipt: jest.fn(),
 }))
 jest.mock('arkade-coinflip/dist/beacon-executor.js', () => ({ registerBeaconRenewals: jest.fn() }))
+jest.mock('arkade-coinflip/dist/pool-activity.js', () => ({ readPoolActivity: jest.fn() }))
 
 const setup = { name: 'Local Beacon vault', initialNavSats: '100000', beacon: { depositFeeBps: 50, withdrawalFeeBps: 75, games: 2 as const } }
 const descriptor: PoolGameDescriptor = {
@@ -75,6 +77,26 @@ describe('Beacon server lifecycle', () => {
     beacon.stop()
     jest.restoreAllMocks()
     db.close()
+  })
+
+  it('shares indexed history by vault head and retries incomplete reads without leaking index errors', async () => {
+    const url = '/api/beacon/activity'
+    await request(app).post('/api/admin/beacon/bootstrap').send(setup).expect(200)
+    const head = snapshot.outpoint.txid, next = '77'.repeat(32)
+    const report = { head, events: [], initialSats: '100000', depositsSats: '0', withdrawalsSats: '0',
+      stakedSats: '0', paidSats: '0', feesSats: '0', gamePnlSats: '0', lockedStakeSats: '0' }
+    const read = jest.mocked(readPoolActivity)
+      .mockRejectedValueOnce(new Error('private index failure'))
+      .mockResolvedValueOnce(report)
+      .mockResolvedValueOnce({ ...report, head: next })
+    await request(publicApi).get(url).expect(503).expect('Cache-Control', 'no-store')
+      .expect({ error: 'Pool history is incomplete. Retry after the index updates.' })
+    await Promise.all([1, 2].map(() => request(publicApi).get(url).expect(200).expect(report)))
+    expect(read).toHaveBeenCalledTimes(2)
+    adapter.read.mockResolvedValue({ ...snapshot, outpoint: { txid: next, vout: 0 } })
+    await beacon.state(true)
+    await request(publicApi).get(url).expect(200).expect({ ...report, head: next })
+    expect(read).toHaveBeenCalledTimes(3)
   })
 
   it('reports a late funded batch without discarding its indexed head or disabling recovery', async () => {

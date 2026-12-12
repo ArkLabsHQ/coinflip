@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
+import { setTimeout as wait } from 'node:timers/promises'
 import { stack, checkProject } from './beacon-regtest.mjs'
 import { fileURLToPath } from 'node:url'
 import { chromium } from 'playwright-core'
@@ -272,6 +273,55 @@ async function liquidity(page) {
   const nav = () => amount(page.locator('.casino-pool-hero > p'))
   const quote = page.locator('.casino-quote dd').last()
   const held = async () => shareUnits(await page.locator('.casino-position-stats dd').first().innerText())
+  const performance = page.getByRole('region', { name: 'Pool performance', exact: true })
+  const fee = (sats, bps) => (sats * BigInt(bps) + 9999n) / 10000n
+  const accounting = async (equity, previousHead) => {
+    let failure
+    const deadline = Date.now() + 15_000
+    do {
+      try {
+        const { snapshot } = await api('beacon')
+        assert.equal(BigInt(snapshot.navSats), BigInt(equity))
+        assert.notEqual(snapshot.outpoint.txid, previousHead)
+        const activity = await api('beacon/activity')
+        assert.equal(activity.head, snapshot.outpoint.txid)
+        for (const field of ['initialSats', 'depositsSats', 'withdrawalsSats', 'feesSats', 'stakedSats', 'paidSats', 'gamePnlSats', 'lockedStakeSats']) {
+          assert.match(activity[field], /^-?\d+$/, field)
+        }
+        assert.equal(BigInt(activity.stakedSats) - BigInt(activity.paidSats), BigInt(activity.gamePnlSats))
+        assert.equal(BigInt(activity.initialSats) + BigInt(activity.depositsSats) - BigInt(activity.withdrawalsSats) +
+          BigInt(activity.gamePnlSats), BigInt(equity))
+        assert.equal(activity.lockedStakeSats, '0')
+        return { activity, snapshot }
+      } catch (error) {
+        failure = error
+        await wait(500)
+      }
+    } while (Date.now() < deadline)
+    throw new Error('Public activity did not catch up to the vault', { cause: failure })
+  }
+  const current = async (previous, kind, sats, fees) => {
+    const next = await accounting(await nav(), previous.activity.head)
+    const before = previous.activity
+    const after = next.activity
+    const field = kind === 'deposit' ? 'depositsSats' : 'withdrawalsSats'
+    assert.equal(BigInt(after[field]) - BigInt(before[field]), sats)
+    assert.equal(BigInt(after.feesSats) - BigInt(before.feesSats), fees)
+    assert.equal(after.initialSats, before.initialSats)
+    assert.equal(after.gamePnlSats, before.gamePnlSats)
+    const event = after.events.find(event => event.txid === after.head)
+    assert.equal(event?.kind, kind)
+    assert.equal(event.amountSats, String(sats))
+    assert.equal(event.feeSats, String(fees))
+    const row = performance.locator('summary').filter({ hasText: kind === 'deposit' ? 'Deposit' : 'Withdrawal paid' })
+      .filter({ hasText: after.head.slice(0, 8) })
+    await row.waitFor({ timeout: 15_000 })
+    await row.click()
+    assert.equal(await row.locator('..').locator('code').innerText(), after.head)
+    assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), 'Pool performance overflows')
+    return next
+  }
+  let latest = await accounting(await nav())
   const deposit = async sats => {
     await page.getByLabel('Amount to deposit').fill(String(sats))
     await button(page, 'Review deposit').click()
@@ -280,6 +330,7 @@ async function liquidity(page) {
     await button(page, 'Confirm deposit').click()
     await page.getByText('Deposit complete', { exact: true }).waitFor({ timeout: 90_000 })
     assert.equal(await nav() - before, sats)
+    latest = await current(latest, 'deposit', BigInt(sats), fee(BigInt(sats), vault.descriptor.beacon.depositFeeBps))
     return shares
   }
   const larger = await deposit(20_000)
@@ -297,11 +348,16 @@ async function liquidity(page) {
     assert.equal(shareUnits(await page.getByLabel('Shares to redeem').inputValue()), shares)
     await button(page, 'Review withdrawal').click()
     const before = await nav()
+    const supply = BigInt(latest.snapshot.supply)
+    const gross = shares * BigInt(before) / supply
+    const fees = shares === supply ? 0n : fee(gross, vault.descriptor.beacon.withdrawalFeeBps)
     const payout = await amount(quote)
+    assert.equal(BigInt(payout), gross - fees)
     assert(payout > 0)
     await button(page, 'Confirm withdrawal').click()
     await page.getByText('Withdrawal complete', { exact: true }).waitFor({ timeout: 90_000 })
     assert.equal(before - await nav(), payout)
+    latest = await current(latest, 'withdrawal', BigInt(payout), fees)
   }
   const checkLayout = async width => {
     await page.setViewportSize({ width, height: 900 })
@@ -312,11 +368,22 @@ async function liquidity(page) {
   await lots.selectOption({ index: 1 })
   await withdraw(smaller)
   assert.equal(await held(), larger)
+  if (process.env.ARCADE_CAPTURE) await performance.screenshot({ path: process.env.ARCADE_CAPTURE + '-pool-activity.png' })
   assert.equal(await options.count(), 1)
   await checkLayout(1440)
   await withdraw(larger)
   assert.equal(await held(), 0n)
-  console.log('Two LP deposits and individual redemptions verified at 390 and 1440 px')
+  const guest = await browser.newPage({ viewport: { width: 390, height: 844 }, locale: 'en-US' })
+  try {
+    await guest.route('**/plausible.io/**', route => route.abort())
+    await guest.goto(app + '/pool', { waitUntil: 'domcontentloaded' })
+    const region = guest.getByRole('region', { name: 'Pool performance', exact: true })
+    await region.getByRole('heading', { name: 'Recent pool activity', exact: true }).waitFor()
+    await region.locator('summary').filter({ hasText: latest.activity.head.slice(0, 8) }).waitFor()
+    assert.equal(await amount(guest.locator('.casino-pool-hero > p')), await nav())
+    assert(await guest.evaluate(() => document.documentElement.scrollWidth <= innerWidth), 'Guest pool view overflows')
+  } finally { await guest.close() }
+  console.log('Two LP deposits and individual redemptions verified in public pool activity at 390 and 1440 px')
 }
 async function lookup(page, orderTxid) {
   const form = page.locator('.casino-lookup')

@@ -1,0 +1,91 @@
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { createApp, h, nextTick, ref } from 'vue'
+import PoolActivity from './PoolActivity.vue'
+
+const firstHead = 'aa'.repeat(32)
+const nextHead = 'bb'.repeat(32)
+const activity = (head: string) => ({
+  head, initialSats: '100000', depositsSats: '200', withdrawalsSats: '100', feesSats: '3',
+  stakedSats: '500', paidSats: '750', gamePnlSats: '-250', lockedStakeSats: '550',
+  events: Array.from({ length: 7 }, (_, index) => ({
+    txid: (index + 1).toString(16).padStart(64, '0'),
+    kind: index === 0 ? 'settlement' : 'deposit',
+    round: index === 0 ? 34757129 : undefined,
+    amountSats: index === 0 ? '-250' : '200',
+    feeSats: index === 0 ? '0' : '1',
+    stakeSats: index === 0 ? '500' : '0',
+    payoutSats: index === 0 ? '750' : '0',
+  })),
+})
+
+let dispose: (() => void) | undefined
+function mount() {
+  const head = ref(firstHead)
+  const view = document.createElement('main')
+  document.body.appendChild(view)
+  const app = createApp({ render: () => h(PoolActivity, { head: head.value }) })
+  app.mount(view)
+  dispose = () => { app.unmount(); view.remove() }
+  return { head, view }
+}
+
+afterEach(() => {
+  dispose?.()
+  dispose = undefined
+  vi.unstubAllGlobals()
+})
+
+describe('Pool activity', () => {
+  it('shows game loss, flows and pending stakes separately, and pages recent details', async () => {
+    const fetch = vi.fn(async () => Response.json(activity(firstHead)))
+    vi.stubGlobal('fetch', fetch)
+    const { view } = mount()
+    await vi.waitFor(() => expect(view.textContent).toContain('-250'))
+    const totals = Array.from(view.querySelectorAll('dl:first-of-type dt'))
+    expect(totals.find(item => item.textContent === 'Awaiting settlement')?.nextElementSibling?.textContent).toBe('550 sats')
+    expect(view.textContent).toContain('Fees kept by pool')
+    expect(view.querySelector('summary')?.textContent).toContain('Round')
+    expect(view.querySelector('details code')?.textContent).toBe(activity(firstHead).events[0].txid)
+    expect(view.querySelectorAll('details')).toHaveLength(6)
+    view.querySelector<HTMLButtonElement>('.activity-more')?.click()
+    await nextTick()
+    expect(view.querySelectorAll('details')).toHaveLength(7)
+    expect(view.querySelector('.activity-more')).toBeNull()
+    expect(fetch).toHaveBeenCalledExactlyOnceWith('/api/beacon/activity', {
+      cache: 'no-store', signal: expect.any(AbortSignal),
+    })
+  })
+
+  it('ignores a previous head even when its request resolves late', async () => {
+    const late = Promise.withResolvers<Response>()
+    const fetch = vi.fn().mockReturnValueOnce(late.promise)
+      .mockResolvedValueOnce(Response.json({ ...activity(nextHead), gamePnlSats: '200' }))
+    vi.stubGlobal('fetch', fetch)
+    const { head, view } = mount()
+    head.value = nextHead
+    await vi.waitFor(() => expect(view.textContent).toContain('+200'))
+    expect(fetch.mock.calls[0][1].signal.aborted).toBe(true)
+    late.resolve(Response.json(activity(firstHead)))
+    await late.promise
+    await nextTick()
+    expect(view.querySelector('.performance-result')?.textContent).toContain('+200')
+    expect(view.querySelector('.performance-result')?.textContent).not.toContain('-250')
+  })
+
+  it('offers retry for an unavailable or mismatched history and shows empty activity on recovery', async () => {
+    const fetch = vi.fn().mockResolvedValueOnce(new Response(null, { status: 503 }))
+      .mockResolvedValueOnce(Response.json(activity(nextHead)))
+      .mockResolvedValueOnce(Response.json({ ...activity(firstHead), events: [] }))
+    vi.stubGlobal('fetch', fetch)
+    const { view } = mount()
+    const button = () => view.querySelector<HTMLButtonElement>('button')
+    for (let attempts = 0; attempts < 2; attempts++) {
+      await vi.waitFor(() => expect(button()?.textContent).toBe('Retry history'))
+      expect(view.querySelector('.performance-result')).toBeNull()
+      button()?.click()
+      await nextTick()
+    }
+    await vi.waitFor(() => expect(view.textContent).toContain('No pool activity yet.'))
+    expect(fetch).toHaveBeenCalledTimes(3)
+  })
+})

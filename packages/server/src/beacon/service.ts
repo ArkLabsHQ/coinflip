@@ -1,4 +1,5 @@
 import { arkade, type Wallet } from '@arkade-os/sdk'
+import { readPoolActivity } from 'arkade-coinflip/dist/pool-activity.js'
 import type { PoolGameDescriptor, PoolGameSnapshot } from 'arkade-coinflip'
 import { executeBeaconStep, recoverBeaconReceipt, settlementDelayed, type BeaconSettlementAttempt, type FlipReceipt } from 'arkade-coinflip/dist/beacon-vault.js'
 import { registerBeaconRenewals, type BeaconExecutorConfig } from 'arkade-coinflip/dist/beacon-executor.js'
@@ -30,6 +31,7 @@ export class BeaconService {
   private nextMaintenance = 0
   private drawAtMs?: number
   private lastAttempt?: BeaconSettlementAttempt
+  private ledger?: { head: string; result: ReturnType<typeof readPoolActivity> }
   private registering = false
   private nextRegistration = 0
   private registrationDelay = 5000
@@ -93,6 +95,19 @@ export class BeaconService {
       this.logError(error)
     }
     return { status: 'unavailable', descriptor, snapshot: null, recent, error: 'The current vault state is unavailable' }
+  }
+
+  async activity() {
+    const { descriptor, snapshot } = await this.state()
+    if (!descriptor || !snapshot) throw new Error('Pool snapshot unavailable')
+    const head = snapshot.outpoint.txid
+    if (this.ledger?.head === head) return this.ledger.result
+    const result = this.connect().then(client => readPoolActivity(client, descriptor, snapshot))
+    this.ledger = { head, result }
+    try { return await result } catch (error) {
+      if (this.ledger?.result === result) this.ledger = undefined
+      throw error
+    }
   }
 
   async receipt(orderTxid: string): Promise<BeaconReceiptState> {

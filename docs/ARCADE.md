@@ -109,6 +109,14 @@ function checkedDraws(recent: FlipReceipt[], expectedEdgeBps: number) {
 
 Supply the edge from the vault descriptor you expect. A losing ticket has zero payout at every edge, so checking the arithmetic alone cannot detect an altered edge. The verifier checks the format of both transaction IDs. Proving that those transactions included the ticket, committed it before the draw and paid the right address requires indexed replay with `recoverBeaconReceipt`. Connect a wallet and select **Verify the draw** to run that check in the Arcade.
 
+## Pool performance
+
+Open [Liquidity pool](https://coinflip.mutinynet.arkade.sh/pool) without a wallet to see the active pool's profit or loss, transfers and fees. Expand a row for the full transaction ID and the settlement or fee breakdown. The latest 60 changes are available in groups of six. Totals cover the whole active vault.
+
+Game profit or loss is settled stakes minus payouts. A winning player can put the pool in the red. Stakes awaiting settlement are shown separately. To check the current equity, start with opening equity, add gross deposits, subtract what withdrawing LPs received, then add signed game profit or loss. Fees stay in the pool and are already reflected in those cash flows. Adding them again would overstate equity.
+
+Shares can change hands. Each LP can see their current balance and estimated redemption value in their own wallet. Pool-wide profit cannot establish an individual holder's cost basis or personal return.
+
 ## Regtest validation
 
 The [funded Arcade suite](../packages/e2e/src/beacon-arcade.test.ts) stages a mixed batch across independent wallets, including a split-funded ticket. It checks both SDK and signer rejection above the exposure limit, verifies receipts against a real Quicknet round and reconciles each winning output with the vault's new balance. It also checks that the keeper admits a fresh wager ahead of an expired lottery order and returns the full lottery stake to its original payout address. Follow [the local regtest guide](REGTEST_BEACON.md) to start the operator and configure the environment.

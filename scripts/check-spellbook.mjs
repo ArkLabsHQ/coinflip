@@ -33,7 +33,7 @@ assert.equal(require('arkade-coinflip/beacon-vault').verifyFlipReceipt, receiptA
 const name = '@arkade-os/spellbook'
 const entrypoints = {
   quicknet: ['verifyQuicknet', 'createQuicknetVerifier', 'deriveQuicknetDraw', 'fetchRound', 'QuicknetProofUnavailableError'],
-  'token-vault': ['quoteVaultDeposit', 'quoteVaultWithdrawal'],
+  'token-vault': ['quoteVaultDeposit', 'quoteVaultWithdrawal', 'summarizeVaultActivity'],
   'beacon-order': ['encodeBeaconTicket', 'decodeBeaconTicket', 'encodeBeaconBatch', 'decodeBeaconBatch', 'planBeaconSettlement', 'assertBeaconSettlement', 'createTxidBatchReader'],
   renewal: ['registerExecutorRenewals', 'buildExecutorRenewalTemplate', 'traceRenewalChain', 'traceRenewalOrigin'],
   funding: ['selectFunding', 'maxFundingAmount'],
@@ -101,6 +101,36 @@ for (const key of ['DIA', 'Quicknet', 'TokenVault', 'BeaconBatch', 'BeaconMember
   const source = readFileSync(new URL('../node_modules/' + path, import.meta.url), 'utf8').replaceAll('\r\n', '\n')
   assert.equal(files[path], source, key + ' source and compiler imports disagree')
 }
+const tokenVaultId = name + '/token-vault'
+for (const { quoteVaultDeposit, quoteVaultWithdrawal, summarizeVaultActivity } of [
+  await import(tokenVaultId), require(tokenVaultId),
+]) {
+  const fees = { depositFeeBps: 50, withdrawalFeeBps: 75 }
+  const seed = { navSats: 100_000n, supply: 1_000_000n, lockedStakeSats: 0n }
+  const deposit = quoteVaultDeposit(seed.navSats, seed.supply, 25_000n, fees.depositFeeBps)
+  const deposited = { navSats: deposit.nextNavSats, supply: deposit.nextSupply, lockedStakeSats: 0n }
+  const admitted = { ...deposited, lockedStakeSats: 1_500n }
+  const settled = { ...deposited, navSats: 124_800n }
+  const withdrawal = quoteVaultWithdrawal(settled.navSats, settled.supply, settled.supply / 5n, fees.withdrawalFeeBps)
+  const withdrawn = { navSats: withdrawal.nextNavSats, supply: withdrawal.nextSupply, lockedStakeSats: 0n }
+  const pending = { ...withdrawn, lockedStakeSats: 500n }
+  const { events, ...totals } = summarizeVaultActivity([
+    seed, deposited, admitted, { ...admitted }, settled, withdrawn, pending,
+  ], fees)
+  assert.deepEqual(totals, {
+    initialSats: 100_000n, depositsSats: 25_000n, withdrawalsSats: 24_772n, feesSats: 313n,
+    stakedSats: 1_500n, paidSats: 1_700n, gamePnlSats: -200n, lockedStakeSats: 500n,
+  })
+  assert.deepEqual(events.map(({ kind, index }) => [kind, index]), [
+    ['seed', 0], ['deposit', 1], ['admission', 2], ['renewal', 3],
+    ['settlement', 4], ['withdrawal', 5], ['admission', 6],
+  ])
+  assert.deepEqual(events[4], {
+    kind: 'settlement', index: 4, amountSats: -200n, feeSats: 0n, stakeSats: 1_500n, payoutSats: 1_700n,
+  })
+  assert.throws(() => summarizeVaultActivity([seed, { ...deposited, supply: deposited.supply + 1n }], fees))
+}
+
 const beaconOrderId = name + '/beacon-order'
 const beaconOrderEsm = await import(beaconOrderId)
 const beaconOrderCjs = require(beaconOrderId)

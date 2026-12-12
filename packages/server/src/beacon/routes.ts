@@ -3,7 +3,7 @@ import { createDuelRoutes } from './duels.js'
 import { PoolError, type PoolService } from '../pool/service.js'
 import type { BeaconService } from './service.js'
 
-export function createBeaconRoutes(beacon: Pick<BeaconService, 'state' | 'receipt'>): Router {
+export function createBeaconRoutes(beacon: Pick<BeaconService, 'state' | 'receipt' | 'activity'>): Router {
   const router = Router()
   router.use(createDuelRoutes())
   router.get('/api/beacon', async (_req, res) => {
@@ -12,6 +12,14 @@ export function createBeaconRoutes(beacon: Pick<BeaconService, 'state' | 'receip
       res.json(await beacon.state())
     } catch {
       res.status(503).json({ error: 'Beacon table is unavailable' })
+    }
+  })
+  router.get('/api/beacon/activity', async (_req, res) => {
+    res.set('Cache-Control', 'no-store')
+    try {
+      res.json(await beacon.activity())
+    } catch {
+      res.status(503).json({ error: 'Pool history is incomplete. Retry after the index updates.' })
     }
   })
   router.get('/api/beacon/receipts/:orderTxid', async (req, res) => {

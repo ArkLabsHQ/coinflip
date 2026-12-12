@@ -16,6 +16,7 @@
     "test:duel": "node scripts/test-duel.mjs",
     "test:arcade": "node scripts/test-arcade.mjs",
     "test:arcade:latency": "node scripts/test-arcade-latency.mjs",
+    "benchmark:mutinynet": "node scripts/benchmark-mutinynet.mjs",
     "test:live": "vitest run --config vitest.live.config.ts",
     "build:server": "npm run build:deps && npm run build -w arkade-coinflip-server",
     "test:packages": "npm run test -w arkade-coinflip-e2e",
@@ -27,7 +28,7 @@
   "dependencies": {
     "@arkade-os/lnurl-client": "0.9.4",
     "@arkade-os/sdk": "0.5.22",
-    "@arkade-os/spellbook": "file:vendor/arkade-os-spellbook-0.1.0-181f250e392e.tgz",
+    "@arkade-os/spellbook": "file:vendor/arkade-os-spellbook-0.1.0-136df70a492a.tgz",
     "@arkade-os/swap": "0.1.24",
     "@fontsource-variable/outfit": "5.3.1",
     "@fontsource/barlow-condensed": "5.3.1",

@@ -25,7 +25,9 @@ node scripts/beacon-local.mjs
 
 Open [the local Arcade](http://127.0.0.1:49113/). The preview reuses or creates an isolated Quicknet-compatible regtest operator and uses public drand relays for signed rounds.
 
-With Chrome installed and the preview running, use `npm run test:arcade` for the six-game browser walkthrough, `npm run test:duel` for two browsers with a simulated relay outage and `npm run test:arcade:latency` for the desktop and throttled mobile responsiveness checks. After the funded walkthrough, use `npm run test:recent-plays` to check the feed against modified receipts while its verifier is stalled. [Regtest setup and funded tests](docs/REGTEST_BEACON.md)
+With Chrome installed and the preview running, use `npm run test:arcade` for the six games, two funded deposits and withdrawals, public pool accounting and reload recovery. Use `npm run test:duel` for two browsers with a simulated relay outage. After the funded walkthrough, use `npm run test:recent-plays` to check the feed against modified receipts while its verifier is stalled. [Regtest setup and funded tests](docs/REGTEST_BEACON.md)
+
+Run `npm run benchmark:mutinynet` with Chrome to measure the [deployed Arcade](https://coinflip.mutinynet.arkade.sh/) on desktop and a 390 px touch viewport with 4× CPU throttling. Set `COINFLIP_BENCH_ORDER` to a public order transaction ID to include receipt lookup. The benchmark uses fresh guest profiles, runs three practice draws per game and checks that public pool history reconciles to the displayed equity. It blocks writes to CoinFlip. Practice timings and receipt lookups do not measure live settlement.
 
 ## Install and build
 
@@ -39,7 +41,7 @@ npm run test:unit
 npm run test:packages:unit
 ```
 
-The root lockfile pins the [local Spellbook package archive](vendor/arkade-os-spellbook-0.1.0-181f250e392e.tgz). This unpublished build comes from [Spellbook PR #1379](https://github.com/arkade-os/ts-sdk/pull/1379) at [9079e2d1](https://github.com/arkade-os/ts-sdk/commit/9079e2d119bee5a2961ce12b10788cd1d1a2ec09). npm installs the archive from this checkout. See the installed package's README at `node_modules/@arkade-os/spellbook/README.md` for its imports and compiler compatibility.
+The root lockfile pins the [local Spellbook package archive](vendor/arkade-os-spellbook-0.1.0-136df70a492a.tgz). This unpublished build comes from [Spellbook PR #1379](https://github.com/arkade-os/ts-sdk/pull/1379) at [218f9332](https://github.com/arkade-os/ts-sdk/commit/218f9332d7f446b1da375b60f24ac07461a68f9b). npm installs the archive from this checkout. See the installed package's README at `node_modules/@arkade-os/spellbook/README.md` for its imports and compiler compatibility.
 
 | Path | Responsibility |
 | --- | --- |
@@ -69,7 +71,7 @@ The [standalone receipt verifier](docs/ARCADE.md#verify-draws-without-a-wallet) 
 
 Open **Recent plays → Your wagers** with the same wallet and browser to recheck recent settlements or refunds. The browser keeps up to 12 completed wager IDs per wallet and network. The history view verifies each payment directly against Arkade and can work while the table API is offline.
 
-The public API serves network configuration at `GET /api/network`, vault state and recent results at `GET /api/beacon`, and result lookup at `GET /api/beacon/receipts/:orderTxid`. The admin console uses the following routes.
+The public API serves network configuration at `GET /api/network`, vault state and recent results at `GET /api/beacon`, [pool performance](docs/ARCADE.md#pool-performance) at `GET /api/beacon/activity` and result lookup at `GET /api/beacon/receipts/:orderTxid`. The admin console uses the following routes.
 
 | Admin route | Purpose |
 | --- | --- |

@@ -95,11 +95,13 @@
     <form id="plan">
       <div class="field-grid">
         <label>Vault name<input name="name" required maxlength="80" value="Beacon Arcade"></label>
-        <label>Initial equity in sats<input name="initialNavSats" required type="number" step="1" min="330" max="1000000" value="600000"></label>
+        <label>Initial equity in sats<input id="equity" name="initialNavSats" required type="number" step="1" min="330" max="1000000" value="600000"></label>
         <label>Deposit fee <small>(basis points)</small><input name="depositFeeBps" required type="number" min="0" max="1000" step="1" value="50"></label>
         <label>Withdrawal fee <small>(basis points)</small><input name="withdrawalFeeBps" required type="number" min="0" max="1000" step="1" value="75"></label>
       </div>
-      <p class="muted">The wallet needs the initial equity plus 660 sats for the vault and share outputs, and any network fees.</p>
+      <p class="muted" id="funding" role="status"></p>
+      <p class="muted" id="capacity"></p>
+      <button type="button" id="faucet" hidden></button>
       <button id="review" type="submit" class="primary">Review terms</button>
     </form>
   </section>
@@ -132,6 +134,17 @@
   let refreshing = false
   let reviewedPlan
 
+  function fundingGap() {
+    const equity = byId('equity')
+    if (state?.status !== 'unconfigured' || !equity.validity.valid ||
+        !Number.isSafeInteger(wallet?.balance.available)) return
+    return Math.max(0, equity.valueAsNumber + 660 - wallet.balance.available)
+  }
+
+  function faucetKey() {
+    return 'arcade:mutinynet:faucet:' + wallet.address
+  }
+
   async function request(url, body) {
     const options = { cache: 'no-store', signal: AbortSignal.timeout(body === undefined ? 10000 : 120000) }
     if (body !== undefined) Object.assign(options, {
@@ -152,7 +165,25 @@
     byId('refresh').disabled = refreshing
     set('refresh', refreshing ? 'Refreshing…' : 'Refresh status')
     byId('settle').disabled = busy || refreshing || !wallet?.balance.boarding.confirmed
-    byId('review').disabled = busy || refreshing || !state
+    const gap = fundingGap()
+    const creating = state?.status === 'unconfigured'
+    byId('review').disabled = busy || refreshing || !state || (creating && gap !== 0)
+    const faucet = byId('faucet')
+    faucet.hidden = true
+    set('funding', '')
+    set('capacity', '')
+    if (!creating || gap === undefined) return
+    const equity = byId('equity').valueAsNumber
+    const requirement = sats(equity + 660) + ' required, including 660 sats for the vault and share outputs.'
+    set('funding', requirement + (gap ? ' Add ' + sats(gap) + ' to the operator wallet.' : ' Check that the funds are fresh and free of assets.'))
+    if (equity < 155900 || equity > 999500) {
+      set('capacity', 'For a 500-sat ticket in every game, start with 155,900 to 999,500 sats of equity.')
+    }
+    if (!gap || wallet.network !== 'mutinynet' || !wallet.address || wallet.balance.boarding.total > 0) return
+    const waiting = Number(localStorage.getItem(faucetKey())) > Date.now()
+    faucet.hidden = false
+    faucet.disabled = busy || refreshing || waiting
+    faucet.textContent = waiting ? 'Faucet requested · refresh status' : 'Request ' + sats(gap) + ' from the MutinyNet faucet'
   }
 
   function renderExecutor(executor) {
@@ -245,6 +276,25 @@
     }
   }
 
+  byId('equity').addEventListener('input', updateButtons)
+  byId('faucet').addEventListener('click', () => {
+    const amount = fundingGap()
+    if (busy || refreshing || !amount || byId('faucet').hidden || byId('faucet').disabled) return
+    const address = wallet.address
+    const key = faucetKey()
+    if (Number(localStorage.getItem(key)) > Date.now()) return updateButtons()
+    // Keep an ambiguous response from causing another request on refresh.
+    localStorage.setItem(key, String(Date.now() + 120000))
+    void action(async () => {
+      notice('Requesting test sats for the operator wallet…')
+      const response = await fetch('https://faucet.mutinynet.arkade.sh/faucet', {
+        method: 'POST', credentials: 'omit', redirect: 'error', signal: AbortSignal.timeout(20000),
+        headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ address, amount }),
+      }).catch(() => undefined)
+      if (!response?.ok) throw new Error('Faucet request unconfirmed. Refresh the wallet balance before trying again in two minutes.')
+      return 'Faucet request sent. Refresh status until the balance arrives, then review the vault terms.'
+    })
+  })
   byId('refresh').addEventListener('click', () => {
     notice('')
     refresh().catch(error => notice(error.message, true))

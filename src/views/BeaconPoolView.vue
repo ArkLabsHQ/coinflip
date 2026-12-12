@@ -6,28 +6,34 @@
         <p>Provide Bitcoin for live wagers and own a share of the pool.</p>
       </div>
       <span class="casino-tag">
-        <span class="casino-dot" :class="{ 'is-live': status?.available && !statusError }"></span>
-        {{ status?.available && !statusError ? 'Pool active' : status || statusError ? 'Pool unavailable' : 'Checking pool' }}
+        <span class="casino-dot" :class="{ 'is-live': !poolNotice && status?.available && !status.busy }"></span>
+        {{ poolLabel }}
       </span>
     </header>
 
     <div class="casino-layout">
-      <div class="casino-pool-overview">
+      <section v-if="poolNotice" class="casino-panel casino-pool-waiting" :class="{ 'is-full-width': !showActions }">
+        <div role="status">
+          <h2>{{ poolNotice.title }}</h2>
+          <p>{{ poolNotice.detail }}</p>
+        </div>
+        <RouterLink v-if="status?.missingSnapshot === 'unconfigured' && !statusError" class="casino-link" to="/">Play practice games</RouterLink>
+        <button v-else-if="poolNotice.retry" type="button" class="casino-secondary" @click="refresh">Retry</button>
+      </section>
+      <div v-else-if="status" class="casino-pool-overview">
         <div class="casino-pool-hero">
           <h2>Pool equity</h2>
-          <p>{{ status ? formatAmount(status.navSats) : '—' }} <small>sats</small></p>
+          <p>{{ formatAmount(status.navSats) }} <small>sats</small></p>
           <dl class="casino-board-meta">
-            <div><dt>Shares issued</dt><dd>{{ status ? formatShares(status.supply) : '—' }}</dd></div>
-            <div><dt>House edge</dt><dd>{{ status ? percentage(status.edgeBps) : '—' }}</dd></div>
-            <div><dt>Stake ceiling</dt><dd>{{ status ? `${formatAmount(status.maxStakeSats)} sats` : '—' }}</dd></div>
+            <div><dt>Shares issued</dt><dd>{{ formatShares(status.supply) }}</dd></div>
+            <div><dt>House edge</dt><dd>{{ percentage(status.edgeBps) }}</dd></div>
+            <div><dt>Stake ceiling</dt><dd>{{ formatAmount(status.maxStakeSats) }} sats</dd></div>
           </dl>
         </div>
 
         <section class="casino-pool-position">
           <h2>Your position</h2>
           <p v-if="!wallet">Open your wallet to see the shares available to redeem.</p>
-          <p v-else-if="!status">Reading spendable shares…</p>
-          <p v-else-if="!status.shareAssetId">Share position unavailable.</p>
           <template v-else>
             <dl class="casino-position-stats">
               <div><dt>Shares held</dt><dd>{{ formatShares(totalShares) }} <small>shares</small></dd></div>
@@ -36,7 +42,7 @@
             <p v-if="readyLots.length">{{ readyLots.length }} redeemable {{ readyLots.length === 1 ? 'lot' : 'lots' }}. Withdraw one lot per transaction.</p>
             <p v-if="agingLots.length">Renewal needed for {{ formatShares(agingShares) }} shares in {{ agingLots.length }} {{ agingLots.length === 1 ? 'lot' : 'lots' }}. Select Withdraw to review renewal.</p>
           </template>
-          <details v-if="status?.shareAssetId" class="casino-asset">
+          <details class="casino-asset">
             <summary>Share token</summary>
             <div>
               <code>{{ status.shareAssetId }}</code>
@@ -46,10 +52,10 @@
         </section>
       </div>
 
-      <section class="casino-panel casino-controls" aria-labelledby="pool-action-heading">
-        <div class="casino-panel-heading">
-          <h2 id="pool-action-heading">Manage shares</h2>
-          <div class="casino-toggle" role="group" aria-label="Pool action">
+      <section class="casino-panel casino-controls" :aria-labelledby="showActions ? 'pool-action-heading' : undefined">
+        <div v-if="showActions" class="casino-panel-heading">
+          <h2 id="pool-action-heading">{{ poolNotice ? 'Pool transfer' : 'Manage shares' }}</h2>
+          <div v-if="!poolNotice" class="casino-toggle" role="group" aria-label="Pool action">
             <button type="button" :aria-pressed="!withdrawing" :disabled="pending || renewing" @click="setAction(false)">Deposit</button>
             <button type="button" :aria-pressed="withdrawing" :disabled="pending || renewing" @click="setAction(true)">Withdraw</button>
           </div>
@@ -57,10 +63,12 @@
 
         <div v-if="status?.liquidityPending" class="casino-recovery">
           <p>A pool transfer still needs to finish.</p>
-          <button type="button" class="casino-secondary" :disabled="pending || !wallet" @click="recover">Resume pool transfer</button>
+          <button type="button" class="casino-secondary" :disabled="pending || !wallet" @click="recover">
+            {{ pending ? progress || 'Recovering…' : 'Resume pool transfer' }}
+          </button>
         </div>
 
-        <form class="casino-form" @submit.prevent="submit">
+        <form v-if="!poolNotice" class="casino-form" @submit.prevent="submit">
           <div v-if="withdrawing && readyLots.length" class="casino-stack">
             <label for="pool-share-lot">Share lot</label>
             <select id="pool-share-lot" v-model="selectedLotKey" class="casino-share-lot" :disabled="pending || renewing">
@@ -91,16 +99,12 @@
         </form>
 
         <WalletRenewal v-if="wallet" :wallet="wallet" :minimum-sats="withdrawing ? 330 : (depositAmount ?? 0) + 330"
-          :share-asset-id="status?.shareAssetId || undefined" :renew-shares="renewShares" :needed="needsRenewal || !!renewShares"
+          :share-asset-id="status?.shareAssetId || undefined" :renew-shares="renewShares" :needed="!poolNotice && (needsRenewal || !!renewShares)"
           :disabled="pending || !!status?.pending || !!status?.liquidityPending" @busy="renewing = $event" @renewed="afterRenewal" />
         <p v-if="actionError" class="casino-message is-error" role="alert">{{ actionError }}</p>
-        <p v-else-if="statusError" class="casino-message is-error" role="status">
-          {{ statusError }}
-          <button type="button" class="casino-text-button" @click="refresh">Retry</button>
-        </p>
-        <p v-else-if="status?.reason" class="casino-message" role="status">{{ status.reason }}</p>
-        <p v-else-if="status?.busy" class="casino-message" role="status">A batch is settling. Transfers reopen once the pool is ready.</p>
-        <p class="casino-muted casino-form-note">{{ withdrawing ? 'Share value changes with the pool’s results.' : 'Shares gain value when the pool wins and can lose value when players win.' }}</p>
+        <p v-else-if="!poolNotice && status?.busy" class="casino-message" role="status">A batch is settling. Transfers reopen once the pool is ready.</p>
+        <p v-else-if="!poolNotice && status?.reason" class="casino-message" role="status">{{ status.reason }}</p>
+        <p v-if="!poolNotice" class="casino-muted casino-form-note">{{ withdrawing ? 'Share value changes with the pool’s results.' : 'Shares gain value when the pool wins and can lose value when players win.' }}</p>
         <div v-if="txid" class="casino-transaction" role="status">
           <strong>{{ completion }}</strong>
           <code>{{ txid }}</code>
@@ -150,6 +154,31 @@ const review = ref<string>()
 const quoteChanged = ref(false)
 const txid = ref('')
 const completion = ref('')
+const poolNotice = computed(() => {
+  const market = status.value
+  if (statusError.value || market?.missingSnapshot === 'offline') {
+    return { label: 'Connection issue', title: 'Couldn’t reach the pool', detail: statusError.value || market?.reason, retry: true }
+  }
+  if (!market) {
+    return { label: 'Connecting', title: 'Checking pool', detail: 'Reading the latest pool state.' }
+  }
+  if (market.missingSnapshot === 'unconfigured') {
+    return { label: 'Setup pending', title: 'Waiting for pool funding', detail: 'Deposits and live wagers open after the first pool funding is confirmed.' }
+  }
+  if (market.missingSnapshot === 'indexing') {
+    return { label: 'Sync pending', title: 'Syncing pool state', detail: market.reason, retry: true }
+  }
+  if (!market.shareAssetId) {
+    return { label: 'Unavailable', title: 'Pool unavailable', detail: market.reason, retry: true }
+  }
+  return null
+})
+const poolLabel = computed(() => {
+  if (poolNotice.value) return poolNotice.value.label
+  if (status.value?.busy) return 'Settling a batch'
+  return status.value?.available ? 'Pool active' : 'Transfers paused'
+})
+const showActions = computed(() => !poolNotice.value || !!status.value?.liquidityPending || !!txid.value || !!actionError.value)
 const lotKey = (lot: ShareLotOutpoint) => `${lot.txid}:${lot.vout}`
 const readyLots = computed(() => status.value?.shareLots.filter(lot => lot.ready) ?? [])
 const agingLots = computed(() => status.value?.shareLots.filter(lot => !lot.ready) ?? [])
@@ -228,8 +257,8 @@ const button = computed(() => {
   if (renewing.value) return { disabled: true, label: 'Renewing wallet coins…' }
   if (pending.value) return { disabled: true, label: progress.value || 'Waiting for wallet…' }
   if (status.value?.liquidityPending) return { disabled: true, label: 'Transfer in progress' }
-  if (!status.value?.available || statusError.value) return { disabled: true, label: status.value || statusError.value ? 'Pool unavailable' : 'Checking pool…' }
-  if (status.value.busy) return { disabled: true, label: 'Settling a batch…' }
+  if (status.value?.busy) return { disabled: true, label: 'Settling a batch…' }
+  if (!status.value?.available || poolNotice.value) return { disabled: true, label: 'Transfers paused' }
   if (!initialized.value) return { disabled: false, label: 'Set up wallet' }
   if (!wallet.value) return { disabled: false, label: 'Connect wallet' }
   if (!withdrawing.value && balance.value === null) return { disabled: true, label: 'Syncing balance…' }
@@ -314,3 +343,11 @@ async function submit() {
   }
 }
 </script>
+
+<style scoped>
+.casino-controls:empty { display: none; }
+.casino-pool-waiting { display: grid; align-content: start; justify-items: start; gap: 14px; }
+.casino-pool-waiting.is-full-width { grid-column: 1 / -1; }
+.casino-pool-waiting h2 { font-size: 1.23rem; font-weight: 650; letter-spacing: -.034em; }
+.casino-pool-waiting p { color: var(--muted); margin-top: 5px; }
+</style>

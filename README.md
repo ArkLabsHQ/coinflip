@@ -76,4 +76,11 @@ The public API serves network configuration at `GET /api/network`, vault state a
 | `GET /api/wallet` | Read the seed wallet's addresses and balance |
 | `POST /api/wallet/settle` | Settle a confirmed seed wallet deposit |
 
-Bootstrap locks the asset IDs, exposure limit and payout terms for the lifetime of the vault. [Bootstrap request and liquidity terms](docs/TOKEN_VAULT.md)
+### Open a new pool
+
+1. In the private operator console, check the network and choose the initial equity. Keep at least 660 additional sats for the vault and share outputs. Starting with 155,900 to 999,500 sats of equity allows a 500-sat ticket in all six games at the fixed 20% exposure cap. The default 600,000 sats leaves room for 1,000-sat tickets.
+2. Send fresh, asset-free coins to the operator wallet. On MutinyNet, **Request test sats** sends only the wallet’s receive address and the shortfall to the test faucet. Refresh the balance before retrying a request. If you used the boarding address, wait for confirmation and select **Settle confirmed deposit**.
+3. Select **Review terms** and check the fees before selecting **Fund vault**. Bootstrap locks the asset IDs, exposure limit and payout terms for the lifetime of the vault. An interrupted setup must resume with the original terms. Never fund a replacement wallet to resume an existing vault.
+4. Confirm the console shows the expected equity and four registered Executor watches. The public pool opens automatically when the vault is ready. A healthy server alone does not mean a vault exists.
+
+Run `npm run test:pool-setup` to check the operator flow in Chrome with an intercepted faucet. [Bootstrap request and liquidity terms](docs/TOKEN_VAULT.md)

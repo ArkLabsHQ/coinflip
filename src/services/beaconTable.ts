@@ -19,6 +19,7 @@ export type { FlipReceipt }
 type ShareLot = ShareLotOutpoint & { shares: bigint; ready: boolean }
 export interface TableStatus {
   available: boolean
+  missingSnapshot?: 'unconfigured' | 'offline' | 'indexing'
   reason?: string
   navSats: number
   supply: bigint
@@ -38,7 +39,12 @@ export interface TableStatus {
   pending?: string
   liquidityPending?: boolean
 }
-interface PublicState { descriptor: PoolGameDescriptor | null; snapshot: PoolGameSnapshot | null; recent: FlipReceipt[] }
+interface PublicState {
+  status?: 'unconfigured' | 'ready' | 'busy' | 'unavailable'
+  descriptor: PoolGameDescriptor | null
+  snapshot: PoolGameSnapshot | null
+  recent: FlipReceipt[]
+}
 interface SavedOrder { descriptor: PoolGameDescriptor; stage: PoolBootstrapStage }
 const prefix = 'coinflip:beacon-order:v1:'
 const active = new Set<string>()
@@ -104,7 +110,7 @@ export async function readTable(wallet?: Wallet): Promise<TableStatus> {
   try { state = await publicState() } catch (error) {
     if (!known) {
       if (!pending) throw error
-      return { ...unavailable, pending, reason: 'Table offline. You can still recover your wager.' }
+      return { ...unavailable, pending, missingSnapshot: 'offline', reason: 'Table offline. You can still recover your wager.' }
     }
     state = { descriptor: null, snapshot: null, recent: [] }
   }
@@ -116,7 +122,12 @@ export async function readTable(wallet?: Wallet): Promise<TableStatus> {
     direct = true
   }
   const { descriptor, recent } = state
-  if (descriptor?.beacon?.games !== 2) return { ...unavailable, pending, reason: 'No Arcade vault is open on this network.' }
+  if (descriptor?.beacon?.games !== 2) {
+    if (!descriptor && state.status === 'unconfigured') {
+      return { ...unavailable, pending, missingSnapshot: 'unconfigured', reason: 'The Arcade pool is waiting for its initial funding.' }
+    }
+    return { ...unavailable, pending, reason: 'No Arcade vault is open on this network.' }
+  }
   let funding: TableStatus['funding']
   const shareLots: ShareLot[] = []
   let snapshot = state.snapshot, liquidityPending = false
@@ -152,7 +163,8 @@ export async function readTable(wallet?: Wallet): Promise<TableStatus> {
       }
     } finally { client.dispose() }
   }
-  if (!snapshot) return { ...unavailable, pending, liquidityPending, reason: 'Waiting for the indexed vault.' }
+  if (!snapshot) return { ...unavailable, pending, liquidityPending, shareAssetId: descriptor.shareAssetId,
+    edgeBps: descriptor.minHouseEdgeBps, missingSnapshot: 'indexing', reason: 'Waiting for the indexed vault.' }
   const navSats = Number(snapshot.navSats), maxStakeSats = maxBeaconStake(navSats, descriptor.maxStakeBps)
   return {
     available: snapshot.readyForOperations, reason: snapshot.recoveryReason ??

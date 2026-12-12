@@ -383,11 +383,58 @@ describe('Beacon casino', () => {
     expect(pool.view.querySelector<HTMLButtonElement>('.casino-primary')?.disabled).toBe(true)
   })
 
+  it('shows waiting for funding without fake metrics and opens on the next poll', async () => {
+    api.readTable.mockResolvedValue({ ...ready, available: false, shareAssetId: '', missingSnapshot: 'unconfigured',
+      navSats: 0, supply: 0n, edgeBps: 0, maxStakeSats: 0, shareLots: [] })
+    vi.useFakeTimers()
+    try {
+      vi.spyOn(document, 'hidden', 'get').mockReturnValue(false)
+      const pool = await mount(BeaconPoolView)
+      await vi.advanceTimersByTimeAsync(0)
+      expect(pool.text()).toContain('Waiting for pool funding')
+      expect(pool.text()).not.toContain('Pool equity')
+      expect(pool.view.querySelector('#pool-amount')).toBeNull()
+      expect(pool.view.querySelector('a[href="/"]')?.textContent).toBe('Play practice games')
+
+      api.readTable.mockResolvedValue({ ...ready, shareLots: [] })
+      await vi.advanceTimersByTimeAsync(6000)
+      expect(pool.text()).toContain('Pool active')
+      expect(pool.text()).toContain('500,000')
+      expect(pool.text()).toContain('0 shares')
+      expect(pool.view.querySelector('#pool-amount')).not.toBeNull()
+    } finally {
+      vi.restoreAllMocks()
+      vi.useRealTimers()
+    }
+  })
+
+  it('offers retry for a connection failure without displaying a funding problem', async () => {
+    api.readTable.mockRejectedValueOnce(new Error('The beacon table is offline.'))
+    const pool = await mount(BeaconPoolView)
+    await vi.waitFor(() => expect(pool.text()).toContain('Couldn’t reach the pool'))
+    expect(pool.text()).not.toContain('Waiting for pool funding')
+    await pool.submit('Retry')
+    await vi.waitFor(() => expect(pool.text()).toContain('Pool active'))
+  })
+
+  it('keeps recovery accessible while the vault snapshot is missing', async () => {
+    api.readTable.mockResolvedValue({ ...ready, available: false, missingSnapshot: 'indexing',
+      liquidityPending: true, reason: 'Waiting for the indexed vault.' })
+    api.resumeLiquidity.mockResolvedValue({ refunded: true, txid: 'refund-tx' })
+    const pool = await mount(BeaconPoolView)
+    await vi.waitFor(() => expect(pool.text()).toContain('Waiting for the indexed vault.'))
+    expect(pool.view.querySelector('#pool-amount')).toBeNull()
+    await pool.submit('Resume pool transfer')
+    await vi.waitFor(() => expect(pool.text()).toContain('Pool transfer refunded'))
+    expect(api.resumeLiquidity).toHaveBeenCalledExactlyOnceWith(wallet)
+  })
+
   it('requires review and passes the minimum share amount to deposit', async () => {
     api.depositTable.mockResolvedValue('deposit-tx')
     const freshStatus = Promise.withResolvers<TableStatus>()
     api.readTable.mockResolvedValueOnce(ready).mockReturnValueOnce(freshStatus.promise)
     const pool = await mount(BeaconPoolView)
+    await vi.waitFor(() => expect(pool.view.querySelector('#pool-amount')).not.toBeNull())
     pool.amount('pool-amount', '10000')
     await pool.submit('Review deposit')
     expect(pool.text()).toContain('9,950 shares')

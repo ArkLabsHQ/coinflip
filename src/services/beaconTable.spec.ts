@@ -63,6 +63,14 @@ describe('public Arcade table', () => {
     })))
   }
 
+  it('distinguishes an unfunded deployment from a vault waiting on its snapshot', async () => {
+    vi.stubGlobal('fetch', vi.fn()
+      .mockResolvedValueOnce(Response.json({ status: 'unconfigured', descriptor: null, snapshot: null, recent: [] }))
+      .mockResolvedValueOnce(Response.json({ status: 'unavailable', descriptor: { beacon: { games: 2 } }, snapshot: null, recent: [] })))
+    expect(await readTable()).toMatchObject({ available: false, missingSnapshot: 'unconfigured' })
+    expect(await readTable()).toMatchObject({ available: false, missingSnapshot: 'indexing' })
+  })
+
   it('ignores a coin-only vault even when it reports ready', async () => {
     serveTable(undefined)
     expect(await readTable()).toMatchObject({ available: false, recent: [] })

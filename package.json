@@ -12,6 +12,7 @@
     "test:unit": "vitest run",
     "test:unit:watch": "vitest",
     "test:recent-plays": "node scripts/test-recent-plays.mjs",
+    "test:pool-setup": "node scripts/test-pool-setup.mjs",
     "test:duel": "node scripts/test-duel.mjs",
     "test:arcade": "node scripts/test-arcade.mjs",
     "test:arcade:latency": "node scripts/test-arcade-latency.mjs",

@@ -22,7 +22,8 @@ const api = vi.hoisted(() => ({
 }))
 const connected = vi.hoisted(() => ({ wallet: vi.fn() }))
 vi.mock('@/services/beaconTable', () => api)
-vi.mock('@/store/modules/ark/walletRuntime', () => ({ getSDKWallet: connected.wallet }))
+vi.mock('@/services/beaconMarket', () => ({ readGuestTable: api.readTable }))
+vi.mock('@/store/modules/ark/walletRuntime', () => ({ getSDKWallet: connected.wallet, walletTable: () => api }))
 
 const wallet = { name: 'test wallet' }
 const largestLot = { txid: 'a'.repeat(64), vout: 1, shares: 25_000_000_000n, ready: true }

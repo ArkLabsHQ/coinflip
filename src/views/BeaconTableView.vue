@@ -232,10 +232,9 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onBeforeUnmount, watch, ref, shallowRef } from 'vue'
+import { computed, defineAsyncComponent, onBeforeUnmount, watch, ref, shallowRef } from 'vue'
 import CoinDuel from '@/components/arcade/CoinDuel.vue'
 import { useRouter } from 'vue-router'
-import WalletRenewal from '@/components/arcade/WalletRenewal.vue'
 import { formatAmount, needsCoinRenewal, parseSats, useBeaconTable } from '@/composables/useBeaconTable'
 import { useRecentPlays } from '@/composables/useRecentPlays'
 import { useWagerHistory } from '@/composables/useWagerHistory'
@@ -243,12 +242,14 @@ import { useArcadeTicket } from '@/composables/useArcadeTicket'
 import type { BeaconAdmission, FlipReceipt } from '@/services/beaconTable'
 import RoundClock from '@/components/arcade/RoundClock.vue'
 import { lookupBeaconReceipt } from '@/services/beaconReceiptLookup'
-import { beaconStakeCapacity, gameForBet, maxBeaconFundingStake, maxBeaconStake, quoteBeaconBet, selectBeaconFunding, verifyFlipReceipt, winsBeaconBet, type ArcadeGame } from 'arkade-coinflip/beacon-vault'
+import { beaconStakeCapacity, gameForBet, maxBeaconFundingStake, maxBeaconStake, quoteBeaconBet, selectBeaconFunding, verifyFlipReceipt, winsBeaconBet, type ArcadeGame } from 'arkade-coinflip/beacon-market'
 import ArcadeStage from '@/components/arcade/ArcadeStage.vue'
 import GameIcon from '@/components/arcade/GameIcon.vue'
 import { games, menu, formatChance, formatRate, iconOf, wagerLabel, outcomeLabel } from '@/components/arcade/games'
 
 type Side = 'heads' | 'tails'
+
+const WalletRenewal = defineAsyncComponent(() => import('@/components/arcade/WalletRenewal.vue'))
 
 const emit = defineEmits<{ 'open-wallet': [] }>()
 const router = useRouter()

@@ -21,6 +21,11 @@
       "import": "./dist/token-vault/index.js",
       "require": "./dist/token-vault/index.js"
     },
+    "./beacon-market": {
+      "types": "./dist/beacon-market.d.ts",
+      "import": "./dist/beacon-market.js",
+      "require": "./dist/beacon-market.js"
+    },
     "./beacon-vault": {
       "types": "./dist/beacon-vault.d.ts",
       "import": "./dist/beacon-vault.js",

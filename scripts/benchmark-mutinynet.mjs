@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { chromium } from 'playwright-core'
+import { assertVaultActivityTotals } from '@arkade-os/spellbook/token-vault'
 import { inspectLiveWager } from './inspect-live-wager.mjs'
 
 const app = 'https://coinflip.mutinynet.arkade.sh'
@@ -99,9 +100,8 @@ async function readPool(page, mobile) {
     const ledger = ledgers.find(value => value && value.head === snapshot.head)
     if (ledger && snapshot.historyVisible) {
       const nav = BigInt(snapshot.equity.replace(/\D/g, ''))
-      assert.equal(BigInt(ledger.initialSats) + BigInt(ledger.depositsSats) - BigInt(ledger.withdrawalsSats) +
-        BigInt(ledger.gamePnlSats), nav, 'Public pool history does not reconcile to displayed equity')
-      assert.equal(BigInt(ledger.stakedSats) - BigInt(ledger.paidSats), BigInt(ledger.gamePnlSats))
+      const amounts = Object.entries(ledger).filter(([key]) => key.endsWith('Sats'))
+      assertVaultActivityTotals(Object.fromEntries(amounts.map(([key, value]) => [key, BigInt(value)])), nav)
     }
     assert(await noOverflow(page), 'Liquidity pool overflows')
     return {

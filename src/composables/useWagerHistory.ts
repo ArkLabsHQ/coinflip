@@ -1,5 +1,6 @@
 import { computed, onScopeDispose, ref, shallowRef, watch } from 'vue'
-import { readWagerPage, savedWagerIds, type WagerHistoryEntry } from '@/services/beaconTable'
+import type { WagerHistoryEntry } from '@/services/beaconTable'
+import { walletTable } from '@/store/modules/ark/walletRuntime'
 import type { useBeaconTable } from './useBeaconTable'
 
 export function useWagerHistory({ wallet, owner, pending, lastReceipt }: ReturnType<typeof useBeaconTable>) {
@@ -40,6 +41,7 @@ export function useWagerHistory({ wallet, owner, pending, lastReceipt }: ReturnT
     failed.value = false
     more.value = false
     try {
+      const { readWagerPage, savedWagerIds } = walletTable(connected)
       const { ids, storageKey: key } = await savedWagerIds(connected)
       if (!valid()) return
       storageKey = key

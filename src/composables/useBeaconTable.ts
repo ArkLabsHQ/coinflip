@@ -2,10 +2,14 @@ import { computed, onMounted, onUnmounted, ref, shallowRef, watch } from 'vue'
 import { useStore } from 'vuex'
 import type { State } from '@/store'
 import type { ArkState } from '@/store/modules/ark/arkTypes'
-import { getSDKWallet } from '@/store/modules/ark/walletRuntime'
+import { getSDKWallet, walletTable } from '@/store/modules/ark/walletRuntime'
 import { copyToClipboard } from '@/utils/clipboard'
-import { readTable, type FlipReceipt, type TableStatus } from '@/services/beaconTable'
+import type { FlipReceipt } from 'arkade-coinflip/beacon-market'
+import { readGuestTable, type TableStatus } from '@/services/beaconMarket'
 import type { Wallet } from '@arkade-os/sdk'
+
+type WalletOperations = typeof import('@/services/beaconTable')
+export type TableAction<T> = (connected: Wallet, operations: WalletOperations) => Promise<T>
 
 const pending = ref(false)
 const progress = ref('')
@@ -60,7 +64,9 @@ export function useBeaconTable() {
     const ownerAtStart = owner.value
     const isCurrent = () => !disposed && request > published && wallet.value === walletAtStart && owner.value === ownerAtStart
     try {
-      const current = await readTable(walletAtStart ?? undefined)
+      const current = walletAtStart
+        ? await walletTable(walletAtStart).readTable(walletAtStart)
+        : await readGuestTable()
       if (isCurrent()) {
         published = request
         status.value = current
@@ -97,13 +103,14 @@ export function useBeaconTable() {
     clearInterval(timer)
   })
 
-  async function perform<T>(action: (connected: Wallet) => Promise<T>, initialProgress: string, refreshBeforeCompletion = false) {
+  async function perform<T>(action: TableAction<T>, initialProgress: string, refreshBeforeCompletion = false) {
     if (pending.value || !wallet.value) return undefined
     pending.value = true
     progress.value = initialProgress
     actionError.value = ''
     try {
-      return await action(wallet.value)
+      const connected = wallet.value
+      return await action(connected, walletTable(connected))
     } catch (error) {
       actionError.value = error instanceof Error ? error.message : 'The transaction could not be completed.'
       return undefined

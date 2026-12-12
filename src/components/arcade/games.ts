@@ -1,4 +1,4 @@
-import { gameForBet, type ArcadeGame, type FlipReceipt } from 'arkade-coinflip/beacon-vault'
+import { gameForBet, type ArcadeGame, type FlipReceipt } from 'arkade-coinflip/beacon-market'
 
 export const games = {
   slots: { label: 'Slots', title: 'Triple Spin', action: 'Spin reels', drawing: 'Spinning…', duration: 520, color: '#ff8eaf' },

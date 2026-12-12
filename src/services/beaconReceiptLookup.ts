@@ -1,6 +1,6 @@
 import type { Wallet } from '@arkade-os/sdk'
-import { indexedTableReceipt } from './beaconTable'
-import { gameForBet, MAX_BATCH, MIN_STAKE, verifyFlipReceipt, type BeaconAdmission, type FlipReceipt } from 'arkade-coinflip/beacon-vault'
+import type { BeaconAdmission } from 'arkade-coinflip/beacon-vault'
+import { gameForBet, MAX_BATCH, MIN_STAKE, verifyFlipReceipt, type FlipReceipt } from 'arkade-coinflip/beacon-market'
 
 type ReceiptStatus = { status: 'pending'; admission?: BeaconAdmission } | { status: 'refunded' } | { status: 'settled'; receipt: FlipReceipt }
 
@@ -21,6 +21,7 @@ export async function lookupBeaconReceipt(input: string, wallet?: Wallet | null)
   const orderTxid = input.trim().toLowerCase()
   if (!/^[\da-f]{64}$/.test(orderTxid)) throw new Error('Enter the 64-character wager transaction ID.')
   if (wallet) {
+    const { indexedTableReceipt } = await import('./beaconTable')
     let admission: BeaconAdmission | undefined
     const indexed = await indexedTableReceipt(wallet, orderTxid, details => { admission = details })
     if (!indexed) return pending(orderTxid, admission)

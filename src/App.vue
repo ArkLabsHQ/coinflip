@@ -18,7 +18,7 @@
     </header>
 
     <router-view v-slot="{ Component }">
-      <transition name="fade" mode="out-in">
+      <transition name="fade" @leave="leaveImmediately">
         <component :is="Component" @open-wallet="walletOpen = true" />
       </transition>
     </router-view>
@@ -30,20 +30,20 @@
       </div>
     </footer>
 
-    <WalletDrawer v-model:open="walletOpen" />
+    <WalletDrawer v-if="isInitialized" v-model:open="walletOpen" />
   </div>
 </template>
 
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, ref, watch } from 'vue'
 import { useStore } from 'vuex'
 import { useRoute, useRouter } from 'vue-router'
-import WalletDrawer from '@/components/WalletDrawer.vue'
 import '@fontsource-variable/outfit'
 import '@fontsource/barlow-condensed/latin-800-italic.css'
 import '@/assets/styles/beacon-casino.css'
 import '@/assets/styles/arcade.css'
 
+const WalletDrawer = defineAsyncComponent(() => import('@/components/WalletDrawer.vue').then(module => module.default))
 const store = useStore()
 const route = useRoute()
 const router = useRouter()
@@ -65,14 +65,19 @@ const connTitle = computed(() => {
 })
 const walletOpen = ref(false)
 
+function leaveImmediately(_element: Element, done: () => void) {
+  done()
+}
+
 watch(() => [route.path, isInitialized.value, store.state.wallet.publicKey], () => {
   if ((route.path === '/' || route.path === '/pool') && isInitialized.value && arkStatus.value === 'disconnected') {
     void store.dispatch('ark/checkConnection').catch(() => undefined)
   }
 }, { immediate: true })
 
-watch(() => route.query.wallet, value => {
-  if (value === 'open' && isInitialized.value) walletOpen.value = true
+watch([() => route.query.wallet, isInitialized], ([value, initialized]) => {
+  if (!initialized) walletOpen.value = false
+  else if (value === 'open') walletOpen.value = true
 }, { immediate: true })
 
 watch(walletOpen, open => {
@@ -95,10 +100,10 @@ watch(walletOpen, open => {
   flex-direction: column;
 }
 
-.fade-enter-active, .fade-leave-active { transition: opacity 0.2s; }
-.fade-enter-from, .fade-leave-to { opacity: 0; }
+.fade-enter-active { transition: opacity 120ms; }
+.fade-enter-from { opacity: 0; }
 
 @media (prefers-reduced-motion: reduce) {
-  .fade-enter-active, .fade-leave-active { transition: none; }
+  .fade-enter-active { transition: none; }
 }
 </style>

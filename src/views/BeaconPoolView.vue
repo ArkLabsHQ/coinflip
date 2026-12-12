@@ -116,7 +116,7 @@
     </div>
 
     <LiveDrawStatus v-if="status?.draw && !poolNotice" :draw="status.draw" />
-    <PoolActivity v-if="status?.poolHead" :head="status.poolHead" />
+    <PoolActivity v-if="!status || status.poolHead" :head="status?.poolHead" :nav-sats="status?.navSats" />
 
     <section class="casino-ledger" aria-labelledby="pool-rules-heading">
       <div class="casino-section-heading">
@@ -135,17 +135,16 @@
 </template>
 
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
-import type { Wallet } from '@arkade-os/sdk'
-import WalletRenewal from '@/components/arcade/WalletRenewal.vue'
 import PoolActivity from '@/components/arcade/PoolActivity.vue'
 import LiveDrawStatus from '@/components/arcade/LiveDrawStatus.vue'
-import { formatAmount, needsCoinRenewal, parseSats, percentage, useBeaconTable } from '@/composables/useBeaconTable'
-import { depositTable, resumeLiquidity, withdrawTable } from '@/services/beaconTable'
+import { formatAmount, needsCoinRenewal, parseSats, percentage, useBeaconTable, type TableAction } from '@/composables/useBeaconTable'
 import type { ShareLotOutpoint } from '@/services/beaconLiquidity'
 import { quoteVaultDeposit, quoteVaultWithdrawal } from 'arkade-coinflip/token-vault'
 import { POOL_SHARE_UNITS_PER_SAT } from 'arkade-coinflip'
+
+const WalletRenewal = defineAsyncComponent(() => import('@/components/arcade/WalletRenewal.vue'))
 
 const emit = defineEmits<{ 'open-wallet': [] }>()
 const router = useRouter()
@@ -298,7 +297,7 @@ function formatShares(units: bigint, grouped = true) {
 }
 
 async function recover() {
-  const result = await perform(resumeLiquidity, 'Recovering pool transfer…', true)
+  const result = await perform((connected, api) => api.resumeLiquidity(connected), 'Recovering pool transfer…', true)
   if (result) {
     txid.value = result.txid
     completion.value = result.refunded ? 'Pool transfer refunded' : 'Pool transfer complete'
@@ -332,13 +331,13 @@ async function submit() {
   const lot = selectedLot.value
   const shares = withdrawalAmount.value
   const sats = depositAmount.value ?? 0
-  let action: (connected: Wallet) => Promise<string>
+  let action: TableAction<string>
   if (isWithdrawal) {
     if (!lot) return
-    action = connected => withdrawTable(connected, shares, minimum, lot)
+    action = (connected, api) => api.withdrawTable(connected, shares, minimum, lot)
   } else {
     if (sats === 0) return
-    action = connected => depositTable(connected, sats, minimum)
+    action = (connected, api) => api.depositTable(connected, sats, minimum)
   }
   const previousOwner = owner.value
   review.value = undefined

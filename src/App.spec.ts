@@ -36,21 +36,22 @@ async function mountShell(path: string, options: { initialized?: boolean; synced
     getters: { 'ark/balance': state => state.balance },
     actions: { 'ark/checkConnection': connect },
   })
-  const page = defineComponent({
+  const page = (path: string) => defineComponent({
     emits: ['open-wallet'],
     setup(_props, { emit }) {
-      return () => h('button', { 'data-test': 'page-wallet', onClick: () => emit('open-wallet') }, 'Fund wallet')
+      return () => h('button', { 'data-test': 'page-wallet', 'data-page': path, onClick: () => emit('open-wallet') }, 'Fund wallet')
     },
   })
   const router = createRouter({
     history: createMemoryHistory(),
-    routes: ['/', '/pool', '/how-it-works', '/setup'].map(path => ({ path, component: page })),
+    routes: ['/', '/pool', '/how-it-works', '/setup'].map(path => ({ path, component: page(path) })),
   })
   await router.push(path)
   const host = document.createElement('div')
   document.body.appendChild(host)
   const app = createApp(App).use(router).use(store)
   app.mount(host)
+  await vi.dynamicImportSettled()
   await nextTick()
   cleanups.add(() => { app.unmount(); host.remove() })
   const drawerOpen = () => host.querySelector('aside')?.getAttribute('data-open')
@@ -68,7 +69,7 @@ describe('Arcade wallet in the site header', () => {
   it('lets guests read the rules and open setup from the header', async () => {
     const { host, connect, drawerOpen } = await mountShell('/how-it-works', { initialized: false, status: 'disconnected' })
     expect(connect).not.toHaveBeenCalled()
-    expect(drawerOpen()).toBe('false')
+    expect(drawerOpen()).toBeUndefined()
     expect(host.querySelector('.casino-wallet-button')?.getAttribute('href')).toBe('/setup')
     expect(Array.from(host.querySelectorAll('nav a'), link => link.getAttribute('href'))).toEqual(['/', '/pool', '/how-it-works'])
   })
@@ -114,10 +115,26 @@ describe('Arcade wallet in the site header', () => {
     expect(drawerOpen()).toBe('false')
   })
 
+  it('honors a wallet deep link after setup without mounting the drawer for a guest', async () => {
+    const { drawerOpen, store } = await mountShell('/?wallet=open', { initialized: false })
+    expect(drawerOpen()).toBeUndefined()
+    store.state.wallet.isInitialized = true
+    await vi.waitFor(() => expect(drawerOpen()).toBe('true'))
+  })
+
   it('honors wallet requests from the active page', async () => {
     const { host, drawerOpen } = await mountShell('/pool')
     host.querySelector<HTMLButtonElement>('[data-test="page-wallet"]')!.click()
     await nextTick()
     expect(drawerOpen()).toBe('true')
+  })
+
+  it('mounts the next page immediately and removes the outgoing page', async () => {
+    const { host, router } = await mountShell('/', { initialized: false })
+    expect(host.querySelector('[data-page="/"]')).not.toBeNull()
+    await router.push('/pool')
+    await nextTick()
+    expect(host.querySelector('[data-page="/"]')).toBeNull()
+    expect(host.querySelector('[data-page="/pool"]')).not.toBeNull()
   })
 })

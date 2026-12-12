@@ -380,23 +380,6 @@ export default defineComponent({
     async function reconnect() {
       try { await store.dispatch('ark/checkConnection') } catch { /* shown via banner */ }
     }
-
-
-    // Auto-trigger connection when the drawer opens and we're not yet connected.
-    // Also fetch fees+limits once we are.
-    watch(() => props.open, async (isOpen) => {
-      if (!isOpen) {
-        resetDeposit()
-        return
-      }
-      if (arkStatus.value !== 'connected' && arkStatus.value !== 'connecting') {
-        await reconnect()
-      } else if (arkStatus.value === 'connected') {
-        store.dispatch('ark/refreshBalance').catch(() => { /* transient */ })
-        loadActivityIfViewing()
-      }
-    })
-
     // Computed bindings to store
     const arkAddress = computed(() => store.getters['ark/address'])
     const arkServer = computed(() => store.state.ark.server)
@@ -771,6 +754,18 @@ export default defineComponent({
     }
 
     function close() { emit('update:open', false) }
+    watch(() => props.open, async isOpen => {
+      if (!isOpen) {
+        resetDeposit()
+        return
+      }
+      if (arkStatus.value === 'connected') {
+        store.dispatch('ark/refreshBalance').catch(() => { /* transient */ })
+        loadActivityIfViewing()
+      } else if (arkStatus.value !== 'connecting') {
+        await reconnect()
+      }
+    }, { immediate: true })
     onUnmounted(() => {
       if (depositCleanup) depositCleanup()
     })

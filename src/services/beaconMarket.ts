@@ -1,0 +1,100 @@
+import { gameForBet, maxBeaconStake, MIN_STAKE, settlementDelayed, type FlipReceipt } from 'arkade-coinflip/beacon-market'
+import type { BeaconSettlementIssue } from 'arkade-coinflip/beacon-vault'
+import type { PoolGameDescriptor, PoolGameSnapshot } from 'arkade-coinflip/dist/pool-game-vault.js'
+import type { ShareLotOutpoint } from './beaconLiquidity'
+
+type ShareLot = ShareLotOutpoint & { shares: bigint; ready: boolean }
+export interface TableStatus {
+  poolHead?: string
+  available: boolean
+  settlementDelayed?: boolean
+  draw?: { round: number; admittedAt?: number; issue?: BeaconSettlementIssue; delayed: boolean }
+  missingSnapshot?: 'unconfigured' | 'offline' | 'indexing'
+  reason?: string
+  navSats: number
+  supply: bigint
+  shareLots: ShareLot[]
+  minStakeSats: number
+  maxStakeSats: number
+  maxStakeBps?: number
+  edgeBps: number
+  depositFeeBps: number
+  withdrawalFeeBps: number
+  busy: boolean
+  shareAssetId: string
+  expiresAt?: number
+  /** Public candidates only. Check the draw and edge before displaying any result. */
+  recent: FlipReceipt[]
+  funding?: { fresh: number[]; renewable: number[] }
+  pending?: string
+  liquidityPending?: boolean
+}
+export interface PublicState {
+  settlementIssue?: BeaconSettlementIssue
+  status?: 'unconfigured' | 'ready' | 'busy' | 'delayed' | 'unavailable'
+  descriptor: PoolGameDescriptor | null
+  snapshot: PoolGameSnapshot | null
+  recent: FlipReceipt[]
+}
+
+export const unavailable: TableStatus = { available: false, navSats: 0, supply: 0n, shareLots: [], minStakeSats: MIN_STAKE,
+  maxStakeSats: 0, edgeBps: 0, depositFeeBps: 0, withdrawalFeeBps: 0, busy: false, shareAssetId: '', recent: [] }
+
+function readableReceipt(receipt: FlipReceipt) {
+  if (!receipt || !/^[0-9a-f]{64}$/.test(receipt.orderTxid) ||
+    ![receipt.round, receipt.stakeSats, receipt.payoutSats, receipt.slot, receipt.edgeBps].every(Number.isSafeInteger)) return false
+  if (!Number.isInteger(receipt.roll) || receipt.roll < 0 || receipt.roll > 63) return false
+  try { gameForBet(receipt.code); return true } catch { return false }
+}
+
+export async function publicState(): Promise<PublicState> {
+  const response = await fetch((process.env.VUE_APP_API_URL || '') + '/api/beacon', { signal: AbortSignal.timeout(8000), cache: 'no-store' })
+  if (!response.ok || !response.headers.get('content-type')?.includes('json')) throw new Error('The beacon table is offline.')
+  return response.json()
+}
+
+export async function readGuestTable() {
+  return projectTable(await publicState())
+}
+
+// Only the connected reader may supply an independently indexed head and wallet fields.
+// Keep the original API snapshot separate so stale keeper errors cannot cross batches.
+export function projectTable(state: PublicState, snapshot = state.snapshot, account?: {
+  direct?: boolean
+  pending?: string
+  shareLots?: TableStatus['shareLots']
+  liquidityPending?: boolean
+  funding?: TableStatus['funding']
+}): TableStatus {
+  const { pending, shareLots = [], liquidityPending = false, direct = false, funding } = account ?? {}
+  const { descriptor, recent } = state
+  if (descriptor?.beacon?.games !== 2) {
+    if (!descriptor && state.status === 'unconfigured') {
+      return { ...unavailable, pending, missingSnapshot: 'unconfigured', reason: 'The Arcade pool is waiting for its initial funding.' }
+    }
+    return { ...unavailable, pending, reason: 'No Arcade vault is open on this network.' }
+  }
+  if (!snapshot) return { ...unavailable, pending, liquidityPending, shareAssetId: descriptor.shareAssetId,
+    edgeBps: descriptor.minHouseEdgeBps, missingSnapshot: 'indexing', reason: 'Waiting for the indexed vault.' }
+  const navSats = Number(snapshot.navSats), maxStakeSats = maxBeaconStake(navSats, descriptor.maxStakeBps)
+  const sameBatch = snapshot.phase === 'funded' && snapshot.batch && state.snapshot?.batch?.round === snapshot.batch.round &&
+    state.snapshot.outpoint?.txid === snapshot.outpoint?.txid && state.snapshot.outpoint?.vout === snapshot.outpoint?.vout
+  const issue = sameBatch && snapshot.outpoint ? state.settlementIssue : undefined
+  const delayed = !!snapshot.batch && (settlementDelayed(snapshot.batch.round) || (state.status === 'delayed' && !!sameBatch))
+  const reason = issue === 'unsupported-proof' ? 'The operator could not verify the draw signature. The original round stays locked while settlement retries.'
+    : issue === 'proof-unavailable' ? 'Waiting for a verified draw from Quicknet. The original round stays locked.'
+      : 'Settlement is delayed. New wagers and pool transfers are paused. Saved tickets can still be checked.'
+  return {
+    poolHead: snapshot.outpoint?.txid, available: snapshot.readyForOperations && !delayed, settlementDelayed: delayed,
+    draw: snapshot.phase === 'funded' && snapshot.batch && Number.isSafeInteger(snapshot.batch.round) &&
+      snapshot.batch.round > 0 && snapshot.batch.round <= 0xffffffff
+      ? { round: snapshot.batch.round, admittedAt: snapshot.admittedAt, issue, delayed } : undefined,
+    reason: delayed ? reason : snapshot.recoveryReason ??
+      (direct ? 'Using your saved vault. Your wallet connects directly to Arkade.' : undefined),
+    navSats, maxStakeSats, minStakeSats: MIN_STAKE, maxStakeBps: descriptor.maxStakeBps,
+    shareLots, supply: BigInt(snapshot.supply), busy: snapshot.phase !== 'idle', shareAssetId: descriptor.shareAssetId,
+    edgeBps: descriptor.minHouseEdgeBps, depositFeeBps: descriptor.beacon.depositFeeBps,
+    withdrawalFeeBps: descriptor.beacon.withdrawalFeeBps, expiresAt: snapshot.expiresAt ?? undefined,
+    pending, liquidityPending, funding, recent: Array.isArray(recent) ? recent.slice(0, 30).filter(readableReceipt) : [],
+  }
+}

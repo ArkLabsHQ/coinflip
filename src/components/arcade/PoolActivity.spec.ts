@@ -19,11 +19,11 @@ const activity = (head: string) => ({
 })
 
 let dispose: (() => void) | undefined
-function mount() {
-  const head = ref(firstHead)
+function mount(waiting = false) {
+  const head = ref(waiting ? undefined : firstHead)
   const view = document.createElement('main')
   document.body.appendChild(view)
-  const app = createApp({ render: () => h(PoolActivity, { head: head.value }) })
+  const app = createApp({ render: () => h(PoolActivity, { head: head.value, navSats: head.value === nextHead ? 100300 : 99850 }) })
   app.mount(view)
   dispose = () => { app.unmount(); view.remove() }
   return { head, view }
@@ -36,6 +36,35 @@ afterEach(() => {
 })
 
 describe('Pool activity', () => {
+  it('starts history with the snapshot and hides the response until its head arrives', async () => {
+    const fetch = vi.fn(async () => Response.json(activity(firstHead)))
+    vi.stubGlobal('fetch', fetch)
+    const { head, view } = mount(true)
+    expect(fetch).toHaveBeenCalledOnce()
+    await nextTick()
+    expect(view.querySelector('.pool-performance')).toBeNull()
+    head.value = firstHead
+    await vi.waitFor(() => expect(view.textContent).toContain('-250'))
+    expect(fetch).toHaveBeenCalledOnce()
+  })
+
+  it('refetches once if the preloaded history is behind the snapshot', async () => {
+    const fetch = vi.fn().mockResolvedValueOnce(Response.json(activity(nextHead)))
+      .mockResolvedValueOnce(Response.json(activity(firstHead)))
+    vi.stubGlobal('fetch', fetch)
+    const { head, view } = mount(true)
+    head.value = firstHead
+    await vi.waitFor(() => expect(view.textContent).toContain('-250'))
+    expect(fetch).toHaveBeenCalledTimes(2)
+  })
+
+  it.each([{ paidSats: '749' }, { depositsSats: '750' }])('withholds inconsistent totals %j', async patch => {
+    vi.stubGlobal('fetch', vi.fn(async () => Response.json({ ...activity(firstHead), ...patch })))
+    const { view } = mount()
+    await vi.waitFor(() => expect(view.textContent).toContain('Retry history'))
+    expect(view.querySelector('.performance-result')).toBeNull()
+  })
+
   it('shows game loss, flows and pending stakes separately, and pages recent details', async () => {
     const fetch = vi.fn(async () => Response.json(activity(firstHead)))
     vi.stubGlobal('fetch', fetch)
@@ -59,7 +88,7 @@ describe('Pool activity', () => {
   it('ignores a previous head even when its request resolves late', async () => {
     const late = Promise.withResolvers<Response>()
     const fetch = vi.fn().mockReturnValueOnce(late.promise)
-      .mockResolvedValueOnce(Response.json({ ...activity(nextHead), gamePnlSats: '200' }))
+      .mockResolvedValueOnce(Response.json({ ...activity(nextHead), gamePnlSats: '200', paidSats: '300' }))
     vi.stubGlobal('fetch', fetch)
     const { head, view } = mount()
     head.value = nextHead

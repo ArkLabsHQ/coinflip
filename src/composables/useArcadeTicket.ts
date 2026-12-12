@@ -1,5 +1,6 @@
 import { computed, ref, shallowRef, watch } from 'vue'
-import { checkSavedWager, playTable, resumeTable, type BeaconAdmission, type FlipReceipt } from '@/services/beaconTable'
+import type { BeaconAdmission, FlipReceipt } from '@/services/beaconTable'
+import { walletTable } from '@/store/modules/ark/walletRuntime'
 import type { useBeaconTable } from './useBeaconTable'
 
 type Selection = { code: number; stake: number }
@@ -34,6 +35,7 @@ export function useArcadeTicket(table: ReturnType<typeof useBeaconTable>) {
       clearTimeout(timer)
       reading = true
       try {
+        const { checkSavedWager } = walletTable(connected)
         const state = await checkSavedWager(connected, ({ orderTxid, receipt }) => {
           if (!visible() || running.value) return false
           if (receipt) storeReceipt(receipt, player)
@@ -89,7 +91,7 @@ export function useArcadeTicket(table: ReturnType<typeof useBeaconTable>) {
     const active: Ticket = { owner: owner.value, started: performance.now(), selection }
     current.value = active
     const report = (text: string) => { progress.value = text }
-    const receipt = await perform(connected => {
+    const receipt = await perform((connected, { playTable, resumeTable }) => {
       if (!selection) return resumeTable(connected, report)
       const { code, stake } = selection
       return playTable(connected, stake, code === 0 ? 'heads' : code === 1 ? 'tails' : code, report)

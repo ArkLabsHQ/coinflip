@@ -6,7 +6,7 @@ import { base64, hex } from '@scure/base'
 import { assertBeaconSettlement, createTxidBatchReader, encodeBeaconBatch, decodeBeaconBatch, identifyBeaconAdmission, planBeaconSettlement } from '@arkade-os/spellbook/beacon-order'
 import { traceRenewalChain, traceRenewalOrigin } from '@arkade-os/spellbook/renewal'
 import { selectWagerBatch, selectWagerBatchFromPages, type WagerCandidate } from '@arkade-os/spellbook/odds'
-import { selectFunding, maxFundingAmount } from '@arkade-os/spellbook/funding'
+import { selectBeaconFunding, settlementDelayed } from './beacon-market'
 import { futureRound, quicknetRandomness, QuicknetProofUnavailableError, timeOfRound, type QuicknetFetchOptions } from './beacon'
 import {
   assetFields, createPoolGameVault, poolGamePositionFromSource, poolGameSnapshot, poolInputPolicy, poolStatePackets, readPoolGamePosition, readPoolGamePositionAt,
@@ -18,19 +18,12 @@ import {
   MAX_BATCH, MIN_STAKE, decodeArcadeTicket, drawFlip, encodeTicket,
   fetchArcadeRound, verifyArcadeRound, type FlipReceipt,
 } from './beacon-receipt'
-export * from './beacon-games'
-export { MAX_BATCH, MIN_STAKE, drawFlip, encodeTicket, verifyFlipReceipt, type FlipReceipt } from './beacon-receipt'
+export * from './beacon-market'
+export { drawFlip, encodeTicket } from './beacon-receipt'
 import orderArtifact from './artifact/beacon_order.json'
 
 const orderProgram = arkade.programFromArtifact(orderArtifact, { singleOperatorKey: true })
 const clock = () => Math.floor(Date.now() / 1000)
-export const MAX_BEACON_FUNDING_INPUTS = 8
-const MIN_CHANGE = 330
-
-// An admitted ticket must settle. Only an unfilled order can take the refund path.
-export function settlementDelayed(round: number, now = Date.now()) {
-  return now >= timeOfRound(round) * 1000 + 12_000
-}
 export interface BeaconOrder {
   coin: arkade.Utxo
   ticket: Uint8Array
@@ -107,16 +100,6 @@ async function chooseOrders(client: Client, descriptor: PoolGameDescriptor, navS
     chosen = selectWagerBatch(wagerCandidates(orders, descriptor, minTTL, new Set()), limits)
   }
   return { selected: chosen.map(candidate => candidate.order), expired }
-}
-
-const fundingPolicy = { maxInputs: MAX_BEACON_FUNDING_INPUTS, minChange: MIN_CHANGE }
-
-export function selectBeaconFunding<T extends { value: number }>(coins: readonly T[], stake: number): T[] {
-  return selectFunding(coins, stake, fundingPolicy)
-}
-
-export function maxBeaconFundingStake(values: readonly number[], cap: number): number {
-  return maxFundingAmount(values, cap, fundingPolicy)
 }
 
 export async function stageBeaconOrder(wallet: Wallet, client: Client, descriptor: PoolGameDescriptor, stake: number, side: Side | number,

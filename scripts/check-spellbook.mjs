@@ -25,15 +25,22 @@ for (const { verifyFlipReceipt, verifyTableReceipt } of receiptApis) {
     assert.equal(verifyFlipReceipt({ ...receipt, ...change }), false)
   }
 }
+const marketModule = 'arkade-coinflip/beacon-market'
+for (const market of [await import(marketModule), require(marketModule)]) {
+  assert.equal(market.gameForBet(0), 'coin')
+  assert.equal(market.maxBeaconFundingStake([1000], 1000), 1000)
+  assert.equal(market.verifyFlipReceipt(receipt), true)
+}
 const receiptDependencies = Object.keys(require.cache).filter(path => !beforeReceipt.has(path))
 assert.ok(receiptDependencies.some(path => path === require.resolve(receiptModule)))
+assert.ok(receiptDependencies.some(path => path === require.resolve(marketModule)))
 assert.deepEqual(receiptDependencies.filter(path => /[\\/]@arkade-os[\\/]sdk[\\/]|[\\/]dist[\\/](?:artifact[\\/]|beacon-vault\.js$)/.test(path)), [])
 assert.equal(require('arkade-coinflip/beacon-vault').verifyFlipReceipt, receiptApis[1].verifyFlipReceipt)
 
 const name = '@arkade-os/spellbook'
 const entrypoints = {
   quicknet: ['verifyQuicknet', 'createQuicknetVerifier', 'deriveQuicknetDraw', 'fetchRound', 'QuicknetProofUnavailableError'],
-  'token-vault': ['quoteVaultDeposit', 'quoteVaultWithdrawal', 'summarizeVaultActivity'],
+  'token-vault': ['quoteVaultDeposit', 'quoteVaultWithdrawal', 'summarizeVaultActivity', 'assertVaultActivityTotals'],
   'beacon-order': ['encodeBeaconTicket', 'decodeBeaconTicket', 'encodeBeaconBatch', 'decodeBeaconBatch', 'identifyBeaconAdmission', 'planBeaconSettlement', 'assertBeaconSettlement', 'createTxidBatchReader'],
   renewal: ['registerExecutorRenewals', 'buildExecutorRenewalTemplate', 'traceRenewalChain', 'traceRenewalOrigin'],
   funding: ['selectFunding', 'maxFundingAmount'],
@@ -43,6 +50,14 @@ for (const [path, primitives] of Object.entries(entrypoints)) {
   const id = name + '/' + path
   for (const api of [await import(id), require(id)]) {
     for (const key of primitives) assert.equal(typeof api[key], 'function', id + '.' + key)
+    if (path === 'token-vault') {
+      const totals = api.summarizeVaultActivity([
+        { navSats: 100000n, supply: 100000n, lockedStakeSats: 0n },
+        { navSats: 100000n, supply: 100000n, lockedStakeSats: 500n },
+      ], { depositFeeBps: 50, withdrawalFeeBps: 75 })
+      api.assertVaultActivityTotals(totals, 100000n)
+      assert.throws(() => api.assertVaultActivityTotals(totals, 100500n), /equity/)
+    }
   }
 }
 // Published proof for the pinned Quicknet chain, round 34739869.

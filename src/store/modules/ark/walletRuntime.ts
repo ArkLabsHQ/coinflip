@@ -1,7 +1,7 @@
 import type { ActionContext } from 'vuex'
 import { hex } from '@scure/base'
 import type { State as RootState } from '@/store'
-import { Wallet, SingleKey, RestArkProvider, RestIndexerProvider, EsploraProvider, type SettlementEvent } from '@arkade-os/sdk'
+import type { SettlementEvent, Wallet } from '@arkade-os/sdk'
 import { initSwaps, destroySwaps } from '@/services/swaps'
 import { singleFlight } from '@/utils/singleFlight'
 import { isSyncConfirmed, type SyncSnapshot } from './balanceReady'
@@ -18,6 +18,15 @@ export function regtestHost(): string {
 
 // SDK wallet instance (kept outside Vuex state to avoid reactivity issues with complex objects)
 let sdkWallet: Wallet | null = null
+let operations: typeof import('@/services/beaconTable') | undefined
+
+// Load the signing path alongside the SDK. Once connected, user actions can
+// begin synchronously, including the first click after a saved-wager recovery.
+export function walletTable(connected: Wallet) {
+  if (sdkWallet !== connected || !operations) throw new Error('Wallet no longer connected')
+  return operations
+}
+
 let walletGeneration = 0
 // Share one boarding settlement between balance refreshes and manual requests.
 const settleOnce = singleFlight(async (eventCallback?: (event: SettlementEvent) => void): Promise<string> => {
@@ -73,6 +82,7 @@ async function releaseWallet(): Promise<void> {
   const wallet = sdkWallet
   incomingFundsStop = null
   sdkWallet = null
+  operations = undefined
   try {
     stop?.()
     await destroySwaps()
@@ -104,7 +114,11 @@ async function connectWallet({ commit, state, rootState, dispatch }: ArkCtx) {
     commit('SET_STATUS', 'connecting')
     commit('SET_BALANCE_SYNCED', false)
     await releaseWallet()
-    const config = await getWalletNetwork(publicKey, state.server)
+    const [config, { Wallet, SingleKey, RestArkProvider, RestIndexerProvider, EsploraProvider }, table] = await Promise.all([
+      getWalletNetwork(publicKey, state.server),
+      import('@arkade-os/sdk'),
+      import('@/services/beaconTable'),
+    ])
     if (!current()) return null
     const { operatorUrl, network } = config
     const esploraUrl = config.esploraUrl || (network === 'regtest' ? 'http://' + regtestHost() + ':3000/api' : '')
@@ -145,6 +159,7 @@ async function connectWallet({ commit, state, rootState, dispatch }: ArkCtx) {
     }
     rememberWalletNetwork(publicKey, config)
     sdkWallet = wallet
+    operations = table
     candidate = undefined
     reconnectAttempts = 0
     commit('SET_NETWORK_PRESET', network)

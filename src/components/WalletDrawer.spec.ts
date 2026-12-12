@@ -55,6 +55,16 @@ async function mountDrawer(options: { status?: string; synced?: boolean; formatt
 
 describe('WalletDrawer balance freshness', () => {
   it.each([
+    ['disconnected', 1, 0],
+    ['connecting', 0, 0],
+    ['connected', 0, 1],
+  ] as const)('handles the first open while %s', async (status, attempts, refreshes) => {
+    const { actions } = await mountDrawer({ status })
+    expect(actions.reconnect).toHaveBeenCalledTimes(attempts)
+    expect(actions.refresh).toHaveBeenCalledTimes(refreshes)
+  })
+
+  it.each([
     { status: 'disconnected', synced: true, formatted: '52,000' },
     { status: 'connecting', synced: false, formatted: '0' },
     { status: 'connected', synced: false, formatted: '52,000' },

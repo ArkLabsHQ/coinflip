@@ -1,14 +1,21 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { checkConnection, disconnect, getSDKWallet, refreshBalance } from './walletRuntime'
+import { checkConnection, disconnect, getSDKWallet, refreshBalance, walletTable } from './walletRuntime'
 
-const mocks = vi.hoisted(() => ({ create: vi.fn(), restore: vi.fn() }))
-vi.mock('@arkade-os/sdk', () => ({
-  Wallet: { create: mocks.create },
-  SingleKey: { fromHex: vi.fn() },
-  RestArkProvider: class {},
-  RestIndexerProvider: class {},
-  EsploraProvider: class {},
-}))
+const mocks = vi.hoisted(() => ({ create: vi.fn(), restore: vi.fn(), sdkLoads: 0, tableLoads: 0, read: vi.fn() }))
+vi.mock('@/services/beaconTable', () => {
+  mocks.tableLoads++
+  return { readTable: mocks.read }
+})
+vi.mock('@arkade-os/sdk', () => {
+  mocks.sdkLoads++
+  return {
+    Wallet: { create: mocks.create },
+    SingleKey: { fromHex: vi.fn() },
+    RestArkProvider: class {},
+    RestIndexerProvider: class {},
+    EsploraProvider: class {},
+  }
+})
 vi.mock('@/services/fundedPoolJournal', () => ({ restorePoolHolds: mocks.restore }))
 vi.mock('@/services/walletNetwork', () => ({
   getWalletNetwork: async () => ({ network: 'regtest', operatorUrl: 'http://operator.test', esploraUrl: null }),
@@ -22,6 +29,8 @@ const context = () => ({
   rootState: { wallet: { privateKey: 'key', publicKey: 'pubkey' } },
   dispatch: vi.fn(async () => {}),
 })
+const sdkLoadsOnStartup = mocks.sdkLoads
+const tableLoadsOnStartup = mocks.tableLoads
 type WalletContext = Parameters<typeof checkConnection>[0]
 const wallet = {
   identity: { xOnlyPublicKey: async () => new Uint8Array(32).fill(7) },
@@ -44,6 +53,19 @@ beforeEach(() => { vi.clearAllMocks(); localStorage.clear(); mocks.create.mockRe
 afterEach(async () => { await disconnect() })
 
 describe('Arcade wallet connection', () => {
+  it('leaves the SDK unloaded on guest startup', async () => {
+    expect(sdkLoadsOnStartup).toBe(0)
+    expect(tableLoadsOnStartup).toBe(0)
+    const tableLoads = mocks.tableLoads
+    const sdkLoads = mocks.sdkLoads
+    const actions = context()
+    const guest = { ...actions, rootState: { wallet: { privateKey: null, publicKey: null } } }
+    expect(await checkConnection(guest as unknown as WalletContext)).toBeNull()
+    expect(mocks.sdkLoads).toBe(sdkLoads)
+    expect(mocks.tableLoads).toBe(tableLoads)
+    expect(mocks.create).not.toHaveBeenCalled()
+  })
+
   it('restores funded input holds before it publishes a connected wallet', async () => {
     const restoring = Promise.withResolvers<void>()
     mocks.restore.mockReturnValueOnce(restoring.promise)
@@ -56,8 +78,12 @@ describe('Arcade wallet connection', () => {
     expect(actions.commit).not.toHaveBeenCalledWith('SET_STATUS', 'connected')
     restoring.resolve()
     expect(await ready).toMatchObject({ network: 'regtest', dust: '330' })
-    expect(getSDKWallet()).toBe(wallet)
+    const connected = getSDKWallet()!
+    expect(connected).toBe(wallet)
     expect(actions.commit).toHaveBeenCalledWith('SET_STATUS', 'connected')
+    expect(walletTable(connected).readTable).toBe(mocks.read)
+    await disconnect()
+    expect(() => walletTable(connected)).toThrow('Wallet no longer connected')
   })
 
   it('only auto-settles confirmed boarding outputs', async () => {

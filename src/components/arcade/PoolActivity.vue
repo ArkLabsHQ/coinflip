@@ -1,5 +1,5 @@
 <template>
-  <section class="casino-ledger pool-performance" aria-label="Pool performance">
+  <section v-if="head" class="casino-ledger pool-performance" aria-label="Pool performance">
     <header class="casino-section-heading">
       <div>
         <h2>Pool performance</h2>
@@ -62,9 +62,10 @@
 </template>
 
 <script setup lang="ts">
-import { ref, shallowRef, watch } from 'vue'
+import { onScopeDispose, ref, shallowRef, watch } from 'vue'
+import { assertVaultActivityTotals, type TokenVaultActivityTotals } from '@arkade-os/spellbook/token-vault'
 
-const props = defineProps<{ head: string }>()
+const props = defineProps<{ head?: string; navSats?: number }>()
 const amount = new Intl.NumberFormat()
 const pageSize = 6
 const labels = {
@@ -114,25 +115,45 @@ function isActivity(value: unknown, head: string): value is Activity {
     Array.isArray(data.events) && data.events.length <= 60 && data.events.every(isEvent)
 }
 
-watch([() => props.head, retry], async ([head], _, cleanup) => {
-  const controller = new AbortController()
-  cleanup(() => controller.abort())
+async function readHistory(signal: AbortSignal): Promise<unknown> {
+  const response = await fetch((process.env.VUE_APP_API_URL || '') + '/api/beacon/activity', {
+    cache: 'no-store', signal: AbortSignal.any([signal, AbortSignal.timeout(8000)]),
+  })
+  if (!response.ok) throw new Error('Pool history unavailable')
+  return response.json()
+}
+
+// Start both reads on navigation. A response cannot be shown until the
+// snapshot names the same vault output and its equity reconciles.
+const first = new AbortController()
+let initial = props.head ? undefined : readHistory(first.signal).catch(() => undefined)
+onScopeDispose(() => first.abort())
+
+watch([() => props.head, () => props.navSats, retry], async ([head, nav], _, cleanup) => {
   activity.value = undefined
   failed.value = false
   loading.value = true
   visible.value = pageSize
+  if (!head || nav === undefined) return
+  const started = initial
+  initial = undefined
+  const controller = started ? first : new AbortController()
+  cleanup(() => controller.abort())
+  const current = () => !controller.signal.aborted && props.head === head && props.navSats === nav
   try {
-    const response = await fetch((process.env.VUE_APP_API_URL || '') + '/api/beacon/activity', {
-      cache: 'no-store', signal: AbortSignal.any([controller.signal, AbortSignal.timeout(8000)]),
-    })
-    if (!response.ok) throw new Error('Pool history unavailable')
-    const data: unknown = await response.json()
-    if (!isActivity(data, head)) throw new Error('Pool history has changed')
-    if (!controller.signal.aborted && props.head === head) activity.value = data
+    let data = await (started ?? readHistory(controller.signal))
+    if (!current()) return
+    if (started && data && (data as Partial<Activity>).head !== head) {
+      data = await readHistory(controller.signal)
+    }
+    if (!isActivity(data, head) || !Number.isSafeInteger(nav)) throw new Error('Pool history has changed')
+    const amounts = Object.fromEntries(totals.map(key => [key, BigInt(data[key])])) as TokenVaultActivityTotals
+    assertVaultActivityTotals(amounts, BigInt(nav))
+    if (current()) activity.value = data
   } catch {
-    if (!controller.signal.aborted && props.head === head) failed.value = true
+    if (current()) failed.value = true
   } finally {
-    if (!controller.signal.aborted && props.head === head) loading.value = false
+    if (current()) loading.value = false
   }
 }, { immediate: true })
 </script>

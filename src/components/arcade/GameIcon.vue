@@ -38,6 +38,6 @@
   </svg>
 </template>
 <script setup lang="ts">
-import type { ArcadeGame } from 'arkade-coinflip/beacon-vault'
+import type { ArcadeGame } from 'arkade-coinflip/beacon-market'
 defineProps<{ game: ArcadeGame }>()
 </script>

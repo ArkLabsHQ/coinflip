@@ -19,6 +19,7 @@ export default defineConfig(({ mode }) => {
     optimizeDeps: {
       include: [
         'arkade-coinflip',
+        'arkade-coinflip/beacon-market',
         'arkade-coinflip/beacon-vault',
         'arkade-coinflip/beacon-receipt',
         'arkade-coinflip/token-vault',

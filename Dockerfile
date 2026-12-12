@@ -2,8 +2,17 @@ FROM node:22-slim AS builder
 RUN apt-get update && apt-get install -y --no-install-recommends python3 make g++ \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
+# The workspace postinstall compiles the library. Cache it and native dependencies
+# independently of the website, operator console and coordinator sources.
+COPY package.json package-lock.json ./
+COPY packages/lib/ ./packages/lib/
+COPY packages/server/package.json ./packages/server/
+COPY packages/e2e/package.json ./packages/e2e/
+COPY scripts/clean-dist.mjs ./scripts/
+COPY vendor/ ./vendor/
+RUN --mount=type=cache,target=/root/.npm npm ci --include=dev --no-audit --no-fund
 COPY . .
-RUN npm ci --include=dev && npm run build && npm prune --omit=dev --ignore-scripts \
+RUN npm run build && npm prune --omit=dev --ignore-scripts --no-audit --no-fund \
     && mkdir -p packages/lib/node_modules packages/server/node_modules
 
 FROM node:22-slim

@@ -59,6 +59,8 @@ Deploy the root `Dockerfile` as a Dokploy Application with the repository's `mas
 
 Use a single replica with stop-first updates and rollbacks. Keep the two HTTPS domains on their respective container ports. Do not publish host ports. Supply `ADMIN_BASIC_AUTH_B64` in the application's runtime environment. It is the base64 encoding of a single `username:bcrypt-hash` htpasswd line without its newline. Keep that value private. Authentication covers the entire admin listener. The server refuses to expose that listener off loopback without a valid entry. Set `ARK_SERVER_URL=https://mutinynet.arkade.sh` for MutinyNet. The first boot on a new named volume creates an unfunded operator wallet. After setup, set `REQUIRE_EXISTING_WALLET=1` so a missing database or wallet stops startup.
 
+For delegated renewal, set both `BEACON_EXECUTOR_URL` and `BEACON_EXECUTOR_ADMIN_URL` in the server's runtime environment. Both must match the configured operator. The coordinator registers the vault, orders and member watches after bootstrap. [Renewal requirements and failure modes](docs/BEACON.md)
+
 Mount a dedicated persistent volume at `/app/data` to retain the vault wallet and database. Stop the previous service before running the new service against that volume. Keep the network pointed at the same Arkade operator. Startup imports active Arcade state into the current tables and keeps pre-existing database rows on disk. A configured vault keeps its original rules and share series.
 
 The public API serves network configuration at `GET /api/network`, vault state and recent results at `GET /api/beacon`, and result lookup at `GET /api/beacon/receipts/:orderTxid`. The admin console uses the following routes.

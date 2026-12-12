@@ -69,7 +69,6 @@
           <stop offset="1" stop-color="#080813" stop-opacity="0" />
         </radialGradient>
         <clipPath :id="uid('viewport')"><rect x="-45" y="-49" width="90" height="98" rx="8" /></clipPath>
-        <clipPath :id="uid('drum')"><circle cx="280" cy="150" r="95" /></clipPath>
         <g :id="uid('symbol-0')" stroke-linejoin="round">
           <path d="M-25-10-12-24H12L25-10 0 26Z" fill="#18464f" stroke="#326772" stroke-width="2.5" />
           <path d="M-25-10-12-24H12L25-10 0 26Z" fill="#61c9b0" />
@@ -298,13 +297,13 @@
         <circle cx="280" cy="150" r="103" :fill="paint('steel')" stroke="#84718a" stroke-width="2" />
         <circle cx="280" cy="150" r="98" :fill="paint('rail')" />
         <circle cx="280" cy="150" r="95" fill="#242038" />
-        <g :clip-path="paint('drum')">
+        <g>
           <circle cx="280" cy="150" r="95" :fill="paint('glass')" />
           <path d="M280 66v165M199 150h162M223 93l114 114M337 93 223 207" stroke="#ba9bca" stroke-opacity=".17" stroke-width="3" />
           <g class="arcade-lottery-drum">
             <g v-for="(ball, i) in lotteryBalls" :key="i" :transform="`translate(${ball.x} ${ball.y})`">
               <circle r="16" :fill="ball.color" stroke="#302442" stroke-width="2" />
-              <circle cy="-1" r="11" :fill="paint('ivory')" />
+              <circle cy="-1" r="11" fill="#fff1db" stroke="#e1cfc1" />
               <text y="-1" dy=".35em" class="arcade-drum-value" fill="#563d59">{{ ball.value }}</text>
             </g>
           </g>
@@ -391,15 +390,17 @@ const wheelSectors = ['#7a3d62', '#3e6480', '#85703e', '#565185', '#7a3d62', '#3
     }
   })
 
+// The balls rotate about (280, 150). Keep their 17px rims inside the glass
+// at every angle so the browser can composite the drum without a clip mask.
 const lotteryBalls = [
-  { x: 224, y: 189, value: 7, color: '#b478bf' },
-  { x: 250, y: 197, value: 42, color: '#6f9fa9' },
-  { x: 266, y: 226, value: 28, color: '#c988ab' },
-  { x: 295, y: 211, value: 31, color: '#9678c2' },
-  { x: 329, y: 224, value: 17, color: '#cfa26d' },
-  { x: 341, y: 193, value: 55, color: '#bd7494' },
-  { x: 314, y: 181, value: 64, color: '#6a97ac' },
-  { x: 278, y: 170, value: 12, color: '#c88ca5' },
+  { x: 223, y: 188, value: 7, color: '#b478bf' },
+  { x: 261, y: 186, value: 42, color: '#6f9fa9' },
+  { x: 246, y: 216, value: 28, color: '#c988ab' },
+  { x: 280, y: 224, value: 31, color: '#9678c2' },
+  { x: 314, y: 216, value: 17, color: '#cfa26d' },
+  { x: 337, y: 188, value: 55, color: '#bd7494' },
+  { x: 299, y: 186, value: 64, color: '#6a97ac' },
+  { x: 280, y: 156, value: 12, color: '#c88ca5' },
 ]
 
 function trajectory(depth: number) {
@@ -479,7 +480,6 @@ const rocketTrail = computed(() => {
 .is-spinning .arcade-rocket { animation: arcade-rocket-ignition .22s ease-out 3 alternate; }
 .is-spinning .arcade-rocket-flame { animation: arcade-rocket-flame .14s ease-in-out infinite alternate; }
 .arcade-lottery-drum { transform-origin: 280px 150px; will-change: transform; }
-.is-spinning .arcade-drum-value { visibility: hidden; }
 .is-spinning .arcade-lottery-drum { animation: arcade-lottery-spin .58s cubic-bezier(.27, .61, .45, 1) infinite; }
 
 .is-drawing .arcade-wheel-pointer { visibility: hidden; }

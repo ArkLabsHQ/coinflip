@@ -10,16 +10,19 @@
 </template>
 
 <script lang="ts" setup>
-import { onMounted, onScopeDispose, reactive, ref } from 'vue'
+import { inject, onMounted, onScopeDispose, reactive, ref } from 'vue'
 import { useRoute } from 'vue-router'
 import { apiRoot, poolId, poolLink, poolPrefix, validPool } from '@/services/arcadeLane'
 import { projectTable } from '@/services/beaconMarket'
+import { otherPoolsKey } from '@/services/otherPools'
 
 const route = useRoute()
+const pools = inject(otherPoolsKey, {})
 const ids = ref([poolId])
 const states = reactive<Record<string, string>>({})
 const controller = new AbortController()
 let timer: ReturnType<typeof setTimeout>
+let revision = 0
 
 async function get(path: string) {
   const response = await fetch(apiRoot + path, { cache: 'no-store',
@@ -27,16 +30,27 @@ async function get(path: string) {
   if (!response.ok) throw new Error('Pool unavailable')
   return response.json()
 }
-async function check(id: string) {
+async function check(id: string, generation: number) {
   try {
     const table = projectTable(await get(poolPrefix(id) + '/api/beacon'))
+    if (generation !== revision || controller.signal.aborted || document.hidden) return
+    if (table.available && !table.busy && !table.settlementDelayed) pools[id] = table
+    else delete pools[id]
     states[id] = table.settlementDelayed ? 'Paused' : table.missingSnapshot === 'unconfigured' ? 'Unfunded'
       : !table.available ? 'Offline' : table.busy ? 'In play' : 'Open'
-  } catch { states[id] = 'Offline' }
+  } catch {
+    if (generation !== revision || controller.signal.aborted) return
+    delete pools[id]
+    states[id] = 'Offline'
+  }
+}
+function clearPools() {
+  for (const id of ids.value) delete pools[id]
 }
 function refresh() {
   if (!document.hidden) {
-    for (const id of ids.value) if (id !== poolId) void check(id)
+    revision++
+    for (const id of ids.value) if (id !== poolId) void check(id, revision)
   }
   timer = setTimeout(refresh, 12000)
 }
@@ -51,8 +65,23 @@ async function discover() {
     if (!controller.signal.aborted) timer = setTimeout(discover, 15000)
   }
 }
-onMounted(discover)
-onScopeDispose(() => { controller.abort(); clearTimeout(timer) })
+function visibility() {
+  if (document.hidden) clearPools()
+  else if (ids.value.length > 1) {
+    clearTimeout(timer)
+    refresh()
+  }
+}
+onMounted(() => {
+  document.addEventListener('visibilitychange', visibility)
+  void discover()
+})
+onScopeDispose(() => {
+  controller.abort()
+  document.removeEventListener('visibilitychange', visibility)
+  clearTimeout(timer)
+  clearPools()
+})
 </script>
 
 <style scoped>

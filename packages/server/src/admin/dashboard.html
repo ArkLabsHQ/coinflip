@@ -51,7 +51,7 @@
     #notice { overflow-wrap: anywhere }
     #executor-detail:empty { display: none }
     #executor-detail { display: block; margin-top: .2rem; overflow-wrap: anywhere }
-    #settlement-issue:empty, #proof-recovery:empty { margin: 0 }
+    #settlement-issue:empty, #proof-recovery:empty, #settlement-attempts:empty { margin: 0 }
     #settlement-issue { color: #ffb6a4 }
     #notice:not(:empty) { border-left: 2px solid var(--green); padding: .45rem .7rem; margin-top: 1rem; background: var(--panel) }
     #notice[data-error="true"] { border-color: #ffb6a4 }
@@ -82,6 +82,7 @@
       <p class="muted" id="vault-detail"></p>
       <p id="settlement-issue" role="status"></p>
       <p class="muted" id="proof-recovery" role="status"></p>
+      <p class="muted" id="settlement-attempts" role="status"></p>
     </section>
     <section aria-labelledby="wallet-title">
       <div class="section-head"><h2 id="wallet-title">Operator wallet</h2><span class="badge" id="network">Loading</span></div>
@@ -147,6 +148,14 @@
     ['missing', 'No local Quicknet proof is saved for this round.'],
     ['invalid', 'The saved Quicknet proof for this round failed verification.'],
     ['unavailable', 'The console could not check for a local Quicknet proof for this round.'],
+  ])
+  const attemptOutcomes = new Map([
+    ['proof-unavailable', 'Quicknet proof unavailable'],
+    ['proof-failed', 'Quicknet proof check failed'],
+    ['build-failed', 'Transaction build failed'],
+    ['unsupported-proof', 'Operator rejected the proof scheme'],
+    ['submission-failed', 'Transaction submission failed'],
+    ['submitted', 'Submitted, awaiting indexed settlement'],
   ])
   const executorNames = {
     disabled: 'Disabled', waiting: 'Waiting for vault setup', registering: 'Registering watches',
@@ -245,6 +254,24 @@
     set('executor-detail', detail.join(' · '))
   }
 
+  function settlementAttemptSummary(attempts, snapshot) {
+    if (!attempts || !snapshot?.outpoint ||
+        attempts.txid !== snapshot.outpoint.txid || attempts.vout !== snapshot.outpoint.vout ||
+        attempts.round !== snapshot.batch.round) return ''
+
+    const outcome = attemptOutcomes.get(attempts.outcome)
+    if (!outcome || !Number.isSafeInteger(attempts.count) || attempts.count < 1) return ''
+    const first = new Date(attempts.firstAt * 1000)
+    const last = new Date(attempts.lastAt * 1000)
+    if (!Number.isFinite(first.getTime()) || !Number.isFinite(last.getTime()) || last < first) return ''
+
+    const count = attempts.count.toLocaleString()
+    const noun = attempts.count === 1 ? ' attempt' : ' attempts'
+    const times = +first === +last ? last.toLocaleString() :
+      'First ' + first.toLocaleString() + ' · Last ' + last.toLocaleString()
+    return count + noun + ' · ' + outcome + ' · ' + times
+  }
+
   function render() {
     const descriptor = state?.descriptor
     const snapshot = state?.snapshot
@@ -265,6 +292,7 @@
     set('settlement-issue', fundedRound && issue
       ? 'Round ' + round.toLocaleString() + ' is pending. ' + issue : '')
     set('proof-recovery', fundedRound ? proofRecoveryMessages.get(state?.proofRecovery) ?? '' : '')
+    set('settlement-attempts', fundedRound ? settlementAttemptSummary(state.settlementAttempts, snapshot) : '')
     const resuming = state?.status === 'initializing'
     byId('setup').hidden = !state || !['unconfigured', 'initializing'].includes(state.status)
     byId('setup-title').textContent = resuming ? 'Resume vault setup' : 'Create Arcade vault'

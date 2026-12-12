@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { createApp, nextTick } from 'vue'
+import { createApp, nextTick, shallowReactive } from 'vue'
 import { QUICKNET, timeOfRound } from '@arkade-os/spellbook/quicknet'
 import { verifyTableReceipt } from 'arkade-coinflip/beacon-receipt'
 import type { CheckedPlays, ReceiptCheck } from '@/services/recentPlays.worker'
@@ -7,6 +7,7 @@ import { createMemoryHistory, createRouter } from 'vue-router'
 import { createStore } from 'vuex'
 import BeaconTableView from './BeaconTableView.vue'
 import BeaconPoolView from './BeaconPoolView.vue'
+import { otherPoolsKey, type OtherPools } from '@/services/otherPools'
 import type { TableStatus } from '@/services/beaconTable'
 
 const api = vi.hoisted(() => ({
@@ -56,7 +57,7 @@ afterEach(() => {
   vi.unstubAllGlobals()
 })
 
-async function mount(component: typeof BeaconPoolView | typeof BeaconTableView, initialized = true, location = '/') {
+async function mount(component: typeof BeaconPoolView | typeof BeaconTableView, initialized = true, location = '/', pools: OtherPools = {}) {
   const view = document.createElement('main')
   document.body.appendChild(view)
   const router = createRouter({
@@ -73,6 +74,7 @@ async function mount(component: typeof BeaconPoolView | typeof BeaconTableView, 
   })
   await router.push(location)
   const app = createApp(component).use(store).use(router)
+  app.provide(otherPoolsKey, pools)
   app.mount(view)
   cleanups.push(() => { app.unmount(); view.remove() })
   const text = () => view.textContent
@@ -237,6 +239,42 @@ describe('Beacon casino', () => {
     await vi.waitFor(() => expect(table.view.querySelector('.live-pause')).toBeNull())
     expect(table.button('Live')?.getAttribute('aria-pressed')).toBe('true')
     expect(table.button('Spin reels · 500 sats')?.disabled).toBe(false)
+  })
+
+  it('offers only a separate idle pool with matching terms and capacity without moving a saved wager', async () => {
+    const vault = { network: 'regtest', controlAssetId: 'original', shareAssetId: 'original-shares', operatorUrl: 'http://operator.test/', operatorPubkey: 'operator' }
+    const draw = { round: 34_757_129, delayed: true, issue: 'proof-unavailable' }
+    api.readTable.mockResolvedValue({
+      ...arcade, available: false, pending: 'saved', receiptVault: vault, settlementDelayed: true, busy: true, draw,
+    })
+    const other = { ...vault, controlAssetId: 'independent', shareAssetId: 'other-shares', operatorUrl: 'http://operator.test', operatorPubkey: 'other-pool' } as TableStatus['receiptVault']
+    const open = { ...arcade, navSats: 100_000, receiptVault: other }
+    const pools = shallowReactive<OtherPools>({ east: open })
+    const table = await mount(BeaconTableView, true, '/?game=coin', pools)
+    const link = () => table.view.querySelector('.pool-alternative a')
+    await vi.waitFor(() => expect(link()?.getAttribute('href')).toBe('/lanes/east/?game=coin'))
+    expect(table.text()).toContain('Existing wagers stay here')
+    for (const bad of [{ busy: true }, { settlementDelayed: true }, { available: false }, { edgeBps: 200 },
+      { receiptVault: vault }, { receiptVault: { ...other!, network: 'mutinynet' } }]) {
+      pools.east = { ...open, ...bad } as TableStatus
+      await nextTick()
+      expect(link()).toBeNull()
+    }
+    pools.east = open
+    await table.submit('Practice')
+    await table.submit('Lottery')
+    await nextTick()
+    expect(link()).toBeNull() // 500 sats at 63.36x exceeds this pool's 20,000 sat exposure limit.
+    await table.submit('Coinflip')
+    await vi.waitFor(() => expect(link()).not.toBeNull())
+    api.readTable.mockResolvedValue({ ...arcade, receiptVault: vault, settlementDelayed: true, busy: true,
+      draw: { ...draw, issue: 'unsupported-proof' } })
+    await table.submit('Check again')
+    await vi.waitFor(() => expect(link()).toBeNull())
+    pools.east = { ...open, receiptVault: { ...other!, operatorUrl: 'http://different.test' } }
+    await nextTick()
+    expect(link()).not.toBeNull()
+    expect(api.playTable).not.toHaveBeenCalled()
   })
 
   it('opens the linked game before the vault responds', async () => {

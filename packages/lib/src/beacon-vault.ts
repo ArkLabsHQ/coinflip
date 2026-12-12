@@ -460,7 +460,13 @@ export async function refundExpiredBeaconOrder(client: Client, descriptor: PoolG
 }
 
 export type BeaconSettlementIssue = 'proof-unavailable' | 'unsupported-proof'
+export const BEACON_SETTLEMENT_OUTCOMES = [
+  'proof-unavailable', 'proof-failed', 'build-failed', 'unsupported-proof', 'submission-failed', 'submitted',
+] as const
+export type BeaconSettlementOutcome = typeof BEACON_SETTLEMENT_OUTCOMES[number]
 export interface BeaconSettlementAttempt {
+  /** A submitted transaction still needs an indexed settlement receipt. */
+  outcome: BeaconSettlementOutcome
   round: number
   txid: string
   vout: number
@@ -480,30 +486,31 @@ export async function executeBeaconStep(client: Client, descriptor: PoolGameDesc
   const now = Date.now()
   if (head && batch && drawAtMs !== undefined && drawAtMs <= now) {
     let settled
-    let submitting = false
+    let failure: 'proof-failed' | 'build-failed' | 'submission-failed' = 'proof-failed'
     const attempt = { round: batch.round, txid: head.coin.txid, vout: head.coin.vout }
     try {
       const { signature } = await readArcadeRound(batch.round, {
         retryNotFound: now - drawAtMs < 3000, ...relayOptions,
       })
       relayOptions?.signal?.throwIfAborted()
+      failure = 'build-failed'
       const { builder } = buildBeaconSettlement(client, descriptor, head, signature)
-      submitting = true
+      failure = 'submission-failed'
       settled = await builder.send()
     } catch (error) {
       relayOptions?.signal?.throwIfAborted()
       const message = error instanceof Error ? error.message : ''
-      const issue = error instanceof QuicknetProofUnavailableError && error.round === batch.round ? 'proof-unavailable'
-        : submitting && /INVALID_ARK_PSBT.*opcode=OP_CHECKSIGFROMSTACK\b.*unsupported pubkey scheme/i.test(message)
+      const issue = failure === 'proof-failed' && error instanceof QuicknetProofUnavailableError && error.round === batch.round ? 'proof-unavailable'
+        : failure === 'submission-failed' && /INVALID_ARK_PSBT.*opcode=OP_CHECKSIGFROMSTACK\b.*unsupported pubkey scheme/i.test(message)
           ? 'unsupported-proof' : undefined
-      relayOptions?.onSettlement?.({ ...attempt, issue })
+      relayOptions?.onSettlement?.({ ...attempt, outcome: issue ?? failure, issue })
       if (expected !== undefined) throw error
       // An operator rejecting settlement must not strand unadmitted orders behind it.
       const expired = await firstRefund(client, descriptor)
       if (expired) return sendRefund(client, descriptor, expired)
       throw error
     }
-    relayOptions?.onSettlement?.(attempt)
+    relayOptions?.onSettlement?.({ ...attempt, outcome: 'submitted' })
     return { action: 'settled', txid: settled.txid, receipts: await receipts(client, descriptor, head, Transaction.fromPSBT(base64.decode(settled.signedArkTx))) }
   }
   if (expected !== undefined) return { action: 'waiting', drawAtMs }

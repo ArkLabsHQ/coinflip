@@ -1,4 +1,4 @@
-import type { FlipReceipt } from 'arkade-coinflip/dist/beacon-vault.js'
+import { BEACON_SETTLEMENT_OUTCOMES, type BeaconSettlementAttempt, type BeaconSettlementOutcome, type FlipReceipt } from 'arkade-coinflip/dist/beacon-vault.js'
 import type { QuicknetProofRecord, QuicknetProofStore } from '@arkade-os/spellbook/quicknet'
 import type { SQLExecutor } from '../db.js'
 
@@ -19,7 +19,42 @@ CREATE TABLE IF NOT EXISTS beacon_proof (
   round INTEGER NOT NULL,
   signature TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS beacon_settlement_attempts (
+  slot INTEGER PRIMARY KEY CHECK (slot = 1),
+  txid TEXT NOT NULL,
+  vout INTEGER NOT NULL,
+  round INTEGER NOT NULL,
+  count INTEGER NOT NULL,
+  first_at INTEGER NOT NULL,
+  last_at INTEGER NOT NULL,
+  outcome TEXT NOT NULL
+);
 `
+
+type SettlementHead = Pick<BeaconSettlementAttempt, 'txid' | 'vout' | 'round'>
+
+export interface SettlementAttempts extends SettlementHead {
+  count: number
+  firstAt: number
+  lastAt: number
+  outcome: BeaconSettlementOutcome
+}
+
+function validHead(head: SettlementHead): boolean {
+  return !!head && typeof head.txid === 'string' && head.txid.length === 64 && /^[0-9a-f]{64}$/.test(head.txid) &&
+    Number.isInteger(head.vout) && head.vout >= 0 && head.vout <= 0xffffffff &&
+    Number.isInteger(head.round) && head.round > 0 && head.round <= 0xffffffff
+}
+
+function validTime(value: number): boolean {
+  return Number.isSafeInteger(value) && value > 0 && value <= 8640000000000
+}
+
+function validAttempts(row: SettlementAttempts): boolean {
+  return Number.isSafeInteger(row.count) && row.count > 0 &&
+    validTime(row.firstAt) && validTime(row.lastAt) && row.firstAt <= row.lastAt &&
+    BEACON_SETTLEMENT_OUTCOMES.includes(row.outcome)
+}
 
 export class SQLiteBeaconReceipts {
   constructor(private readonly db: SQLExecutor) {}
@@ -38,6 +73,38 @@ export class SQLiteBeaconReceipts {
           excluded.signature IS NOT beacon_proof.signature))`,
       [proof.version, proof.chainHash, proof.round, proof.signature],
     ),
+  }
+
+  async recordSettlementAttempt(attempt: BeaconSettlementAttempt, at: number): Promise<void> {
+    if (!validHead(attempt) || !validTime(at) || !BEACON_SETTLEMENT_OUTCOMES.includes(attempt.outcome)) {
+      throw new Error('Invalid settlement attempt')
+    }
+    await this.db.run(
+      `INSERT INTO beacon_settlement_attempts (slot,txid,vout,round,count,first_at,last_at,outcome)
+       VALUES (1,?,?,?,1,?,?,?)
+       ON CONFLICT(slot) DO UPDATE SET
+         txid=excluded.txid, vout=excluded.vout, round=excluded.round,
+         count=CASE WHEN (txid,vout,round)=(excluded.txid,excluded.vout,excluded.round)
+           THEN min(count + 1,9007199254740991) ELSE 1 END,
+         first_at=CASE WHEN (txid,vout,round)=(excluded.txid,excluded.vout,excluded.round)
+           THEN first_at ELSE excluded.first_at END,
+         last_at=CASE WHEN (txid,vout,round)=(excluded.txid,excluded.vout,excluded.round)
+           THEN max(last_at,excluded.last_at) ELSE excluded.last_at END,
+         outcome=excluded.outcome
+       WHERE excluded.round > round OR (excluded.round = round AND
+         ((txid,vout)=(excluded.txid,excluded.vout) OR excluded.last_at >= last_at))`,
+      [attempt.txid, attempt.vout, attempt.round, at, at, attempt.outcome],
+    )
+  }
+
+  async settlementAttempts(head: SettlementHead): Promise<SettlementAttempts | undefined> {
+    if (!validHead(head)) return undefined
+    const row = await this.db.get<SettlementAttempts>(
+      `SELECT txid,vout,round,count,first_at AS firstAt,last_at AS lastAt,outcome
+       FROM beacon_settlement_attempts WHERE slot = 1 AND txid = ? AND vout = ? AND round = ?`,
+      [head.txid, head.vout, head.round],
+    )
+    if (row && row.txid === head.txid && row.vout === head.vout && row.round === head.round && validAttempts(row)) return row
   }
 
   async recent(limit = 30): Promise<FlipReceipt[]> {

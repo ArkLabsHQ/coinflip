@@ -86,16 +86,19 @@ try {
   state.status = 'delayed'
   state.snapshot = {
     phase: 'funded', navSats: '200000', supply: '200000000000',
+    outpoint: { txid: 'a'.repeat(64), vout: 0 },
     batch: { round: 34757129 }, recoveryReason: 'The vault head is still indexed.',
   }
   state.settlementIssue = 'unsupported-proof'
   await refreshStatus()
   const issue = page.locator('#settlement-issue')
   const proofRecovery = page.locator('#proof-recovery')
+  const attempts = page.locator('#settlement-attempts')
   assert.equal(await issue.innerText(), 'Round 34,757,129 is pending. The operator rejected the Quicknet signature scheme.')
   assert.equal(await page.locator('#vault-status').innerText(), 'Settlement delayed')
   assert.equal(await page.locator('#vault-detail').innerText(), state.snapshot.recoveryReason)
   assert.equal(await proofRecovery.innerText(), '')
+  assert.equal(await attempts.innerText(), '')
   state.settlementIssue = 'proof-unavailable'
   await refreshStatus()
   assert.equal(await issue.innerText(), 'Round 34,757,129 is pending. No relay supplied a verified Quicknet proof yet.')
@@ -110,12 +113,27 @@ try {
     assert.equal(await proofRecovery.innerText(), message)
   }
   state.proofRecovery = 'saved'
+  const submittedAttempt = {
+    ...state.snapshot.outpoint, round: state.snapshot.batch.round, count: 2,
+    firstAt: 1797100000, lastAt: 1797100020, outcome: 'submitted',
+  }
+  state.settlementAttempts = { ...submittedAttempt, outcome: 'build-failed' }
+  await refreshStatus()
+  assert.match(await attempts.innerText(), /^2 attempts · Transaction build failed · First .+ · Last .+/)
+  for (const mismatch of [{ txid: 'b'.repeat(64) }, { vout: 1 }, { round: 34757130 }]) {
+    state.settlementAttempts = { ...submittedAttempt, ...mismatch }
+    await refreshStatus()
+    assert.equal(await attempts.innerText(), '')
+  }
+  state.settlementAttempts = submittedAttempt
   await refreshStatus()
   assert.match(await proofRecovery.innerText(), /still needs to execute settlement/)
+  assert.match(await attempts.innerText(), /^2 attempts · Submitted, awaiting indexed settlement/)
   state.snapshot.phase = 'idle'
   await refreshStatus()
   assert.equal(await issue.innerText(), '')
   assert.equal(await proofRecovery.innerText(), '')
+  assert.equal(await attempts.innerText(), '')
 
   const primaryLink = page.getByRole('link', { name: 'Main pool' })
   const northLink = page.getByRole('link', { name: 'Pool north' })

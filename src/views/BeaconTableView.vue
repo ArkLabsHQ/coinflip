@@ -81,8 +81,12 @@
         <div v-if="status?.settlementDelayed" class="live-pause">
           <div role="status">
             <strong>Live wagers paused</strong>
-            <p v-if="status.draw">Quicknet round {{ formatAmount(status.draw.round) }} is awaiting settlement.</p>
+            <p v-if="status.draw">All six games in this pool share one vault. It must settle round {{ formatAmount(status.draw.round) }} before accepting new wagers.</p>
             <p v-if="status.reason">{{ status.reason }}</p>
+          </div>
+          <div v-if="alternative" class="pool-alternative">
+            <a class="casino-link" :href="poolLink(alternative.id, '/', game)">Review {{ alternative.id === 'primary' ? 'Main' : alternative.id }} pool →</a>
+            <p>Same house edge · up to {{ formatAmount(alternative.limit) }} sats for this pick. Review your selection there. Existing wagers stay here.</p>
           </div>
           <div class="live-pause-actions">
             <RouterLink class="casino-link" to="/pool">View pool</RouterLink>
@@ -264,8 +268,10 @@
 </template>
 
 <script setup lang="ts">
-import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, watch, ref, shallowRef } from 'vue'
+import { computed, defineAsyncComponent, inject, nextTick, onBeforeUnmount, watch, ref, shallowRef } from 'vue'
 import { useRouter } from 'vue-router'
+import { otherPoolsKey, openPoolFor } from '@/services/otherPools'
+import { poolLink } from '@/services/arcadeLane'
 import { formatAmount, needsCoinRenewal, parseSats, useBeaconTable } from '@/composables/useBeaconTable'
 import { useRecentPlays } from '@/composables/useRecentPlays'
 import { useWagerHistory } from '@/composables/useWagerHistory'
@@ -409,6 +415,9 @@ const renewalMinimum = computed(() => {
   return status.value?.funding?.renewable.some(value => value === wager) ? wager : wager + 330
 })
 const locked = computed(() => flipping.value || (!practice.value && pending.value) || renewing.value)
+const pools = inject(otherPoolsKey, {})
+const alternative = computed(() => status.value && !locked.value && !pending.value && !statusError.value
+  ? openPoolFor(pools, status.value, code.value, validStake.value) : undefined)
 const adjustmentDisabled = computed(() => locked.value || !validStake.value ||
   maximum.value === undefined || maximum.value < minimum.value)
 const capacityNotice = computed<{ message: string; wins?: number; poolLink?: boolean } | undefined>(() => {
@@ -775,6 +784,7 @@ async function submit() {
   font-size: .85rem;
 }
 .live-pause p { margin: .25rem 0 0; color: var(--muted); }
+.pool-alternative { padding: .65rem 0 .25rem; margin-top: .6rem; border-top: 1px solid var(--line); overflow-wrap: anywhere; }
 .live-pause-actions { display: flex; flex-wrap: wrap; align-items: center; gap: .75rem; }
 .live-pause-actions > :is(a, button) { display: inline-flex; align-items: center; min-height: 36px; }
 .table-actions { display: flex; align-items: center; gap: 12px; }

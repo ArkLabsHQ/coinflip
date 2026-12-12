@@ -36,9 +36,10 @@
 </template>
 
 <script setup lang="ts">
-import { computed, defineAsyncComponent, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, provide, ref, shallowReactive, watch } from 'vue'
 import { useStore } from 'vuex'
 import { useRoute, useRouter } from 'vue-router'
+import { otherPoolsKey, type OtherPools } from '@/services/otherPools'
 import PoolSwitcher from '@/components/arcade/PoolSwitcher.vue'
 import '@fontsource-variable/outfit'
 import '@fontsource/barlow-condensed/latin-800-italic.css'
@@ -46,6 +47,7 @@ import '@/assets/styles/beacon-casino.css'
 import '@/assets/styles/arcade.css'
 
 const WalletDrawer = defineAsyncComponent(() => import('@/components/WalletDrawer.vue').then(module => module.default))
+provide(otherPoolsKey, shallowReactive<OtherPools>({}))
 const store = useStore()
 const route = useRoute()
 const router = useRouter()

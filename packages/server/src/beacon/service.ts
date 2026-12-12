@@ -33,7 +33,7 @@ export class BeaconService {
   private priorError?: string
   private nextMaintenance = 0
   private drawAtMs?: number
-  private lastIssue?: BeaconSettlementAttempt & { issue: NonNullable<BeaconSettlementAttempt['issue']>; observedAt: number }
+  private lastAttempt?: BeaconSettlementAttempt & { observedAt: number }
   private ledger?: { head: string; result: ReturnType<typeof readPoolActivity> }
   private registering = false
   private nextRegistration = 0
@@ -49,7 +49,7 @@ export class BeaconService {
     private readonly wallet: Wallet,
     private readonly pool: Pick<SQLitePoolRepository, 'bootstrap' | 'activeRenewal'>,
     private readonly reader: Pick<PoolAdapter, 'read'>,
-    private readonly receipts: Pick<SQLiteBeaconReceipts, 'receipt' | 'recent' | 'save'> & Partial<Pick<SQLiteBeaconReceipts, 'proofStore'>>,
+    private readonly receipts: Pick<SQLiteBeaconReceipts, 'receipt' | 'recent' | 'save'> & Partial<Pick<SQLiteBeaconReceipts, 'proofStore' | 'recordSettlementAttempt' | 'settlementAttempts'>>,
     private readonly maintain: (canStart?: PoolRenewalGate) => Promise<void>,
     private readonly executor?: BeaconExecutorConfig & { fetch?: typeof globalThis.fetch },
   ) {}
@@ -87,12 +87,16 @@ export class BeaconService {
     try {
       const snapshot = await this.reader.read(descriptor)
       if (snapshot) {
-        const latest = this.lastIssue
-        const issue = latest && snapshot.phase === 'funded' && snapshot.batch?.round === latest.round &&
-          snapshot.outpoint.txid === latest.txid && snapshot.outpoint.vout === latest.vout ? latest : undefined
+        // A new observation, including an unclassified error, supersedes any saved issue.
+        const saved = this.lastAttempt ? undefined : await this.settlementAttempts(snapshot)
+        const latest = this.lastAttempt ?? saved
+        const outcome = latest && snapshot.phase === 'funded' && snapshot.batch?.round === latest.round &&
+          snapshot.outpoint.txid === latest.txid && snapshot.outpoint.vout === latest.vout ? latest.outcome : undefined
+        const settlementIssue = outcome === 'unsupported-proof' || outcome === 'proof-unavailable' ? outcome : undefined
         const status = snapshot.phase === 'idle' ? 'ready'
-          : issue?.issue === 'unsupported-proof' || (snapshot.batch && settlementDelayed(snapshot.batch.round)) ? 'delayed' : 'busy'
-        return { status, descriptor, snapshot, recent, settlementIssue: issue?.issue, settlementIssueAt: issue?.observedAt }
+          : settlementIssue === 'unsupported-proof' || (snapshot.batch && settlementDelayed(snapshot.batch.round)) ? 'delayed' : 'busy'
+        return { status, descriptor, snapshot, recent, settlementIssue,
+          settlementIssueAt: settlementIssue ? this.lastAttempt?.observedAt ?? saved?.lastAt : undefined }
       }
     } catch (error) {
       this.logError(error)
@@ -162,9 +166,11 @@ export class BeaconService {
       const result = await executeBeaconStep(await this.connect(), descriptor, {
         proofStore: this.receipts.proofStore,
         onSettlement: attempt => {
-          const { issue } = attempt
-          this.lastIssue = issue ? { ...attempt, issue, observedAt: Math.floor(Date.now() / 1000) } : undefined
+          const observedAt = Math.floor(Date.now() / 1000)
+          this.lastAttempt = { ...attempt, observedAt }
           this.view = undefined
+          // The local SQLite write runs synchronously. A failed diagnostic must never block a refund or payout.
+          void this.receipts.recordSettlementAttempt?.(attempt, observedAt).catch(() => {})
         },
       })
       this.drawAtMs = result.drawAtMs
@@ -188,6 +194,16 @@ export class BeaconService {
     if (attempt === 'clear') this.executorHead = undefined
     // Arkade accepts one live intent for each outpoint if Executor recovers between this check and registration.
     return this.executorHead !== key
+  }
+
+  async settlementAttempts(snapshot: PoolGameSnapshot | null) {
+    if (snapshot?.phase !== 'funded' || !snapshot.batch) return
+    try {
+      const row = await this.receipts.settlementAttempts?.({ ...snapshot.outpoint, round: snapshot.batch.round })
+      const last = this.lastAttempt
+      if (row && (!last || (last.txid === row.txid && last.vout === row.vout && last.round === row.round &&
+        last.outcome === row.outcome && last.observedAt <= row.lastAt))) return row
+    } catch { /* Diagnostics are optional even when the vault is available. */ }
   }
 
   // A verified, persisted signature is useful after a restart. It says nothing about payment.

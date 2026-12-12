@@ -4,7 +4,7 @@ CoinFlip’s open table uses a future [drand Quicknet](https://docs.drand.love/d
 
 The [Arcade vault](ARCADE.md) supports mixed batches across six games.
 
-The component running the Arkade script VM must support BLS12-381 in `OP_CHECKSIGFROMSTACK`. For a separate arkd signer, check the signer's compiled `github.com/arkade-os/emulator/pkg/arkade` dependency. Version v0.2.2 supports the Quicknet key, while v0.2.0 rejects it. A healthy operator and successful admission alone do not prove settlement works. Verify an entire funded round on regtest.
+The component running the Arkade script VM must support BLS12-381 in `OP_CHECKSIGFROMSTACK`. For a separate arkd signer, check the signer's compiled `github.com/arkade-os/emulator/pkg/arkade` dependency. Version v0.2.2 supports the Quicknet key. Both v0.2.0 and v0.2.1 reject it. A healthy operator and successful admission alone do not prove settlement works. Verify an entire funded round on regtest.
 
 `GET /api/beacon` returns `busy` during a batch and `delayed` if it is still funded 12 seconds after the scheduled draw. The keeper continues to retry the same proof and process expired unaccepted orders. Keep the existing vault, order journals and Executor watches during recovery. Confirm the original round and ticket against the indexed settlement before reporting a payout.
 
@@ -23,11 +23,23 @@ For a funded round, the protected operator console checks the copy on disk indep
 
 The field disappears when the current snapshot has no funded batch. A saved proof cannot fix a rejected signature scheme. Check the operator's execution error and keep the original funded output and renewal watches intact. Only an indexed settlement can confirm payment.
 
+The protected response also includes `settlementAttempts` after the keeper tries to settle the exact funded output. It records `txid`, `vout`, `round`, `count`, Unix seconds `firstAt` and `lastAt`, and the latest `outcome`. Each pool retains one row across restarts. A new outpoint starts a new count, including after a renewal of the same round. The report excludes browser attempts and polls that never reached the draw. Public readers can see the last classified issue and time for this output, including during a restart. They never receive this record or raw operator messages.
+
+| Latest outcome | What to check |
+| --- | --- |
+| `proof-unavailable` or `proof-failed` | Check the stored signature and Quicknet relays for this exact round. |
+| `build-failed` | Check the funded state, ticket bytes and settlement construction. |
+| `unsupported-proof` | The operator rejected the signature scheme during submission. Check the VM serving this request. |
+| `submission-failed` | Check operator availability and whether a competing keeper has already spent this output. |
+| `submitted` | Submission returned. Wait for indexed settlement and verify the receipt. |
+
 ## Why a delayed batch holds one pool
 
 An accepted ticket no longer has a separate order output. Admission combines the balance, control asset and accepted stakes in one funded output. Settlement needs the original signed round. Renewal preserves the same commitments. A depositor or another player cannot split out the remaining balance while the batch is pending. The 20% exposure limit caps game risk but leaves the whole output committed.
 
 [Independent pools](../README.md#independent-pools) each have a separate control asset, share issuance, order script, keeper and renewal state. The browser keeps receipts and recovery journals with the chosen pool and restores any unconfirmed input reservations across all pools for the same wallet. It never redirects a signed wager or an LP transfer. A confirmed wager awaiting a draw can stay in its original pool while the wallet plays elsewhere. A different pool can absorb new traffic only if it has independent funding and its operator accepts the draw proof.
+
+When settlement stalls, the game can link to an idle pool on the same network with distinct assets, the same edge and enough capacity for the current pick and stake. A reported signature scheme rejection excludes suggestions that use the same Ark server origin. The link carries only the game choice. Review the settings and select Live separately in the new pool. The original pool retains its wagers, shares and pending transfers.
 
 ## Who can move what
 
@@ -116,7 +128,7 @@ Use `recoverBeaconReceipt(client, descriptor, orderTxid, undefined, observe)` to
 
 ### Using the same proof across retries
 
-The keeper asks Spellbook's `readRound` for the committed round. On the first attempt it contacts the relays and verifies the signature. If the submission fails, the same process can retry with that proof even during a relay outage. Each retry reads the current funded output, checks the round and constructs the settlement again. A restart or eviction requires a fresh proof. A valid signature cannot make an operator accept an unsupported scheme.
+The keeper asks Spellbook's `readRound` for the committed round. On the first attempt it contacts the relays and verifies the signature. If the submission fails, the same process can retry with that proof even during a relay outage. Each retry reads the current funded output, checks the round and constructs the settlement again. After a restart the keeper rechecks the persisted proof before contacting relays. A valid signature cannot make an operator accept an unsupported scheme.
 
 The receipt and pool views in one tab can share a verification worker for the same round. Closing one view leaves the worker running for any other listeners. The tab keeps the randomness of up to 32 successful rounds in memory. Failed checks can retry, and a different round needs its own proof. Wallet, ticket and settlement checks remain independent. Practice still fixes a future Quicknet round before showing a result.
 

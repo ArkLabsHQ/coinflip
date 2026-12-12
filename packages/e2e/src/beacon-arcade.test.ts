@@ -344,7 +344,7 @@ it('settles six arcade games, isolates a stalled batch and recovers its original
     const missing = { expectedRound: queuedRound, onSettlement, fetch: async () => new Response(null, { status: 503 }) }
     await expect(executeBeaconStep(keeper, descriptor, missing)).rejects.toThrow('No verified Quicknet proof')
     const attempted = { txid: queuedHead.coin.txid, vout: queuedHead.coin.vout, round: queuedRound }
-    expect(onSettlement).toHaveBeenLastCalledWith({ ...attempted, issue: 'proof-unavailable' })
+    expect(onSettlement).toHaveBeenLastCalledWith({ ...attempted, issue: 'proof-unavailable', outcome: 'proof-unavailable' })
     const rejection = 'INVALID_ARK_PSBT (1): input 0: failed to execute arkade script: script=1 opcode=OP_CHECKSIGFROMSTACK position=425: unsupported pubkey scheme'
     const rejectSettlement = jest.spyOn(founder.arkProvider, 'submitTx').mockRejectedValueOnce(new Error(rejection))
     let stored: string | undefined
@@ -354,7 +354,7 @@ it('settles six arcade games, isolates a stalled batch and recovers its original
     }
     const refunded = await executeBeaconStep(keeper, descriptor, { onSettlement, proofStore }).finally(() => rejectSettlement.mockRestore())
     expect(JSON.parse(stored!)).toMatchObject({ version: 1, round: queuedRound })
-    expect(onSettlement).toHaveBeenLastCalledWith({ ...attempted, issue: 'unsupported-proof' })
+    expect(onSettlement).toHaveBeenLastCalledWith({ ...attempted, issue: 'unsupported-proof', outcome: 'unsupported-proof' })
     expect(refunded.action).toBe('refunded')
     expect((await head(queuedHead.coin)).state).toEqual(queuedHead.state)
 
@@ -443,7 +443,7 @@ it('settles six arcade games, isolates a stalled batch and recovers its original
     }).finally(() => cold.mockRestore())
     expect(proofStore.load).toHaveBeenCalledWith(queuedRound)
     expect(unavailableRelay).not.toHaveBeenCalled()
-    expect(onSettlement).toHaveBeenLastCalledWith(attempted)
+    expect(onSettlement).toHaveBeenLastCalledWith({ ...attempted, outcome: 'submitted' })
     expect(queuedSettlement.action).toBe('settled')
     expect(queuedSettlement.receipts).toHaveLength(1)
     const queuedReceipt = queuedSettlement.receipts![0]

@@ -91,6 +91,25 @@ async function settlementNotice() {
     assert.equal(await button(page, 'Live').getAttribute('aria-pressed'), 'true')
     assert(await button(page, 'Wagers unavailable').isDisabled())
     assert(await page.evaluate(() => document.documentElement.scrollWidth) <= width, 'Settlement notice overflows')
+    const { lanes } = await api('lanes')
+    const spare = lanes.find(name => name !== 'primary')
+    if (spare) {
+      await page.locator('[data-pool="' + spare + '"]').filter({ hasText: 'Open' }).waitFor()
+      const alternative = page.locator('.pool-alternative a')
+      assert.equal(await alternative.count(), 0, 'Same signer may reject proofs on both pools')
+      state = { ...state, settlementIssue: 'proof-unavailable' }
+      await button(page, 'Check again').click()
+      await alternative.waitFor()
+      assert.equal(await alternative.getAttribute('href'), '/lanes/' + spare + '/?game=slots')
+      await button(page, 'Coinflip').click()
+      assert.equal(await alternative.getAttribute('href'), '/lanes/' + spare + '/?game=coin')
+      assert(await page.evaluate(() => document.documentElement.scrollWidth) <= width, 'Other pool link overflows')
+      await alternative.click()
+      await page.waitForURL(app + '/lanes/' + spare + '/?game=coin')
+      await page.getByRole('heading', { name: 'Coinflip', exact: true }).waitFor()
+      assert.equal(await button(page, 'Practice').getAttribute('aria-pressed'), 'true')
+      await page.goto(app)
+    }
     state = { ...state, snapshot: { ...funded, valueSats: snapshot.navSats } }
     await page.reload({ waitUntil: 'domcontentloaded' })
     await page.getByText('The pending stakes could not be reconciled.', { exact: false }).waitFor()

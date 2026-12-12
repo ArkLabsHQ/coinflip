@@ -96,3 +96,60 @@ it('keeps only the latest proof in each lane and repairs a corrupt copy of that 
     reopened.close()
   }
 })
+
+it('keeps settlement attempts on the exact current head across lane restarts', async () => {
+  const first = openLaneDb('attempt-first')
+  const second = openLaneDb('attempt-second')
+  const store = new SQLiteBeaconReceipts(first.executor)
+  const otherStore = new SQLiteBeaconReceipts(second.executor)
+  const head = { txid: 'ab'.repeat(32), vout: 0, round: 100 }
+  const renewed = { ...head, txid: 'cd'.repeat(32) }
+  const next = { ...renewed, round: 101 }
+  try {
+    await first.executor.run("INSERT INTO house_wallet(id,private_key_hex,public_key_hex) VALUES(1,'first','first')")
+    await Promise.all([
+      store.recordSettlementAttempt({ ...head, outcome: 'proof-unavailable' }, 1000),
+      store.recordSettlementAttempt({ ...head, outcome: 'submission-failed' }, 1002),
+    ])
+    await store.recordSettlementAttempt({ ...head, outcome: 'unsupported-proof' }, 1001)
+    expect(await store.settlementAttempts(head)).toEqual({
+      ...head, count: 3, firstAt: 1000, lastAt: 1002, outcome: 'unsupported-proof',
+    })
+    expect(await otherStore.settlementAttempts(head)).toBeUndefined()
+    expect(await store.settlementAttempts({ ...head, vout: 1 })).toBeUndefined()
+    await store.recordSettlementAttempt({ ...renewed, outcome: 'submitted' }, 1002)
+    await store.recordSettlementAttempt({ ...head, outcome: 'build-failed' }, 1001)
+    expect(await store.settlementAttempts(head)).toBeUndefined()
+    expect(await store.settlementAttempts(renewed)).toEqual({
+      ...renewed, count: 1, firstAt: 1002, lastAt: 1002, outcome: 'submitted',
+    })
+
+    await store.recordSettlementAttempt({ ...next, outcome: 'proof-failed' }, 1003)
+    await store.recordSettlementAttempt({ ...renewed, outcome: 'build-failed' }, 1004)
+    expect(await store.settlementAttempts(renewed)).toBeUndefined()
+    expect(await first.executor.get('SELECT count(*) AS rows FROM beacon_settlement_attempts')).toEqual({ rows: 1 })
+  } finally {
+    first.close()
+    second.close()
+  }
+
+  const reopened = openLaneDb('attempt-first')
+  try {
+    const durable = new SQLiteBeaconReceipts(reopened.executor)
+    expect(await durable.settlementAttempts(next)).toEqual({
+      ...next, count: 1, firstAt: 1003, lastAt: 1003, outcome: 'proof-failed',
+    })
+    const attempt = { ...next, outcome: 'submitted' as const }
+    await expect(durable.recordSettlementAttempt({ ...attempt, txid: next.txid + '\n' }, 1004)).rejects.toThrow('Invalid settlement attempt')
+    await expect(durable.recordSettlementAttempt({ ...attempt, vout: -1 }, 1004)).rejects.toThrow('Invalid settlement attempt')
+    await expect(durable.recordSettlementAttempt({ ...attempt, round: 0 }, 1004)).rejects.toThrow('Invalid settlement attempt')
+    await expect(durable.recordSettlementAttempt(attempt, 1004.5)).rejects.toThrow('Invalid settlement attempt')
+    expect(await durable.settlementAttempts({ ...next, txid: 'invalid' })).toBeUndefined()
+    await reopened.executor.run("UPDATE beacon_settlement_attempts SET outcome='unclassified'")
+    expect(await durable.settlementAttempts(next)).toBeUndefined()
+    await reopened.executor.run("UPDATE beacon_settlement_attempts SET outcome='submitted', first_at=last_at+1")
+    expect(await durable.settlementAttempts(next)).toBeUndefined()
+  } finally {
+    reopened.close()
+  }
+})

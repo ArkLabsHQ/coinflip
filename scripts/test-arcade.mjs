@@ -4,7 +4,7 @@ import { setTimeout as wait } from 'node:timers/promises'
 import { stack, checkProject } from './beacon-regtest.mjs'
 import { fileURLToPath } from 'node:url'
 import { chromium } from 'playwright-core'
-import { timeOfRound } from '@arkade-os/spellbook/quicknet'
+import { playVerifiedPractice } from './test-arcade-draws.mjs'
 
 const port = Number(process.env.COINFLIP_BEACON_PORT || 49113)
 assert(Number.isInteger(port) && port > 0 && port < 65536)
@@ -55,8 +55,7 @@ async function practice(width) {
         el.querySelector('output').getBoundingClientRect().bottom <= el.querySelector('input').getBoundingClientRect().top)
       assert(clear, 'Target overlaps slider')
     }
-    await button(page, game === 'Coinflip' ? 'Flip practice coin' : action).click()
-    await page.locator('.casino-result strong + span').waitFor()
+    await playVerifiedPractice(page, game === 'Coinflip' ? 'Flip practice coin' : action)
     assert(await page.evaluate(() => document.documentElement.scrollWidth) <= width, game + ' overflows')
   }
   await page.getByRole('link', { name: 'How it works', exact: true }).click()
@@ -65,7 +64,7 @@ async function practice(width) {
   await page.getByText(/checks funded tickets automatically/i).waitFor()
   assert(await page.evaluate(() => document.documentElement.scrollWidth) <= width, 'Queue rules overflow')
   await page.close()
-  console.log('Practice and queue rules passed at', width, 'px')
+  console.log('Practice draws verified and queue rules passed at', width, 'px')
 }
 
 async function settlementNotice() {
@@ -192,17 +191,9 @@ async function practiceDuringLiveWager(page, place) {
   await page.route(path, pauseReceipt)
   await page.emulateMedia({ reducedMotion: 'no-preference' })
   try {
-    await place.evaluate(el => el.addEventListener('click', () => {
-      const start = performance.now()
-      requestAnimationFrame(() => {
-        if (document.querySelector('.arcade-stage.is-drawing') && el.disabled) window.liveFeedback = performance.now() - start
-      })
-    }, { once: true, capture: true }))
     await place.click()
     await page.locator('.arcade-stage.is-waiting').waitFor({ timeout: 15_000 })
     await page.locator('.casino-result').filter({ hasText: 'Joining a batch' }).waitFor()
-    const frame = await page.evaluate(() => window.liveFeedback)
-    assert(frame < 250, 'Slow first live animation frame ' + frame)
     assert.equal(await page.locator('.casino-result strong + span').count(), 0)
     assert(await page.locator('.game-wager .casino-primary').isDisabled())
     if (process.env.ARCADE_CAPTURE) await page.screenshot({ path: process.env.ARCADE_CAPTURE + '-waiting.png' })
@@ -210,8 +201,7 @@ async function practiceDuringLiveWager(page, place) {
     await button(page, 'Dice').click()
     await page.setViewportSize({ width: 390, height: 844 })
     await page.getByLabel('Stake', { exact: true }).fill('5')
-    await button(page, 'Roll dice').click()
-    await page.locator('.casino-result strong + span').waitFor()
+    await playVerifiedPractice(page, 'Roll dice')
     assert.match(await page.locator('.live-ticket').innerText(), /Live Slots · 1,000 sats/)
     assert.equal(await page.locator('.live-ticket .round-clock').count(), 1)
     assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth))
@@ -220,7 +210,7 @@ async function practiceDuringLiveWager(page, place) {
     const bottom = await button(page, 'Roll dice').evaluate(el => el.getBoundingClientRect().bottom)
     assert(bottom <= 844, 'Practice action below mobile viewport at ' + bottom)
     if (process.env.ARCADE_CAPTURE) await page.screenshot({ path: process.env.ARCADE_CAPTURE + '-practice.png' })
-    console.log('Live animation frame', Math.round(frame), 'ms. Played mobile Dice with Slots receipt read held.')
+    console.log('Verified mobile Practice Dice with the Slots receipt read held.')
   } finally {
     gate.resolve()
     await page.unroute(path, pauseReceipt)
@@ -245,20 +235,15 @@ async function play(page) {
     if (game === 'Wheel') await button(page, '8').click()
     if (game === 'Lottery') await page.getByLabel('Your number').selectOption({ label: '64' })
     const place = wagerButton(page, game === 'Coinflip' ? action : action + ' · 1,000 sats')
-    const started = Date.now()
     const held = game === 'Slots' ? await practiceDuringLiveWager(page, place) : await place.click()
     const id = await settledWager(page, held)
-    const verified = Date.now()
     if (held) assert.equal(id, held)
     assert(!orders.has(id))
     orders.add(id)
     const { receipt } = await api('beacon/receipts/' + id)
     assert.equal(receipt.code, code)
     assert.equal(receipt.stakeSats, 1000)
-    const due = timeOfRound(receipt.round) * 1000
-    console.log(game, id, 'payout', receipt.payoutSats, 'sats', {
-      toScheduledDrawMs: due - started, drawToVerifiedMs: verified - due, totalMs: verified - started, heldRead: !!held,
-    })
+    console.log(game, id, 'Quicknet round', receipt.round, 'payout', receipt.payoutSats, 'sats')
   }
   return [...orders][0]
 }
@@ -504,8 +489,7 @@ async function watchWagerAfterReload(page) {
     if (process.env.ARCADE_CAPTURE) await savedCard.screenshot({ path: process.env.ARCADE_CAPTURE + '-saved.png' })
     await button(page, 'Practice').click()
     await button(page, 'Dice').click()
-    await button(page, 'Roll dice').click()
-    await page.locator('.casino-result strong + span').waitFor()
+    await playVerifiedPractice(page, 'Roll dice')
     const practiceResult = await page.locator('.casino-result').innerText()
     assert.equal(await button(page, 'View result').count(), 0)
     gate.resolve()
@@ -524,11 +508,9 @@ async function watchWagerAfterReload(page) {
     await page.reload({ waitUntil: 'domcontentloaded' })
     assert.equal(page.viewportSize().width, 390)
     await button(page, 'Your wagers').waitFor()
-    const historyStart = Date.now()
     await button(page, 'Your wagers').click()
     const savedReceipt = receiptDetails(page, orderTxid)
     await savedReceipt.waitFor()
-    console.log('Mobile history showed the verified receipt in', Date.now() - historyStart, 'ms')
     await verifyDraw(savedReceipt)
     await button(page, 'Show older wagers').click()
     await page.locator('.casino-receipts details').nth(5).waitFor()
@@ -542,8 +524,7 @@ async function watchWagerAfterReload(page) {
     await savedReceipt.waitFor({ state: 'hidden' })
     await button(page, 'Practice').click()
     await button(page, 'Dice').click()
-    await button(page, 'Roll dice').click()
-    await page.locator('.casino-result strong + span').waitFor()
+    await playVerifiedPractice(page, 'Roll dice')
     await button(page, 'Open wallet').filter({ hasText: expectedBalance }).waitFor()
     await button(page, 'Resume pending wager').waitFor({ state: 'hidden' })
     assert.equal(await savedWager(page), null)

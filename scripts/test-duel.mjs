@@ -22,22 +22,20 @@ async function localApi(path) {
 
 async function clickWithFeedback(control, message) {
   await control.evaluate((element, expected) => {
-    const status = element.closest('dialog').querySelector('.duel-status strong')
-    window.duelFeedback = undefined
+    const status = element.closest('dialog').querySelector('.duel-status')
+    window.duelFeedback = false
     element.addEventListener('click', () => {
-      const start = performance.now()
       const observer = new MutationObserver(() => {
-        if (status.textContent.trim() !== expected) return
+        if (status.querySelector('strong')?.textContent.trim() !== expected) return
         observer.disconnect()
-        requestAnimationFrame(() => { window.duelFeedback = performance.now() - start })
+        window.duelFeedback = true
       })
       observer.observe(status, { childList: true, subtree: true, characterData: true })
       setTimeout(() => observer.disconnect(), 5_000)
     }, { capture: true, once: true })
   }, message)
   await control.click()
-  await control.page().waitForFunction(() => window.duelFeedback !== undefined, null, { timeout: 5_000 })
-  return control.page().evaluate(() => Math.round(window.duelFeedback))
+  await control.page().waitForFunction(() => window.duelFeedback, null, { timeout: 5_000 })
 }
 
 async function assertFits(page) {
@@ -95,27 +93,13 @@ try {
     })
     await page.route('**/plausible.io/**', route => route.abort())
   }
-  const started = performance.now()
   await host.goto(app, { waitUntil: 'domcontentloaded' })
   await button(host, 'Coinflip').click()
-  const challenge = button(host, 'Challenge a friend')
-  await challenge.evaluate(control => {
-    control.addEventListener('click', () => {
-      const start = performance.now()
-      const frame = () => {
-        if (document.querySelector('dialog.coin-duel[open]')) window.duelOpenMs = performance.now() - start
-        else requestAnimationFrame(frame)
-      }
-      requestAnimationFrame(frame)
-    }, { capture: true, once: true })
-  })
-  await challenge.click()
+  await button(host, 'Challenge a friend').click()
   const hostDuel = dialog(host)
   await hostDuel.waitFor()
-  await host.waitForFunction(() => window.duelOpenMs !== undefined)
-  const openMs = await host.evaluate(() => Math.round(window.duelOpenMs))
   await hostDuel.getByRole('radio', { name: 'Heads', exact: true }).check()
-  const createMs = await clickWithFeedback(button(hostDuel, 'Create invite'), 'Creating invite…')
+  await clickWithFeedback(button(hostDuel, 'Create invite'), 'Creating invite…')
   const invite = await inviteUrl(hostDuel)
   const id = invite.searchParams.get('duel')
   const initial = await localApi('duels/' + id)
@@ -151,7 +135,7 @@ try {
     predicate: request => proofPath.test(new URL(request.url()).pathname), timeout: verificationTimeout,
   })
   const joining = Date.now()
-  const joinMs = await clickWithFeedback(joinDuel, 'Joining duel…')
+  await clickWithFeedback(joinDuel, 'Joining duel…')
   await guestDuel.locator('.duel-round').waitFor()
   const matched = await localApi('duels/' + id)
   assert.match(matched.guest || '', roomId)
@@ -208,9 +192,7 @@ try {
   }
   assert.deepEqual(errors, [], 'Browser errors during a duel')
   assert.deepEqual(writes, [['POST', '/api/duels'], ['POST', '/api/duels/' + id + '/join'], ['POST', '/api/duels']])
-  console.log(`Practice duel verified on desktop and mobile 360 px in ${Math.round(performance.now() - started)} ms`)
-  console.log(`Opened dialog in ${openMs} ms, invite feedback in ${createMs} ms, join feedback in ${joinMs} ms`)
-  console.log(`Quicknet round ${round} produced ${face} for both players after the guest's relay outage`)
+  console.log(`Quicknet round ${round} produced ${face} on desktop and mobile after the guest's relay outage.`)
 } finally {
   await browser.close()
 }

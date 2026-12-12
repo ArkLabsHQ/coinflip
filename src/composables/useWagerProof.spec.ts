@@ -8,7 +8,7 @@ let dispose: () => void
 function setup() {
   const workers: ProofWorker[] = []
   class ProofWorker {
-    onmessage?: (message: { data: { round: number; verified: boolean } }) => void
+    onmessage?: (message: { data: { round: number; verified: boolean; randomness?: string } }) => void
     postMessage = vi.fn()
     terminate = vi.fn()
     constructor() { workers.push(this) }
@@ -40,7 +40,7 @@ describe('pending proof lookup', () => {
     await vi.advanceTimersByTimeAsync(20)
     expect(proof.value).toBe('checking')
     expect(workers[0].postMessage).toHaveBeenCalledExactlyOnceWith(ticket.round)
-    workers[0].onmessage?.({ data: { round: ticket.round + 1, verified: true } })
+    workers[0].onmessage?.({ data: { round: ticket.round + 1, verified: true, randomness: 'aa'.repeat(32) } })
     expect(proof.value).toBe('unavailable')
     expect(workers[0].terminate).toHaveBeenCalledOnce()
   })
@@ -66,7 +66,7 @@ describe('pending proof lookup', () => {
     expect(workers[2].terminate).toHaveBeenCalled()
     expanded.value = true
     await nextTick()
-    workers[3].onmessage?.({ data: { round: current.value.round, verified: true } })
+    workers[3].onmessage?.({ data: { round: current.value.round, verified: true, randomness: 'aa'.repeat(32) } })
     expect(proof.value).toBe('verified')
     await vi.advanceTimersByTimeAsync(12000)
     expect(proof.value).toBe('verified')

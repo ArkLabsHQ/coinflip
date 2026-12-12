@@ -13,6 +13,17 @@
       <button type="button" class="casino-secondary" @click="retry++">Retry history</button>
     </div>
     <template v-else-if="activity">
+      <section v-if="price" class="pool-price" aria-label="Share value">
+        <div>
+          <h3>Value per share</h3>
+          <strong>{{ displayPrice(price.currentMicrosats) }} <small>{{ price.currentMicrosats === 1_000_000n ? 'sat' : 'sats' }}</small></strong>
+        </div>
+        <div>
+          <p>Since opening</p>
+          <strong :class="resultColor(String(price.direction))">{{ displayChange(price) }}</strong>
+        </div>
+        <p>One share started at {{ displayPrice(price.openingMicrosats) }} {{ price.openingMicrosats === 1_000_000n ? 'sat' : 'sats' }}. Prices exclude pending stakes. A fee applies when you withdraw.</p>
+      </section>
       <div class="performance-grid">
         <dl class="performance-result">
           <div>
@@ -62,10 +73,11 @@
 </template>
 
 <script setup lang="ts">
-import { onScopeDispose, ref, shallowRef, watch } from 'vue'
-import { assertVaultActivityTotals, type TokenVaultActivityTotals } from '@arkade-os/spellbook/token-vault'
+import { computed, onScopeDispose, ref, shallowRef, watch } from 'vue'
+import { POOL_SHARE_UNITS_PER_SAT } from 'arkade-coinflip'
+import { assertVaultActivityTotals, vaultSharePerformance, type TokenVaultActivityTotals } from '@arkade-os/spellbook/token-vault'
 
-const props = defineProps<{ head?: string; navSats?: number }>()
+const props = defineProps<{ head?: string; navSats?: number; supply?: bigint }>()
 const amount = new Intl.NumberFormat()
 const pageSize = 6
 const labels = {
@@ -86,8 +98,30 @@ type ActivityEvent = {
   payoutSats: string
   round?: number
 }
-type Activity = { head: string; events: ActivityEvent[] } & Record<typeof totals[number], string>
+type Activity = { head: string; initialSupply: string; supply: string; events: ActivityEvent[] } & Record<typeof totals[number], string>
 const activity = shallowRef<Activity>()
+const price = computed(() => {
+  const snapshot = activity.value
+  if (!snapshot || !props.navSats || !props.supply || snapshot.supply !== String(props.supply)) return
+  return vaultSharePerformance(
+    { navSats: BigInt(snapshot.initialSats), supply: BigInt(snapshot.initialSupply) },
+    { navSats: BigInt(props.navSats), supply: props.supply }, POOL_SHARE_UNITS_PER_SAT,
+  )
+})
+const decimal = amount.formatToParts(1.5).find(part => part.type === 'decimal')?.value ?? '.'
+function fixed(units: bigint, places: number) {
+  const scale = 10n ** BigInt(places)
+  const fraction = (units % scale).toString().padStart(places, '0').replace(/0+$/, '')
+  return amount.format(units / scale) + (fraction ? decimal + fraction : '')
+}
+function displayPrice(microsats: bigint) {
+  return microsats === 0n ? '<' + fixed(1n, 6) : fixed(microsats, 6)
+}
+function displayChange({ direction, changePpm }: ReturnType<typeof vaultSharePerformance>) {
+  if (!direction) return '0%'
+  if (!changePpm) return (direction > 0 ? 'Up' : 'Down') + ' <' + fixed(1n, 4) + '%'
+  return (direction > 0 ? '+' : '−') + fixed(changePpm * BigInt(direction), 4) + '%'
+}
 const retry = ref(0)
 const failed = ref(false)
 const loading = ref(true)
@@ -111,7 +145,8 @@ function isEvent(value: unknown): value is ActivityEvent {
 
 function isActivity(value: unknown, head: string): value is Activity {
   const data = value as Partial<Activity> | null
-  return !!data && data.head === head && totals.every(key => isAmount(data[key], key === 'gamePnlSats')) &&
+  return !!data && data.head === head && isAmount(data.initialSupply) && BigInt(data.initialSupply) > 0n &&
+    isAmount(data.supply) && BigInt(data.supply) > 0n && totals.every(key => isAmount(data[key], key === 'gamePnlSats')) &&
     Array.isArray(data.events) && data.events.length <= 60 && data.events.every(isEvent)
 }
 
@@ -129,24 +164,24 @@ const first = new AbortController()
 let initial = props.head ? undefined : readHistory(first.signal).catch(() => undefined)
 onScopeDispose(() => first.abort())
 
-watch([() => props.head, () => props.navSats, retry], async ([head, nav], _, cleanup) => {
+watch([() => props.head, () => props.navSats, () => props.supply, retry], async ([head, nav, supply], _, cleanup) => {
   activity.value = undefined
   failed.value = false
   loading.value = true
   visible.value = pageSize
-  if (!head || nav === undefined) return
+  if (!head || nav === undefined || supply === undefined) return
   const started = initial
   initial = undefined
   const controller = started ? first : new AbortController()
   cleanup(() => controller.abort())
-  const current = () => !controller.signal.aborted && props.head === head && props.navSats === nav
+  const current = () => !controller.signal.aborted && props.head === head && props.navSats === nav && props.supply === supply
   try {
     let data = await (started ?? readHistory(controller.signal))
     if (!current()) return
     if (started && data && (data as Partial<Activity>).head !== head) {
       data = await readHistory(controller.signal)
     }
-    if (!isActivity(data, head) || !Number.isSafeInteger(nav)) throw new Error('Pool history has changed')
+    if (!isActivity(data, head) || !Number.isSafeInteger(nav) || data.supply !== String(supply)) throw new Error('Pool history has changed')
     const amounts = Object.fromEntries(totals.map(key => [key, BigInt(data[key])])) as TokenVaultActivityTotals
     assertVaultActivityTotals(amounts, BigInt(nav))
     if (current()) activity.value = data
@@ -198,6 +233,10 @@ watch([() => props.head, () => props.navSats, retry], async ([head, nav], _, cle
 .is-profit { color: var(--green-lit); }
 .is-loss { color: #ff9aab; }
 .pool-performance h3 { margin: 21px 0 7px; font-size: 1.03rem; font-weight: 650; }
+.pool-price { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 26px; padding: 14px 0 2px; }
+.pool-price h3, .pool-price p, .pool-price small { margin: 0; color: var(--muted); font-size: .86rem; font-weight: 450; }
+.pool-price strong { display: block; font-size: 1.15rem; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+.pool-price > p { flex-basis: 100%; }
 .activity-entries { border-top: 1px solid var(--line); }
 .activity-entries details { border-bottom: 1px solid var(--line); }
 .activity-entries summary {

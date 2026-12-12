@@ -1,4 +1,5 @@
 import { onScopeDispose, ref, watch, type Ref } from 'vue'
+import { requestRoundProof } from '@/services/roundProof'
 import type { WagerTimelineData } from '@/services/beaconReceiptLookup'
 
 type ProofState = 'scheduled' | 'checking' | 'verified' | 'unavailable'
@@ -20,13 +21,13 @@ export function useWagerProof(timeline: Ref<WagerTimelineData | undefined>, open
       proof.value = 'verified'
       return
     }
-    let worker: Worker | undefined
+    let cancel: (() => void) | undefined
     let timer: ReturnType<typeof setTimeout>
     let active = true
     function stop() {
       active = false
       clearTimeout(timer)
-      worker?.terminate()
+      cancel?.()
     }
     cleanup(stop)
     function finish(ok: boolean) {
@@ -43,15 +44,7 @@ export function useWagerProof(timeline: Ref<WagerTimelineData | undefined>, open
         return
       }
       proof.value = 'checking'
-      try {
-        worker = new Worker(new URL('../services/wagerProof.worker.ts', import.meta.url), { type: 'module' })
-        worker.onmessage = ({ data }) => finish(data?.round === round && data.verified === true)
-        worker.onerror = worker.onmessageerror = () => finish(false)
-        timer = setTimeout(() => finish(false), 12_000)
-        worker.postMessage(round)
-      } catch {
-        finish(false)
-      }
+      cancel = requestRoundProof(round, randomness => finish(!!randomness))
     }
     check()
   }, { immediate: true })

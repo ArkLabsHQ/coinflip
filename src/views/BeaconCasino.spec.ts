@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createApp, nextTick } from 'vue'
+import { QUICKNET, timeOfRound } from '@arkade-os/spellbook/quicknet'
 import { verifyTableReceipt } from 'arkade-coinflip/beacon-receipt'
 import type { CheckedPlays, ReceiptCheck } from '@/services/recentPlays.worker'
 import { createMemoryHistory, createRouter } from 'vue-router'
@@ -20,6 +21,8 @@ const api = vi.hoisted(() => ({
   withdrawTable: vi.fn(),
   resumeLiquidity: vi.fn(),
 }))
+const requestProof = vi.hoisted(() => vi.fn())
+vi.mock('@/services/roundProof', () => ({ requestRoundProof: requestProof }))
 const connected = vi.hoisted(() => ({ wallet: vi.fn() }))
 vi.mock('@/services/beaconTable', () => api)
 vi.mock('@/services/beaconMarket', () => ({ readGuestTable: api.readTable }))
@@ -39,6 +42,10 @@ let cleanups: (() => void)[] = []
 beforeEach(() => {
   vi.resetAllMocks()
   api.readTable.mockResolvedValue(ready)
+  requestProof.mockImplementation((_round, done) => {
+    done('b0'.repeat(32))
+    return vi.fn()
+  })
   api.checkSavedWager.mockResolvedValue('none')
   connected.wallet.mockReturnValue(wallet)
   vi.stubGlobal('matchMedia', () => ({ matches: true }))
@@ -96,6 +103,34 @@ describe('Beacon casino', () => {
     expect(api.playTable).not.toHaveBeenCalled()
   })
 
+  it('locks a future draw, retries the same failed round and reveals only after verification', async () => {
+    const table = await mount(BeaconTableView, false, '/?game=dice')
+    requestProof.mockReturnValueOnce(vi.fn())
+    const before = Date.now()
+    await table.submit('Roll dice')
+    const [round, failed] = requestProof.mock.calls[0]
+    expect(timeOfRound(round) * 1000).toBeGreaterThan(before)
+    expect(table.view.querySelector('[data-practice-round]')?.getAttribute('data-practice-round')).toBe(String(round))
+    expect(table.text()).not.toContain('Rolled ')
+    expect(table.view.querySelector<HTMLInputElement>('#beacon-wager')!.disabled).toBe(true)
+    failed()
+    await nextTick()
+    expect(table.text()).toContain('Couldn’t verify draw')
+    expect(table.view.querySelector('[data-practice-verified]')).toBeNull()
+    await table.submit('Retry same draw')
+    expect(requestProof.mock.calls[1][0]).toBe(round)
+    expect(table.text()).toContain('Rolled 49')
+    const proof = table.view.querySelector<HTMLAnchorElement>('[data-practice-verified]')
+    expect(proof?.href).toBe('https://api.drand.sh/' + QUICKNET.chainHash + '/public/' + round)
+    expect(table.view.querySelector('[data-practice-round]')).toBeNull()
+    expect(table.view.querySelector('.casino-receipts details')).toBeNull()
+    expect(api.playTable).not.toHaveBeenCalled()
+    expect(api.resumeTable).not.toHaveBeenCalled()
+    table.amount('beacon-wager', '700')
+    await nextTick()
+    expect(table.view.querySelector('[data-practice-verified]')).toBeNull()
+  })
+
   it('starts Arcade guests in Slots practice and draws without placing a wager', async () => {
     api.readTable.mockResolvedValue(arcade)
     const table = await mount(BeaconTableView, false)
@@ -126,6 +161,8 @@ describe('Beacon casino', () => {
   it('can interrupt a practice animation immediately without showing a stale result in another game', async () => {
     api.readTable.mockResolvedValue(arcade)
     vi.stubGlobal('matchMedia', () => ({ matches: false }))
+    const terminate = vi.fn()
+    requestProof.mockReturnValueOnce(terminate)
     const table = await mount(BeaconTableView, false)
     await table.submit('Rocket')
     vi.useFakeTimers()
@@ -136,7 +173,10 @@ describe('Beacon casino', () => {
       table.button('Slots')!.click()
       await nextTick()
       expect(table.button('Spin reels')?.disabled).toBe(false)
-      await vi.advanceTimersByTimeAsync(1_000)
+      expect(terminate).toHaveBeenCalledOnce()
+      requestProof.mock.calls[0][1]('00'.repeat(32))
+      await nextTick()
+      expect(table.view.querySelector('[data-practice-verified]')).toBeNull()
       expect(table.view.querySelector('.casino-result')?.textContent).toContain('Match three symbols')
       expect(api.playTable).not.toHaveBeenCalled()
     } finally { vi.useRealTimers() }

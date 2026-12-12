@@ -107,7 +107,7 @@ export async function readPoolActivity(client: arkade.Arkade, descriptor: PoolGa
   verified.set(client, { policy, points })
   const { events, ...totals } = summary
   return {
-    head,
+    head, initialSupply: bootstrap.supply.toString(), supply: tip.supply.toString(),
     ...Object.fromEntries(Object.entries(totals).map(([field, amount]) => [field, amount.toString()])) as {
       [K in keyof typeof totals]: string
     },

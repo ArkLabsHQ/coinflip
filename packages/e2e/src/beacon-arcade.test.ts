@@ -5,6 +5,7 @@ import {
   beaconOrderContract, buildBeaconAdmission, createBeaconReceiptReader, discoverBeaconOrders, executeBeaconStep, maxBeaconStake, quoteBeaconBet,
   recoverBeaconReceipt, stageBeaconOrder, verifyFlipReceipt,
 } from 'arkade-coinflip/dist/beacon-vault'
+import { readPoolActivity } from 'arkade-coinflip/dist/pool-activity'
 import { futureRound, timeOfRound } from 'arkade-coinflip/dist/beacon'
 import {
   bootstrapPool, createPoolGameVault, poolGameSnapshot, poolStatePackets, readPoolGamePosition, renewPool,
@@ -360,6 +361,12 @@ it('settles six mixed arcade games, enforces exposure and admits a live wager ah
     const afterRefund = await head(settledHead.coin)
     expect(afterRefund.coin.txid).toBe(settledHead.coin.txid)
     expect(afterRefund.state).toEqual(settledHead.state)
+    const activity = await readPoolActivity(keeper, descriptor, poolGameSnapshot(afterRefund))
+    expect(activity).toMatchObject({
+      head: afterRefund.coin.txid, initialSupply: snapshot.supply, supply: snapshot.supply,
+      initialSats: String(initialNav), lockedStakeSats: '0',
+      gamePnlSats: String(afterRefund.state.navSats - BigInt(initialNav)),
+    })
   } finally {
     for (const client of clients) client.dispose()
     for (const wallet of wallets) await wallet.dispose()

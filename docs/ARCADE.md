@@ -16,7 +16,11 @@ When the index confirms your wager entered a draw, the saved wager shows its gam
 
 Use **Find a receipt by transaction ID** to check an order without opening a wallet. A pending order with a round has been admitted according to the pool. A pending order without those details might still be waiting for admission or for the index to catch up. Neither status tells you whether you won.
 
-Guests can start a local practice round before the vault responds. You can switch games mid-animation. That cancels the local animation and spends no sats.
+### Practice with live draws
+
+All six games can start before the pool responds. On each tap the browser fixes the selection and payout quote and shows the next Quicknet round according to its clock. A worker waits for that exact round, verifies its BLS signature against the pinned Quicknet key, and computes SHA-256 of the signature. The first byte modulo 64 selects the zero-based roll. Each possible roll has four corresponding byte values. Anyone playing the same round sees the same underlying roll. The numbered link beside a result opens that round's proof.
+
+If verification fails, **Retry same draw** checks the original round. Dismiss the draw or change games to cancel it. A missing proof never produces an outcome. Practice uses no wallet, creates no funded receipt and contributes nothing to pool earnings or losses. Funded games apply the ticket and slot derivation below.
 
 Once you place a live wager, the timer shows elapsed time from your tap. The table shows the draw number when the indexed admission contains your ticket. You can select **Practice** or another game while you wait. A separate live ticket follows the original stake. **View live** returns to the wager and **View result** restores its game, selection and stake after verification. A practice round can finish independently. You can only have one active live wager per wallet. After a reload, reconnect the same wallet in the original browser profile. The automatic check reads the Arkade index directly, even if the table API is offline. It cannot sign or submit a transaction. Choose **Resume pending wager** if funding was interrupted, or to help settle a batch or reclaim an expired unfilled order.
 
@@ -118,6 +122,8 @@ Supply the edge from the vault descriptor you expect. A losing ticket has zero p
 Open [Liquidity pool](https://coinflip.mutinynet.arkade.sh/pool) without a wallet to see the active pool's profit or loss, transfers and fees. Expand a row for the full transaction ID and the settlement or fee breakdown. The latest 60 changes are available in groups of six. Totals cover the whole active vault.
 
 Game profit or loss is settled stakes minus payouts. A winning player can put the pool in the red. Stakes awaiting settlement are shown separately. To check the current equity, start with opening equity, add gross deposits, subtract what withdrawing LPs received, then add signed game profit or loss. Fees stay in the pool and are already reflected in those cash flows. Adding them again would overstate equity.
+
+The share price is the pool equity divided by issued shares. The opening price uses the supply and equity in the verified activation transaction. The percentage compares both prices using the exact ratios before rounding. Pending stakes are excluded. Fees kept in the vault are already reflected in share value. Redemption quotes additionally deduct the withdrawal fee.
 
 Shares can change hands. Each LP can see their current balance and estimated redemption value in their own wallet. Pool-wide profit cannot establish an individual holder's cost basis or personal return.
 

@@ -39,8 +39,8 @@ assert.equal(require('arkade-coinflip/beacon-vault').verifyFlipReceipt, receiptA
 
 const name = '@arkade-os/spellbook'
 const entrypoints = {
-  quicknet: ['verifyQuicknet', 'createQuicknetVerifier', 'deriveQuicknetDraw', 'fetchRound', 'QuicknetProofUnavailableError', 'quicknetOrderTiming'],
-  'token-vault': ['quoteVaultDeposit', 'quoteVaultWithdrawal', 'summarizeVaultActivity', 'assertVaultActivityTotals'],
+  quicknet: ['verifyQuicknet', 'createQuicknetVerifier', 'deriveQuicknetDraw', 'fetchRound', 'QuicknetProofUnavailableError', 'quicknetOrderTiming', 'waitForQuicknetRound'],
+  'token-vault': ['quoteVaultDeposit', 'quoteVaultWithdrawal', 'summarizeVaultActivity', 'assertVaultActivityTotals', 'vaultSharePerformance'],
   'beacon-order': ['encodeBeaconTicket', 'decodeBeaconTicket', 'encodeBeaconBatch', 'decodeBeaconBatch', 'identifyBeaconAdmission', 'planBeaconSettlement', 'assertBeaconSettlement', 'createTxidBatchReader'],
   renewal: ['registerExecutorRenewals', 'buildExecutorRenewalTemplate', 'traceRenewalChain', 'traceRenewalOrigin'],
   funding: ['selectFunding', 'maxFundingAmount'],
@@ -65,6 +65,10 @@ for (const [path, primitives] of Object.entries(entrypoints)) {
         { navSats: 100000n, supply: 100000n, lockedStakeSats: 500n },
       ], { depositFeeBps: 50, withdrawalFeeBps: 75 })
       api.assertVaultActivityTotals(totals, 100000n)
+      const performance = api.vaultSharePerformance(
+        { navSats: 100000n, supply: 100000000000n }, { navSats: 198000n, supply: 200000000000n }, 1000000n,
+      )
+      assert.deepEqual(performance, { openingMicrosats: 1000000n, currentMicrosats: 990000n, changePpm: -10000n, direction: -1 })
       assert.throws(() => api.assertVaultActivityTotals(totals, 100500n), /equity/)
     }
   }
@@ -74,7 +78,7 @@ const proofRound = 34_739_869
 const proofSignature = 'b4e8d7936bbd0a2b935855bc4bff29855c95ad2e4ec86d19474f959e518af12227cbf88be4cdd70c22d7752ed4e22438'
 const proofRandomness = 'b094366724aaa3f95d3d5ece2e7734615fed4a115bf3ba75510cdada9e30d6ce'
 const quicknetId = name + '/quicknet'
-for (const { createQuicknetVerifier, fetchRound: fetchOnce, QuicknetProofUnavailableError, QUICKNET } of [await import(quicknetId), require(quicknetId)]) {
+for (const { createQuicknetVerifier, fetchRound: fetchOnce, waitForQuicknetRound, QuicknetProofUnavailableError, QUICKNET } of [await import(quicknetId), require(quicknetId)]) {
   const { verify, fetchRound } = createQuicknetVerifier(2)
   const relay = 'https://fixture.invalid'
   const requests = []
@@ -90,6 +94,14 @@ for (const { createQuicknetVerifier, fetchRound: fetchOnce, QuicknetProofUnavail
   const roundUrl = `${relay}/${QUICKNET.chainHash}/public/${proofRound}`
   assert.deepEqual(requests, [roundUrl, roundUrl])
   assert.deepEqual(remote, { round: proofRound, signature: proofSignature, randomness: proofRandomness })
+  assert.deepEqual(await waitForQuicknetRound(proofRound, {
+    relays: [relay], maxWaitMs: 0,
+    fetch: async url => {
+      assert.equal(url, roundUrl)
+      return Response.json({ round: proofRound, signature: proofSignature, randomness: '00'.repeat(32) })
+    },
+  }), remote)
+  assert.equal(Number.parseInt(remote.randomness.slice(0, 2), 16) % 64, 48)
   const proofBytes = Uint8Array.from(Buffer.from(proofSignature, 'hex'))
   assert.equal(verify(proofRound, proofSignature), true)
   assert.equal(verify(proofRound, proofBytes), true)
@@ -98,7 +110,7 @@ for (const { createQuicknetVerifier, fetchRound: fetchOnce, QuicknetProofUnavail
   proofBytes[30] ^= 1
   assert.equal(verify(proofRound, proofBytes), false)
   assert.equal(verify(proofRound, proofSignature), true)
-  for (const fetchProof of [fetchOnce, fetchRound]) {
+  for (const fetchProof of [fetchOnce, fetchRound, waitForQuicknetRound]) {
     const options = { relays: [relay], fetch: async () => new Response(null, { status: 503 }) }
     await assert.rejects(fetchProof(proofRound, options),
       error => error instanceof QuicknetProofUnavailableError && error.round === proofRound)

@@ -1,6 +1,6 @@
 # CoinFlip Arcade
 
-Play slots, coinflip, dice, wheel, rocket or a fixed-odds lottery against a shared Bitcoin vault. Start in **Practice** while the table connects. Switch to **Live** to submit a ticket that fixes the stake, game and selection before the draw. Up to six funded orders share one future drand Quicknet round and settle with one verified BLS proof. You can try another game while waiting and return to the original ticket with **View live** or **View result**. Open the wallet from the drawer when you need it.
+Play slots, coinflip, dice, wheel, rocket or a fixed-odds lottery against a shared Bitcoin vault. Start in **Practice** while the table connects. Each play uses a [live Quicknet proof](docs/ARCADE.md#practice-with-live-draws) and spends no sats. Switch to **Live** to submit a ticket that fixes the stake, game and selection before the draw. Up to six funded orders share one future drand Quicknet round and settle with one verified BLS proof. You can try another game while waiting and return to the original ticket with **View live** or **View result**. Open the wallet from the drawer when you need it.
 
 For a two-player practice round, open **Coinflip → Challenge a friend**, choose your side and send the invitation. Your opponent takes the other side. Both browsers independently verify [one shared Quicknet draw](docs/ARCADE.md#two-player-coinflip). Duels require no wallet or sats.
 
@@ -45,7 +45,7 @@ npm run test:packages:unit
 
 The public table reads odds, funding limits, delay rules and receipt checks from `arkade-coinflip/beacon-market`. This entry point works without a wallet, the Arkade SDK or compiled vault artifacts. The connected wallet loads the signing path in parallel with the network check and restores reserved inputs before enabling transactions.
 
-The root lockfile pins the [local Spellbook package archive](vendor/arkade-os-spellbook-0.1.0-7c12a8949a2c.tgz). This unpublished build comes from [Spellbook PR #1379](https://github.com/arkade-os/ts-sdk/pull/1379) at [003c2190](https://github.com/arkade-os/ts-sdk/commit/003c2190c93e6ecc75ee6acd47ebfc6409cab295). npm installs the archive from this checkout. See the installed package's README at `node_modules/@arkade-os/spellbook/README.md` for its imports and compiler compatibility.
+The root lockfile pins the [local Spellbook package archive](vendor/arkade-os-spellbook-0.1.0-6729946cca08.tgz). This unpublished build comes from [Spellbook PR #1379](https://github.com/arkade-os/ts-sdk/pull/1379) at [e2f6dc91](https://github.com/arkade-os/ts-sdk/commit/e2f6dc914c2d7ca667d57d596bd3a1d5869b5cbf). npm installs the archive from this checkout. See the installed package's README at `node_modules/@arkade-os/spellbook/README.md` for its imports and compiler compatibility.
 
 | Path | Responsibility |
 | --- | --- |

@@ -83,7 +83,7 @@ describe('Beacon server lifecycle', () => {
     const url = '/api/beacon/activity'
     await request(app).post('/api/admin/beacon/bootstrap').send(setup).expect(200)
     const head = snapshot.outpoint.txid, next = '77'.repeat(32)
-    const report = { head, events: [], initialSats: '100000', depositsSats: '0', withdrawalsSats: '0',
+    const report = { head, events: [], initialSupply: '100000000000', supply: '100000000000', initialSats: '100000', depositsSats: '0', withdrawalsSats: '0',
       stakedSats: '0', paidSats: '0', feesSats: '0', gamePnlSats: '0', lockedStakeSats: '0' }
     const read = jest.mocked(readPoolActivity)
       .mockRejectedValueOnce(new Error('private index failure'))

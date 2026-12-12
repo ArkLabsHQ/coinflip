@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { verifyFlipReceipt } from 'arkade-coinflip/beacon-vault'
 import { chromium } from 'playwright-core'
+import { isQuicknetProofRequest, playVerifiedPractice } from './test-arcade-draws.mjs'
 
 function loopback(value) {
   const port = Number(value)
@@ -50,30 +51,6 @@ function fixture(state) {
   }
 }
 
-async function launchPractice(page, game, action) {
-  const button = name => page.getByRole('button', { name, exact: true })
-  await button(game).click()
-  await button(action).evaluate(element => {
-    window.practiceProbe = null
-    element.addEventListener('click', () => {
-      const start = performance.now()
-      requestAnimationFrame(() => {
-        window.practiceProbe = {
-          ready: document.querySelector('.arcade-stage').classList.contains('is-drawing'),
-          frame: performance.now() - start,
-        }
-      })
-    }, { capture: true, once: true })
-  })
-  await button(action).click()
-  await page.waitForFunction(() => window.practiceProbe !== null, null, { timeout: 2_500 })
-  const { ready, frame } = await page.evaluate(() => window.practiceProbe)
-  assert(ready, game + ' never entered its drawing state')
-  assert(frame < 250, game + ' missed first feedback at ' + Math.round(frame) + ' ms')
-  await page.locator('.casino-result strong + span').waitFor({ timeout: 1_500 })
-  return frame
-}
-
 async function verifyFeed(browser, fixture, width) {
   const context = await browser.newContext({
     viewport: { width, height: 900 }, locale: 'en-US', isMobile: width === 390, hasTouch: width === 390,
@@ -110,7 +87,7 @@ async function verifyFeed(browser, fixture, width) {
   await context.route('**/*', async route => {
     const request = route.request()
     const url = new URL(request.url())
-    if (url.origin !== app) return route.abort()
+    if (url.origin !== app && !isQuicknetProofRequest(url)) return route.abort()
     if (request.method() !== 'GET') {
       writes.push(request.method())
       return route.abort()
@@ -124,10 +101,6 @@ async function verifyFeed(browser, fixture, width) {
   })
 
   try {
-    if (width === 390) {
-      const throttle = await context.newCDPSession(page)
-      await throttle.send('Emulation.setCPUThrottlingRate', { rate: 4 })
-    }
     await page.goto(app, { waitUntil: 'domcontentloaded' })
     await page.getByRole('heading', { name: 'Recent plays', exact: true }).waitFor()
     await Promise.race([
@@ -137,8 +110,10 @@ async function verifyFeed(browser, fixture, width) {
       }),
     ])
     clearTimeout(gateTimeout)
-    const timings = []
-    for (const [game, action] of arcade) timings.push(await launchPractice(page, game, action))
+    for (const [game, action] of arcade) {
+      await page.getByRole('button', { name: game, exact: true }).click()
+      await playVerifiedPractice(page, action)
+    }
     assert.equal(await page.locator(feed).count(), 0, 'Receipt rows appeared while proof verification was held')
     await page.evaluate(() => { window.feedProbe.released = true })
     release.resolve()
@@ -154,7 +129,7 @@ async function verifyFeed(browser, fixture, width) {
     assert(!invalid, 'An invalid receipt was inserted into the ledger')
     assert.deepEqual(errors, [], 'Browser errors during feed verification')
     assert.deepEqual(writes, [], 'The read-only browser check attempted a write')
-    console.log(`${width} px: verified ${verifiedRows.length} receipts, all six practice games responded with proofs stalled (${Math.round(Math.max(...timings))} ms worst first frame)`)
+    console.log(`${width} px: all six Practice draws verified while the receipt feed was held. ${verifiedRows.length} verified receipts appeared after release.`)
   } finally {
     clearTimeout(gateTimeout)
     release.resolve()

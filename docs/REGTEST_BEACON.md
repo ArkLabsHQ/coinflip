@@ -45,7 +45,7 @@ For a second isolated stack, set `REGTEST_ENV` to an absolute path to a copy of 
 
 ## Automated browser walkthrough
 
-With Chrome installed and the preview running, `npm run test:arcade:latency` holds the table API request open. It times the first animation frame and practice result for all six games at 1440 and 390 pixels. The mobile pass uses fourfold CPU throttling. This check uses no funds. Set `COINFLIP_BEACON_PORT` when using a nondefault preview port.
+With Chrome installed and the preview running, `npm run test:arcade:draws` holds the table API request open. It checks all six games at 1440 and 390 pixels, including cancellation, exact future round selection and a verified proof link for the same round. The check requires public Quicknet relays and uses no funds. Set `COINFLIP_BEACON_PORT` when using a nondefault preview port.
 
 With the default preview open, run `npm run test:arcade` from a second terminal. Install Chrome locally or set `CHROME_PATH` to a Chromium executable. Playwright runs headlessly in disposable browser contexts. The script checks the local network, vault version and Compose project. It funds a new browser wallet with 100,000 sats through the local Bitcoin faucet, settles the boarding output in the wallet and verifies the balance. No personal wallet is used. This path still works if the operator CLI's own test coins have expired.
 

@@ -5,7 +5,7 @@ import PoolActivity from './PoolActivity.vue'
 const firstHead = 'aa'.repeat(32)
 const nextHead = 'bb'.repeat(32)
 const activity = (head: string) => ({
-  head, initialSats: '100000', depositsSats: '200', withdrawalsSats: '100', feesSats: '3',
+  head, initialSupply: '100000000000', supply: '100000000000', initialSats: '100000', depositsSats: '200', withdrawalsSats: '100', feesSats: '3',
   stakedSats: '500', paidSats: '750', gamePnlSats: '-250', lockedStakeSats: '550',
   events: Array.from({ length: 7 }, (_, index) => ({
     txid: (index + 1).toString(16).padStart(64, '0'),
@@ -23,7 +23,7 @@ function mount(waiting = false) {
   const head = ref(waiting ? undefined : firstHead)
   const view = document.createElement('main')
   document.body.appendChild(view)
-  const app = createApp({ render: () => h(PoolActivity, { head: head.value, navSats: head.value === nextHead ? 100300 : 99850 }) })
+  const app = createApp({ render: () => h(PoolActivity, { head: head.value, supply: 100000000000n, navSats: head.value === nextHead ? 100300 : 99850 }) })
   app.mount(view)
   dispose = () => { app.unmount(); view.remove() }
   return { head, view }
@@ -58,7 +58,7 @@ describe('Pool activity', () => {
     expect(fetch).toHaveBeenCalledTimes(2)
   })
 
-  it.each([{ paidSats: '749' }, { depositsSats: '750' }])('withholds inconsistent totals %j', async patch => {
+  it.each([{ paidSats: '749' }, { depositsSats: '750' }, { supply: '99999999999' }, { initialSupply: '0' }])('withholds inconsistent totals %j', async patch => {
     vi.stubGlobal('fetch', vi.fn(async () => Response.json({ ...activity(firstHead), ...patch })))
     const { view } = mount()
     await vi.waitFor(() => expect(view.textContent).toContain('Retry history'))
@@ -70,6 +70,8 @@ describe('Pool activity', () => {
     vi.stubGlobal('fetch', fetch)
     const { view } = mount()
     await vi.waitFor(() => expect(view.textContent).toContain('-250'))
+    expect(view.querySelector('.pool-price')?.textContent).toContain('0.9985 sats')
+    expect(view.querySelector('.pool-price .is-loss')?.textContent).toBe('−0.15%')
     const totals = Array.from(view.querySelectorAll('dl:first-of-type dt'))
     expect(totals.find(item => item.textContent === 'Awaiting settlement')?.nextElementSibling?.textContent).toBe('550 sats')
     expect(view.textContent).toContain('Fees kept by pool')
@@ -85,6 +87,13 @@ describe('Pool activity', () => {
     })
   })
 
+  it('preserves the direction of a gain below the smallest displayed percentage', async () => {
+    const initialSupply = (100000n * 100000000000n / 99850n + 1n).toString()
+    vi.stubGlobal('fetch', vi.fn(async () => Response.json({ ...activity(firstHead), initialSupply })))
+    const { view } = mount()
+    await vi.waitFor(() => expect(view.querySelector('.pool-price .is-profit')?.textContent).toBe('Up <0.0001%'))
+  })
+
   it('ignores a previous head even when its request resolves late', async () => {
     const late = Promise.withResolvers<Response>()
     const fetch = vi.fn().mockReturnValueOnce(late.promise)
@@ -93,6 +102,7 @@ describe('Pool activity', () => {
     const { head, view } = mount()
     head.value = nextHead
     await vi.waitFor(() => expect(view.textContent).toContain('+200'))
+    expect(view.querySelector('.pool-price .is-profit')?.textContent).toBe('+0.3%')
     expect(fetch.mock.calls[0][1].signal.aborted).toBe(true)
     late.resolve(Response.json(activity(firstHead)))
     await late.promise

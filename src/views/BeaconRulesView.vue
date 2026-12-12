@@ -15,7 +15,8 @@
         <li><strong>Quicknet publishes its signed round.</strong> The compiled Arkade contract checks the signature and calculates the result and payout for each accepted wager.</li>
       </ol>
       <p>The table shows the gross payout including your stake. If you lose, the pool keeps your stake.</p>
-      <p>Solo practice uses local randomness in your browser and leaves your wallet balance unchanged. While a live ticket settles, select Practice or another game to keep playing. The live ticket stays above the game. Select View result to see its verified outcome.</p>
+      <p>Practice uses the next live Quicknet round and spends no sats. Your browser checks the signature before showing a result. Open the numbered link beside the result to see the proof. If verification fails, Retry same draw checks the original round.</p>
+      <p>While a funded wager settles, select Practice or another game to keep playing. The live ticket stays above the game. Select View result to see its verified outcome.</p>
     </section>
 
     <section class="casino-docs-section">

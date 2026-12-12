@@ -1,13 +1,13 @@
 import { gameForBet, type ArcadeGame, type FlipReceipt } from 'arkade-coinflip/beacon-market'
 
 export const games = {
-  slots: { label: 'Slots', title: 'Triple Spin', action: 'Spin reels', drawing: 'Spinning…', duration: 520, color: '#ff8eaf' },
-  coin: { label: 'Coinflip', title: 'Coinflip', action: 'Flip coin', drawing: 'Flipping…', duration: 480, color: '#ffc85b' },
-  dice: { label: 'Dice', title: 'Roll Under', action: 'Roll dice', drawing: 'Rolling…', duration: 460, color: '#84e1cb' },
-  wheel: { label: 'Wheel', title: 'Lucky Wheel', action: 'Spin wheel', drawing: 'Spinning…', duration: 620, color: '#b8a2ff' },
-  rocket: { label: 'Rocket', title: 'Rocket Run', action: 'Launch rocket', drawing: 'Launching…', duration: 680, color: '#87caff' },
-  lottery: { label: 'Lottery', title: 'Pick 64', action: 'Draw a ball', drawing: 'Drawing…', duration: 520, color: '#ff976e' },
-} as const satisfies Record<ArcadeGame, { label: string; title: string; action: string; drawing: string; duration: number; color: string }>
+  slots: { label: 'Slots', title: 'Triple Spin', action: 'Spin reels', drawing: 'Spinning…', color: '#ff8eaf' },
+  coin: { label: 'Coinflip', title: 'Coinflip', action: 'Flip coin', drawing: 'Flipping…', color: '#ffc85b' },
+  dice: { label: 'Dice', title: 'Roll Under', action: 'Roll dice', drawing: 'Rolling…', color: '#84e1cb' },
+  wheel: { label: 'Wheel', title: 'Lucky Wheel', action: 'Spin wheel', drawing: 'Spinning…', color: '#b8a2ff' },
+  rocket: { label: 'Rocket', title: 'Rocket Run', action: 'Launch rocket', drawing: 'Launching…', color: '#87caff' },
+  lottery: { label: 'Lottery', title: 'Pick 64', action: 'Draw a ball', drawing: 'Drawing…', color: '#ff976e' },
+} as const satisfies Record<ArcadeGame, { label: string; title: string; action: string; drawing: string; color: string }>
 
 export const menu = Object.keys(games) as ArcadeGame[]
 export const formatRate = (rate: number) => rate.toLocaleString(undefined, { maximumFractionDigits: 4 }) + '×'

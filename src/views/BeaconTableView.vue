@@ -44,22 +44,30 @@
         <header class="theatre-top">
           <h1 id="game-title">{{ current.title }}</h1>
           <div class="table-actions">
-            <div class="draw-source"><span class="casino-dot" :class="{ 'is-live': !practice && liveReady }"></span>{{ practice ? 'Practice' : liveReady ? 'drand Quicknet' : status?.settlementDelayed ? 'Delayed' : !status && !statusError ? 'Connecting…' : 'Offline' }}</div>
+            <div class="draw-source"><span class="casino-dot" :class="{ 'is-live': practice ? !!practiceResult : liveReady }"></span>{{ practice || liveReady ? 'drand Quicknet' : status?.settlementDelayed ? 'Delayed' : !status && !statusError ? 'Connecting…' : 'Offline' }}</div>
             <button v-if="game === 'coin'" type="button" class="casino-secondary duel-trigger" aria-haspopup="dialog"
               :aria-expanded="showDuel" @click="duelOpen = true">Challenge a friend</button>
           </div>
         </header>
         <ArcadeStage :key="game" :game="game" :spinning="flipping" :waiting="!practice && waiting" :code="code" :roll="outcome?.roll" :won="outcome && outcome.payout > 0" />
-        <div class="casino-result" role="status" aria-live="polite">
+        <div class="casino-result" role="status" aria-live="polite" :data-practice-round="practice && drawingPractice ? practiceDraw?.round : undefined">
           <template v-if="flipping">
             <i class="draw-pulse" aria-hidden="true"></i>
-            <strong>{{ practice ? current.drawing : progress || 'Checking result…' }}</strong>
+            <strong v-if="practice && practiceDraw">Draw {{ formatAmount(practiceDraw.round) }}…</strong>
+            <strong v-else>{{ progress || 'Checking result…' }}</strong>
             <RoundClock v-if="!practice && ticket" :started="ticket.started" />
+          </template>
+          <template v-else-if="practice && practiceDraw?.state === 'unavailable'">
+            <span>Couldn’t verify draw {{ formatAmount(practiceDraw.round) }}</span>
+            <button type="button" class="casino-text-button" @click="cancelPracticeDraw">Dismiss</button>
           </template>
           <span v-else-if="!practice && recovered">{{ recovered }}</span>
           <template v-else-if="outcome">
             <strong>{{ outcomeLabel(outcome.code, outcome.roll) }}</strong>
             <span :class="{ winner: outcome.payout > 0 }">{{ outcome.payout ? 'Won ' + formatAmount(outcome.payout) + (practice ? ' practice sats' : ' sats') : 'No payout' }}</span>
+            <a v-if="practice && practiceResult" class="draw-proof-link" :data-practice-verified="practiceResult.round"
+              :href="practiceResult.proofUrl" target="_blank" rel="noopener noreferrer"
+              :aria-label="'Open verified Quicknet draw ' + practiceResult.round + ' in a new tab'">✓ {{ formatAmount(practiceResult.round) }} ↗</a>
           </template>
           <span v-else>{{ instructions }}</span>
         </div>
@@ -152,7 +160,7 @@
         <p v-else-if="!practice && button.label === 'Adjust stake'" class="casino-message" role="status">Your wallet can’t fund this amount. Use Max or choose a different stake.</p>
         <p v-else-if="!practice && status?.reason" class="casino-message" role="status">{{ status.reason }}</p>
         <p v-else-if="!practice && status?.busy" class="casino-message" role="status">A batch is settling. Unfilled stakes can be refunded after 45 seconds.</p>
-        <p v-else-if="!capacityNotice" class="casino-muted casino-form-note">{{ practice ? 'Solo practice uses local draws and spends no sats.' : 'Gross payout includes your stake.' }}</p>
+        <p v-else-if="!capacityNotice" class="casino-muted casino-form-note">{{ practice ? 'Live Quicknet draws. Practice spends no sats.' : 'Gross payout includes your stake.' }}</p>
         <p v-if="practice && statusError" class="casino-message" role="status">
           Live table unavailable.
           <button type="button" class="casino-text-button" @click="refresh">Retry</button>
@@ -245,9 +253,10 @@ import { useArcadeTicket } from '@/composables/useArcadeTicket'
 import type { BeaconAdmission, FlipReceipt } from '@/services/beaconTable'
 import RoundClock from '@/components/arcade/RoundClock.vue'
 import { lookupBeaconReceipt, type WagerTimelineData } from '@/services/beaconReceiptLookup'
+import { usePracticeDraw } from '@/composables/usePracticeDraw'
 import { useWagerProof } from '@/composables/useWagerProof'
 import WagerTimeline from '@/components/arcade/WagerTimeline.vue'
-import { beaconStakeCapacity, gameForBet, maxBeaconFundingStake, maxBeaconStake, quoteBeaconBet, selectBeaconFunding, verifyFlipReceipt, winsBeaconBet, type ArcadeGame } from 'arkade-coinflip/beacon-market'
+import { beaconStakeCapacity, gameForBet, maxBeaconFundingStake, maxBeaconStake, quoteBeaconBet, selectBeaconFunding, verifyFlipReceipt, type ArcadeGame } from 'arkade-coinflip/beacon-market'
 import ArcadeStage from '@/components/arcade/ArcadeStage.vue'
 import GameIcon from '@/components/arcade/GameIcon.vue'
 import { games, menu, formatChance, formatRate, iconOf, wagerLabel, outcomeLabel } from '@/components/arcade/games'
@@ -300,14 +309,10 @@ const practice = computed({
   get: () => !canViewLive.value || (preferredPractice.value ?? !(status.value?.pending || ticket.value)),
   set: (value: boolean) => { preferredPractice.value = value },
 })
-const shaking = ref(false)
-let practiceTimer: ReturnType<typeof setTimeout> | undefined
-function cancelPracticeDraw() {
-  clearTimeout(practiceTimer)
-  shaking.value = false
-}
-onBeforeUnmount(cancelPracticeDraw)
-const demoResult = ref<{ code: number; roll: number; payout: number }>()
+const {
+  draw: practiceDraw, pending: drawingPractice, result: practiceResult,
+  play: drawPractice, reset: cancelPracticeDraw,
+} = usePracticeDraw()
 const recovered = ref('')
 const proofResult = shallowRef<{ receipt: FlipReceipt; label: string }>()
 const lookedUp = ref<FlipReceipt>()
@@ -362,7 +367,7 @@ const gross = computed(() => {
   const value = quoteBeaconBet(wager, code.value, edge.value).payoutSats
   return value > wager ? value : undefined
 })
-const flipping = computed(() => practice.value ? shaking.value : running.value)
+const flipping = computed(() => practice.value ? drawingPractice.value : running.value)
 const renewing = ref(false)
 const needsRenewal = computed(() => !practice.value && !!gross.value && !canFund.value &&
   needsCoinRenewal(status.value?.funding, validStake.value, true))
@@ -410,7 +415,7 @@ const capacityNotice = computed<{ message: string; wins?: number; poolLink?: boo
 })
 const outcome = computed(() => {
   if (flipping.value) return undefined
-  if (practice.value) return demoResult.value
+  if (practice.value) return practiceResult.value
   const receipt = lastReceipt.value
   if (actionError.value || recovered.value || !receipt || receipt.code !== code.value) return undefined
   return { code: code.value, roll: receipt.roll, payout: receipt.payoutSats }
@@ -430,12 +435,11 @@ watch(() => router.currentRoute.value.query.game, value => {
   if (router.currentRoute.value.path !== '/' || ticket.value) return
   const next = gameFromQuery(value)
   if (next !== game.value) {
-    cancelPracticeDraw()
     game.value = next
   }
 })
+watch([code, stake, practice], cancelPracticeDraw, { flush: 'sync' })
 watch(code, () => {
-  demoResult.value = undefined
   if (!practice.value && !ticket.value) {
     actionError.value = ''
     recovered.value = ''
@@ -444,7 +448,6 @@ watch(code, () => {
 
 function chooseGame(next: ArcadeGame) {
   if (renewing.value || (running.value && !practice.value && next === game.value)) return
-  if (next !== game.value) cancelPracticeDraw()
   if (running.value || practice.value) practice.value = true
   game.value = next
   if (!ticket.value) void router.replace({ query: { ...router.currentRoute.value.query, game: next } })
@@ -455,7 +458,6 @@ function quickPick() {
 function viewTicket() {
   const active = ticket.value
   if (!active) return
-  cancelPracticeDraw()
   practice.value = false
   const receipt = active.result?.receipt
   const pick = receipt?.code ?? active.selection?.code
@@ -498,6 +500,7 @@ const button = computed(() => {
   if (renewing.value) return { disabled: true, label: 'Renewing wallet coins…' }
   if (flipping.value) return { disabled: true, label: practice.value ? current.value.drawing :
     ticketStake.value ? 'Live · ' + formatAmount(ticketStake.value) + ' sats' : 'Checking wager…' }
+  if (practice.value && practiceDraw.value?.state === 'unavailable') return { disabled: false, label: 'Retry same draw' }
   if (practice.value) return { disabled: gross.value === undefined, label: game.value === 'coin' ? 'Flip practice coin' : current.value.action }
   if (pending.value) return { disabled: true, label: 'Waiting for wallet…' }
   if (status.value?.pending) return { disabled: true, label: 'Wager in progress' }
@@ -653,7 +656,6 @@ function setPractice(value: boolean) {
     practice.value = value
     return
   }
-  cancelPracticeDraw()
   practice.value = value
   const cap = maximum.value
   if (validStake.value === undefined || validStake.value < minimum.value || (value && cap !== undefined && validStake.value > cap)) {
@@ -672,19 +674,10 @@ function adjust(factor: number) {
 async function submit() {
   if (button.value.disabled) return
   if (practice.value) {
-    const payout = gross.value
+    const payout = practiceDraw.value?.state === 'unavailable' ? practiceDraw.value.gross : gross.value
     if (payout === undefined) return
     practice.value = true
-    const pick = code.value
-    shaking.value = true
-    demoResult.value = undefined
-    const roll = crypto.getRandomValues(new Uint8Array(1))[0] % 64
-    const reveal = () => {
-      demoResult.value = { code: pick, roll, payout: winsBeaconBet(pick, roll) ? payout : 0 }
-      shaking.value = false
-    }
-    if (matchMedia('(prefers-reduced-motion: reduce)').matches) reveal()
-    else practiceTimer = setTimeout(reveal, current.value.duration)
+    drawPractice(code.value, payout)
     return
   }
   if (!initialized.value) {

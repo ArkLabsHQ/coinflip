@@ -53,11 +53,6 @@
           <stop stop-color="#39425c" />
           <stop offset="1" stop-color="#161a2d" />
         </radialGradient>
-        <radialGradient :id="uid('glass')" cx=".29" cy=".2" r=".83">
-          <stop stop-color="#b775dc" stop-opacity=".43" />
-          <stop offset=".46" stop-color="#674084" stop-opacity=".16" />
-          <stop offset="1" stop-color="#1c1c37" stop-opacity=".61" />
-        </radialGradient>
         <radialGradient :id="uid('ball')" cx=".32" cy=".23" r=".75">
           <stop stop-color="#fff3da" />
           <stop offset=".29" stop-color="#e9b9d1" />
@@ -290,15 +285,19 @@
       <g v-else>
         <ellipse cx="310" cy="270" rx="223" ry="39" :fill="paint('shadow')" />
         <path d="M351 172Q374 208 422 212" fill="none" stroke="#18162c" stroke-width="27" stroke-linecap="round" />
-        <path d="M351 172Q374 208 422 212" fill="none" :stroke="paint('rail')" stroke-width="22" stroke-linecap="round" />
+        <path d="M351 172Q374 208 422 212" fill="none" stroke="#996438" stroke-width="22" stroke-linecap="round" />
+        <path d="M351 171Q374 207 422 210" fill="none" stroke="#e1ae61" stroke-width="18" stroke-linecap="round" />
         <path d="M351 171Q374 207 422 210" fill="none" stroke="#36344e" stroke-width="15" stroke-linecap="round" />
-        <path d="m229 225-15 32h132l-14-32Z" :fill="paint('steel')" stroke="#61617e" />
-        <path d="M211 252H350Q358 252 358 261V266H202V261Q202 252 211 252Z" :fill="paint('rail')" stroke="#946c55" />
+        <path d="m229 225-15 32h132l-14-32Z" fill="#30334c" stroke="#61617e" />
+        <path d="M211 252H350Q358 252 358 261V266H202V261Q202 252 211 252Z" fill="#744a37" stroke="#946c55" />
+        <path d="M204 260Q204 253 212 253H348Q356 253 356 260ZM204 262H356V264H204Z" fill="#ca9355" />
+        <path d="M212 254H348" stroke="#f6cf8e" stroke-linecap="round" />
         <circle cx="280" cy="150" r="103" :fill="paint('steel')" stroke="#84718a" stroke-width="2" />
         <circle cx="280" cy="150" r="98" :fill="paint('rail')" />
-        <circle cx="280" cy="150" r="95" fill="#242038" />
         <g>
-          <circle cx="280" cy="150" r="95" :fill="paint('glass')" />
+          <circle cx="280" cy="150" r="95" fill="#26223d" />
+          <path d="M194 150a86 86 0 0 1 159-45Q260 88 199 180a86 86 0 0 1-5-30Z" fill="#4a345f" />
+          <path d="M202 135a79 79 0 0 1 97-62Q224 78 202 135Z" fill="#694579" />
           <path d="M280 66v165M199 150h162M223 93l114 114M337 93 223 207" stroke="#ba9bca" stroke-opacity=".17" stroke-width="3" />
           <g class="arcade-lottery-drum">
             <g v-for="(ball, i) in lotteryBalls" :key="i" :transform="`translate(${ball.x} ${ball.y})`">

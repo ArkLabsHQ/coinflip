@@ -7,12 +7,12 @@ import { timeOfRound } from 'arkade-coinflip/dist/beacon'
 import {
   bootstrapPool, createPoolGameVault, readPoolGamePosition, type PoolBootstrapJournal,
 } from 'arkade-coinflip/dist/pool-game-vault'
-import { createTestWallet, fundWallet, sleep } from './helpers'
+import { createTestWallet, fundWallet, regtest, sleep } from './helpers'
 import { waitForIndexedResult, waitForVaultHead } from './test-helpers/await-beacon-index'
 
 it('fills six slots within exposure limits, admits a deferred lottery and skips unread orders when full', async () => {
-  const url = process.env.ARK_SERVER_URL ?? ''
-  expect(new URL(url).hostname).toMatch(/^(localhost|127\.0\.0\.1)$/)
+  const url = regtest.ark
+  expect(['localhost', '127.0.0.1', '[::1]']).toContain(new URL(url).hostname)
   const wallets: Wallet[] = []
   const clients: arkade.Arkade[] = []
   const initialNav = 600_000, edgeBps = 100, exposureBps = 2000

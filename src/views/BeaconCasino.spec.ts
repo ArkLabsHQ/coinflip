@@ -26,7 +26,7 @@ const ready = {
   maxStakeSats: 25_000, minStakeSats: 500, edgeBps: 100, depositFeeBps: 50, withdrawalFeeBps: 75,
   busy: false, shareAssetId: 'share-asset', recent: [],
 } satisfies TableStatus
-const arcade = { ...ready, arcade: true, maxStakeBps: 2000 } satisfies TableStatus
+const arcade = { ...ready, maxStakeBps: 2000 } satisfies TableStatus
 let ownerId = 0
 let cleanups: (() => void)[] = []
 
@@ -42,12 +42,12 @@ afterEach(() => {
   vi.unstubAllGlobals()
 })
 
-async function mount(component: typeof BeaconPoolView | typeof BeaconTableView, initialized = true) {
+async function mount(component: typeof BeaconPoolView | typeof BeaconTableView, initialized = true, location = '/') {
   const view = document.createElement('main')
   document.body.appendChild(view)
   const router = createRouter({
     history: createMemoryHistory(),
-    routes: ['/', '/pool', '/setup', '/how-it-works', '/bankroll', '/classic'].map(path => ({ path, component: { render: () => null } })),
+    routes: ['/', '/pool', '/setup', '/how-it-works'].map(path => ({ path, component: { render: () => null } })),
   })
   const store = createStore({
     state: () => ({
@@ -57,7 +57,7 @@ async function mount(component: typeof BeaconPoolView | typeof BeaconTableView, 
     getters: { 'ark/balance': () => 100_000 },
     actions: { 'ark/refreshBalance': vi.fn() },
   })
-  await router.push('/')
+  await router.push(location)
   const app = createApp(component).use(store).use(router)
   app.mount(view)
   cleanups.push(() => { app.unmount(); view.remove() })
@@ -81,8 +81,7 @@ type TableView = Awaited<ReturnType<typeof mount>>
 describe('Beacon casino', () => {
   it('lets a wallet-free visitor play without sending a wager', async () => {
     const table = await mount(BeaconTableView, false)
-    await vi.waitFor(() => expect(table.text()).toContain('Set up wallet'))
-    await table.submit('Practice')
+    await table.submit('Coinflip')
     table.view.querySelector<HTMLInputElement>('input[value="tails"]')!.click()
     await table.submit('Flip practice coin')
     const result = table.view.querySelector('.casino-result strong')
@@ -110,8 +109,9 @@ describe('Beacon casino', () => {
     await table.submit('Roll dice')
     const result = table.view.querySelector('.casino-result')?.textContent
     expect(result).toContain('Rolled')
+    expect(table.button('Live')?.disabled).toBe(true)
     offline.resolve(ready)
-    await vi.waitFor(() => expect(table.button('Live')?.disabled).toBe(true))
+    await vi.waitFor(() => expect(table.button('Live')?.disabled).toBe(false))
     expect(table.view.querySelector('.casino-result')?.textContent).toBe(result)
     expect(api.playTable).not.toHaveBeenCalled()
   })
@@ -136,33 +136,43 @@ describe('Beacon casino', () => {
   })
 
   it('keeps returning wallets playable when a deployment has no Arcade vault', async () => {
-    api.readTable.mockResolvedValue({ ...ready, available: false, shareAssetId: '', unconfigured: true })
+    api.readTable.mockResolvedValue({ ...ready, available: false, shareAssetId: '', reason: 'No Arcade vault' })
     const table = await mount(BeaconTableView)
     await table.submit('Spin reels')
     expect(table.button('Practice')?.getAttribute('aria-pressed')).toBe('true')
-    expect(table.view.querySelector('a[href="/classic"]')?.textContent).toBe('Play Classic')
+    expect(table.button('Live')?.disabled).toBe(true)
     expect(api.playTable).not.toHaveBeenCalled()
   })
 
   it('preserves pending recovery even with no Arcade vault configured', async () => {
-    api.readTable.mockResolvedValue({ ...ready, available: false, unconfigured: true, shareAssetId: '', pending: 'saved' })
+    api.readTable.mockResolvedValue({ ...ready, available: false, shareAssetId: '', pending: 'saved' })
     const table = await mount(BeaconTableView)
     await table.submit('Resume pending wager')
     expect(api.resumeTable).toHaveBeenCalledOnce()
     expect(api.playTable).not.toHaveBeenCalled()
   })
 
-  it('keeps new games in Practice on a coin-only vault', async () => {
-    const table = await mount(BeaconTableView)
-    await vi.waitFor(() => expect(table.text()).toContain('drand Quicknet'))
-    await table.submit('Slots')
-    expect(table.button('Live')?.disabled).toBe(true)
-    expect(table.button('Practice')?.getAttribute('aria-pressed')).toBe('true')
-    await table.submit('Spin reels')
+  it('opens the linked game before the vault responds', async () => {
+    const service = Promise.withResolvers<TableStatus>()
+    api.readTable.mockReturnValue(service.promise)
+    const table = await mount(BeaconTableView, true, '/?game=lottery')
+    expect(table.view.querySelector('h1')?.textContent).toBe('Pick 64')
+    await table.submit('Draw a ball')
+    service.resolve(ready)
+    await vi.waitFor(() => expect(table.button('Live')?.disabled).toBe(false))
+    expect(table.view.querySelector('h1')?.textContent).toBe('Pick 64')
+    await table.router.push('/')
+    await nextTick()
+    expect(table.view.querySelector('h1')?.textContent).toBe('Triple Spin')
     expect(api.playTable).not.toHaveBeenCalled()
-    await table.submit('Coinflip')
+  })
+
+  it('offers Live only when available and retains the game during wallet setup', async () => {
+    const table = await mount(BeaconTableView, false, '/?game=rocket')
     await table.submit('Live')
-    expect(table.button('Place wager')?.disabled).toBe(false)
+    await table.submit('Set up wallet')
+    await vi.waitFor(() => expect(table.router.currentRoute.value.fullPath).toBe('/setup?game=rocket'))
+    expect(api.playTable).not.toHaveBeenCalled()
   })
 
   it.each([
@@ -178,7 +188,8 @@ describe('Beacon casino', () => {
   ])('sends the committed numeric selection for $game', async ({ game, action, code, pick }) => {
     api.readTable.mockResolvedValue(arcade)
     const table = await mount(BeaconTableView)
-    await vi.waitFor(() => expect(table.view.querySelector('h1')?.textContent).toBe('Triple Spin'))
+    await table.submit('Live')
+    expect(table.view.querySelector('h1')?.textContent).toBe('Triple Spin')
     await table.submit(game)
     await pick?.(table)
     await table.submit(action + ' · 500 sats')
@@ -188,7 +199,7 @@ describe('Beacon casino', () => {
   it('updates the displayed odds, payout and stake cap with the Dice slider', async () => {
     api.readTable.mockResolvedValue(arcade)
     const table = await mount(BeaconTableView)
-    await vi.waitFor(() => expect(table.view.querySelector('h1')?.textContent).toBe('Triple Spin'))
+    await table.submit('Live')
     await table.submit('Dice')
     const summary = () => Array.from(table.view.querySelectorAll('.wager-summary dd'), node => node.textContent?.trim())
     const stake = table.view.querySelector<HTMLInputElement>('#beacon-wager')!
@@ -204,32 +215,28 @@ describe('Beacon casino', () => {
     expect(stake.value).toBe('100000')
   })
 
-  it.each([
-    { mode: 'Practice', initialized: true, source: 'Practice' },
-    { mode: 'Live', initialized: false, source: 'drand Quicknet' },
-  ])('preserves a $mode selection made before the Arcade vault loads', async ({ mode, initialized, source }) => {
+  it('keeps the first action in Practice after a live quote arrives for a connected wallet', async () => {
     const service = Promise.withResolvers<TableStatus>()
     api.readTable.mockReturnValue(service.promise)
-    const table = await mount(BeaconTableView, initialized)
-    await table.submit(mode)
-    if (!initialized) await table.submit('Coinflip')
+    const table = await mount(BeaconTableView)
+    const action = table.button('Spin reels')
+    expect(action?.disabled).toBe(false)
     service.resolve({ ...arcade, edgeBps: 200 })
-    await vi.waitFor(() => expect(table.view.querySelector('.wager-summary')?.textContent).toContain('1.96×'))
-    expect(table.button(initialized ? 'Flip practice coin' : 'Set up wallet')?.disabled).toBe(false)
-    await table.submit('Slots')
-    if (mode === 'Live') expect(table.button('Set up wallet')?.disabled).toBe(false)
-    else expect(table.button('Spin reels')?.disabled).toBe(false)
-    expect(table.button(mode)?.getAttribute('aria-pressed')).toBe('true')
-    expect(table.view.querySelector('.draw-source')?.textContent?.trim()).toBe(source)
+    await vi.waitFor(() => expect(table.button('Live')?.disabled).toBe(false))
+    expect(table.button('Spin reels')).toBe(action)
+    await table.submit('Spin reels')
+    expect(table.button('Practice')?.getAttribute('aria-pressed')).toBe('true')
     expect(api.playTable).not.toHaveBeenCalled()
   })
 
   it('previews a gross payout and sends the selected side and stake', async () => {
     api.playTable.mockResolvedValue({
-      round: 45, stakeSats: 1250, payoutSats: 2475, side: 'tails', result: 'tails', txid: 'settlement',
+      round: 45, stakeSats: 1250, payoutSats: 2475, code: 1, roll: 23, side: 'tails', result: 'tails', txid: 'settlement',
       orderTxid: 'order', signature: 'signature', randomness: 'randomness', slot: 1, ticketHex: 'ticket', edgeBps: 100,
     })
     const table = await mount(BeaconTableView)
+    await table.submit('Live')
+    await table.submit('Coinflip')
     table.view.querySelector<HTMLInputElement>('input[value="tails"]')!.click()
     table.amount('beacon-wager', '1250')
     await vi.waitFor(() => expect(table.text()).toContain('2,475'))
@@ -241,7 +248,7 @@ describe('Beacon casino', () => {
   it('uses combined wallet outputs for a wager and keeps dust change out of the stake', async () => {
     api.readTable.mockResolvedValue({ ...arcade, funding: { fresh: [700, 700], renewable: [] } })
     const table = await mount(BeaconTableView)
-    await vi.waitFor(() => expect(table.view.querySelector('h1')?.textContent).toBe('Triple Spin'))
+    await table.submit('Live')
     await table.submit('Coinflip')
 
     table.amount('beacon-wager', '1100')
@@ -260,7 +267,7 @@ describe('Beacon casino', () => {
 
   it('checks a public draw against the actual indexed settlement when connected', async () => {
     const receipt = {
-      result: 'heads', side: 'tails', stakeSats: 1000, payoutSats: 0, slot: 0, edgeBps: 100, round: 34740468,
+      result: 'heads', side: 'tails', code: 1, roll: 34, stakeSats: 1000, payoutSats: 0, slot: 0, edgeBps: 100, round: 34740468,
       ticketHex: '0ac7bd9e1b9eb861ce57ec8d911d91142db33b2e7abc1d3e1933a7c3e8ca916ee803000001256c1c6b0086db974319aae26057295fea485ba31d',
       orderTxid: 'f4153ef0a1b1ba7e675d0ea6b40dad933828cdda6c690aad93d223e9b858d9f7',
       txid: 'cf8fed796ab9d1756d9bab26f5ea4c41a15376c0aedaec990cf9bdac99cff529',
@@ -295,6 +302,7 @@ describe('Beacon casino', () => {
       return draw.promise
     })
     const table = await mount(BeaconTableView)
+    await table.submit('Live')
     await table.submit('Wheel')
     await table.submit('8')
     table.amount('beacon-wager', '1500')
@@ -334,6 +342,7 @@ describe('Beacon casino', () => {
     api.readTable.mockResolvedValueOnce(arcade).mockResolvedValue({ ...arcade, pending: 'saved' })
     api.playTable.mockReturnValue(draw.promise)
     const table = await mount(BeaconTableView)
+    await table.submit('Live')
     await table.submit('Spin reels · 500 sats')
     await table.submit('Dice')
     draw.reject(new Error('Your order is saved.'))
@@ -352,8 +361,9 @@ describe('Beacon casino', () => {
     api.readTable.mockResolvedValue({ ...ready, busy: true })
     api.playTable.mockResolvedValue(undefined)
     const table = await mount(BeaconTableView)
+    await table.submit('Live')
     await table.submit('Queue for next batch')
-    expect(api.playTable).toHaveBeenCalledExactlyOnceWith(wallet, 500, 'heads', expect.any(Function))
+    expect(api.playTable).toHaveBeenCalledExactlyOnceWith(wallet, 500, 2, expect.any(Function))
     const pool = await mount(BeaconPoolView)
     await vi.waitFor(() => expect(pool.text()).toContain('Settling a batch…'))
     expect(pool.view.querySelector<HTMLButtonElement>('.casino-primary')?.disabled).toBe(true)

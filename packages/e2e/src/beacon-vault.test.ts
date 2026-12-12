@@ -3,11 +3,11 @@ import { bootstrapPool, createPoolGameVault, readPoolGamePosition, renewPool, ty
 import { buildBeaconAdmission, buildBeaconSettlement, discoverBeaconOrders, executeBeaconStep, recoverBeaconReceipt, refundExpiredBeaconOrder, stageBeaconOrder, verifyFlipReceipt } from 'arkade-coinflip/dist/beacon-vault'
 import { futureRound, timeOfRound } from 'arkade-coinflip/dist/beacon'
 import { waitForIndexedResult, waitForVaultHead } from './test-helpers/await-beacon-index'
-import { createTestWallet, fundWallet, sleep } from './helpers'
+import { createTestWallet, fundWallet, regtest, sleep } from './helpers'
 
 it('settles independent funded tickets with one Quicknet proof, replays receipts and refunds an unfilled order', async () => {
-  const url = process.env.ARK_SERVER_URL ?? ''
-  expect(new URL(url).hostname).toMatch(/^(localhost|127\.0\.0\.1)$/)
+  const url = regtest.ark
+  expect(['localhost', '127.0.0.1', '[::1]']).toContain(new URL(url).hostname)
   const wallets: Wallet[] = []
   const clients: arkade.Arkade[] = []
   try {
@@ -23,7 +23,7 @@ it('settles independent funded tickets with one Quicknet proof, replays receipts
     let journal: PoolBootstrapJournal | undefined
     const { descriptor, snapshot } = await bootstrapPool(founder, {
       name: 'Quicknet regtest', network: 'regtest', operatorUrl: url, initialNavSats: '100000',
-      operatorFeeBps: 0, minHouseEdgeBps: 100, maxStakeBps: 2000, beacon: { depositFeeBps: 25, withdrawalFeeBps: 25 },
+      operatorFeeBps: 0, minHouseEdgeBps: 100, maxStakeBps: 2000, beacon: { games: 2, depositFeeBps: 25, withdrawalFeeBps: 25 },
     }, { load: async () => journal, save: async j => { journal = structuredClone(j) } })
     const vault = createPoolGameVault(keeper, descriptor)
     const head = (expected: { txid: string; vout: number }) =>
@@ -52,7 +52,7 @@ it('settles independent funded tickets with one Quicknet proof, replays receipts
     expect(() => buildBeaconSettlement(keeper, descriptor, accepted, '00'.repeat(48))).toThrow()
     if (process.env.BEACON_TEST_RENEWAL === '1') {
       let renewal: PoolRenewalJournal | undefined
-      const renewed = await renewPool(b, descriptor, undefined, {
+      const renewed = await renewPool(b, descriptor, {
         load: async () => renewal, save: async j => { renewal = structuredClone(j) },
       })
       expect(renewed.snapshot.batch).toEqual(accepted.state.batch)

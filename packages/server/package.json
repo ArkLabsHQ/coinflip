@@ -1,7 +1,7 @@
 {
   "name": "arkade-coinflip-server",
   "version": "0.3.20",
-  "description": "Coinflip house mode server with admin dashboard",
+  "description": "Arcade vault coordinator and operator dashboard",
   "main": "dist/index.js",
   "scripts": {
     "build": "npm run clean && tsc && node scripts/copy-assets.cjs",
@@ -17,8 +17,7 @@
     "cors": "^2.8.5",
     "eventsource": "^4.1.0",
     "express": "^4.21.0",
-    "uuid": "^11.1.0",
-    "@noble/curves": "^2.0.1"
+    "bcryptjs": "3.0.3"
   },
   "devDependencies": {
     "@types/better-sqlite3": "^7.6.12",
@@ -26,7 +25,6 @@
     "@types/eventsource": "^1.1.15",
     "@types/express": "^5.0.2",
     "@types/node": "^22.19.15",
-    "@types/uuid": "^10.0.0",
     "typescript": "^5.7.2"
   },
   "license": "MIT"

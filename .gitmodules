@@ -1,6 +1,0 @@
-[submodule "arkade-regtest"]
-	path = arkade-regtest
-	url = https://github.com/ArkLabsHQ/arkade-regtest.git
-	# Node-orchestrated Docker Compose stack (#27, now merged to master) —
-	# replaces nigiri + the compiled-Go binary; same on Windows / macOS / Linux.
-	branch = master

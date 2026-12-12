@@ -7,17 +7,15 @@ import {
   bootstrapPool, createPoolFreshInput, createPoolGameVault, readPoolGamePosition, readPoolFreshInput,
   type PoolBootstrapJournal,
 } from 'arkade-coinflip/dist/pool-game-vault.js'
-import { createTestWallet, fundWallet, sleep, waitVtxos } from './helpers'
+import { createTestWallet, fundWallet, regtest, sleep } from './helpers'
 import { stagePoolTestInput } from './test-helpers/pool-fresh'
 
-const arkUrl = process.env.ARK_SERVER_URL ?? 'http://localhost:46870'
-const publicUrl = process.env.EXECUTOR_URL ?? 'http://localhost:46882'
-const adminUrl = process.env.EXECUTOR_ADMIN_URL ?? 'http://localhost:46883'
+const { ark: arkUrl, executor: publicUrl, executorAdmin: adminUrl } = regtest
 
-it.each([
-  { phase: 'idle', version: 1 }, { phase: 'funded', version: 1 },
-  { phase: 'idle', version: 2 }, { phase: 'funded', version: 2 },
-] as const)('renews v$version $phase vault state, an order and member shares through Executor', async ({ phase, version }) => {
+it.each(['idle', 'funded'] as const)('renews %s Arcade vault state, an order and member shares through Executor', async phase => {
+  for (const endpoint of [publicUrl, adminUrl]) {
+    expect(['localhost', '127.0.0.1', '[::1]']).toContain(new URL(endpoint).hostname)
+  }
   const identity = SingleKey.fromRandomBytes()
   const wallet = await createTestWallet(identity)
   const operator = new RestOperatorProvider(arkUrl)
@@ -29,24 +27,24 @@ it.each([
     let journal: PoolBootstrapJournal | undefined
     const { descriptor } = await bootstrapPool(wallet, {
       name: 'Executor integration', initialNavSats: '100000', network: 'regtest', operatorUrl: arkUrl,
-      minHouseEdgeBps: 100, maxStakeBps: 1000, beacon: { depositFeeBps: 20, withdrawalFeeBps: 30, ...(version === 2 ? { games: 2 as const } : {}) },
+      minHouseEdgeBps: 100, maxStakeBps: 1000, beacon: { games: 2, depositFeeBps: 20, withdrawalFeeBps: 30 },
     }, { load: async () => journal, save: async value => { journal = structuredClone(value) } })
     const vault = createPoolGameVault(client, descriptor)
     const order = beaconOrderContract(client, descriptor)
     const member = createPoolFreshInput(client, descriptor)
-    const orderTxid = await stageBeaconOrder(wallet, client, descriptor, 500, version === 2 ? 2 : 'heads', async () => {}, 120)
-    const shares = (await waitVtxos(wallet)).find(coin => coin.assets?.some(asset => asset.assetId === descriptor.shareAssetId))
-    expect(shares).toBeDefined()
-    const staged = await stagePoolTestInput(client, descriptor, shares!)
+    const orderTxid = await stageBeaconOrder(wallet, client, descriptor, 500, 2, async () => {}, 120)
+    const shares = await eventually(async () => (await wallet.getSpendableVtxos({ requireSynced: true }))
+      .find(coin => coin.assets?.some(asset => asset.assetId === descriptor.shareAssetId)))
+    const staged = await stagePoolTestInput(client, descriptor, shares)
     const initialOrder = (await order.getUtxos()).find(coin => coin.txid === orderTxid)!
     expect(initialOrder).toBeDefined()
     const orderTicket = await packet(orderTxid, 44)
-    expect(hex.decode(orderTicket)[36]).toBe(version === 2 ? 2 : 0)
+    expect(hex.decode(orderTicket)[36]).toBe(2)
     const owner = await packet(staged.coin.txid, 42)
     const payout = await packet(staged.coin.txid, 43)
     let initialVault = (await readPoolGamePosition(vault, descriptor, indexer))!
     if (phase === 'funded') {
-      const admittedTxid = await stageBeaconOrder(wallet, client, descriptor, 1000, version === 2 ? 80 : 'tails', async () => {}, 120)
+      const admittedTxid = await stageBeaconOrder(wallet, client, descriptor, 1000, 80, async () => {}, 120)
       const accepted = (await discoverBeaconOrders(client, descriptor)).find(value => value.coin.txid === admittedTxid)!
       const round = futureRound(Math.floor(Date.now() / 1000), 6)
       const admission = await buildBeaconAdmission(client, descriptor, initialVault, [accepted], round).send()

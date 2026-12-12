@@ -6,7 +6,6 @@ import {
 import { RawWitness } from '@scure/btc-signer'
 import { base64, hex } from '@scure/base'
 import { schnorr } from '@noble/curves/secp256k1.js'
-import artifact from './artifact/fresh_pool_input.json'
 import memberArtifact from './artifact/beacon_member.json'
 
 const beaconMember = arkade.programFromArtifact(memberArtifact, { singleOperatorKey: true })
@@ -15,14 +14,12 @@ export function assetFields(id: string) {
   return { txid: Uint8Array.from(txid).reverse(), gidx: BigInt(groupIndex) }
 }
 import { freshPoolOwnerMessage } from './arkade-sighash'
-import { legacyEmulatorKey } from './legacy-compiler-artifact'
 import type { PoolGameDescriptor } from './pool-game-vault'
 
 export interface PoolFreshAuthorization { validUntil: number; minTTL: number; ownerSig?: Uint8Array }
 export type PoolFreshInput = NormalizedExtendedVirtualCoin & { sourceTx: Uint8Array; freshOwner: Uint8Array; freshPayout: Uint8Array }
 export type PoolFreshBuilt = { arkTx: Transaction; checkpoints: Transaction[] }
 export interface PoolFreshStageBuild extends PoolFreshBuilt { inputs: ArkTxInput[]; outputs: Array<ReturnType<Transaction['getOutput']>>; stagedInput: PoolFreshInput }
-export const freshPoolInputProgram = arkade.programFromArtifact(artifact, { singleOperatorKey: false })
 export const POOL_FRESH_MIN_TTL = 6000
 export const POOL_FRESH_MAX_TTL = 33557520
 
@@ -41,17 +38,12 @@ function payout(script: Uint8Array): Uint8Array {
 }
 
 export function createPoolFreshInput(client: arkade.Arkade, descriptor: Pick<PoolGameDescriptor, 'controlAssetId' | 'shareAssetId' | 'beacon'>): arkade.ArkadeContract {
-  if (descriptor.beacon) return new arkade.ArkadeContract(client, beaconMember, {
+  if (descriptor.beacon?.games !== 2) throw new Error('Expected a Beacon Arcade vault')
+  return new arkade.ArkadeContract(client, beaconMember, {
     operatorKey: client.operatorKey,
     controlId: assetFields(descriptor.controlAssetId), shareId: assetFields(descriptor.shareAssetId),
     recoveryMargin: BigInt(poolInputPolicy(client).recoveryMarginSeconds),
   })
-  const control = asset.AssetId.fromString(descriptor.controlAssetId), shares = asset.AssetId.fromString(descriptor.shareAssetId)
-  return new arkade.ArkadeContract(client, freshPoolInputProgram, {
-    controlTxid: Uint8Array.from(control.txid).reverse(), controlGidx: BigInt(control.groupIndex),
-    shareTxid: Uint8Array.from(shares.txid).reverse(), shareGidx: BigInt(shares.groupIndex), server: client.serverKey,
-    recoveryMargin: BigInt(poolInputPolicy(client).recoveryMarginSeconds),
-  }, { serverKey: client.serverKey, emulatorKey: legacyEmulatorKey(client) })
 }
 
 function sourceFields(gate: arkade.ArkadeContract, descriptor: Pick<PoolGameDescriptor, 'shareAssetId'>,

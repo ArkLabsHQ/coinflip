@@ -57,8 +57,6 @@
       <p>Your own coins and share lots may need a new Arkade batch before they can fund a wager or withdrawal. Review the fee, the amount returning to your wallet and any share units, then sign. To renew a share lot, open the pool and choose Withdraw. Renewal never places a wager or sells your shares.</p>
       <p>After checking the vault, your browser saves its rules so the wallet can recover pending transfers and redeem shares directly through Arkade if the casino API is down. The casino’s keeper can submit batches. A client can also submit a permitted contract transition. Quicknet supplies the draw, and the contract fixes where the payout goes.</p>
       <p>The Arkade operator’s key is used for both contract emulation and Arkade cosigning. Correct enforcement depends on that signer running the contract checks. The Arkade operator and executor must remain available for offchain recovery and timely renewal of virtual outputs. Settlement also depends on Quicknet publishing the chosen round.</p>
-      <p>Classic games and the previous community pool use their own contracts and recovery paths.</p>
-      <RouterLink class="casino-link" to="/classic-rules">Read the classic game and pool rules</RouterLink>
     </section>
   </main>
 </template>

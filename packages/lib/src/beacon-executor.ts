@@ -20,7 +20,6 @@ interface Registration {
 }
 
 export async function registerBeaconRenewals(client: arkade.Arkade, descriptor: PoolGameDescriptor, config: BeaconExecutorConfig) {
-  if (!descriptor.beacon) throw new Error('Expected a Beacon vault')
   const vaultArtifact = beaconVaultArtifact(descriptor.beacon)
   const fetcher = config.fetch ?? globalThis.fetch
   async function request<T>(base: string, path: string, body?: object): Promise<T> {

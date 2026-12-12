@@ -7,7 +7,7 @@
     <p v-if="working && !quote" role="status">{{ activity }}</p>
     <p v-else-if="error" class="casino-message is-error" role="alert">{{ error }}</p>
     <p v-else-if="state.status === 'recovery'" class="casino-muted">{{ state.error }}</p>
-    <BankrollActionDialog v-if="quote" title="Review wallet renewal" confirm-label="Sign wallet renewal"
+    <WalletActionDialog v-if="quote" title="Review wallet renewal" confirm-label="Sign wallet renewal"
       :disabled="working || disabled" @close="close" @confirm="confirm">
       <p class="casino-muted">Renew {{ quote.inputs.length }} wallet {{ quote.inputs.length === 1 ? 'output' : 'outputs' }} to keep these sats available in Arkade.</p>
       <p v-if="quotedShares" class="casino-muted">The same {{ format(quotedShares) }} share units return to your wallet. This does not redeem your shares.</p>
@@ -17,7 +17,7 @@
         <div><dt>Returned to wallet</dt><dd>{{ format(quote.estimatedOutputSats) }} sats</dd></div>
       </dl>
       <p v-if="working" class="casino-muted" role="status">{{ activity }}</p>
-    </BankrollActionDialog>
+    </WalletActionDialog>
   </div>
 </template>
 
@@ -26,8 +26,8 @@ import { computed, ref, shallowRef, watch } from 'vue'
 import { arkade, type Wallet } from '@arkade-os/sdk'
 import { hex } from '@scure/base'
 import { poolInputPolicy } from 'arkade-coinflip/dist/pool-game-vault.js'
-import BankrollActionDialog from '@/components/BankrollActionDialog.vue'
-import { normalizePoolOperatorUrl } from '@/services/bankrollVaultObserver'
+import WalletActionDialog from './WalletActionDialog.vue'
+import { endpoint } from '@/services/walletNetwork'
 import { createFundedPoolInputRenewal } from '@/services/fundedPoolInputRenewal'
 import type { FundedPoolInputRenewalDisplay, FundedPoolInputRenewalQuote } from '@/services/fundedPoolTypes'
 
@@ -63,7 +63,7 @@ async function connect(wallet: Wallet, isCurrent: () => boolean) {
       wallet, beacon: true, shareAssetId: props.shareAssetId, minimumLifetimeSeconds: poolInputPolicy(client).minTTL, isCurrent,
       context: {
         publicKey: hex.encode(await wallet.identity.xOnlyPublicKey()),
-        network, operatorUrl: normalizePoolOperatorUrl(provider.serverUrl),
+        network, operatorUrl: endpoint(provider.serverUrl),
       },
       onState: value => { if (isCurrent()) state.value = value },
     })

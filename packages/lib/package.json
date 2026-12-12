@@ -1,7 +1,7 @@
 {
   "name": "arkade-coinflip",
   "version": "0.3.20",
-  "description": "Trustless coinflip betting protocol for Ark",
+  "description": "Verifiable Quicknet games and vaults for Arkade",
   "main": "dist/index.js",
   "module": "dist/index.js",
   "types": "dist/index.d.ts",
@@ -10,11 +10,6 @@
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js",
       "require": "./dist/index.js"
-    },
-    "./arkade-win": {
-      "types": "./dist/arkade-win.d.ts",
-      "import": "./dist/arkade-win.js",
-      "require": "./dist/arkade-win.js"
     },
     "./beacon": {
       "types": "./dist/beacon/index.d.ts",
@@ -48,8 +43,7 @@
     "@arkade-os/sdk": "0.5.22",
     "@noble/curves": "2.5.0",
     "@scure/base": "^2.0.0",
-    "@scure/btc-signer": "^2.0.1",
-    "@noble/hashes": "2.5.0"
+    "@scure/btc-signer": "^2.0.1"
   },
   "devDependencies": {
     "@types/node": "^22.19.15",

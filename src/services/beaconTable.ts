@@ -19,7 +19,6 @@ export type { FlipReceipt }
 type ShareLot = ShareLotOutpoint & { shares: bigint; ready: boolean }
 export interface TableStatus {
   available: boolean
-  unconfigured?: boolean
   reason?: string
   navSats: number
   supply: bigint
@@ -27,7 +26,6 @@ export interface TableStatus {
   minStakeSats: number
   maxStakeSats: number
   maxStakeBps?: number
-  arcade?: boolean
   edgeBps: number
   depositFeeBps: number
   withdrawalFeeBps: number
@@ -54,8 +52,9 @@ function saved(key: string): SavedOrder | undefined {
   const raw = localStorage.getItem(key)
   if (!raw) return
   const order = JSON.parse(raw) as SavedOrder
-  const inputs = order.stage?.inputOutpoints
-  if (!order.descriptor?.beacon || !/^[0-9a-f]{64}$/.test(order.stage?.arkTxid) || !Array.isArray(inputs) ||
+  if (order?.descriptor?.beacon && order.descriptor.beacon.games !== 2) return
+  const inputs = order?.stage?.inputOutpoints
+  if (order?.descriptor?.beacon?.games !== 2 || !/^[0-9a-f]{64}$/.test(order.stage?.arkTxid) || !Array.isArray(inputs) ||
       inputs.length < 1 || inputs.length > MAX_BEACON_FUNDING_INPUTS ||
       inputs.some(point => !point || !/^[0-9a-f]{64}$/.test(point.txid) || !Number.isSafeInteger(point.vout) || point.vout < 0) ||
       new Set(inputs.map(point => `${point.txid}:${point.vout}`)).size !== inputs.length) {
@@ -66,7 +65,7 @@ function saved(key: string): SavedOrder | undefined {
 function cachedVault(raw: string | null): PoolGameDescriptor | undefined {
   try {
     const descriptor = JSON.parse(raw ?? 'null') as PoolGameDescriptor | null
-    if (descriptor?.beacon && typeof descriptor.controlAssetId === 'string') return descriptor
+    if (descriptor?.beacon?.games === 2 && typeof descriptor.controlAssetId === 'string') return descriptor
   } catch { /* An unreadable descriptor cannot be used for recovery. */ }
 }
 function writeVaultCache(entry: string, raw: string): boolean {
@@ -86,9 +85,7 @@ async function connect(wallet: Wallet) {
 function readableReceipt(receipt: FlipReceipt) {
   if (!receipt || !/^[0-9a-f]{64}$/.test(receipt.orderTxid) ||
     ![receipt.round, receipt.stakeSats, receipt.payoutSats, receipt.slot, receipt.edgeBps].every(Number.isSafeInteger)) return false
-  if (receipt.code === undefined) return (receipt.side === 'heads' || receipt.side === 'tails') &&
-    (receipt.result === 'heads' || receipt.result === 'tails')
-  if (receipt.roll === undefined || !Number.isInteger(receipt.roll) || receipt.roll < 0 || receipt.roll > 63) return false
+  if (!Number.isInteger(receipt.roll) || receipt.roll < 0 || receipt.roll > 63) return false
   try { gameForBet(receipt.code); return true } catch { return false }
 }
 
@@ -110,15 +107,15 @@ export async function readTable(wallet?: Wallet): Promise<TableStatus> {
     }
     state = { descriptor: null, snapshot: null, recent: [] }
   }
-  if (wallet && known?.beacon && known.network === wallet.network.name &&
-      (!state.descriptor?.beacon || (state.descriptor.controlAssetId !== known.controlAssetId &&
+  if (wallet && known && known.network === wallet.network.name &&
+      (state.descriptor?.beacon?.games !== 2 || (state.descriptor.controlAssetId !== known.controlAssetId &&
         (await pendingVaultLiquidity(wallet, known) || (await wallet.getVtxos()).some(coin =>
           coin.assets?.some(asset => asset.assetId === known.shareAssetId)))))) {
     state = { descriptor: known, snapshot: null, recent: [] }
     direct = true
   }
   const { descriptor, recent } = state
-  if (!descriptor?.beacon) return { ...unavailable, unconfigured: true, pending, reason: 'No beacon vault is open on this network.' }
+  if (descriptor?.beacon?.games !== 2) return { ...unavailable, pending, reason: 'No Arcade vault is open on this network.' }
   let funding: TableStatus['funding']
   const shareLots: ShareLot[] = []
   let snapshot = state.snapshot, liquidityPending = false
@@ -159,7 +156,7 @@ export async function readTable(wallet?: Wallet): Promise<TableStatus> {
   return {
     available: snapshot.readyForOperations, reason: snapshot.recoveryReason ??
       (direct ? 'Using your saved vault. Your wallet connects directly to Arkade.' : undefined),
-    navSats, maxStakeSats, minStakeSats: MIN_STAKE, maxStakeBps: descriptor.maxStakeBps, arcade: descriptor.beacon.games === 2,
+    navSats, maxStakeSats, minStakeSats: MIN_STAKE, maxStakeBps: descriptor.maxStakeBps,
     shareLots, supply: BigInt(snapshot.supply), busy: snapshot.phase !== 'idle', shareAssetId: descriptor.shareAssetId,
     edgeBps: descriptor.minHouseEdgeBps, depositFeeBps: descriptor.beacon.depositFeeBps,
     withdrawalFeeBps: descriptor.beacon.withdrawalFeeBps, expiresAt: snapshot.expiresAt ?? undefined,
@@ -229,6 +226,11 @@ export async function playTable(wallet: Wallet, stake: number, side: Side | numb
     if (saved(key)) throw new Error('Resume your previous wager first.')
     const descriptor = selected(wallet), client = await connect(wallet)
     try {
+      const retired = localStorage.getItem(key)
+      if (retired) {
+        localStorage.setItem(`${key}:retired:${crypto.randomUUID()}`, retired)
+        localStorage.removeItem(key)
+      }
       progress('Funding order…')
       await stageBeaconOrder(wallet, client, descriptor, stake, side, async stage => {
         localStorage.setItem(key, JSON.stringify({ descriptor, stage }))
@@ -263,7 +265,7 @@ export async function indexedTableReceipt(wallet: Wallet, orderTxid: string) {
   const client = await connect(wallet)
   try {
     const matchesOrder = (descriptor: PoolGameDescriptor | undefined): descriptor is PoolGameDescriptor => {
-      if (!descriptor?.beacon || descriptor.network !== wallet.network.name) return false
+      if (descriptor?.beacon?.games !== 2 || descriptor.network !== wallet.network.name) return false
       try { return hex.encode(beaconOrderContract(client, descriptor).pkScript) === order.script }
       catch { return false }
     }

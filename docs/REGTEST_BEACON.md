@@ -20,9 +20,7 @@ node scripts/beacon-local.mjs --api-port 49121 --admin-port 49122 --port 49123
 
 The seed uses a 1% edge, 20% aggregate exposure limit, 0.5% entry fee and 0.75% withdrawal fee. These terms stay fixed for the lifetime of this vault. The withdrawal fee is waived only when the last outstanding shares in the entire pool are redeemed.
 
-Keep the process running while you use the preview. Ctrl+C stops its API and Vite processes. The regtest containers and database persist. You can stop the shared containers, when nothing else is using them, with `npm run regtest -- --quicknet stop`. If you change server or SDK code, rebuild with `npm run build:server` before restarting the preview.
-
-Run `node scripts/beacon-local.mjs --games 1` to reopen a coin-only Beacon vault on ports 49011–49013. Its stored descriptor and share asset stay separate from Arcade. An existing data directory must match the selected game version.
+Keep the process running while you use the preview. Ctrl+C stops its API and Vite processes. The regtest containers and database persist. You can stop the shared containers, when nothing else is using them, with `npm run regtest -- stop`. If you change server or SDK code, rebuild with `npm run build:server` before restarting the preview.
 
 ## Try a funded game and a liquidity operation
 
@@ -32,7 +30,7 @@ Guests can try [all six games](ARCADE.md) in Practice. Select **Live** to enter 
 2. Fund the browser wallet with the same regtest faucet. Replace `REGTEST_ADDRESS` with that address.
 
    ```sh
-   npm run regtest -- --quicknet faucet REGTEST_ADDRESS 0.0005 --confirm
+   npm run regtest -- faucet REGTEST_ADDRESS 0.0005 --confirm
    ```
 
 3. Use the wallet's settlement action to move the confirmed deposit to Arkade. Wait for the spendable balance. If the coin is near its renewal window, review the renewal fee and sign the wallet renewal before playing. This returns funds to the same wallet. You still need to submit the wager separately.
@@ -57,15 +55,6 @@ To exercise the confirmation delay, set `COINFLIP_TEST_UNCONFIRMED=1` before run
 
 To run just the funded liquidity walkthrough, set `COINFLIP_BEACON_LIQUIDITY_ONLY=1` before running `npm run test:arcade`.
 
-With both local previews running and idle, set `COINFLIP_BEACON_LEGACY_PORT` to run the vault switch regression from PowerShell.
-
-```powershell
-$env:COINFLIP_BEACON_LEGACY_PORT = '49013'
-npm run test:arcade
-```
-
-The test uses the same browser wallet and origin when switching from the coin-only vault to Arcade. It interrupts the browser before it records that a v1 order is funded, resumes that wager under Arcade and verifies both v1 receipts after reload at mobile and desktop widths. It then places and verifies a new Arcade wager. Clear `COINFLIP_BEACON_LEGACY_PORT` to return to the six-game walkthrough.
-
 ## Funded checks
 
 With the standard Quicknet preview running, use PowerShell in a separate terminal. These tests fund independent wallets and vaults on the same local operator.
@@ -74,7 +63,6 @@ With the standard Quicknet preview running, use PowerShell in a separate termina
 $env:ARK_SERVER_URL = 'http://127.0.0.1:46870'
 $env:ESPLORA_URL = 'http://127.0.0.1:46800/api'
 $env:REGTEST_ENV = (Resolve-Path .env.regtest.quicknet).Path
-$env:COINFLIP_REGTEST_QUICKNET = '1'
 $env:REGTEST_PROJECT = 'coinflip-beacon-regtest'
 $env:REGTEST_CONTAINER_PREFIX = 'cfbeacon-'
 $env:REGTEST_BTC_CONTAINER = 'cfbeacon-bitcoin'
@@ -82,6 +70,6 @@ npm run test -w arkade-coinflip-e2e -- --runTestsByPath src/beacon-vault.test.ts
 npm run test:live -- --run src/services/beaconLiquidity.live.spec.ts
 ```
 
-The regular LP test exercises the Arcade vault, including a real renewal of the test wallet’s share asset under an early renewal threshold. The short profile also covers the original coin-only vault.
+The regular LP test exercises the Arcade vault, including a real renewal of the test wallet’s share asset under an early renewal threshold.
 
-The [CI jobs](../.github/workflows/e2e.yml) also run a shorter 7,168-second tree on a fresh stack for forced renewal. The vault suite uses `BEACON_TEST_RENEWAL=1`, the LP suite uses `BEACON_TEST_LP_RENEWAL=1` and the separate `src/beacon-executor.test.ts` exercises idle and funded states for both vault versions. It checks that Executor renewal preserves the original ticket, member authorization, assets, balances and any accepted draw. The normal preview has a longer lifetime and will not immediately enter the renewal window. Use a separate Compose project, port range, container prefix and environment file to run the shorter test alongside it.
+The [CI jobs](../.github/workflows/e2e.yml) also run a shorter 7,168-second tree on a fresh stack for forced renewal. The vault suite uses `BEACON_TEST_RENEWAL=1`, the LP suite uses `BEACON_TEST_LP_RENEWAL=1` and the separate `src/beacon-executor.test.ts` exercises idle and funded states for Arcade. It checks that Executor renewal preserves the original ticket, member authorization, assets, balances and any accepted draw. The normal preview has a longer lifetime and will not immediately enter the renewal window. Use a separate Compose project, port range, container prefix and environment file to run the shorter test alongside it.

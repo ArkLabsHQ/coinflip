@@ -1,46 +1,35 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createApp, defineComponent, h, nextTick } from 'vue'
 import { createMemoryHistory, createRouter } from 'vue-router'
 import { createStore } from 'vuex'
-import RootApp from './App.vue'
+import App from './App.vue'
 
-const pool = vi.hoisted(() => {
-  const dispose = vi.fn()
-  return { dispose, start: vi.fn(() => dispose) }
-})
-const funded = vi.hoisted(() => {
-  const dispose = vi.fn()
-  return { dispose, start: vi.fn(() => dispose) }
-})
-vi.mock('@/composables/useBankrollPool', () => ({ useBankrollPool: () => ({ start: pool.start }) }))
-vi.mock('@/composables/useFundedPool', () => ({ useFundedPool: () => ({ start: funded.start }) }))
 vi.mock('@/components/WalletDrawer.vue', async () => {
   const { defineComponent, h } = await import('vue')
   return {
     default: defineComponent({
-      props: { open: Boolean, dismissible: Boolean },
+      props: { open: Boolean },
       emits: ['update:open'],
       setup(props, { emit }) {
-        return () => h('aside', {
-          'data-test': 'wallet-drawer', 'data-open': String(props.open),
-          'data-dismissible': String(props.dismissible),
-        }, [h('button', { 'data-test': 'dismiss-wallet', onClick: () => {
-          if (props.dismissible) emit('update:open', false)
-        } }, 'Close wallet')])
+        return () => h('aside', { 'data-open': String(props.open) }, [
+          h('button', { 'data-test': 'close-wallet', onClick: () => emit('update:open', false) }, 'Close wallet'),
+        ])
       },
     }),
   }
 })
 
 const cleanups = new Set<() => void>()
-beforeEach(() => vi.clearAllMocks())
-afterEach(() => cleanups.forEach(cleanup => cleanup()))
+afterEach(() => {
+  cleanups.forEach(cleanup => cleanup())
+  cleanups.clear()
+})
 
 async function mountShell(path: string, options: { initialized?: boolean; synced?: boolean; balance?: number; status?: string } = {}) {
   const connect = vi.fn()
   const store = createStore({
     state: () => ({
-      wallet: { isInitialized: options.initialized ?? true },
+      wallet: { isInitialized: options.initialized ?? true, publicKey: 'key' },
       balance: options.balance ?? 0,
       ark: { status: options.status ?? 'connected', balanceSynced: options.synced ?? false },
     }),
@@ -50,135 +39,85 @@ async function mountShell(path: string, options: { initialized?: boolean; synced
   const page = defineComponent({
     emits: ['open-wallet'],
     setup(_props, { emit }) {
-      return () => h('button', { 'data-test': 'open-wallet', onClick: () => emit('open-wallet') }, 'Wallet')
+      return () => h('button', { 'data-test': 'page-wallet', onClick: () => emit('open-wallet') }, 'Fund wallet')
     },
   })
   const router = createRouter({
     history: createMemoryHistory(),
-    routes: ['/', '/pool', '/how-it-works', '/classic', '/bankroll', '/history', '/setup'].map(route => ({ path: route, component: page })),
+    routes: ['/', '/pool', '/how-it-works', '/setup'].map(path => ({ path, component: page })),
   })
   await router.push(path)
   const host = document.createElement('div')
   document.body.appendChild(host)
-  const app = createApp(RootApp).use(router).use(store)
+  const app = createApp(App).use(router).use(store)
   app.mount(host)
-  await router.isReady()
   await nextTick()
-  const unmount = () => { app.unmount(); host.remove(); cleanups.delete(unmount) }
-  cleanups.add(unmount)
-  const drawer = () => host.querySelector<HTMLElement>('[data-test="wallet-drawer"]')!
-  return { host, router, store, drawer, unmount, connect }
+  cleanups.add(() => { app.unmount(); host.remove() })
+  const drawerOpen = () => host.querySelector('aside')?.getAttribute('data-open')
+  const wallet = () => host.querySelector<HTMLButtonElement>('.casino-wallet-button')!
+  return { host, router, store, drawerOpen, wallet, connect }
 }
 
-describe('App wallet and mode lifecycle', () => {
-  it('connects an existing wallet on a direct funded bankroll visit without opening its drawer', async () => {
-    const { connect, drawer, store } = await mountShell('/bankroll', { status: 'disconnected' })
+describe('Arcade wallet in the site header', () => {
+  it.each(['/', '/pool'])('connects an existing wallet on %s and keeps the drawer closed', async path => {
+    const { connect, drawerOpen } = await mountShell(path, { status: 'disconnected' })
     expect(connect).toHaveBeenCalledOnce()
-    expect(drawer().dataset.open).toBe('false')
-    store.state.ark.status = 'error'
-    await nextTick()
-    expect(connect).toHaveBeenCalledOnce()
+    expect(drawerOpen()).toBe('false')
   })
 
-  it.each([{ initialized: false, path: '/bankroll' }, { initialized: true, path: '/bankroll?view=practice' }])('keeps $path wallet access optional when initialized=$initialized', async ({ initialized, path }) => {
-    const { connect, drawer } = await mountShell(path, { initialized, status: 'disconnected' })
+  it('lets guests read the rules and open setup from the header', async () => {
+    const { host, connect, drawerOpen } = await mountShell('/how-it-works', { initialized: false, status: 'disconnected' })
     expect(connect).not.toHaveBeenCalled()
-    expect(drawer().dataset.open).toBe('false')
+    expect(drawerOpen()).toBe('false')
+    expect(host.querySelector('.casino-wallet-button')?.getAttribute('href')).toBe('/setup')
+    expect(Array.from(host.querySelectorAll('nav a'), link => link.getAttribute('href'))).toEqual(['/', '/pool', '/how-it-works'])
   })
 
-  it('does not open funding before the zero balance is synchronized', async () => {
-    const { drawer } = await mountShell('/')
-    expect(drawer().dataset.open).toBe('false')
-    expect(drawer().dataset.dismissible).toBe('true')
+  it('returns a guest to Liquidity after setup', async () => {
+    const { host } = await mountShell('/pool', { initialized: false, status: 'disconnected' })
+    expect(host.querySelector('.casino-wallet-button')?.getAttribute('href')).toBe('/setup?returnTo=/pool')
   })
 
-  it('opens the funding drawer only after an empty wallet is confirmed', async () => {
-    const { store, drawer } = await mountShell('/classic')
+  it('retains the selected game when a guest opens wallet setup', async () => {
+    const { host } = await mountShell('/?game=wheel', { initialized: false, status: 'disconnected' })
+    expect(host.querySelector('.casino-wallet-button')?.getAttribute('href')).toBe('/setup?game=wheel')
+  })
+
+  it('keeps the drawer optional when balance is zero', async () => {
+    const { drawerOpen, wallet, host } = await mountShell('/', { synced: true })
+    expect(drawerOpen()).toBe('false')
+    expect(wallet().textContent?.trim()).toBe('0 sats')
+    wallet().click()
+    await nextTick()
+    expect(drawerOpen()).toBe('true')
+    host.querySelector<HTMLButtonElement>('[data-test="close-wallet"]')!.click()
+    await nextTick()
+    expect(drawerOpen()).toBe('false')
+  })
+
+  it('shows only a synced balance and clears it on disconnect', async () => {
+    const { wallet, store } = await mountShell('/', { balance: 12_000 })
+    expect(wallet().textContent?.trim()).toBe('Wallet')
     store.state.ark.balanceSynced = true
     await nextTick()
-    expect(drawer().dataset.open).toBe('true')
-    expect(drawer().dataset.dismissible).toBe('false')
-  })
-
-  it('closes automatic funding on bankroll navigation and ignores later empty balance updates', async () => {
-    const { router, store, drawer } = await mountShell('/classic', { synced: true })
-    expect(drawer().dataset.open).toBe('true')
-    await router.push('/bankroll')
-    await nextTick()
-    expect(drawer().dataset.open).toBe('false')
-    expect(drawer().dataset.dismissible).toBe('true')
-    store.state.ark.balanceSynced = false
-    await nextTick()
-    store.state.ark.balanceSynced = true
-    await nextTick()
-    expect(drawer().dataset.open).toBe('false')
-  })
-
-  it.each(['/', '/pool'])('keeps the wallet optional at %s even with a confirmed zero balance', async path => {
-    const { drawer, host } = await mountShell(path, { synced: true })
-    expect(drawer().dataset.open).toBe('false')
-    host.querySelector<HTMLButtonElement>('.casino-wallet-button')!.click()
-    await nextTick()
-    expect(drawer().dataset.open).toBe('true')
-    expect(drawer().dataset.dismissible).toBe('true')
-  })
-
-  it('keeps wallet-free bankroll practice free of automatic funding UI', async () => {
-    const { host, drawer } = await mountShell('/bankroll', { initialized: false, synced: true })
-    expect(drawer().dataset.open).toBe('false')
-    expect(drawer().dataset.dismissible).toBe('true')
-    expect(host.querySelector('.float-pill')).toBeNull()
-  })
-
-  it('does not duplicate the bankroll header wallet button', async () => {
-    const { host } = await mountShell('/bankroll', { synced: true, balance: 12_000 })
-    expect(host.querySelector('.float-pill')).toBeNull()
-  })
-
-  it('withholds the floating wallet balance until sync and clears it on disconnect', async () => {
-    const { host, store } = await mountShell('/history', { balance: 12_000 })
-    const balance = () => host.querySelector('.balance-num')?.textContent
-    expect(balance()).toBe('—')
-    store.state.ark.balanceSynced = true
-    await nextTick()
-    expect(balance()).toBe((12_000).toLocaleString())
+    expect(wallet().textContent).toContain('12,000')
     store.state.ark.status = 'disconnected'
     await nextTick()
-    expect(balance()).toBe('—')
-    store.state.balance = 0
-    store.state.ark.status = 'connected'
-    await nextTick()
-    expect(balance()).toBe('0')
+    expect(wallet().textContent?.trim()).toBe('Wallet')
   })
 
-  it('preserves explicit wallet requests in bankroll mode', async () => {
-    const { drawer } = await mountShell('/bankroll?wallet=open', { synced: true })
-    expect(drawer().dataset.open).toBe('true')
-    expect(drawer().dataset.dismissible).toBe('true')
+  it('opens the wallet from a deep link and clears only its query on close', async () => {
+    const { host, drawerOpen, router } = await mountShell('/?game=wheel&wallet=open')
+    expect(drawerOpen()).toBe('true')
+    host.querySelector<HTMLButtonElement>('[data-test="close-wallet"]')!.click()
+    await vi.waitFor(() => expect(router.currentRoute.value.query).toEqual({ game: 'wheel' }))
+    expect(drawerOpen()).toBe('false')
   })
 
-  it('allows the funding drawer to close once funds arrive', async () => {
-    const { host, store, drawer } = await mountShell('/classic', { synced: true })
-    store.state.balance = 10_000
+  it('honors wallet requests from the active page', async () => {
+    const { host, drawerOpen } = await mountShell('/pool')
+    host.querySelector<HTMLButtonElement>('[data-test="page-wallet"]')!.click()
     await nextTick()
-    expect(drawer().dataset.dismissible).toBe('true')
-    host.querySelector<HTMLButtonElement>('[data-test="dismiss-wallet"]')!.click()
-    await nextTick()
-    expect(drawer().dataset.open).toBe('false')
-  })
-
-  it('starts pool observation once per app mount and disposes it on unmount', async () => {
-    const { router, store, unmount } = await mountShell('/bankroll')
-    expect(pool.start).toHaveBeenCalledExactlyOnceWith(store)
-    expect(funded.start).toHaveBeenCalledExactlyOnceWith(store)
-    await router.push('/history')
-    await nextTick()
-    expect(pool.start).toHaveBeenCalledTimes(1)
-    expect(funded.start).toHaveBeenCalledTimes(1)
-    expect(pool.dispose).not.toHaveBeenCalled()
-    expect(funded.dispose).not.toHaveBeenCalled()
-    unmount()
-    expect(pool.dispose).toHaveBeenCalledOnce()
-    expect(funded.dispose).toHaveBeenCalledOnce()
+    expect(drawerOpen()).toBe('true')
   })
 })

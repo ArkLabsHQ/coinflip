@@ -2,7 +2,7 @@
 
 CoinFlip’s open table uses a future [drand Quicknet](https://docs.drand.love/developer/) round and a circulating Arkade asset for claims on the pool. The game has no house secret, player reveal, or casino signing key. The [Heroes beacon](https://github.com/Kukks/Arkade-Heroes/tree/main/packages/beacon) inspired the design. This implementation uses Quicknet’s three-second BLS12-381 rounds, with a group key pinned in Spellbook's `lib/quicknet.ark` and `quicknet` TypeScript export. See the [contract layout](../contracts/README.md#beacon).
 
-The default local preview uses the [Arcade vault](ARCADE.md). It supports mixed batches of six games. The original coin-only vault remains available with its own address, share asset and recovery path.
+The [Arcade vault](ARCADE.md) supports mixed batches across six games.
 
 ## Who can move what
 
@@ -34,7 +34,7 @@ The order extension’s packet 44 has 58 bytes. The SDK places the payout witnes
 
 Admission records the ordered tickets in packet 36 and the four-byte round in 37. Packet 32 is outstanding supply, 33 and 34 remain zero, and 35 is the idle or funded flag. The operator’s clock must be inside the twelve seconds preceding the round and more than one second before its scheduled time. Default selection adds four seconds then chooses the next scheduled round. The SDK places an order for 45 seconds. Unaccepted orders can be refunded after that time. A funded order cannot be cancelled.
 
-The contract verifies the compressed 48-byte signature against the pinned key and the SHA-256 digest of the eight-byte big-endian round. Packet 45 on settlement publishes the same signature. The round randomness is SHA-256 of the signature. Each ticket gets its own draw. For coinflip, the following calculation applies to both vault versions.
+The contract verifies the compressed 48-byte signature against the pinned key and the SHA-256 digest of the eight-byte big-endian round. Packet 45 on settlement publishes the same signature. The round randomness is SHA-256 of the signature. Each ticket gets its own draw. For coinflip, the result uses the low bit of the first digest byte.
 
 ```text
 digest = SHA256(UTF8("coinflip/quicknet/v1") || signature || ticket || uint8(slot))

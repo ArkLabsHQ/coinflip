@@ -12,7 +12,7 @@ it('requires the enforced 6000-second lifetime plus the quote horizon before adv
   const now = 1_900_000_000_000, clock = jest.spyOn(Date, 'now').mockReturnValue(now)
   const position = (seconds?: number): PoolGamePosition => ({ coin: { txid: '11'.repeat(32), vout: 0, value: 1330,
     ...(seconds === undefined ? {} : { expiresAt: new Date(now + seconds * 1000) }) }, sourceTx: new Uint8Array(),
-  state: { navSats: 1000n, supply: 100n, accruedFeesSats: 0n, carriedLossSats: 0n, phase: 'idle' } })
+  state: { navSats: 1000n, supply: 100n, phase: 'idle' } })
   try {
     expect(poolGameSnapshot(position(6061)).readyForOperations).toBe(true)
     for (const remaining of [undefined, 3601, 5000, 6000, 6060]) {

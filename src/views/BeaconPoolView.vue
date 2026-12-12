@@ -121,7 +121,6 @@
       <div class="casino-pool-rules">
         <p>The pool keeps the fees shown in each quote. Higher multipliers lower the maximum stake to limit what the pool can lose.</p>
         <p>Pool capital is at risk. Redeem shares at their current value when the pool is ready.</p>
-        <p>Shares in the previous community bankroll are managed from the <RouterLink to="/bankroll" class="casino-link">legacy pool</RouterLink>.</p>
       </div>
     </section>
   </main>
@@ -136,7 +135,7 @@ import { formatAmount, needsCoinRenewal, parseSats, percentage, useBeaconTable }
 import { depositTable, resumeLiquidity, withdrawTable } from '@/services/beaconTable'
 import type { ShareLotOutpoint } from '@/services/beaconLiquidity'
 import { quoteVaultDeposit, quoteVaultWithdrawal } from 'arkade-coinflip/token-vault'
-import { BANKROLL_SHARE_UNITS_PER_SAT } from 'arkade-coinflip'
+import { POOL_SHARE_UNITS_PER_SAT } from 'arkade-coinflip'
 
 const emit = defineEmits<{ 'open-wallet': [] }>()
 const router = useRouter()
@@ -180,7 +179,7 @@ const withdrawalAmount = computed(() => {
   const parsed = /^(\d{0,7})(?:\.(\d{0,6}))?$/.exec(amount.value.trim().replace(decimal, '.'))
   if (!parsed) return 0n
   const [, whole, fraction = ''] = parsed
-  return BigInt(whole || '0') * BANKROLL_SHARE_UNITS_PER_SAT + BigInt(fraction.padEnd(6, '0'))
+  return BigInt(whole || '0') * POOL_SHARE_UNITS_PER_SAT + BigInt(fraction.padEnd(6, '0'))
 })
 const quote = computed(() => {
   const market = status.value
@@ -255,8 +254,8 @@ function setAction(value: boolean) {
 }
 
 function formatShares(units: bigint, grouped = true) {
-  const whole = units / BANKROLL_SHARE_UNITS_PER_SAT
-  const fraction = String(units % BANKROLL_SHARE_UNITS_PER_SAT).padStart(6, '0').replace(/0+$/, '')
+  const whole = units / POOL_SHARE_UNITS_PER_SAT
+  const fraction = String(units % POOL_SHARE_UNITS_PER_SAT).padStart(6, '0').replace(/0+$/, '')
   const wholeText = grouped ? formatAmount(whole) : String(whole)
   return fraction ? `${wholeText}${grouped ? decimal : '.'}${fraction}` : wholeText
 }

@@ -12,18 +12,9 @@
             <span class="balance-unit">sats</span>
           </div>
         </div>
-        <button v-if="dismissible" class="close-btn" @click="close" aria-label="Close">&times;</button>
-        <!-- Reported as "'Add funds to play' button is not clickable. i have to
-             go to 'receive' -> 'request testnet faucet'". It was a <span>
-             wearing the pill styling below, so it read as a button and did
-             nothing. It's a real control now: it lands on the tab that funds
-             the wallet, and scrolls it back into view so a click always
-             visibly does something. -->
-        <button v-else class="must-fund-hint" @click="goFund">Add funds to play</button>
+        <button class="close-btn" @click="close" aria-label="Close">&times;</button>
       </header>
 
-      <!-- Connection state banner — gates all action buttons so we can't
-           hit the "Swap service not initialized" race again. -->
       <div v-if="arkStatus !== 'connected'" class="conn-banner" :class="arkStatus">
         <span class="spinner" v-if="arkStatus === 'connecting'" />
         <span class="dot" v-else :class="arkStatus" />
@@ -36,25 +27,19 @@
       <div v-if="boardingBalance > 0" class="boarding-status">
         <span class="boarding-dot"></span>
         {{ boardingBalance.toLocaleString() }} sats boarding
-        <span class="text-muted">&mdash; settling into Ark</span>
+        <span class="text-muted">&mdash; {{ hasConfirmedBoarding ? 'settling into Ark' : 'awaiting confirmation' }}</span>
       </div>
 
       <div class="drawer-tabs" role="group" aria-label="Wallet sections">
         <button :class="['tab', { active: tab === 'receive' }]" :aria-pressed="tab === 'receive'" @click="tab = 'receive'">Receive</button>
         <button :class="['tab', { active: tab === 'send' }]" :aria-pressed="tab === 'send'" @click="tab = 'send'">Send</button>
         <button :class="['tab', { active: tab === 'activity' }]" :aria-pressed="tab === 'activity'" @click="tab = 'activity'">Activity</button>
-        <button :class="['tab', { active: tab === 'bankroll' }]" :aria-pressed="tab === 'bankroll'" @click="tab = 'bankroll'">Bankroll</button>
         <button :class="['tab', { active: tab === 'settings' }]" :aria-pressed="tab === 'settings'" @click="tab = 'settings'">Settings</button>
       </div>
 
-      <div class="drawer-body" ref="bodyEl">
+      <div class="drawer-body">
         <!-- ── Receive (unified BIP-21 + copy sheet) ─────────────── -->
         <section v-if="tab === 'receive'" class="section-body">
-          <!-- Unified QR: encodes bitcoin:<onchain>?ark=<arkAddr>&lightning=<lnurl|bolt11>
-               so a generic BIP-21 wallet pays on-chain, an Ark wallet uses
-               the off-chain `ark=` leg, and a Lightning wallet pays the
-               `lightning=` leg (LNURL when amountless, BOLT11 when an
-               amount has been set). -->
           <div class="recv-block recv-qr-block">
             <QrCode v-if="qrValue" :value="qrValue" :size="244" @copy="copyText(qrValue)" title="Tap to copy" />
             <div v-else class="qr-skeleton">{{ ready ? 'Generating…' : 'Connecting…' }}</div>
@@ -67,12 +52,7 @@
               </div>
               <template v-else>
                 <div v-if="depositInvoice" class="qr-meta-label">Lightning invoice ({{ Number(depositAmount).toLocaleString() }} sats)</div>
-                <div v-else-if="lnurlStatus === 'open'" class="qr-meta-label">Pay any amount &middot; on-chain + Ark + Lightning</div>
-                <div v-else-if="lnurlStatus === 'opening'" class="qr-meta-label hint">Connecting to LNURL server&hellip;</div>
-                <div v-else-if="lnurlStatus === 'error'" class="qr-meta-label hint error-hint" :title="lnurlError || ''">
-                  Lightning receive unavailable (server error)
-                </div>
-                <div v-else-if="lnurlStatus === 'disabled'" class="qr-meta-label hint">Lightning receive unavailable (no LNURL server configured)</div>
+                <div v-else class="qr-meta-label">Ark or on-chain deposit</div>
               </template>
             </div>
             <div class="qr-actions">
@@ -88,10 +68,6 @@
               </button>
             </div>
 
-            <!-- Method picker: choosing a row swaps the QR to that payload's
-                 RAW value (unified URI, ark, on-chain, LNURL, BOLT11) so
-                 wallet dialects that don't parse BIP-21 can scan the exact
-                 string they need. Tap the QR afterwards to copy it. -->
             <div v-if="copySheetOpen" class="copy-sheet">
               <button v-for="opt in copyOptions" :key="opt.id" class="copy-sheet-item"
                       :class="{ active: opt.id === selectedPayloadId }" @click="selectPayload(opt)">
@@ -100,9 +76,6 @@
               </button>
             </div>
 
-            <!-- Amount form: only for fixed-amount BOLT11 via a solver
-                 swap. Amountless LN receive is handled by the LNURL session
-                 above. -->
             <div v-if="showAmountForm && !depositInvoice" class="amt-form">
               <div class="input-row">
                 <input class="input" type="number" v-model.number="depositAmount" placeholder="Amount in sats"
@@ -124,22 +97,8 @@
             <button class="btn-outline btn-sm" @click="requestFaucet">Request Testnet Faucet</button>
           </div>
 
-          <!-- On-chain boarding — only the settle/banner block now; the
-               address itself is in the unified QR + copy sheet. -->
-          <div class="recv-block">
+          <div v-if="boardingBalance || hasRecoverable" class="recv-block">
             <div class="block-label">On-chain status</div>
-            <div v-if="boardingUtxos.length > 0" class="boarding-list">
-              <div v-for="utxo in boardingUtxos" :key="utxo.outpoint.txid + ':' + utxo.outpoint.vout" class="boarding-item">
-                <span class="boarding-dot"></span>
-                <span class="mono">{{ Number(utxo.amount).toLocaleString() }} sats</span>
-                <span class="text-muted boarding-conf">
-                  {{ utxo.confirmations ? utxo.confirmations + ' conf' : 'unconfirmed' }}
-                </span>
-              </div>
-            </div>
-            <!-- Info banner: boarding UTXO(s) still waiting for on-chain
-                 confirmation. Settling them now would fail — Ark batches
-                 require ≥ 1 confirmation. -->
             <div v-if="hasUnconfirmedBoarding" class="info-banner">
               <span class="info-icon">⏳</span>
               <span class="info-text">
@@ -220,9 +179,8 @@
           </div>
           <div v-else class="tx-list">
             <div v-for="act in activityHistory" :key="act.id" class="tx-row">
-              <div class="tx-dir" :class="payoutPending(act) ? 'awaiting' : (act.amount >= 0 ? 'received' : 'sent')">
-                <span v-if="payoutPending(act)">&hellip;</span>
-                <span v-else-if="act.amount >= 0">&#9660;</span>
+              <div class="tx-dir" :class="act.amount >= 0 ? 'received' : 'sent'">
+                <span v-if="act.amount >= 0">&#9660;</span>
                 <span v-else>&#9650;</span>
               </div>
               <div class="tx-body">
@@ -231,31 +189,17 @@
                     {{ act.intent?.label || (act.amount >= 0 ? 'Received' : 'Sent') }}
                     <span v-if="act.intent?.kind === 'boarding'" class="tx-badge boarding">Boarding</span>
                   </span>
-                  <!-- A won game whose payout leg hasn't been indexed yet groups
-                       ONLY the outgoing stake, so this net would read as the exact
-                       negative of the wager on a row that also says "won". Withhold
-                       the number until the incoming leg lands rather than publish a
-                       figure we know contradicts the outcome. -->
-                  <span v-if="payoutPending(act)" class="tx-amount awaiting">paying out&hellip;</span>
-                  <span v-else class="tx-amount" :class="act.amount >= 0 ? 'received' : 'sent'">
+                  <span class="tx-amount" :class="act.amount >= 0 ? 'received' : 'sent'">
                     {{ act.amount >= 0 ? '+' : '−' }}{{ Math.abs(act.amount).toLocaleString() }}
                     <span class="tx-unit">sats</span>
                   </span>
                 </div>
-                <!-- What was actually bet, for game rows: stake · win chance · outcome. -->
-                <div v-if="detailOf(act)" class="tx-detail text-muted">{{ detailOf(act) }}</div>
                 <div class="tx-bottom">
                   <span class="tx-time text-muted">{{ formatRelative(act.createdAt) }}</span>
-                  <!-- `Activity.settled` means "every member tx PRESENT is
-                       settled", not "every leg has arrived", so an incomplete
-                       group still reports Settled. Say what's actually true. -->
-                  <span class="tx-status" :class="payoutPending(act) || !act.settled ? 'pending' : 'settled'">
-                    {{ payoutPending(act) ? 'Paying out' : (act.settled ? 'Settled' : 'Pending') }}
+                  <span class="tx-status" :class="act.settled ? 'settled' : 'pending'">
+                    {{ act.settled ? 'Settled' : 'Pending' }}
                   </span>
                 </div>
-                <!-- Every member tx, not just the first: a game groups its co-fund
-                     and settle, and "3 transactions grouped" gave no way to look
-                     any of them up. Click the id to copy, ↗ to open the explorer. -->
                 <div v-for="(t, i) in act.txs" :key="`${i}:${txidOf(t)}`" class="tx-id-row">
                   <span class="tx-id mono" :title="txidOf(t)" @click="copyText(txidOf(t))">
                     {{ txidOf(t).slice(0, 12) }}…{{ txidOf(t).slice(-8) }}
@@ -274,7 +218,6 @@
           </div>
         </section>
 
-        <BankrollWalletSummary v-if="tab === 'bankroll'" @open-bankroll="openBankroll" />
 
         <!-- ── Settings ───────────────────────────────────────────── -->
         <section v-if="tab === 'settings'" class="settings-section">
@@ -283,10 +226,6 @@
             {{ resyncing ? 'Resyncing…' : 'Resync Wallet Data' }}
           </button>
           <p class="text-muted mono resync-hint">Clears cached balance/VTXOs and re-syncs from the server. Keeps your key — use after a node/chain reset.</p>
-          <button class="btn-outline" :disabled="restoring" @click="restoreGames">
-            {{ restoring ? 'Restoring…' : 'Restore Games from Server' }}
-          </button>
-          <p class="text-muted mono resync-hint">Fetches your game history from the server, signed with your wallet key. Stalled games recover automatically.</p>
           <button class="btn-outline" @click="copyDiagnostics">Copy Diagnostics</button>
           <p class="text-muted mono resync-hint">Copies recent errors + app/network info to your clipboard, so you can paste them when reporting a problem. No keys or funds are included.</p>
           <button class="btn-danger" @click="showDeleteConfirm = true">Delete Wallet</button>
@@ -303,7 +242,7 @@
         <div v-if="showKey" class="overlay" @click.self="showKey = false">
           <div class="modal-card casino-card-glow">
             <h3 class="modal-title text-gold">Wallet Backup</h3>
-            <p class="modal-desc text-muted">Your recovery phrase (or legacy key). Save it securely; never share it.</p>
+            <p class="modal-desc text-muted">Save your recovery phrase or key somewhere secure.</p>
             <div class="key-display" @click="copyText(privateKey)">
               <ol v-if="phraseWords.length" class="mnemonic-grid">
                 <li v-for="(word, i) in phraseWords" :key="i" class="mnemonic-word">{{ word }}</li>
@@ -339,33 +278,6 @@
         </div>
       </transition>
 
-      <!-- Restore Games Result Modal -->
-      <transition name="fade">
-        <div v-if="showRestore" class="overlay" @click.self="showRestore = false">
-          <div class="modal-card casino-card-glow">
-            <h3 class="modal-title text-gold">Restored Games</h3>
-            <p v-if="restoreError" class="modal-desc error-hint">{{ restoreError }}</p>
-            <p v-else-if="restoredGames.length === 0" class="modal-desc text-muted">No games found for this wallet.</p>
-            <p v-else class="modal-desc text-muted">
-              {{ restoredGames.length }} game{{ restoredGames.length === 1 ? '' : 's' }} found.
-            </p>
-            <div v-if="restoredGames.length > 0" class="restore-list">
-              <div v-for="g in restoredGames" :key="g.gameId" class="restore-row">
-                <div class="restore-top">
-                  <span class="restore-tier mono">{{ g.tier.toLocaleString() }} <span class="restore-unit">sats</span></span>
-                  <span class="restore-outcome" :class="outcomeClass(g)">{{ outcomeLabel(g) }}</span>
-                </div>
-                <div class="restore-bottom">
-                  <span class="restore-status">{{ g.status }}</span>
-                  <span class="restore-time text-muted">{{ formatRestoreDate(g.createdAt) }}</span>
-                </div>
-              </div>
-            </div>
-            <button class="btn-outline" @click="showRestore = false">Close</button>
-          </div>
-        </div>
-      </transition>
-
       <transition name="toast">
         <div v-if="toastMsg" class="toast" :class="toastType">{{ toastMsg }}</div>
       </transition>
@@ -374,25 +286,20 @@
 </template>
 
 <script lang="ts">
-import { defineComponent, computed, ref, watch, nextTick, onUnmounted } from 'vue'
+import { defineComponent, computed, ref, watch, onUnmounted } from 'vue'
 import { useStore } from 'vuex'
 import { useRouter } from 'vue-router'
 import { isValidArkAddress, type ArkTransaction } from '@arkade-os/sdk'
 import { createLnDeposit as doLnDeposit, waitForDeposit, sendPayment, invoiceSats } from '@/services/swaps'
-import { getSDKWallet } from '@/store/modules/ark/walletRuntime'
 import { useBoardingConfirmation } from '@/composables/useBoardingConfirmation'
 import { copyToClipboard } from '@/utils/clipboard'
 import { isCredentialBackupSupported, saveWalletToBrowser } from '@/utils/credentialBackup'
-import type { GameSummary } from '@/services/api'
 import { detectLnurlInput, resolveLnurlToInvoice } from '@/utils/lnurl'
 import { encodeBip21 } from '@/utils/bip21'
 import { explorerTxUrl } from '@/utils/explorerUrl'
 import { getErrorMessage, friendlyError } from '@/utils/errors'
 import { logDiag, formatDiagnostics } from '@/utils/diagnosticsLog'
-import { isPayoutPending } from '@/store/modules/ark/gameActivityResolver'
-import { openLnurlSession, lnurlServerForNetwork, type LnurlSession } from '@/services/lnurlSession'
 import QrCode from '@/components/QrCode.vue'
-import BankrollWalletSummary from '@/components/BankrollWalletSummary.vue'
 
 type SendKind = 'empty' | 'lightning' | 'lnurl' | 'ark' | 'onchain' | 'unknown'
 interface SendTarget { kind: SendKind; amountSats: number; address: string }
@@ -445,13 +352,9 @@ function detectSend(raw: string): SendTarget {
 
 export default defineComponent({
   name: 'WalletDrawer',
-  components: { QrCode, BankrollWalletSummary },
+  components: { QrCode },
   props: {
     open: { type: Boolean, default: false },
-    // When false (e.g. zero balance), the drawer can't be dismissed — the close
-    // button is hidden and backdrop clicks are ignored — so the user funds the
-    // wallet before returning to the game.
-    dismissible: { type: Boolean, default: true },
   },
   emits: ['update:open'],
   setup(props, { emit }) {
@@ -483,26 +386,15 @@ export default defineComponent({
     // Also fetch fees+limits once we are.
     watch(() => props.open, async (isOpen) => {
       if (!isOpen) {
-        // Close the LNURL SSE stream when the drawer closes — we can re-open
-        // it on next focus. Keeps the long-poll connection from racking up
-        // on the server when the user isn't actively receiving.
-        closeLnurlSession()
         resetDeposit()
         return
       }
       if (arkStatus.value !== 'connected' && arkStatus.value !== 'connecting') {
         await reconnect()
       } else if (arkStatus.value === 'connected') {
-        // Watcher-driven refreshes are light (balance only), so do one full
-        // refresh on open to bring the drawer's vtxo list / boarding UTXOs
-        // current; the heavy history loads lazily only if Activity is showing.
         store.dispatch('ark/refreshBalance').catch(() => { /* transient */ })
         loadActivityIfViewing()
       }
-      // Open the LNURL session lazily once the drawer is shown. Failing
-      // softly (no server / network down) lets the rest of the receive
-      // panel still work — the QR just won't have a `lightning=` leg.
-      ensureLnurlSession()
     })
 
     // Computed bindings to store
@@ -510,9 +402,9 @@ export default defineComponent({
     const arkServer = computed(() => store.state.ark.server)
     const info = computed(() => store.state.ark.info)
     // Prefer the BIP39 recovery phrase for mnemonic-backed wallets; fall back to
-    // the nsec for legacy key-only wallets (both back up the same key).
-    const privateKey = computed(() => store.getters.walletMnemonic || store.getters.nsecKey || store.state.wallet.privateKey)
-    // Render a 12/24-word recovery phrase as a numbered grid; legacy nsec/hex
+    // the nsec for key-only wallets (both back up the same key).
+    const privateKey = computed(() => store.getters.walletMnemonic || store.getters.walletPrivateKeyEncoded || store.state.wallet.privateKey)
+    // Render a 12/24-word recovery phrase as a numbered grid; nsec/hex
     // (any other word count) falls back to the plain code display.
     const phraseWords = computed(() => {
       const w = (privateKey.value || '').trim().split(/\s+/).filter(Boolean)
@@ -520,7 +412,6 @@ export default defineComponent({
     })
     const boardingAddress = computed(() => store.getters['ark/boardingAddress'])
     const boardingBalance = computed(() => Number(store.getters['ark/boardingBalance'] || BigInt(0)))
-    const boardingUtxos = computed(() => store.getters['ark/boardingUtxos'] || [])
     // Things that need a settle round-trip to become usable:
     //   - CONFIRMED boarding UTXOs (still on-chain — settling lifts them
     //     into a spendable VTXO via a batch round).
@@ -531,9 +422,11 @@ export default defineComponent({
     // doesn't gain anything by settling them mid-session.
     const hasConfirmedBoarding = computed(() => Number(store.state.ark.walletBalance?.boarding?.confirmed ?? 0) > 0)
     const hasUnconfirmedBoarding = computed(() => Number(store.state.ark.walletBalance?.boarding?.unconfirmed ?? 0) > 0)
+    const tab = ref<'receive' | 'send' | 'activity' | 'settings'>('receive')
+    // Watch deposits while the receiving address is visible, even without websocket events.
     useBoardingConfirmation(
-      () => props.open && arkStatus.value === 'connected' && hasUnconfirmedBoarding.value,
-      () => store.dispatch('ark/refreshBalance', { light: true }),
+      () => props.open && ready.value && (tab.value === 'receive' || hasUnconfirmedBoarding.value),
+      () => store.dispatch('ark/refreshBalance'),
     )
     const hasRecoverable = computed(() => Number(store.state.ark.walletBalance?.recoverable ?? 0) > 0)
     const recoverableAmount = computed(() => Number(store.state.ark.walletBalance?.recoverable ?? 0))
@@ -554,97 +447,21 @@ export default defineComponent({
     const txidOf = (tx: ArkTransaction): string =>
       tx.key.arkTxid || tx.key.commitmentTxid || tx.key.boardingTxid
 
-    // The one-line game summary the coinflip resolver attaches (stake · win
-    // chance · outcome). Typed loosely because `metadata` is the SDK's free-form
-    // Record<string, unknown> — anything but a string means "no summary".
-    // A won game groups its co-fund and its payout. Until the payout leg is
-    // indexed the group's net is just the stake leaving, which on a row also
-    // labelled "won" reads as losing the whole wager. See isPayoutPending.
-    const payoutPending = (act: { intent?: { metadata?: Record<string, unknown> }; txs: { type: string }[] }): boolean =>
-      isPayoutPending(act)
-
-    const detailOf = (act: { intent?: { metadata?: Record<string, unknown> } }): string => {
-      const d = act.intent?.metadata?.detail
-      return typeof d === 'string' ? d : ''
-    }
-
-    // ── LNURL session (amountless Lightning Address receive) ──────────
-    // Mirrors the wallet's behaviour: open an SSE session against the
-    // shared Arkade LNURL server, get back a static `lnurl1...` bech32
-    // string the user can share. Server delivers any incoming LNURL pay
-    // via the same SSE stream; we just refresh the balance on receipt
-    // (the contract watcher picks up the VTXO arrival anyway).
     const networkName = computed<string | null>(() => store.state.ark?.info?.network ?? null)
     // Activity txids are Ark VIRTUAL txids, so these must point at an Arkade
     // explorer, never mempool.space — explorerTxUrl owns that mapping and
     // returns null on an unknown network, in which case the row shows the id
     // as copy-only rather than a link that would 404.
     const explorerUrlFor = (txid: string): string | null => explorerTxUrl(txid, networkName.value)
-    const lnurlServerUrl = computed(() => lnurlServerForNetwork(networkName.value))
-    const lnurlSession = ref<LnurlSession | null>(null)
-    const lnurlString = computed(() => lnurlSession.value?.lnurl ?? '')
-    const lnurlStatus = ref<'idle' | 'opening' | 'open' | 'error' | 'disabled'>('idle')
-    const lnurlError = ref<string | null>(null)
-    let lnurlOpening: AbortController | null = null
-    async function ensureLnurlSession() {
-      if (lnurlSession.value || lnurlStatus.value === 'opening') return
-      const wallet = getSDKWallet()
-      const server = lnurlServerUrl.value
-      if (!wallet || !server) {
-        lnurlStatus.value = 'disabled'
-        return
-      }
-      lnurlStatus.value = 'opening'
-      lnurlError.value = null
-      const opening = new AbortController()
-      lnurlOpening = opening
-      try {
-        const session = await openLnurlSession({ serverUrl: server, wallet, signal: opening.signal })
-        if (opening.signal.aborted) { session.close(); return }
-        lnurlSession.value = session
-        lnurlStatus.value = 'open'
-      } catch (e) {
-        if (opening.signal.aborted) return
-        lnurlError.value = getErrorMessage(e)
-        lnurlStatus.value = 'error'
-      } finally {
-        if (lnurlOpening === opening) lnurlOpening = null
-      }
-    }
-    function closeLnurlSession() {
-      lnurlOpening?.abort()
-      lnurlOpening = null
-      lnurlSession.value?.close()
-      lnurlSession.value = null
-      lnurlStatus.value = 'idle'
-    }
-
-    watch([ready, networkName], () => {
-      closeLnurlSession()
-      if (ready.value && props.open) ensureLnurlSession()
-    })
-
-    // ── Unified BIP-21 receive URI ────────────────────────────────────
-    // Lightning leg: when the user has set a fixed amount we hand it to
-    // Boltz for a one-shot reverse swap and bake the resulting BOLT11
-    // into the URI; when amountless, fall back to the static LNURL session
-    // string so generic wallets can still drive a Lightning pay.
     const unifiedUri = computed(() => {
-      const lightning =
-        depositInvoice.value ? depositInvoice.value :
-        lnurlString.value ? lnurlString.value :
-        undefined
       return encodeBip21({
         btc: boardingAddress.value || undefined,
         ark: arkAddress.value || undefined,
-        lightning,
+        lightning: depositInvoice.value || undefined,
         amountSats: depositInvoice.value && depositAmount.value ? Number(depositAmount.value) : undefined,
       })
     })
     const copySheetOpen = ref(false)
-    // Reveal the fixed-amount BOLT11 form (solver swap). Amountless
-    // Lightning receive is always on via the LNURL session, so this stays
-    // collapsed by default.
     const showAmountForm = ref(false)
     const copyOptions = computed(() => {
       const out: { id: string; label: string; value: string }[] = []
@@ -652,24 +469,14 @@ export default defineComponent({
       if (arkAddress.value) out.push({ id: 'ark', label: 'Ark address', value: arkAddress.value })
       if (boardingAddress.value) out.push({ id: 'onchain', label: 'On-chain address', value: boardingAddress.value })
       if (depositInvoice.value) out.push({ id: 'invoice', label: 'Lightning invoice', value: depositInvoice.value })
-      if (lnurlString.value) out.push({ id: 'lnurl', label: 'Lightning Address (LNURL)', value: lnurlString.value })
       return out
     })
 
-    // Which payload the QR renders. 'unified' shows the BIP-21 URI (the
-    // default, scannable by any wallet); selecting an individual method
-    // switches the QR to that method's RAW value (bare address / invoice /
-    // lnurl) for wallets that don't parse BIP-21.
     const selectedPayloadId = ref('unified')
-    // Falls back to the first available payload (the unified URI when present)
-    // if the selected method disappears — e.g. an LNURL error or a reset
-    // invoice removes its option from the list.
     const selectedPayload = computed(() =>
       copyOptions.value.find((o) => o.id === selectedPayloadId.value) ?? copyOptions.value[0] ?? null,
     )
     const qrValue = computed(() => selectedPayload.value?.value ?? '')
-    // Only a scheme-prefixed payload (the unified BIP-21 URI) is an openable
-    // deep link; raw addresses / invoices / lnurl strings are not.
     const qrIsUri = computed(() => /^(bitcoin|ark|lightning):/i.test(qrValue.value))
     function selectPayload(opt: { id: string }) {
       selectedPayloadId.value = opt.id
@@ -684,8 +491,6 @@ export default defineComponent({
       if (diff < 7 * 86_400_000) return `${Math.floor(diff / 86_400_000)}d ago`
       return new Date(ts).toLocaleDateString()
     }
-
-    const tab = ref<'receive' | 'send' | 'activity' | 'bankroll' | 'settings'>('receive')
 
     // The Activity tab's history is heavy (the SDK re-derives it from chain —
     // an esplora /outspends per boarding tx), so load it lazily, only when that
@@ -879,7 +684,7 @@ export default defineComponent({
 
     // Optional browser-password-manager backup of the recovery phrase (Chromium +
     // HTTPS only; hidden otherwise). `privateKey` above already resolves to the
-    // phrase or the legacy nsec — exactly what restoreWallet() accepts back.
+    // phrase or the nsec — exactly what restoreWallet() accepts back.
     const credentialBackupSupported = isCredentialBackupSupported()
     const savedToBrowser = ref(false)
     async function saveToBrowser() {
@@ -898,75 +703,22 @@ export default defineComponent({
 
     async function deleteWallet() {
       await store.dispatch('clearWallet')
-      // Reset the confirm-modal state before the drawer closes. The drawer is
-      // mounted for the app's lifetime, so a leftover `showDeleteConfirm` would
-      // re-render the Delete modal the next time the drawer is shown — which
-      // `forceWalletOpen` (App.vue) does automatically once the fresh, zero-balance
-      // wallet the user generates next connects.
       showDeleteConfirm.value = false
       deleteConfirmText.value = ''
       emit('update:open', false)
       router.push('/setup')
     }
 
-    // Purge the SDK's cached local data (ghost VTXOs) and re-sync from the
-    // server, keeping the key. Clears a stale balance left by a node/chain reset.
     async function resyncWallet() {
       if (resyncing.value) return
       resyncing.value = true
       try {
-        // `ark` is a namespaced module — the action is `ark/resyncWallet`.
         await store.dispatch('ark/resyncWallet')
       } catch (e) {
         console.warn('resync failed:', e)
       } finally {
         resyncing.value = false
       }
-    }
-
-    // ── Restore games from server ─────────────────────────────────
-    // Signs a server challenge with the wallet key to pull this player's game
-    // history back (after a browser clear / new device). History display only —
-    // the store action returns reclaimHints but doesn't act on them.
-    const restoring = ref(false)
-    const showRestore = ref(false)
-    const restoredGames = ref<GameSummary[]>([])
-    const restoreError = ref('')
-
-    async function restoreGames() {
-      if (restoring.value) return
-      restoring.value = true
-      restoreError.value = ''
-      try {
-        const { games } = await store.dispatch('ark/restoreFromServer')
-        restoredGames.value = games
-        showRestore.value = true
-      } catch (e) {
-        restoreError.value = getErrorMessage(e)
-        restoredGames.value = []
-        showRestore.value = true
-      } finally {
-        restoring.value = false
-      }
-    }
-
-    // A restored game's outcome from the player's POV. `winner` is 'player' /
-    // 'house' once resolved; pending/expired games have none yet.
-    function outcomeLabel(g: GameSummary): string {
-      if (g.status === 'pending') return 'In progress'
-      if (g.winner === 'player') return 'Won'
-      if (g.winner === 'house') return 'Lost'
-      if (g.status === 'expired') return 'Expired'
-      return g.status
-    }
-    function outcomeClass(g: GameSummary): string {
-      if (g.winner === 'player') return 'won'
-      if (g.winner === 'house') return 'lost'
-      return 'neutral'
-    }
-    function formatRestoreDate(iso: string): string {
-      const t = Date.parse(iso)
-      return Number.isNaN(t) ? iso : new Date(t).toLocaleString()
     }
 
     async function requestFaucet() {
@@ -1018,42 +770,24 @@ export default defineComponent({
       if (await copyToClipboard(text)) showToast('Copied!')
     }
 
-    function close() { if (props.dismissible) emit('update:open', false) }
-    async function openBankroll() {
-      await router.push('/bankroll')
-      emit('update:open', false)
-    }
-
-    /**
-     * Target of the header's "Add funds to play" button, shown when the drawer
-     * is force-open on an empty wallet. Receive is already the default tab, so
-     * a bare tab switch would often be an invisible no-op — scrolling the body
-     * back to the QR makes the click land whichever tab the user is on.
-     */
-    const bodyEl = ref<HTMLElement | null>(null)
-    function goFund() {
-      tab.value = 'receive'
-      nextTick(() => bodyEl.value?.scrollTo({ top: 0, behavior: 'smooth' }))
-    }
-
+    function close() { emit('update:open', false) }
     onUnmounted(() => {
       if (depositCleanup) depositCleanup()
     })
 
     return {
-      store, close, reconnect, openBankroll,
+      close, reconnect,
       arkStatus, ready, connText, arkServer, info, headerBalance, balanceLabel,
-      arkAddress, privateKey, phraseWords, boardingAddress, boardingBalance, boardingUtxos,
-      hasUnsettledFunds, settleReasonLabel,
+      arkAddress, privateKey, phraseWords, boardingAddress, boardingBalance,
+      hasUnsettledFunds, settleReasonLabel, hasConfirmedBoarding,
       hasUnconfirmedBoarding, unconfirmedBoardingAmount,
       hasRecoverable, recoverableAmount,
-      isMutinyTestnet, activityHistory, activityStatus, retryActivity, txidOf, formatRelative, payoutPending,
-      detailOf, explorerUrlFor,
+      isMutinyTestnet, activityHistory, activityStatus, retryActivity, txidOf, formatRelative,
+      explorerUrlFor,
       tab,
       depositAmount, depositInvoice, depositLoading, depositStatus, depositStatusText,
       showAmountForm, copySheetOpen, copyOptions,
       selectPayload, selectedPayload, selectedPayloadId, qrValue, qrIsUri,
-      lnurlStatus, lnurlError,
       sendInput, sendAmount, sendLoading, sendStatus, sendStatusText,
       sendDetected, sendNeedsAmount, sendKindLabel, sendButtonLabel, canSend,
       sendSetMax, doSend, resetSend,
@@ -1062,10 +796,7 @@ export default defineComponent({
       showKey, showDeleteConfirm, deleteConfirmText, deleteWallet, requestFaucet,
       credentialBackupSupported, savedToBrowser, saveToBrowser,
       resyncing, resyncWallet,
-      restoring, showRestore, restoredGames, restoreError, restoreGames,
-      outcomeLabel, outcomeClass, formatRestoreDate,
       copyText, toastMsg, toastType, copyDiagnostics,
-      bodyEl, goFund,
     }
   },
 })
@@ -1128,23 +859,11 @@ export default defineComponent({
 .balance-eyebrow { color: var(--text-muted); font-size: 0.65rem; font-weight: 600; letter-spacing: 2px; text-transform: uppercase; }
 .balance-amount { font-size: 1.8rem; font-weight: 700; color: var(--gold); margin-top: 4px; }
 .balance-unit { font-size: 0.7rem; color: var(--text-muted); margin-left: 6px; }
-.balance-fiat { font-size: 0.85rem; margin-top: 2px; }
 .close-btn {
   background: none; border: none; color: var(--text-muted);
   font-size: 1.8rem; cursor: pointer; line-height: 1; padding: 4px 8px;
 }
 .close-btn:hover { color: var(--text); }
-.must-fund-hint {
-  font-family: inherit;
-  font-size: 0.7rem; font-weight: 700; letter-spacing: 1px; text-transform: uppercase;
-  color: var(--gold); background: rgba(247, 201, 72, 0.1);
-  border: 1px solid var(--gold); border-radius: 999px; padding: 5px 12px; align-self: center;
-  cursor: pointer;
-  transition: background 0.15s ease;
-
-  &:hover { background: rgba(247, 201, 72, 0.2); }
-}
-
 .conn-banner {
   margin: 12px 16px 0;
   padding: 10px 12px;
@@ -1328,9 +1047,6 @@ button:disabled { opacity: 0.4; cursor: not-allowed; }
 }
 
 .swap-result { display: flex; flex-direction: column; gap: 12px; align-items: stretch; }
-.boarding-list { display: flex; flex-direction: column; gap: 6px; margin-top: 8px; }
-.boarding-item { display: flex; align-items: center; gap: 8px; font-size: 0.8rem; }
-.boarding-conf { font-size: 0.72rem; margin-left: auto; }
 
 .settings-section { display: flex; flex-direction: column; gap: 12px; }
 .resync-hint { font-size: 0.68rem; line-height: 1.4; margin: -4px 0 4px; }
@@ -1357,8 +1073,6 @@ button:disabled { opacity: 0.4; cursor: not-allowed; }
   border-radius: 50%; font-size: 0.85rem; font-weight: 700;
   &.received { background: rgba(34, 197, 94, 0.12); color: var(--green, #22c55e); }
   &.sent { background: rgba(247, 201, 72, 0.12); color: var(--gold); }
-  // A won game still waiting on its payout leg: neither in nor out yet.
-  &.awaiting { background: rgba(56, 189, 248, 0.1); color: var(--blue); }
 }
 .tx-body { flex: 1; min-width: 0; }
 .tx-top {
@@ -1370,7 +1084,6 @@ button:disabled { opacity: 0.4; cursor: not-allowed; }
   font-family: ui-monospace, monospace;
   &.received { color: var(--green, #22c55e); }
   &.sent { color: var(--gold); }
-  &.awaiting { color: var(--blue); font-size: 0.78rem; }
   .tx-unit { font-size: 0.7rem; color: var(--text-muted); margin-left: 3px; }
 }
 .tx-bottom {
@@ -1389,10 +1102,6 @@ button:disabled { opacity: 0.4; cursor: not-allowed; }
   font-weight: 700; text-transform: uppercase; letter-spacing: 0.5px;
   &.boarding { background: rgba(247, 201, 72, 0.12); color: var(--gold); }
 }
-/* Game params (stake · win chance · outcome) — sits between the label and the
-   time/status line, so the row reads "what" then "how much" then "when". */
-.tx-detail { margin-top: 2px; font-size: 0.72rem; letter-spacing: 0.2px; }
-
 .tx-id-row { display: flex; align-items: center; gap: 6px; }
 .tx-id {
   margin-top: 6px; font-size: 0.68rem; color: var(--text-muted);
@@ -1429,35 +1138,6 @@ button:disabled { opacity: 0.4; cursor: not-allowed; }
 }
 .browser-saved-note { font-size: 0.8rem; color: var(--gold); text-align: center; margin: 0 0 12px; }
 
-/* Restored-games list inside the restore modal. */
-.restore-list {
-  display: flex; flex-direction: column; gap: 6px;
-  max-height: 50vh; overflow-y: auto; margin: 12px 0;
-}
-.restore-row {
-  padding: 10px 12px;
-  background: var(--bg-elevated); border: 1px solid var(--border-light);
-  border-radius: 10px;
-}
-.restore-top {
-  display: flex; justify-content: space-between; align-items: center;
-  font-size: 0.85rem; font-weight: 600;
-}
-.restore-tier { color: var(--text); }
-.restore-unit { font-size: 0.7rem; color: var(--text-muted); margin-left: 3px; }
-.restore-outcome {
-  font-size: 0.68rem; font-weight: 700; text-transform: uppercase; letter-spacing: 0.5px;
-  padding: 2px 8px; border-radius: 6px;
-  background: var(--bg); border: 1px solid var(--border-light); color: var(--text-muted);
-  &.won { color: var(--green, #22c55e); border-color: var(--green, #22c55e); background: rgba(34, 197, 94, 0.1); }
-  &.lost { color: var(--red); border-color: var(--red); background: rgba(239, 68, 68, 0.08); }
-}
-.restore-bottom {
-  display: flex; justify-content: space-between; align-items: center;
-  margin-top: 4px; font-size: 0.72rem;
-}
-.restore-status { color: var(--text-muted); text-transform: capitalize; }
-.restore-time { letter-spacing: 0.3px; }
 .fade-enter-active, .fade-leave-active { transition: opacity 0.2s; }
 .fade-enter-from, .fade-leave-to { opacity: 0; }
 

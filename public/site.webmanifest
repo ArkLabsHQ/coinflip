@@ -1,7 +1,7 @@
 {
-  "name": "CoinFlip — Bitcoin Games and Bankroll",
+  "name": "CoinFlip — Bitcoin Arcade",
   "short_name": "CoinFlip",
-  "description": "Bitcoin games and a community bankroll powered by Arkade.",
+  "description": "Bitcoin games and a shared liquidity vault powered by Arkade.",
   "icons": [
     {
       "src": "/android-chrome-192x192.png",

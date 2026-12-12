@@ -4,27 +4,13 @@ import { createStore } from 'vuex'
 import { createMemoryHistory, createRouter } from 'vue-router'
 import WalletDrawer from './WalletDrawer.vue'
 
-vi.mock('@/store/modules/ark/walletRuntime', () => ({ getSDKWallet: () => null }))
-vi.mock('@/composables/useFundedPool', async () => {
-  const { ref } = await import('vue')
-  return { useFundedPool: () => ({ state: ref({ descriptor: null, pending: null }) }) }
-})
-vi.mock('@/services/lnurlSession', () => ({ lnurlServerForNetwork: () => null, openLnurlSession: vi.fn() }))
 vi.mock('@/services/swaps', () => ({ createLnDeposit: vi.fn(), waitForDeposit: vi.fn(), sendPayment: vi.fn(), invoiceSats: () => 0 }))
-vi.mock('@/composables/useBankrollPool', async () => {
-  const { ref } = await import('vue')
-  return { useBankrollPool: () => ({ state: ref({ status: 'unconfigured' }) }) }
-})
-vi.mock('@/services/bankrollPractice', async () => {
-  const { ref } = await import('vue')
-  return { useBankrollPractice: () => ({ state: ref({ memberShares: 0n }), memberValue: ref(0n), ownershipBps: ref(0n) }) }
-})
 
 const cleanups = new Set<() => void>()
 beforeEach(() => vi.clearAllMocks())
 afterEach(() => { cleanups.forEach(cleanup => cleanup()); cleanups.clear() })
 
-async function mountDrawer(options: { status?: string; synced?: boolean; formatted?: string | null; dismissible?: boolean } = {}) {
+async function mountDrawer(options: { status?: string; synced?: boolean; formatted?: string | null } = {}) {
   const actions = { refresh: vi.fn(async () => {}), reconnect: vi.fn(async () => {}), send: vi.fn(async () => {}) }
   const store = createStore({
     state: {
@@ -39,21 +25,23 @@ async function mountDrawer(options: { status?: string; synced?: boolean; formatt
       'ark/address': () => null,
       'ark/boardingAddress': () => null,
       'ark/boardingBalance': () => 0n,
-      'ark/boardingUtxos': () => [],
       'ark/activityHistory': () => [],
       'ark/activityStatus': () => 'idle',
     },
-    actions: { 'ark/refreshBalance': actions.refresh, 'ark/checkConnection': actions.reconnect, 'ark/sendBitcoin': actions.send },
+    actions: {
+      'ark/refreshBalance': actions.refresh, 'ark/checkConnection': actions.reconnect,
+      'ark/sendBitcoin': actions.send, 'ark/refreshHistory': vi.fn(async () => {}),
+    },
   })
   const router = createRouter({ history: createMemoryHistory(),
-    routes: ['/', '/bankroll'].map(path => ({ path, component: { render: () => h('div') } })) })
+    routes: ['/', '/setup'].map(path => ({ path, component: { render: () => h('div') } })) })
   await router.push('/')
   const open = ref(true)
   const updates = vi.fn((value: boolean) => { open.value = value })
   const host = document.createElement('div')
   document.body.appendChild(host)
   const app = createApp({ render: () => h(WalletDrawer, {
-    open: open.value, dismissible: options.dismissible ?? true, 'onUpdate:open': updates,
+    open: open.value, 'onUpdate:open': updates,
   }) }).use(store).use(router)
   app.mount(host)
   await router.isReady()
@@ -94,31 +82,18 @@ describe('WalletDrawer balance freshness', () => {
   })
 })
 
-describe('WalletDrawer bankroll integration', () => {
-  it('exposes all five keyboard-accessible sections and opens the real summary', async () => {
-    const { host, tab } = await mountDrawer({ synced: true })
-    expect(host.querySelector('[aria-label="Wallet sections"]')).not.toBeNull()
-    expect(Array.from(host.querySelectorAll('.drawer-tabs button')).map(button => button.textContent))
-      .toEqual(['Receive', 'Send', 'Activity', 'Bankroll', 'Settings'])
-    expect(tab('Receive').getAttribute('aria-pressed')).toBe('true')
-    tab('Bankroll').click()
-    await nextTick()
-    expect(tab('Bankroll').getAttribute('aria-pressed')).toBe('true')
-    expect(tab('Receive').getAttribute('aria-pressed')).toBe('false')
-    expect(host.querySelector('[aria-label="Bankroll membership"]')?.textContent).toContain('Your bankroll positions')
-    expect(host.querySelector('.practice-position')?.textContent).toContain('Simulated')
-  })
-
-  it('navigates from the summary and closes a funding-locked drawer without sending', async () => {
-    const { host, tab, router, updates, open, actions } = await mountDrawer({ synced: true, dismissible: false })
-    tab('Bankroll').click()
-    await nextTick()
-    host.querySelector<HTMLButtonElement>('.wallet-pools button')!.click()
-    await vi.waitFor(() => expect(router.currentRoute.value.path).toBe('/bankroll'))
-    await nextTick()
-    expect(updates).toHaveBeenCalledWith(false)
-    expect(open.value).toBe(false)
-    expect(actions.send).not.toHaveBeenCalled()
-    await vi.waitFor(() => expect(host.querySelector('[role="dialog"]')).toBeNull())
-  })
+it('keeps balance and account controls in the wallet drawer', async () => {
+  const { host, tab } = await mountDrawer({ synced: true })
+  expect(host.querySelector('[aria-label="Wallet sections"]')).not.toBeNull()
+  expect(Array.from(host.querySelectorAll('.drawer-tabs button')).map(button => button.textContent))
+    .toEqual(['Receive', 'Send', 'Activity', 'Settings'])
+  expect(tab('Receive').getAttribute('aria-pressed')).toBe('true')
+  tab('Activity').click()
+  await nextTick()
+  expect(tab('Activity').getAttribute('aria-pressed')).toBe('true')
+  expect(tab('Receive').getAttribute('aria-pressed')).toBe('false')
+  expect(host.querySelector('.activity-section')?.textContent).toContain('No activity yet')
+  tab('Settings').click()
+  await nextTick()
+  expect(host.querySelector('.settings-section')?.textContent).toContain('Back Up Wallet')
 })

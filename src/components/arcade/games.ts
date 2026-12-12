@@ -1,20 +1,18 @@
 import { gameForBet, type ArcadeGame, type FlipReceipt } from 'arkade-coinflip/beacon-vault'
 
 export const games = {
-  slots: { label: 'Slots', title: 'Triple Spin', action: 'Spin reels', drawing: 'Spinning…', duration: 520, pick: 2, color: '#ff8eaf' },
-  coin: { label: 'Coinflip', title: 'Coinflip', action: 'Flip coin', drawing: 'Flipping…', duration: 480, pick: 0, color: '#ffc85b' },
-  dice: { label: 'Dice', title: 'Roll Under', action: 'Roll dice', drawing: 'Rolling…', duration: 460, pick: 88, color: '#84e1cb' },
-  wheel: { label: 'Wheel', title: 'Lucky Wheel', action: 'Spin wheel', drawing: 'Spinning…', duration: 620, pick: 10, color: '#b8a2ff' },
-  rocket: { label: 'Rocket', title: 'Rocket Run', action: 'Launch rocket', drawing: 'Launching…', duration: 680, pick: 208, color: '#87caff' },
-  lottery: { label: 'Lottery', title: 'Pick 64', action: 'Draw a ball', drawing: 'Drawing…', duration: 520, pick: 134, color: '#ff976e' },
-} as const satisfies Record<ArcadeGame, { label: string; title: string; action: string; drawing: string; duration: number; pick: number; color: string }>
+  slots: { label: 'Slots', title: 'Triple Spin', action: 'Spin reels', drawing: 'Spinning…', duration: 520, color: '#ff8eaf' },
+  coin: { label: 'Coinflip', title: 'Coinflip', action: 'Flip coin', drawing: 'Flipping…', duration: 480, color: '#ffc85b' },
+  dice: { label: 'Dice', title: 'Roll Under', action: 'Roll dice', drawing: 'Rolling…', duration: 460, color: '#84e1cb' },
+  wheel: { label: 'Wheel', title: 'Lucky Wheel', action: 'Spin wheel', drawing: 'Spinning…', duration: 620, color: '#b8a2ff' },
+  rocket: { label: 'Rocket', title: 'Rocket Run', action: 'Launch rocket', drawing: 'Launching…', duration: 680, color: '#87caff' },
+  lottery: { label: 'Lottery', title: 'Pick 64', action: 'Draw a ball', drawing: 'Drawing…', duration: 520, color: '#ff976e' },
+} as const satisfies Record<ArcadeGame, { label: string; title: string; action: string; drawing: string; duration: number; color: string }>
 
 export const menu = Object.keys(games) as ArcadeGame[]
 export const formatRate = (rate: number) => rate.toLocaleString(undefined, { maximumFractionDigits: 4 }) + '×'
 export const formatChance = (count: number) => (count * 100 / 64).toLocaleString(undefined, { maximumFractionDigits: 4 }) + '%'
-export const pickOf = (item: FlipReceipt) => item.code ?? (item.side === 'tails' ? 1 : 0)
-export const rollOf = (item: FlipReceipt) => item.roll ?? (item.result === 'tails' ? 1 : 0)
-export const iconOf = (item: FlipReceipt) => gameForBet(pickOf(item))
+export const iconOf = (item: FlipReceipt) => gameForBet(item.code)
 
 export function wagerLabel(code: number) {
   switch (gameForBet(code)) {

@@ -13,7 +13,7 @@ vi.mock('@/utils/credentialBackup', () => ({
 const cleanups = new Set<() => void>()
 afterEach(() => { cleanups.forEach(cleanup => cleanup()); cleanups.clear() })
 
-async function mountSetup(returnTo?: string | string[], poolView?: string) {
+async function mountSetup(returnTo?: string | string[], game?: string) {
   const create = vi.fn()
   const restore = vi.fn()
   const store = createStore({
@@ -29,11 +29,11 @@ async function mountSetup(returnTo?: string | string[], poolView?: string) {
     routes: [
       { path: '/setup', component: SetupView },
       { path: '/', component: { render: () => h('div', 'Normal play') } },
-      { path: '/bankroll', component: { render: () => h('div', 'Bankroll') } },
+      { path: '/pool', component: { render: () => h('div', 'Liquidity pool') } },
       { path: '/how-it-works', component: { render: () => h('div') } },
     ],
   })
-  await router.push({ path: '/setup', query: { ...(returnTo === undefined ? {} : { returnTo }), ...(poolView === undefined ? {} : { poolView }) } })
+  await router.push({ path: '/setup', query: { ...(returnTo === undefined ? {} : { returnTo }), ...(game === undefined ? {} : { game }) } })
   const host = document.createElement('div')
   document.body.appendChild(host)
   const app = createApp(SetupView).use(router).use(store)
@@ -60,9 +60,9 @@ async function mountSetup(returnTo?: string | string[], poolView?: string) {
 }
 
 describe('SetupView return destination', () => {
-  it('returns a new wallet to bankroll only after the recovery backup is confirmed', async () => {
-    const { host, router, create, click } = await mountSetup('/bankroll')
-    await click('Create wallet to watch a bankroll')
+  it('returns a new wallet to Liquidity only after the recovery backup is confirmed', async () => {
+    const { host, router, create, click } = await mountSetup('/pool')
+    await click('Create wallet for the pool')
     await click('Generate Wallet')
     expect(create).toHaveBeenCalledOnce()
     expect(router.currentRoute.value.path).toBe('/setup')
@@ -72,31 +72,28 @@ describe('SetupView return destination', () => {
     checkbox.dispatchEvent(new Event('change', { bubbles: true }))
     await nextTick()
     await click('Continue')
-    await vi.waitFor(() => expect(router.currentRoute.value.path).toBe('/bankroll'))
-    expect(router.currentRoute.value.query.view).toBe('watch')
+    await vi.waitFor(() => expect(router.currentRoute.value.path).toBe('/pool'))
   })
 
-  it('returns a restored wallet to bankroll', async () => {
-    const { router, restore, restoreKey } = await mountSetup('/bankroll')
+  it('returns a restored wallet to the selected game', async () => {
+    const { router, restore, restoreKey } = await mountSetup(undefined, 'wheel')
     await restoreKey()
-    await vi.waitFor(() => expect(router.currentRoute.value.path).toBe('/bankroll'))
-    expect(router.currentRoute.value.query.view).toBe('watch')
+    await vi.waitFor(() => expect(router.currentRoute.value.fullPath).toBe('/?game=wheel'))
     expect(restore).toHaveBeenCalledWith('restored-key-fixture')
   })
 
-  it('returns funded-pool setup to the community mode and keeps practice available', async () => {
-    const { host, router, restoreKey } = await mountSetup('/bankroll', 'pool')
-    expect(host.textContent).toContain('Create wallet for bankroll')
-    expect(host.querySelector('.splash-footer a')?.getAttribute('href')).toBe('/bankroll?view=practice')
+  it('retains the pool destination when restoring from Liquidity', async () => {
+    const { host, router, restoreKey } = await mountSetup('/pool')
+    expect(host.textContent).toContain('Create wallet for the pool')
+    expect(host.querySelector('.splash-footer a')?.getAttribute('href')).toBe('/pool')
     await restoreKey()
-    await vi.waitFor(() => expect(router.currentRoute.value.path).toBe('/bankroll'))
-    expect(router.currentRoute.value.query.view).toBe('pool')
+    await vi.waitFor(() => expect(router.currentRoute.value.path).toBe('/pool'))
   })
 
   it.each([
     ['an external destination', 'https://example.invalid/'],
-    ['multiple destinations', ['/bankroll', '/']],
-    ['an unrelated local destination', '/history'],
+    ['multiple destinations', ['/pool', '/']],
+    ['an unrelated local destination', '/other'],
   ] as const)('falls back to normal play for %s', async (_label, destination) => {
     const { router, restoreKey } = await mountSetup(typeof destination === 'string' ? destination : [...destination])
     await restoreKey()
@@ -107,15 +104,6 @@ describe('SetupView return destination', () => {
     const { router, restoreKey } = await mountSetup()
     await restoreKey()
     await vi.waitFor(() => expect(router.currentRoute.value.path).toBe('/'))
-  })
-
-  it('explains the bankroll context and keeps practice reachable without a wallet', async () => {
-    const { host, router } = await mountSetup('/bankroll')
-    expect(host.querySelector('h1')?.textContent).toContain('Your pool shares')
-    expect(host.querySelector('.splash-tagline')?.textContent).toContain('watch an existing bankroll')
-    const practiceLink = Array.from(host.querySelectorAll('a')).find(link => link.textContent === 'Practice without a wallet')!
-    practiceLink.click()
-    await vi.waitFor(() => expect(router.currentRoute.value.path).toBe('/bankroll'))
   })
 
   it('keeps the normal play setup wording and describes recovery without absolute guarantees', async () => {

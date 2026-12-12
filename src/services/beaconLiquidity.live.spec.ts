@@ -30,7 +30,6 @@ it('preserves LP fee accounting and replays the approved native transaction afte
   expect(execFileSync('docker', ['inspect', '--format', '{{ index .Config.Labels "com.docker.compose.project" }}',
     `${config.REGTEST_CONTAINER_PREFIX}arkd`], { encoding: 'utf8' }).trim()).toBe(config.REGTEST_PROJECT)
   const env = {
-    COINFLIP_REGTEST_QUICKNET: '1',
     REGTEST_ENV: envFile,
     REGTEST_PROJECT: config.REGTEST_PROJECT,
     REGTEST_CONTAINER_PREFIX: config.REGTEST_CONTAINER_PREFIX,
@@ -59,7 +58,7 @@ it('preserves LP fee accounting and replays the approved native transaction afte
     let bootstrap: PoolBootstrapJournal | undefined
     const { descriptor, snapshot } = await bootstrapPool(founder, {
       name: 'Native liquidity test', initialNavSats: '100000', network: 'regtest', operatorUrl: ark,
-      minHouseEdgeBps: 100, maxStakeBps: 2000, beacon: { depositFeeBps: 150, withdrawalFeeBps: 123, ...(checkRenewal ? {} : { games: 2 as const }) },
+      minHouseEdgeBps: 100, maxStakeBps: 2000, beacon: { depositFeeBps: 150, withdrawalFeeBps: 123, games: 2 },
     }, {
       load: async () => bootstrap,
       save: async value => { bootstrap = structuredClone(value) },

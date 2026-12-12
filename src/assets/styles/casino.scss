@@ -2,10 +2,8 @@
 :root {
   // Backgrounds — layered depth
   --bg:          #08080d;
-  --bg-subtle:   #0c0c14;
   --bg-card:     #111119;
   --bg-elevated: #181824;
-  --bg-hover:    #1e1e2e;
 
   // Borders
   --border:       rgba(255, 255, 255, 0.06);
@@ -26,8 +24,6 @@
   --blue-glow: rgba(56, 189, 248, 0.18);
 
   --green:      #34d399;
-  --green-dim:  #10b981;
-  --green-glow: rgba(52, 211, 153, 0.18);
 
   --red:      #f87171;
   --red-dim:  #ef4444;
@@ -43,9 +39,7 @@
   --radius-xs: 6px;
 
   // Shadows
-  --shadow-card: 0 2px 8px rgba(0,0,0,0.3), 0 0 1px rgba(255,255,255,0.04);
   --shadow-glow: 0 4px 24px rgba(0,0,0,0.5), 0 0 1px rgba(255,255,255,0.06);
-  --shadow-modal: 0 16px 48px rgba(0,0,0,0.6), 0 0 1px rgba(255,255,255,0.06);
 }
 
 // ─── Reset ────────────────────────────────────────────────────
@@ -95,22 +89,16 @@ body {
 }
 
 // ─── Cards ────────────────────────────────────────────────────
-.casino-card {
+.casino-card-glow {
   background: var(--bg-card);
-  border: 1px solid var(--border);
+  border: 1px solid var(--border-light);
   border-radius: var(--radius);
   padding: 24px;
-  box-shadow: var(--shadow-card);
-}
-
-.casino-card-glow {
-  @extend .casino-card;
   box-shadow: var(--shadow-glow);
-  border-color: var(--border-light);
 }
 
 // ─── Buttons ──────────────────────────────────────────────────
-.btn {
+%button {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -139,7 +127,7 @@ body {
 }
 
 .btn-primary {
-  @extend .btn;
+  @extend %button;
   background: var(--blue);
   color: #fff;
   font-weight: 700;
@@ -154,7 +142,7 @@ body {
 }
 
 .btn-gold {
-  @extend .btn;
+  @extend %button;
   background: var(--gold);
   color: var(--bg);
   font-weight: 700;
@@ -169,7 +157,7 @@ body {
 }
 
 .btn-danger {
-  @extend .btn;
+  @extend %button;
   background: var(--red);
   color: #fff;
   font-weight: 700;
@@ -181,7 +169,7 @@ body {
 }
 
 .btn-outline {
-  @extend .btn;
+  @extend %button;
   background: transparent;
   border: 1px solid var(--border-light);
   color: var(--text-dim);
@@ -249,89 +237,21 @@ pre, code {
 pre { -webkit-overflow-scrolling: touch; }
 
 .text-gold  { color: var(--gold); }
-.text-blue  { color: var(--blue); }
-.text-green { color: var(--green); }
 .text-red   { color: var(--red); }
 .text-muted { color: var(--text-muted); }
-.text-dim   { color: var(--text-dim); }
-
-// ─── Animations ───────────────────────────────────────────────
-@keyframes coinFloat {
-  0%, 100% { transform: translateY(0) rotateY(0); }
-  50% { transform: translateY(-10px) rotateY(15deg); }
-}
-
-@keyframes coinFlip {
-  0% { transform: rotateY(0); }
-  100% { transform: rotateY(1800deg); }
-}
-
-@keyframes glowPulse {
-  0%, 100% { box-shadow: 0 0 10px var(--gold-glow); }
-  50% { box-shadow: 0 0 30px var(--gold-glow), 0 0 60px var(--gold-glow); }
-}
-
-@keyframes slideUp {
-  from { opacity: 0; transform: translateY(16px); }
-  to   { opacity: 1; transform: translateY(0); }
-}
-
-@keyframes fadeIn {
-  from { opacity: 0; }
-  to   { opacity: 1; }
-}
-
-@keyframes shimmer {
-  0%   { background-position: -200% 0; }
-  100% { background-position: 200% 0; }
-}
-
-.fade-enter-active, .fade-leave-active {
-  transition: opacity 0.2s ease;
-}
-.fade-enter-from, .fade-leave-to {
-  opacity: 0;
-}
-
-// ─── Layout ───────────────────────────────────────────────────
-.page {
-  flex: 1;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  padding: 28px 16px;
-  animation: slideUp 0.3s ease;
-}
-
-.page-centered {
-  @extend .page;
-  justify-content: center;
-}
 
 // ─── Responsive ───────────────────────────────────────────────
 @media (max-width: 640px) {
   html { font-size: 14px; }
 
-  .casino-card { padding: 18px; }
+  .casino-card-glow { padding: 18px; }
   .btn-lg {
     padding: 13px 28px;
     font-size: 0.95rem;
   }
-
-  // Tighten anything that intentionally sets a wide grid track on desktop —
-  // on mobile the grid should collapse to one column rather than push the
-  // viewport sideways.
-  .layer-grid, .leaf-cols, .evolution-grid, .pp-cols {
-    grid-template-columns: 1fr !important;
-  }
 }
 
-// Catch any flex/grid descendant whose intrinsic content (a long mono
-// string in a chip, an emoji-only span) refuses to shrink. `min-width: 0`
-// on the descendant is the canonical fix, but applying it broadly here as
-// a defensive belt-and-suspenders is cheap and safe — the only side
-// effect is flex children can now shrink below their content size, which
-// is exactly what we want on mobile.
-.casino-card > *, .hiw-section > *, .pp-cols > .pp-col {
+// Let wallet recovery codes wrap inside narrow cards.
+.casino-card-glow > * {
   min-width: 0;
 }

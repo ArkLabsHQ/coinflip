@@ -48,7 +48,7 @@ export class BeaconService {
     const bootstrap = await this.pool.bootstrap()
     if (bootstrap?.status !== 'ready' || !bootstrap.descriptor_json) return
     const descriptor = JSON.parse(bootstrap.descriptor_json) as PoolGameDescriptor
-    return descriptor.beacon ? descriptor : undefined
+    return descriptor.beacon?.games === 2 ? descriptor : undefined
   }
 
   private connect(): Promise<arkade.Arkade> {

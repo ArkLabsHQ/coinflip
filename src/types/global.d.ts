@@ -1,3 +1,0 @@
-interface Window {
-  nostrWs: WebSocket;
-} 

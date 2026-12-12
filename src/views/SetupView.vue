@@ -1,23 +1,12 @@
 <template>
-  <div class="splash-page">
+  <main class="splash-page">
     <div v-if="!mode" class="splash-hero">
-      <RouterLink class="setup-home" to="/" aria-label="CoinFlip home">₿</RouterLink>
-      <h1 class="splash-title">
-        {{ isBankrollSetup ? 'Your pool shares' : 'Set up your wallet' }}
-      </h1>
-      <p v-if="isFundedSetup" class="splash-tagline">
-        Join the community bankroll, manage your shares, or play against the
-        pool. Your wallet holds the keys and signs each contribution or wager.
-      </p>
-      <p v-else-if="isBankrollSetup" class="splash-tagline">
-        Create or restore a wallet to watch an existing bankroll and see the
-        shares you own. You can explore the practice pool without a wallet.
-      </p>
-      <p v-else class="splash-tagline">Sign {{ isLiquiditySetup ? 'pool deposits and withdrawals' : 'wagers' }} with an Arkade wallet in this browser. Save a backup to keep access to your funds and recovery paths.</p>
+      <h1 class="splash-title">Set up your wallet</h1>
+      <p class="splash-tagline">Sign {{ isLiquiditySetup ? 'pool deposits and withdrawals' : 'wagers' }} with an Arkade wallet in this browser. Save a backup to keep access to your funds and recovery paths.</p>
 
       <div class="splash-cta">
         <button class="btn-gold btn-lg" @click="mode = 'create'">
-          {{ isFundedSetup ? 'Create wallet for bankroll' : isBankrollSetup ? 'Create wallet to watch a bankroll' : isLiquiditySetup ? 'Create wallet for the pool' : 'Create wallet to play' }}
+          {{ isLiquiditySetup ? 'Create wallet for the pool' : 'Create wallet to play' }}
         </button>
         <button class="btn-text" @click="mode = 'restore'">
           I already have a key
@@ -25,10 +14,7 @@
       </div>
 
       <div class="splash-footer">
-        <router-link :to="isBankrollSetup ? '/bankroll?view=practice' : isLiquiditySetup ? '/pool' : '/'" class="link-muted">{{ isBankrollSetup ? 'Practice without a wallet' : isLiquiditySetup ? 'Back to the pool' : 'Back to the table' }}</router-link>
-        <router-link to="/how-it-works" class="link-muted">How it works</router-link>
-        <span class="dot">&middot;</span>
-        <a href="https://github.com/ArkLabsHQ/coinflip" target="_blank" rel="noopener" class="link-muted">Open source</a>
+        <RouterLink :to="destination" class="link-muted">{{ isLiquiditySetup ? 'Back to the pool' : 'Back to the table' }}</RouterLink>
       </div>
     </div>
 
@@ -105,14 +91,14 @@
         </div>
       </div>
     </transition>
-  </div>
+  </main>
 </template>
 
 <script lang="ts">
 import { defineComponent, ref, computed } from 'vue'
 import { useStore } from 'vuex'
 import { useRoute, useRouter } from 'vue-router'
-import { setupDestination, setupReturnTo } from '@/router/guard'
+import { setupDestination } from '@/router/guard'
 import { copyToClipboard } from '@/utils/clipboard'
 import {
   isCredentialBackupSupported,
@@ -126,11 +112,8 @@ export default defineComponent({
     const store = useStore()
     const router = useRouter()
     const route = useRoute()
-    const returnTo = computed(() => setupReturnTo(route.query.returnTo))
-    const isBankrollSetup = computed(() => returnTo.value === '/bankroll')
-    const isLiquiditySetup = computed(() => returnTo.value === '/pool')
-    const isFundedSetup = computed(() => isBankrollSetup.value && route.query.poolView === 'pool')
-    const destination = computed(() => setupDestination(route.query.returnTo, route.query.poolView))
+    const destination = computed(() => setupDestination(route.query.returnTo, route.query.game))
+    const isLiquiditySetup = computed(() => destination.value === '/pool')
     const mode = ref('')
     const privateKey = ref('')
     const error = ref('')
@@ -172,8 +155,6 @@ export default defineComponent({
       }
     }
 
-    // Save the recovery phrase (or the legacy nsec) to the browser's password
-    // manager — a synced, one-tap-restorable backup ALONGSIDE the written phrase.
     async function saveToBrowser() {
       const secret = store.getters.walletMnemonic || store.getters.walletPrivateKeyEncoded
       const id = store.getters.walletPublicKey
@@ -201,7 +182,7 @@ export default defineComponent({
 
     return {
       mode, privateKey, error,
-      isBankrollSetup, isFundedSetup, isLiquiditySetup,
+      destination, isLiquiditySetup,
       showPrivateKey, newPrivateKey, hasBackedUp, phraseWords,
       credentialBackupSupported, savedToBrowser,
       createWallet, restoreWallet, copyKey, onConfirm,
@@ -250,36 +231,20 @@ export default defineComponent({
 }
 
 .splash-page {
-  /* See casino.scss: `dvh` is the visible viewport on mobile. The last of the
-     four shells that used `vh`; leaving it would keep forcing a taller-than-
-     visible splash on phones. */
-  min-height: 100vh;
-  min-height: 100dvh;
+  flex: 1;
   display: flex;
   align-items: center;
   justify-content: center;
   padding: 32px 20px 56px;
-  background: #111c21;
+  background: var(--night);
 }
 .splash-hero {
   max-width: 560px;
   width: 100%;
   text-align: center;
 }
-.setup-home {
-  display: inline-grid;
-  place-items: center;
-  width: 42px;
-  height: 42px;
-  border: 1px solid #e8ba72;
-  border-radius: 50%;
-  color: #e8ba72;
-  font-size: 1.4rem;
-  text-decoration: none;
-  margin-bottom: 20px;
-}
 .splash-title {
-  font: 400 clamp(2.4rem, 8vw, 3.75rem)/1 'Instrument Serif', Georgia, serif;
+  font: 650 clamp(2.4rem, 8vw, 3.75rem)/1 var(--display, system-ui);
   letter-spacing: -0.02em;
   color: var(--text);
   margin: 0 0 18px;
@@ -324,7 +289,6 @@ export default defineComponent({
   font-size: 0.78rem;
   color: var(--text-muted);
 }
-.splash-footer .dot { color: var(--text-muted); opacity: 0.5; }
 .link-muted {
   color: #a7b9b9;
   text-decoration: none;

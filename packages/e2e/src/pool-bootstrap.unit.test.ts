@@ -7,7 +7,8 @@ import { bootstrapPool, restorePoolBootstrapHolds, submitPoolWalletStage, verify
 const decode = (value: string) => Transaction.fromPSBT(base64.decode(value))
 const encode = (value: Transaction) => base64.encode(value.toPSBT())
 const copy = <T>(value: T): T => JSON.parse(JSON.stringify(value))
-const options = { name: 'Durable pool', initialNavSats: '10000', network: 'regtest', operatorUrl: 'http://operator.invalid', operatorFeeBps: 2000, minHouseEdgeBps: 100, maxStakeBps: 2000 }
+const options = { name: 'Durable pool', initialNavSats: '10000', network: 'regtest', operatorUrl: 'http://operator.invalid',
+  minHouseEdgeBps: 100, maxStakeBps: 2000, beacon: { games: 2 as const, depositFeeBps: 50, withdrawalFeeBps: 75 } }
 
 async function fixture() {
   const owner = SingleKey.fromHex('01'.repeat(32)), server = SingleKey.fromHex('02'.repeat(32))
@@ -180,7 +181,7 @@ describe('pool bootstrap durable exact transactions', () => {
     expect(f.submitTx).not.toHaveBeenCalled()
     f.lose('genesis')
     await expect(bootstrapPool(first.value, options, f.persistence)).rejects.toThrow('submit response lost')
-    await expect(bootstrapPool(f.wallet().value, { ...options, operatorFeeBps: 1999 }, f.persistence)).rejects.toThrow('different options')
+    await expect(bootstrapPool(f.wallet().value, { ...options, beacon: { ...options.beacon, depositFeeBps: 49 } }, f.persistence)).rejects.toThrow('different options')
     expect(f.submitTx).toHaveBeenCalledTimes(1)
   })
 
@@ -188,7 +189,7 @@ describe('pool bootstrap durable exact transactions', () => {
     const f = await fixture(), first = f.wallet()
     f.lose('genesis')
     await expect(bootstrapPool(first.value, options, f.persistence)).rejects.toThrow('submit response lost')
-    f.journal().descriptor!.operatorFeeBps = 0
+    f.journal().descriptor!.beacon.depositFeeBps = 49
     await expect(bootstrapPool(f.wallet().value, options, f.persistence)).rejects.toThrow('changed its constructor policy')
     expect(f.submitTx).toHaveBeenCalledTimes(1)
   })

@@ -6,7 +6,7 @@ import { execFileSync } from 'node:child_process'
 
 const root = fileURLToPath(new URL('../', import.meta.url))
 const envFile = resolve(process.env.REGTEST_ENV || resolve(root, '.env.regtest.quicknet'))
-const config = parseEnv(readFileSync(envFile, 'utf8'))
+const config = { ...parseEnv(readFileSync(envFile, 'utf8')), ...process.env }
 const project = config.REGTEST_PROJECT
 const prefix = config.REGTEST_CONTAINER_PREFIX
 if (!/^coinflip-[a-z0-9-]+$/.test(project || '') || !/^cf[a-z0-9]+-$/.test(prefix || '')) {
@@ -30,7 +30,7 @@ export const stack = {
   esplora: endpoint('MEMPOOL_WEB_PORT') + '/api',
   executor: endpoint('EXECUTOR_HTTP_PORT'),
   admin: endpoint('EXECUTOR_ADMIN_PORT'),
-  env: { REGTEST_PROJECT: project, REGTEST_CONTAINER_PREFIX: prefix, REGTEST_ENV: envFile, COINFLIP_REGTEST_QUICKNET: '1' },
+  env: { REGTEST_PROJECT: project, REGTEST_CONTAINER_PREFIX: prefix, REGTEST_ENV: envFile },
 }
 
 export function checkProject() {

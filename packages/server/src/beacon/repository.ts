@@ -1,5 +1,5 @@
 import type { FlipReceipt } from 'arkade-coinflip/dist/beacon-vault.js'
-import type { SQLExecutor } from '../repositories/types.js'
+import type { SQLExecutor } from '../db.js'
 
 export const BEACON_SCHEMA = `
 CREATE TABLE IF NOT EXISTS beacon_receipts (

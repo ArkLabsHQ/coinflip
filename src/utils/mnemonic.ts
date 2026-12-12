@@ -1,15 +1,7 @@
 /**
- * BIP39 recovery-phrase support for the wallet. Zero-dependency-on-vuex module
- * (like reclaimBackoff / stashPrune) so the fund-critical derivation is
- * unit-testable in isolation.
- *
- * The wallet stores a raw 32-byte secp256k1 private key (hex) and the whole game
- * signing path keys off it (SingleKey.fromHex + the x-only pubkey baked into the
- * taproot win-leaves). So a mnemonic must deterministically reduce to the SAME
- * kind of 32-byte key — we do NOT adopt an HD identity. A coinflip phrase derives
- * the BIP86 first key (m/86'/0'/0'/0/0), which is what standard BIP39/Taproot
- * wallets (and the SDK's own MnemonicIdentity) treat as "the first key", so a
- * phrase imported elsewhere yields a predictable key.
+ * Derive a wallet's single secp256k1 private key from a BIP39 recovery phrase
+ * using the standard BIP86 first key. Keep this derivation stable so an
+ * existing backup always restores the same address.
  */
 
 import { generateMnemonic, mnemonicToSeedSync, validateMnemonic } from '@scure/bip39'

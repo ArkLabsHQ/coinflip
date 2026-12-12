@@ -47,9 +47,9 @@ For example, consider a 1,000-sat flip followed by a 1,900-sat lottery slip and 
 
 This policy applies before the draw round is chosen. It leaves all unselected orders intact. A different keeper can choose another qualifying group. The contract still enforces the original caps and ordered ticket bytes. Once a batch is funded, its tickets and slots cannot be rearranged.
 
-## Contract and receipt versions
+## Contract and receipts
 
-An Arcade descriptor sets `beacon.games` to `2`. This selects the Arcade vault script at bootstrap. A descriptor without a game version selects the original Beacon coinflip program and its original payout rules. Each vault has its own control and share assets, and the same descriptor must be used for receipt recovery, LP operations and Executor registration. Existing LPs continue using the terms of their original vault. Moving into an Arcade vault means redeeming existing shares and subscribing to the Arcade vault separately. Save the verified descriptor with the wallet backup to recover older receipts and pending orders against their original vault.
+The Arcade descriptor sets `beacon.games` to `2`. Each vault has its own control and share assets. Use its verified descriptor for receipt recovery, LP operations and Executor registration. Save the verified descriptor with the wallet backup to recover pending orders and past receipts.
 
 The 58-byte order packet retains its layout. Byte 36 is the game code in Arcade. Bytes 0–31 are the payout witness program, bytes 32–35 are the little-endian stake, bytes 37–41 are the little-endian Unix refund deadline and bytes 42–57 distinguish the ticket. Admission copies the exact ordered tickets into packet 36 and writes the little-endian round to packet 37. Settlement publishes the 48-byte Quicknet proof in packet 45. See [Beacon transactions and trust assumptions](BEACON.md).
 

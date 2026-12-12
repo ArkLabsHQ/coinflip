@@ -7,8 +7,9 @@ import { executeBeaconStep, recoverBeaconReceipt, type FlipReceipt } from 'arkad
 import { registerBeaconRenewals } from 'arkade-coinflip/dist/beacon-executor.js'
 import {
   BEACON_SCHEMA, BeaconService, POOL_SCHEMA, PoolService, SQLiteBeaconReceipts, SQLitePoolRepository,
-  createBeaconAdminRoutes, createBeaconRoutes, createPoolAdminRoutes, type AppDeps, type PoolAdapter,
+  createBeaconAdminRoutes, createBeaconRoutes,
 } from 'arkade-coinflip-server'
+import type { PoolAdapter } from 'arkade-coinflip-server/dist/pool/adapter.js'
 
 jest.mock('arkade-coinflip/dist/beacon-vault.js', () => ({
   executeBeaconStep: jest.fn(),
@@ -16,7 +17,7 @@ jest.mock('arkade-coinflip/dist/beacon-vault.js', () => ({
 }))
 jest.mock('arkade-coinflip/dist/beacon-executor.js', () => ({ registerBeaconRenewals: jest.fn() }))
 
-const setup = { name: 'Local Beacon vault', initialNavSats: '100000', beacon: { depositFeeBps: 50, withdrawalFeeBps: 75 } }
+const setup = { name: 'Local Beacon vault', initialNavSats: '100000', beacon: { depositFeeBps: 50, withdrawalFeeBps: 75, games: 2 as const } }
 const descriptor: PoolGameDescriptor = {
   version: 1, name: setup.name, network: 'regtest', operatorUrl: 'http://operator.invalid',
   controlAssetId: `${'11'.repeat(32)}:0`, shareAssetId: `${'22'.repeat(32)}:1`,
@@ -29,7 +30,7 @@ const snapshot = {
 const receipt: FlipReceipt = {
   round: 45, slot: 0, txid: '77'.repeat(32), orderTxid: 'aa'.repeat(32),
   signature: '89'.repeat(48), randomness: 'ab'.repeat(32), stakeSats: 1000, payoutSats: 1980,
-  side: 'tails', result: 'tails', ticketHex: '10'.repeat(58), edgeBps: 100,
+  side: 'tails', result: 'tails', code: 1, roll: 63, ticketHex: '10'.repeat(58), edgeBps: 100,
 }
 
 describe('Beacon server lifecycle', () => {
@@ -56,10 +57,10 @@ describe('Beacon server lifecycle', () => {
     receipts = new SQLiteBeaconReceipts(sql)
     adapter = { read: jest.fn().mockResolvedValue(snapshot), bootstrap: jest.fn().mockResolvedValue({ descriptor, snapshot }) }
     jest.spyOn(arkade.Arkade, 'connect').mockResolvedValue({} as arkade.Arkade)
-    const service = new PoolService({ repos: { config: { get: async () => undefined } } } as unknown as AppDeps, pool, adapter as unknown as PoolAdapter)
+    const service = new PoolService(pool, adapter as unknown as PoolAdapter)
     beacon = new BeaconService({} as Wallet, pool, adapter, receipts, maintain)
     app = express().use(express.json()).use(createBeaconRoutes(beacon))
-      .use(createBeaconAdminRoutes(service, beacon)).use(createPoolAdminRoutes(service))
+      .use(createBeaconAdminRoutes(service, beacon))
   })
 
   afterEach(() => {
@@ -68,14 +69,13 @@ describe('Beacon server lifecycle', () => {
     db.close()
   })
 
-  it('keeps the existing legacy pool active and refuses a second initialization', async () => {
-    const { beacon: _, ...legacy } = descriptor
-    await pool.beginBootstrap({ name: 'Legacy', initialNavSats: '100000' })
-    await pool.finishBootstrap(legacy)
+  it('reports an unconfigured Arcade without bootstrapping a vault or starting a keeper', async () => {
     await request(app).get('/api/beacon').expect(200, {
       status: 'unconfigured', descriptor: null, snapshot: null, recent: [],
     })
-    await request(app).post('/api/admin/beacon/bootstrap').send(setup).expect(409)
+    await request(app).get('/api/admin/beacon').expect(200, {
+      status: 'unconfigured', bootstrapStatus: 'unconfigured', descriptor: null, snapshot: null, recent: [],
+    })
     expect(await beacon.tick()).toBe(false)
     expect(adapter.bootstrap).not.toHaveBeenCalled()
     expect(arkade.Arkade.connect).not.toHaveBeenCalled()
@@ -83,7 +83,6 @@ describe('Beacon server lifecycle', () => {
   })
 
   it('uses the dedicated initialization route and preserves the immutable fee policy', async () => {
-    await request(app).post('/api/admin/pool/bootstrap').send(setup).expect(400)
     await request(app).post('/api/admin/beacon/bootstrap').send({ ...setup, minHouseEdgeBps: 101 }).expect(400)
     await request(app).post('/api/admin/beacon/bootstrap').send(setup).expect(200)
     expect(adapter.bootstrap).toHaveBeenCalledWith(
@@ -91,7 +90,9 @@ describe('Beacon server lifecycle', () => {
     )
     await request(app).post('/api/admin/beacon/bootstrap').send(setup).expect(200)
     await request(app).post('/api/admin/beacon/bootstrap').send({ ...setup, beacon: { ...setup.beacon, depositFeeBps: 99 } }).expect(409)
-    await request(app).post('/api/admin/beacon/bootstrap').send({ ...setup, beacon: { ...setup.beacon, games: 2 } }).expect(409)
+    await request(app).get('/api/admin/beacon').expect(200).expect(({ body }) => {
+      expect(body).toMatchObject({ status: 'ready', bootstrapStatus: 'ready', descriptor, snapshot })
+    })
     expect(adapter.bootstrap).toHaveBeenCalledTimes(1)
     expect((await request(app).get('/api/beacon').expect(200)).body).toMatchObject({ status: 'ready', descriptor, snapshot })
   })
@@ -102,9 +103,9 @@ describe('Beacon server lifecycle', () => {
     adapter.bootstrap.mockResolvedValue({ descriptor: arcade, snapshot })
     const init = (games: unknown) => request(app).post('/api/admin/beacon/bootstrap')
       .send({ ...setup, beacon: { ...setup.beacon, games } })
-    for (const invalid of [1, 3, '2', null]) {
+    for (const invalid of [undefined, 1, 3, '2', null]) {
       const result = await init(invalid).expect(400)
-      expect(result.body.error).toMatch(/Unsupported Beacon games version/)
+      expect(result.body.error).toMatch(/Arcade vault fee policy is required/)
     }
     expect(adapter.bootstrap).not.toHaveBeenCalled()
     await request(app).post('/api/admin/beacon/bootstrap')
@@ -117,7 +118,6 @@ describe('Beacon server lifecycle', () => {
     expect(JSON.parse(saved!.request_json).beacon).toEqual(beacon)
     expect(JSON.parse(saved!.descriptor_json!).beacon).toEqual(beacon)
     await init(2).expect(200)
-    await request(app).post('/api/admin/beacon/bootstrap').send(setup).expect(409)
     expect(adapter.bootstrap).toHaveBeenCalledTimes(1)
   })
 

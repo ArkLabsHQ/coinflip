@@ -16,7 +16,7 @@ module.exports = {
   },
   // Transform ESM modules from these packages
   transformIgnorePatterns: [
-    'node_modules/(?!(@scure|@arkade-os|@noble|@bitcoinerlab|@kukks|@marcbachmann|micro-packed|bip68|nostr-tools)/)',
+    'node_modules/(?!(@scure|@arkade-os|@noble|@bitcoinerlab|@kukks|@marcbachmann|micro-packed|bip68)/)',
   ],
   moduleFileExtensions: ['ts', 'js', 'json'],
   setupFiles: ['./src/setup.ts'],

@@ -35,8 +35,8 @@ export interface FlipReceipt {
   payoutSats: number
   side?: Side
   result?: Side
-  code?: number
-  roll?: number
+  code: number
+  roll: number
   slot: number
   ticketHex: string
   edgeBps: number
@@ -82,19 +82,17 @@ export function verifyFlipReceipt(receipt: FlipReceipt): boolean {
     const { round, signature, randomness, slot, ticketHex, edgeBps } = receipt
     if (!verifyRound(round, signature) || randomness !== hex.encode(quicknetRandomness(signature))) return false
     const draw = drawFlip(hex.decode(signature), hex.decode(ticketHex), slot, edgeBps)
-    const legacy = draw.code < 2 && receipt.code === undefined && receipt.roll === undefined
-    return (legacy || receipt.code === draw.code && receipt.roll === draw.roll) &&
+    return receipt.code === draw.code && receipt.roll === draw.roll &&
       draw.payoutSats === receipt.payoutSats && draw.result === receipt.result &&
       draw.side === receipt.side && draw.stakeSats === receipt.stakeSats
   } catch { return false }
 }
 export function beaconOrderContract(client: Client, descriptor: PoolGameDescriptor): arkade.ArkadeContract {
-  if (!descriptor.beacon) throw new Error('A beacon vault is required')
+  if (descriptor.beacon?.games !== 2) throw new Error('Expected a Beacon Arcade vault')
   return new arkade.ArkadeContract(client, orderProgram, { operatorKey: client.operatorKey, controlId: assetFields(descriptor.controlAssetId), recoveryMargin: poolInputPolicy(client).recoveryMarginSeconds })
 }
 function exposure(descriptor: PoolGameDescriptor, ticket: Uint8Array) {
   const { code, stakeSats } = decode(ticket)
-  if (code > 1 && descriptor.beacon?.games !== 2) throw new Error('This vault only accepts coin flips')
   const quote = quoteBeaconBet(stakeSats, code, descriptor.minHouseEdgeBps)
   if (quote.payoutSats <= stakeSats) throw new Error('Choose a wager with a positive winning return')
   return quote.exposureSats
@@ -164,7 +162,6 @@ export function maxBeaconFundingStake(values: readonly number[], cap: number): n
 export async function stageBeaconOrder(wallet: Wallet, client: Client, descriptor: PoolGameDescriptor, stake: number, side: Side | number,
   save: (stage: PoolBootstrapStage) => Promise<void>, validFor = 45): Promise<string> {
   const code = betCode(side)
-  if (code > 1 && descriptor.beacon?.games !== 2) throw new Error('This vault only accepts coin flips')
   const contract = createPoolGameVault(client, descriptor)
   await verifyPoolBootstrap(contract, descriptor, index(client))
   const position = await readPoolGamePosition(contract, descriptor, index(client))

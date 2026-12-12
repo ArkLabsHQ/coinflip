@@ -1,9 +1,8 @@
 import { base64, hex } from '@scure/base'
-import { Transaction, arkade, type Identity, type NormalizedExtendedVirtualCoin } from '@arkade-os/sdk'
-import { prepareSettleForEmulator } from 'arkade-coinflip'
+import type { arkade, NormalizedExtendedVirtualCoin } from '@arkade-os/sdk'
 import {
-  authorizePoolFreshSpend, buildPoolFreshStage, createPoolFreshInput, readPoolFreshInput,
-  type PoolFreshAuthorization, type PoolFreshBuilt, type PoolFreshInput, type PoolGameDescriptor,
+  buildPoolFreshStage, createPoolFreshInput, readPoolFreshInput,
+  type PoolFreshAuthorization, type PoolFreshInput, type PoolGameDescriptor,
 } from 'arkade-coinflip/dist/pool-game-vault'
 import { signCheckpointsByOutpoint } from './checkpoint-signers'
 
@@ -25,17 +24,4 @@ export async function stagePoolTestInput(client: arkade.Arkade, descriptor: Pool
     try { return { coin: await readPoolFreshInput(gate, descriptor, { txid: submitted.arkTxid, vout: 0 }, client.indexer), authorization } }
     catch (error) { if (Date.now() >= deadline) throw error; await new Promise(resolve => setTimeout(resolve, 100)) }
   }
-}
-
-export async function submitPoolTestSpend(client: arkade.Arkade, built: PoolFreshBuilt, authorization: PoolFreshAuthorization,
-  owner: Identity = client.identity!, poolSigner?: Identity, mode: 'authorize' | 'refund' = 'authorize'): Promise<{ txid: string }> {
-  if (!owner || !client.indexer || !client.emulator) throw new Error('Pool owner, indexer and emulator are required')
-  const authorized = await authorizePoolFreshSpend(owner, built, authorization, mode)
-  if (poolSigner) {
-    authorized.arkTx = await poolSigner.sign(authorized.arkTx, [0])
-    authorized.checkpoints[0] = await poolSigner.sign(authorized.checkpoints[0], [0])
-  }
-  const encoded = await prepareSettleForEmulator(authorized, client.indexer)
-  const result = await client.emulator.submitTx(encoded.arkTx, encoded.checkpointTxs)
-  return { txid: Transaction.fromPSBT(base64.decode(result.signedArkTx)).id }
 }

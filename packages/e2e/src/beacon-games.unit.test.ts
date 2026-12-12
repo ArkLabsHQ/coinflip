@@ -123,7 +123,7 @@ describe('Beacon Arcade game math', () => {
   })
 
   it.each<[Side, number, number]>([['heads', 0, 0], ['tails', 1, 5]])(
-    'preserves the original %s ticket bytes, roll parity and v1 receipt verification', (side, code, slot) => {
+    'preserves the %s ticket bytes and checks the Arcade draw and payout', (side, code, slot) => {
       const ticket = ticketBytes(code)
       const roll = drawByte(ticket, slot) & 63
       const result = roll & 1 ? 'tails' : 'heads'
@@ -132,15 +132,14 @@ describe('Beacon Arcade game math', () => {
       expect(drawFlip(Buffer.from(published.signature, 'hex'), ticket, slot, edgeBps)).toEqual({
         code, roll, side, result, payoutSats, stakeSats: stake, script: new Uint8Array(payoutScript),
       })
-      const legacy: FlipReceipt = {
+      const receipt: FlipReceipt = {
         ...published, orderTxid: '11'.repeat(32), txid: '22'.repeat(32), ticketHex: ticket.toString('hex'),
-        slot, side, result, payoutSats, stakeSats: stake, edgeBps,
+        slot, code, roll, side, result, payoutSats, stakeSats: stake, edgeBps,
       }
-      expect(verifyFlipReceipt(legacy)).toBe(true)
-      expect(verifyFlipReceipt({ ...legacy, payoutSats: payoutSats + 1 })).toBe(false)
-      expect(verifyFlipReceipt({ ...legacy, code })).toBe(false)
-      expect(verifyFlipReceipt({ ...legacy, code, roll })).toBe(true)
-      expect(verifyFlipReceipt({ ...legacy, code, roll: roll ^ 2 })).toBe(false)
+      expect(verifyFlipReceipt(receipt)).toBe(true)
+      expect(verifyFlipReceipt({ ...receipt, payoutSats: payoutSats + 1 })).toBe(false)
+      expect(verifyFlipReceipt({ ...receipt, roll: undefined } as unknown as FlipReceipt)).toBe(false)
+      expect(verifyFlipReceipt({ ...receipt, roll: roll ^ 2 })).toBe(false)
     },
   )
 
@@ -149,7 +148,7 @@ describe('Beacon Arcade game math', () => {
     const ticket = ticketBytes(code)
     const roll = drawByte(ticket, slot) & 63
     const payoutSats = [0, 21, 42, 63].includes(roll) ? expectedGross(stake, 4, edgeBps) : 0
-    const base: FlipReceipt = {
+    const base: Omit<FlipReceipt, 'code' | 'roll'> = {
       ...published, orderTxid: '33'.repeat(32), txid: '44'.repeat(32), ticketHex: ticket.toString('hex'),
       slot, payoutSats, stakeSats: stake, edgeBps,
     }
@@ -161,9 +160,10 @@ describe('Beacon Arcade game math', () => {
     expect(verifyFlipReceipt({ ...receipt, payoutSats: receipt.payoutSats + 1 })).toBe(false)
     expect(verifyFlipReceipt({ ...receipt, roll: roll ^ 1 })).toBe(false)
     expect(verifyFlipReceipt(receipt)).toBe(true)
-    expect(verifyFlipReceipt(base)).toBe(false)
-    expect(verifyFlipReceipt({ ...base, roll })).toBe(false)
-    expect(verifyFlipReceipt({ ...base, code })).toBe(false)
+    const validateUntrusted = (input: unknown) => verifyFlipReceipt(input as FlipReceipt)
+    expect(validateUntrusted(base)).toBe(false)
+    expect(validateUntrusted({ ...base, roll })).toBe(false)
+    expect(validateUntrusted({ ...base, code })).toBe(false)
     expect(verifyFlipReceipt({ ...base, code, roll, result: 'heads' })).toBe(false)
   })
 })

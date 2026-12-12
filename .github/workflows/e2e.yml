@@ -13,6 +13,15 @@ on:
 permissions:
   contents: read
 
+env:
+  ARK_SERVER_URL: http://127.0.0.1:46870
+  ESPLORA_URL: http://127.0.0.1:46800/api
+  EXECUTOR_URL: http://127.0.0.1:46882
+  EXECUTOR_ADMIN_URL: http://127.0.0.1:46883
+  REGTEST_ENV: ${{ github.workspace }}/.env.regtest.quicknet
+  REGTEST_PROJECT: coinflip-beacon-regtest
+  REGTEST_CONTAINER_PREFIX: cfbeacon-
+
 jobs:
   client-unit-tests:
     name: Client Unit Tests (Vitest)
@@ -51,26 +60,17 @@ jobs:
         run: |
           node <<'NODE'
           const fs = require('node:fs');
-          const files = fs.readdirSync('packages/e2e/src', { recursive: true })
-            .filter(file => file.endsWith('.test.ts') && !file.endsWith('.unit.test.ts'))
-            .sort();
-          if (!files.length) throw new Error('No integration tests found');
-          const include = files.map(file => ({
-            file: 'src/' + file.replaceAll('\\', '/'),
-            name: file.replace(/\.test\.ts$/, ''),
-            quicknet: /(^|\/)beacon/i.test(file),
-          }));
-          fs.appendFileSync(process.env.GITHUB_OUTPUT, 'integration=' + JSON.stringify({ include }) + '\n');
-          const liveFiles = fs.readdirSync('src', { recursive: true })
-            .filter(file => file.endsWith('.live.spec.ts'))
-            .sort();
-          if (!liveFiles.length) throw new Error('No frontend live tests found');
-          const live = liveFiles.map(file => ({
-            file: 'src/' + file.replaceAll('\\', '/'),
-            name: file.replace(/\.live\.spec\.ts$/, ''),
-            quicknet: /(^|\/)beacon/i.test(file),
-          }));
-          fs.appendFileSync(process.env.GITHUB_OUTPUT, 'frontend_live=' + JSON.stringify({ include: live }) + '\n');
+          function discover(root, suffix, include, output) {
+            const files = fs.readdirSync(root, { recursive: true }).filter(include).sort();
+            if (!files.length) throw new Error('No tests found in ' + root);
+            const matrix = files.map(file => {
+              const relative = file.replaceAll('\\', '/');
+              return { file: 'src/' + relative, name: relative.slice(0, -suffix.length) };
+            });
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, output + '=' + JSON.stringify({ include: matrix }) + '\n');
+          }
+          discover('packages/e2e/src', '.test.ts', file => file.endsWith('.test.ts') && !file.endsWith('.unit.test.ts'), 'integration');
+          discover('src', '.live.spec.ts', file => file.endsWith('.live.spec.ts'), 'frontend_live');
           NODE
 
   frontend-live-tests:
@@ -83,14 +83,6 @@ jobs:
       max-parallel: 4
       matrix: ${{ fromJSON(needs.unit-tests.outputs.frontend_live) }}
     env:
-      ARK_SERVER_URL: ${{ matrix.quicknet && 'http://localhost:46870' || 'http://localhost:7070' }}
-      ESPLORA_URL: ${{ matrix.quicknet && 'http://localhost:46800/api' || 'http://localhost:3000/api' }}
-      EMULATOR_URL: ${{ matrix.quicknet && 'http://localhost:46885' || 'http://localhost:7073' }}
-      COINFLIP_REGTEST_QUICKNET: ${{ matrix.quicknet && '1' || '0' }}
-      REGTEST_ENV: ${{ github.workspace }}/.env.regtest${{ matrix.quicknet && '.quicknet' || '' }}
-      REGTEST_PROJECT: ${{ matrix.quicknet && 'coinflip-beacon-regtest' || 'arkade-regtest' }}
-      REGTEST_CONTAINER_PREFIX: ${{ matrix.quicknet && 'cfbeacon-' || '' }}
-      REGTEST_BTC_CONTAINER: ${{ matrix.quicknet && 'cfbeacon-bitcoin' || 'bitcoin' }}
       BEACON_TEST_LP_RENEWAL: ${{ matrix.file == 'src/services/beaconLiquidity.live.spec.ts' && '1' || '0' }}
       TEST_FILE: ${{ matrix.file }}
     steps:
@@ -106,11 +98,7 @@ jobs:
           if [[ "$BEACON_TEST_LP_RENEWAL" == 1 ]]; then
             export ARKD_VTXO_TREE_EXPIRY=7168
           fi
-          if [[ "$COINFLIP_REGTEST_QUICKNET" == 1 ]]; then
-            npm run regtest -- start --profile ark --profile emulator --profile executor
-          else
-            npm run regtest -- start --profile ark --profile emulator
-          fi
+          npm run regtest -- start
       - name: Run the complete frontend live file
         run: npm run test:live -- --run "$TEST_FILE" --dangerouslyIgnoreUnhandledErrors=false
       - name: Capture service logs
@@ -118,7 +106,7 @@ jobs:
         run: |
           docker ps -a
           docker logs "${REGTEST_CONTAINER_PREFIX}arkd" --tail 200 || true
-          docker logs "${REGTEST_CONTAINER_PREFIX}emulator" --tail 200 || true
+          docker logs "${REGTEST_CONTAINER_PREFIX}executor" --tail 200 || true
       - name: Remove this test stack
         if: always()
         run: npm run regtest -- clean
@@ -133,19 +121,7 @@ jobs:
       max-parallel: 4
       matrix: ${{ fromJSON(needs.unit-tests.outputs.integration) }}
     env:
-      ARK_SERVER_URL: ${{ matrix.quicknet && 'http://localhost:46870' || 'http://localhost:7070' }}
-      ESPLORA_URL: ${{ matrix.quicknet && 'http://localhost:46800/api' || 'http://localhost:3000/api' }}
-      EMULATOR_URL: ${{ matrix.quicknet && 'http://localhost:46885' || 'http://localhost:7073' }}
-      EMULATOR_PUBLIC_URL: ${{ matrix.quicknet && 'http://localhost:46885' || 'http://localhost:7073' }}
-      COINFLIP_REGTEST_QUICKNET: ${{ matrix.quicknet && '1' || '0' }}
-      REGTEST_ENV: ${{ github.workspace }}/.env.regtest${{ matrix.quicknet && '.quicknet' || '' }}
-      REGTEST_CONTAINER_PREFIX: ${{ matrix.quicknet && 'cfbeacon-' || '' }}
-      REGTEST_BTC_CONTAINER: ${{ matrix.quicknet && 'cfbeacon-bitcoin' || 'bitcoin' }}
       BEACON_TEST_RENEWAL: ${{ (matrix.file == 'src/beacon-vault.test.ts' || matrix.file == 'src/beacon-arcade.test.ts') && '1' || '0' }}
-      EXIT_PROBE: '1'
-      LOAD_WALLETS: '5'
-      LOAD_GAMES: '20'
-      LOAD_CONC: '6'
       TEST_FILE: ${{ matrix.file }}
     steps:
       - uses: actions/checkout@v4
@@ -156,30 +132,11 @@ jobs:
       - run: npm ci --include=dev
       - run: npm run build:server
       - name: Start a fresh stack for this file
-        shell: bash
         run: |
-          if [[ "$TEST_FILE" == 'src/v4-cooperative-exit-probe.test.ts' ]]; then
-            export ARKD_VTXO_TREE_EXPIRY=180
-            export ARKD_UNILATERAL_EXIT_DELAY=5
-            export ARKD_PUBLIC_UNILATERAL_EXIT_DELAY=5
-            export ARKD_BOARDING_EXIT_DELAY=180
-            export ARKD_CHECKPOINT_EXIT_DELAY=5
-          fi
-          # The rescue window opens minTTL (6000s) before batch expiry; a shorter tree reaches it in about 11 minutes.
-          if [[ "$TEST_FILE" == 'src/pool-rescue.test.ts' ]]; then
-            export ARKD_VTXO_TREE_EXPIRY=6656
-          fi
           if [[ "$TEST_FILE" == 'src/beacon-executor.test.ts' || "$BEACON_TEST_RENEWAL" == 1 ]]; then
             export ARKD_VTXO_TREE_EXPIRY=7168
           fi
-          if [[ "$TEST_FILE" == 'src/lightning.test.ts' ]]; then
-            npm run regtest -- start --profile intent-solver
-            node scripts/regtest-relay.mjs
-          elif [[ "$COINFLIP_REGTEST_QUICKNET" == 1 ]]; then
-            npm run regtest -- start --profile ark --profile emulator --profile executor
-          else
-            npm run regtest -- start --profile ark --profile emulator
-          fi
+          npm run regtest -- start
       - name: Run the complete file
         working-directory: packages/e2e
         run: npx jest --runInBand --forceExit --testTimeout=600000 --ci --runTestsByPath "$TEST_FILE"
@@ -188,8 +145,7 @@ jobs:
         run: |
           docker ps -a
           docker logs "${REGTEST_CONTAINER_PREFIX}arkd" --tail 200 || true
-          docker logs "${REGTEST_CONTAINER_PREFIX}emulator" --tail 200 || true
-          docker logs intent-solver --tail 100 || true
+          docker logs "${REGTEST_CONTAINER_PREFIX}executor" --tail 200 || true
       - name: Remove this test stack
         if: always()
         run: npm run regtest -- clean

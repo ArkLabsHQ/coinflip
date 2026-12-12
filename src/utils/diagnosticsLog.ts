@@ -1,14 +1,4 @@
-/**
- * Lightweight in-app diagnostics log — a ring buffer of recent errors/events the
- * user can copy and share when something goes wrong (game errors, settle/reclaim
- * failures, connection drops) that would otherwise flash by in a 3-second toast
- * and get cut off on a narrow screen.
- *
- * Zero-dependency + no Vuex, so it's importable from anywhere (utils, global
- * error handlers, main.ts) and unit-testable in isolation — same posture as
- * mnemonic / reclaimBackoff. A mirror is persisted to localStorage so a reload
- * (or re-opening the page just to copy the log) keeps the recent history.
- */
+/** Recent wallet and game diagnostics, persisted across reloads for sharing. */
 
 export type DiagLevel = 'error' | 'warn' | 'info'
 

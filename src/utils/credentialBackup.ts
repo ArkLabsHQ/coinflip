@@ -14,10 +14,8 @@
  * a straight round-trip back through the existing recovery path — this module
  * knows nothing about key derivation.
  *
- * Zero-dependency-on-vuex (like mnemonic / reclaimBackoff) so it stays unit-
- * testable in isolation. Structural typing (not lib.dom's `PasswordCredential`
- * globals) keeps it compiling across TS `lib` configs where those types may be
- * absent or gated.
+ * Structural typing keeps the experimental API compatible across TypeScript
+ * DOM configurations.
  */
 
 /** Friendly label shown in the browser's credential picker (the `name` field). */

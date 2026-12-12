@@ -11,7 +11,7 @@ import {
   type PoolBootstrapJournal, type PoolRenewalJournal,
 } from 'arkade-coinflip/dist/pool-game-vault'
 import { waitForIndexedResult, waitForVaultHead } from './test-helpers/await-beacon-index'
-import { createTestWallet, fundWallet, sleep } from './helpers'
+import { createTestWallet, fundWallet, regtest, sleep } from './helpers'
 
 const initialNav = 600_000
 const edgeBps = 100
@@ -32,8 +32,8 @@ function grossPayout(stake: number, wins: number) {
 }
 
 it('settles six mixed arcade games, enforces exposure and admits a live wager ahead of an expired refund', async () => {
-  const url = process.env.ARK_SERVER_URL ?? ''
-  expect(new URL(url).hostname).toMatch(/^(localhost|127\.0\.0\.1)$/)
+  const url = regtest.ark
+  expect(['localhost', '127.0.0.1', '[::1]']).toContain(new URL(url).hostname)
   const wallets: Wallet[] = []
   const clients: arkade.Arkade[] = []
   try {
@@ -140,7 +140,7 @@ it('settles six mixed arcade games, enforces exposure and admits a live wager ah
     expect(funded.state.batch).toEqual({ round: acceptedRound, ticketsHex: Buffer.concat(selected.map(candidate => candidate.ticket)).toString('hex') })
     if (process.env.BEACON_TEST_RENEWAL === '1') {
       let renewal: PoolRenewalJournal | undefined
-      const renewed = await renewPool(b, descriptor, undefined, {
+      const renewed = await renewPool(b, descriptor, {
         load: async () => renewal, save: async next => { renewal = structuredClone(next) },
       })
       expect(renewed.snapshot.batch).toEqual(funded.state.batch)

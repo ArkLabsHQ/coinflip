@@ -18,16 +18,14 @@ const { values } = parseArgs({ options: {
   'api-port': { type: 'string' },
   'admin-port': { type: 'string' },
   port: { type: 'string' },
-  games: { type: 'string', default: '2' },
   help: { type: 'boolean', short: 'h' },
 } })
 
-const arcade = values.games === '2'
-const basePort = arcade ? 49110 : 49010
+const basePort = 49110
 const seed = {
-  name: arcade ? 'Beacon Arcade Regtest' : 'Beacon Regtest',
+  name: 'Beacon Arcade Regtest',
   initialNavSats: '600000',
-  beacon: { depositFeeBps: 50, withdrawalFeeBps: 75, ...(arcade ? { games: 2 } : {}) },
+  beacon: { depositFeeBps: 50, withdrawalFeeBps: 75, games: 2 },
 }
 const required = Number(seed.initialNavSats) + 660
 
@@ -70,7 +68,7 @@ function launch(name, args, extraEnv) {
 }
 
 async function regtest(args) {
-  const result = await launch('Quicknet regtest', [join(root, 'scripts/regtest.mjs'), '--quicknet', ...args, '--env', regtestEnv], stack.env)
+  const result = await launch('Quicknet regtest', [join(root, 'scripts/regtest.mjs'), ...args, '--env', regtestEnv], stack.env)
   if (result) throw new Error(result)
 }
 
@@ -110,17 +108,16 @@ async function fundWallet(admin) {
     return state.balance.available >= required || state.balance.boarding.confirmed >= required ? state : undefined
   })
   if (ready.balance.available < required) {
-    await json(`${admin}/api/wallet/settle`, { method: 'POST' }, 70_000)
+    await json(`${admin}/api/wallet/settle`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' }, 70_000)
     await waitFor('settled vault funding', async () => (await wallet()).balance.available >= required, 120_000)
   }
 }
 
 async function main() {
   if (values.help) {
-    console.log('node scripts/beacon-local.mjs [--games 1|2] [--api-port 49111] [--admin-port 49112] [--port 49113]')
+    console.log('node scripts/beacon-local.mjs [--api-port 49111] [--admin-port 49112] [--port 49113]')
     return
   }
-  if (!['1', '2'].includes(values.games)) throw new Error('Choose Beacon games version 1 or 2')
   const ports = [values['api-port'] ?? basePort + 1, values['admin-port'] ?? basePort + 2, values.port ?? basePort + 3].map(Number)
   if (new Set(ports).size !== 3 || ports.some(port => !Number.isInteger(port) || port < 1024 || port > 65535)) {
     throw new Error('Choose three distinct ports from 1024 through 65535')
@@ -140,8 +137,7 @@ async function main() {
     ESPLORA_URL: esplora, ESPLORA_PUBLIC_URL: esplora,
     PUBLIC_HOST: host, PUBLIC_PORT: String(apiPort), ADMIN_HOST: host, ADMIN_PORT: String(adminPort),
     DATA_DIR: join(root, `.dev-beacon-${apiPort}-data`),
-    HOUSE_VTXO_POOL_TARGET: '0', HOUSE_VTXO_POOL_MAX: '0',
-    CLIENT_DIR: '', RESYNC_WALLET_ON_BOOT: '0', EMULATOR_URL: '', EMULATOR_PUBLIC_URL: '',
+    CLIENT_DIR: '',
     BEACON_EXECUTOR_URL: stack.executor, BEACON_EXECUTOR_ADMIN_URL: stack.admin,
   })
   const requireRunning = done => done.then(error => { throw new Error(error || 'Preview service stopped') })
@@ -161,9 +157,9 @@ async function main() {
 async function configureVault(api, admin) {
   const network = await waitFor('the Coinflip API', () => json(`${api}/api/network`))
   if (network.network !== 'regtest' || network.operatorUrl !== ark) throw new Error('Coinflip API is not using the verified local operator')
-  const pool = await waitFor('the local admin API', () => json(`${admin}/api/admin/pool`))
-  if (pool.descriptor && (!pool.descriptor.beacon || (pool.descriptor.beacon.games === 2) !== arcade)) {
-    throw new Error('This port’s data directory uses a different vault version. Use another API port or reopen it with the original --games value.')
+  const pool = await waitFor('the local admin API', () => json(`${admin}/api/admin/beacon`))
+  if (pool.descriptor && pool.descriptor.beacon?.games !== 2) {
+    throw new Error('This port’s data directory uses a different vault version. Use another API port.')
   }
   if (!pool.descriptor) {
     if (pool.status === 'unconfigured') await fundWallet(admin)
@@ -175,7 +171,7 @@ async function configureVault(api, admin) {
   }
   await waitFor('the indexed beacon vault', async () => {
     const state = await json(`${api}/api/beacon`)
-    return state.descriptor?.network === 'regtest' && state.descriptor.operatorUrl === ark && !!state.descriptor.beacon && (state.descriptor.beacon.games === 2) === arcade && state.snapshot
+    return state.descriptor?.network === 'regtest' && state.descriptor.operatorUrl === ark && state.descriptor.beacon?.games === 2 && state.snapshot
   })
 }
 

@@ -1,6 +1,6 @@
 # Beacon liquidity vault
 
-The Beacon table at `/` takes wagers against a shared bankroll. Liquidity providers add Bitcoin and receive an Arkade share asset at `/pool`. Each share is a claim on a fraction of the vault's equity. Other applications can use the abstract `TokenVault` contract and the TypeScript quotes in `@arkade-os/spellbook`. A concrete vault defines its own additional spends and constraints. See the [contract layout](../contracts/README.md#beacon).
+The Beacon table at `/` takes wagers against a shared Bitcoin vault. Liquidity providers add Bitcoin and receive an Arkade share asset at `/pool`. Each share is a claim on a fraction of the vault's equity. Other applications can use the abstract `TokenVault` contract and the TypeScript quotes in `@arkade-os/spellbook`. A concrete vault defines its own additional spends and constraints. See the [contract layout](../contracts/README.md#beacon).
 
 ## What a share represents
 
@@ -43,7 +43,8 @@ The private admin endpoint `POST /api/admin/beacon/bootstrap` configures a fresh
   "initialNavSats": "100000",
   "beacon": {
     "depositFeeBps": 150,
-    "withdrawalFeeBps": 123
+    "withdrawalFeeBps": 123,
+    "games": 2
   }
 }
 ```
@@ -73,11 +74,9 @@ The Executor keeps the vault, wager and staged member scripts under watch. The w
 
 **Liquidity pool** lists the largest currently redeemable share lot and separately flags a lot that needs renewal. In **Withdraw**, use **Review share renewal** to move that lot into a fresh wallet output with the same share asset and quantity. A plain wallet coin may cover a batch fee if needed. The review shows the wallet sats and the integer share units to preserve. One displayed share equals 1,000,000 units. Review the redemption separately after wallet sync. A pending renewal can be resumed from the saved intent in the same browser.
 
-## Existing vaults
+## Vault state on restart
 
-The [legacy community bankroll](BANKROLL.md) and the Beacon vault have distinct contract addresses and asset series. The existing vault descriptor cannot be changed into a Beacon descriptor. The Beacon bootstrap endpoint refuses a conflicting bootstrap in the same instance and does not migrate outstanding shares or commitments.
-
-Keep the legacy database, wallet context and verified descriptor accessible for outstanding game settlement, recovery and redemptions. Start Beacon with fresh pool funding and its own instance when the current database already has a legacy pool. LPs who choose to move funds redeem under the legacy rules first, then make an explicit Beacon deposit after reviewing its fee and risk terms. A website upgrade alone moves no capital.
+Use the same data directory and operator for a configured Arcade vault. Startup imports existing Arcade state while keeping the original database rows on disk. The descriptor, share asset and contract address stay fixed. Keep the browser wallet and its saved activity when resuming an interrupted liquidity operation.
 
 ## Validation
 

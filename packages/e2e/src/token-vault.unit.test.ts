@@ -30,7 +30,7 @@ describe('tokenized vault share quotes', () => {
     }
   })
 
-  it('supports zero-fee legacy quotes and rounded dust cases', () => {
+  it('supports zero-fee quotes and rounded dust cases', () => {
     expect(quoteVaultDeposit(10n, 10n, 1n).mintedShares).toBe(1n)
     expect(quoteVaultWithdrawal(10n, 10n, 1n).payoutSats).toBe(1n)
     expect(quoteVaultDeposit(10n, 10n, 1n, 1).mintedShares).toBe(0n)

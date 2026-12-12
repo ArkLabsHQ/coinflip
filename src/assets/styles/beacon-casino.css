@@ -132,14 +132,13 @@
 
 .casino-layout { display: grid; grid-template-columns: minmax(0, 1fr) minmax(340px, 380px); gap: 18px; align-items: start; }
 
-.casino-board, .casino-panel, .casino-pool-overview {
+.casino-panel, .casino-pool-overview {
   border: 1px solid var(--line);
   border-radius: 13px;
   background: var(--surface);
   min-width: 0;
   overflow: hidden;
 }
-.casino-board { display: flex; flex-direction: column; }
 
 .casino-board-meta {
   display: grid;
@@ -208,7 +207,6 @@
 .casino-side-buttons label:has(input:focus-visible) { outline: 2px solid var(--brass); outline-offset: 3px; }
 .casino-side-buttons label:has(input:disabled) { cursor: not-allowed; opacity: .76; }
 .casino-side-buttons input { position: absolute; width: 1px; height: 1px; opacity: 0; }
-.casino-face-icon { min-width: 17px; text-align: center; color: var(--brass); }
 
 .casino-amount {
   display: flex;
@@ -240,7 +238,6 @@
 
 .casino-amount-actions button:disabled { opacity: .42; }
 .casino-amount-actions button:hover:not(:disabled), .casino-secondary:hover:not(:disabled) { background: var(--surface-hover); }
-.casino-rule { border-top: 1px solid var(--line); }
 .casino-payout { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; }
 .casino-payout strong { color: var(--brass); font-size: 1.15rem; }
 .casino-payout small { color: var(--muted); font-size: .84rem; font-weight: 500; }
@@ -285,7 +282,6 @@
 .casino-receipts summary { display: grid; grid-template-columns: auto 1fr repeat(2, minmax(78px, .28fr)); align-items: center; gap: 13px; cursor: pointer; list-style: none; padding: 13px 10px; }
 .casino-receipts summary:hover { background: var(--surface); }
 .casino-receipts summary::-webkit-details-marker { display: none; }
-.casino-receipt-icon { width: 33px; height: 33px; display: grid; place-items: center; color: var(--brass); border: 1px solid var(--line); border-radius: 50%; }
 .casino-receipts summary small { display: block; color: var(--muted); font-size: .76rem; }
 .casino-receipt-payout, .casino-receipt-stake { text-align: right; white-space: nowrap; }
 .casino-receipt-payout::after { content: "＋"; margin-left: 7px; color: var(--brass); }

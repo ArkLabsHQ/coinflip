@@ -1,45 +1,52 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { getWalletNetwork, rememberWalletNetwork } from './walletNetwork'
-import { getNetwork, type NetworkResponse } from './api'
-import { readVerifiedWalletNetwork, rememberVerifiedWalletNetwork } from './fundedPoolConnection'
 
-vi.mock('./api', () => ({ getNetwork: vi.fn() }))
-vi.mock('./fundedPoolConnection', () => ({ readVerifiedWalletNetwork: vi.fn(), rememberVerifiedWalletNetwork: vi.fn() }))
-const connection: NetworkResponse = { network: 'regtest', operatorUrl: 'http://localhost:37770', esploraUrl: 'http://localhost:38000/api', emulator: { url: 'http://localhost:37773', signerPubkey: '02' + '11'.repeat(32), version: 'v0.0.9' }, protocolVersion: 'v4' }
+const connection = {
+  network: 'regtest', operatorUrl: 'http://operator.test:37770', esploraUrl: 'http://operator.test:38000/api',
+}
 const fetcher = vi.fn()
-beforeEach(() => { vi.resetAllMocks(); vi.stubGlobal('fetch', fetcher) })
-afterEach(() => vi.unstubAllGlobals())
+beforeEach(() => { vi.resetAllMocks(); localStorage.clear(); vi.stubGlobal('fetch', fetcher) })
+afterEach(() => { vi.unstubAllGlobals(); vi.restoreAllMocks() })
 
-describe('wallet connection during coordinator outage', () => {
-  it('uses a fresh published connection without consulting recovery storage', async () => {
-    vi.mocked(getNetwork).mockResolvedValue(connection)
-    expect(await getWalletNetwork('wallet-a', connection.operatorUrl)).toBe(connection)
-    expect(readVerifiedWalletNetwork).not.toHaveBeenCalled()
-    expect(fetcher).not.toHaveBeenCalled()
+describe('wallet network configuration', () => {
+  it('uses the published operator, even if a different one was used previously', async () => {
+    fetcher.mockResolvedValueOnce(Response.json(connection))
+    expect(await getWalletNetwork('wallet-a', 'http://old.test')).toEqual(connection)
+    expect(fetcher).toHaveBeenCalledExactlyOnceWith('/api/network', expect.objectContaining({ signal: expect.any(AbortSignal) }))
   })
-  it('uses only the same wallet/operator cache after checking its live network', async () => {
-    vi.mocked(getNetwork).mockRejectedValue(new Error('Coordinator offline'))
-    vi.mocked(readVerifiedWalletNetwork).mockReturnValue(connection)
-    fetcher.mockResolvedValue({ ok: true, json: async () => ({ network: 'regtest' }) })
-    expect(await getWalletNetwork('wallet-a', connection.operatorUrl)).toBe(connection)
-    expect(readVerifiedWalletNetwork).toHaveBeenCalledExactlyOnceWith('wallet-a', connection.operatorUrl)
-    expect(fetcher).toHaveBeenCalledExactlyOnceWith('http://localhost:37770/v1/info', expect.objectContaining({ signal: expect.any(AbortSignal) }))
+
+  it('uses only the same wallet/operator cache after checking the live network', async () => {
+    expect(rememberWalletNetwork('wallet-a', connection)).toBe(true)
+    fetcher.mockRejectedValueOnce(new Error('Arcade offline'))
+    fetcher.mockResolvedValueOnce(Response.json({ network: 'regtest' }))
+    expect(await getWalletNetwork('wallet-a', connection.operatorUrl)).toEqual(connection)
+    expect(fetcher).toHaveBeenLastCalledWith(connection.operatorUrl + '/v1/info', expect.objectContaining({ signal: expect.any(AbortSignal) }))
   })
-  it('never invents a network or provider for a wallet without a verified cache', async () => {
-    vi.mocked(getNetwork).mockRejectedValue(new Error('Coordinator offline'))
-    vi.mocked(readVerifiedWalletNetwork).mockReturnValue(undefined)
-    await expect(getWalletNetwork('wallet-b', connection.operatorUrl)).rejects.toThrow('Coordinator offline')
-    expect(fetcher).not.toHaveBeenCalled()
+
+  it('does not use another wallet’s saved operator during an outage', async () => {
+    expect(rememberWalletNetwork('wallet-a', connection)).toBe(true)
+    fetcher.mockRejectedValueOnce(new Error('Arcade offline'))
+    await expect(getWalletNetwork('wallet-b', connection.operatorUrl)).rejects.toThrow('Arcade offline')
+    expect(fetcher).toHaveBeenCalledOnce()
   })
-  it('rejects a changed live network even with a saved descriptor', async () => {
-    vi.mocked(getNetwork).mockRejectedValue(new Error('Coordinator offline'))
-    vi.mocked(readVerifiedWalletNetwork).mockReturnValue(connection)
-    fetcher.mockResolvedValue({ ok: true, json: async () => ({ network: 'bitcoin' }) })
+
+  it('reads the same profile key if older cached networking fields are present', async () => {
+    const key = 'coinflip.verified-network.v1:' + encodeURIComponent(JSON.stringify(['wallet-a', connection.operatorUrl]))
+    localStorage.setItem(key, JSON.stringify({ ...connection, protocolVersion: 'v4', emulator: { url: 'http://emulator.test' } }))
+    fetcher.mockRejectedValueOnce(new Error('Arcade offline'))
+    fetcher.mockResolvedValueOnce(Response.json({ network: 'regtest' }))
+    expect(await getWalletNetwork('wallet-a', connection.operatorUrl)).toEqual(connection)
+  })
+
+  it('rejects a changed live network', async () => {
+    expect(rememberWalletNetwork('wallet-a', connection)).toBe(true)
+    fetcher.mockRejectedValueOnce(new Error('Arcade offline'))
+    fetcher.mockResolvedValueOnce(Response.json({ network: 'bitcoin' }))
     await expect(getWalletNetwork('wallet-a', connection.operatorUrl)).rejects.toThrow('different network')
   })
+
   it('does not turn a failed optional cache write into a failed wallet connection', () => {
-    vi.mocked(rememberVerifiedWalletNetwork).mockImplementation(() => { throw new Error('Storage disabled') })
+    vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => { throw new Error('Storage disabled') })
     expect(rememberWalletNetwork('wallet-a', connection)).toBe(false)
-    expect(rememberVerifiedWalletNetwork).toHaveBeenCalledExactlyOnceWith('wallet-a', connection)
   })
 })

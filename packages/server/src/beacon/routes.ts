@@ -28,11 +28,22 @@ export function createBeaconRoutes(beacon: Pick<BeaconService, 'state' | 'receip
   return router
 }
 
-export function createBeaconAdminRoutes(pool: Pick<PoolService, 'bootstrap'>, beacon: Pick<BeaconService, 'state'>): Router {
+export function createBeaconAdminRoutes(pool: Pick<PoolService, 'bootstrap' | 'bootstrapStatus'>, beacon: Pick<BeaconService, 'state'>): Router {
   const router = Router()
+  router.get('/api/admin/beacon', async (_req, res) => {
+    res.set('Cache-Control', 'no-store')
+    try {
+      const bootstrapStatus = await pool.bootstrapStatus()
+      const state = await beacon.state(true)
+      const status = bootstrapStatus === 'creating' || bootstrapStatus === 'unknown' ? 'initializing' : state.status
+      res.json({ ...state, status, bootstrapStatus })
+    } catch {
+      res.status(503).json({ error: 'Beacon setup status is unavailable' })
+    }
+  })
   router.post('/api/admin/beacon/bootstrap', async (req, res) => {
     try {
-      await pool.bootstrap(req.body, 'beacon')
+      await pool.bootstrap(req.body)
       res.json(await beacon.state(true))
     } catch (error) {
       res.status(error instanceof PoolError ? error.status : 503)

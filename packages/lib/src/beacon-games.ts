@@ -1,4 +1,4 @@
-import { quoteFixedOdds, maxFixedOddsStake } from '@arkade-os/spellbook/odds'
+import { fixedOddsEquityRange, minFixedOddsWins, quoteFixedOdds, maxFixedOddsStake } from '@arkade-os/spellbook/odds'
 
 export type ArcadeGame = 'coin' | 'slots' | 'wheel' | 'dice' | 'lottery' | 'rocket'
 export type Side = 'heads' | 'tails'
@@ -44,9 +44,27 @@ export function quoteBeaconBet(stakeSats: number, code: number, edgeBps: number)
   return { game: odds.game, wins: odds.wins, ...quoteFixedOdds(stakeSats, odds) }
 }
 
-export function maxBeaconStake(navSats: number, maxStakeBps: number, code = 0, edgeBps = 0) {
+function stakeBudget(navSats: number, maxStakeBps: number) {
   if (!Number.isInteger(navSats) || navSats < 1 || navSats > 1_000_000 ||
     !Number.isInteger(maxStakeBps) || maxStakeBps < 1 || maxStakeBps > 2000) return 0
-  const budget = Math.floor(navSats * maxStakeBps / 10_000)
-  return maxFixedOddsStake(terms(code, edgeBps), budget, 1_000_000 - navSats)
+  return Math.floor(navSats * maxStakeBps / 10_000)
+}
+
+export function maxBeaconStake(navSats: number, maxStakeBps: number, code = 0, edgeBps = 0) {
+  const budget = stakeBudget(navSats, maxStakeBps)
+  return budget ? maxFixedOddsStake(terms(code, edgeBps), budget, 1_000_000 - navSats) : 0
+}
+
+/** Limits for a single ticket before wallet and batch checks. Only Dice and Rocket offer variable odds. */
+export function beaconStakeCapacity(navSats: number, maxStakeBps: number, code: number, edgeBps: number, stakeSats: number) {
+  const budget = stakeBudget(navSats, maxStakeBps)
+  if (!budget || !Number.isInteger(stakeSats) || stakeSats < 1 || stakeSats > 1_000_000) {
+    return { range: undefined, minWins: undefined }
+  }
+  const odds = terms(code, edgeBps)
+  return {
+    range: fixedOddsEquityRange(stakeSats, odds, maxStakeBps, 1_000_000),
+    minWins: odds.game === 'dice' || odds.game === 'rocket'
+      ? minFixedOddsWins(stakeSats, odds, budget, 1_000_000 - navSats) : undefined,
+  }
 }

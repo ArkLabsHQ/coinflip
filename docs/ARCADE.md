@@ -2,6 +2,10 @@
 
 Arcade vaults accept six games through one Quicknet batch. The ticket fixes the game, selection, stake and payout destination before acceptance. A player can fund an order while the previous batch settles. The vault admits up to six orders, binds them to a future drand round and settles all six with the same verified signature.
 
+If a draw has passed and the batch is still funded, the table shows **Waiting for settlement**. After 12 seconds it pauses new wagers and reports **Settlement delayed**. The browser checks the index after attempting settlement, then lets you leave the game with the ticket saved. On the same browser and wallet, choose **Resume pending wager** to check it again. You can play in Practice meanwhile. Only unaccepted orders can be refunded after 45 seconds. An accepted ticket keeps its original round through retries and renewal.
+
+Before funding a ticket, the table checks the pool’s exposure limit and remaining vault capacity. At 1% edge and 20% exposure, a 500-sat Lottery ticket pays 31,680 sats on a win. The pool must cover 31,180 sats of net exposure, so it needs at least 155,900 sats of equity. For Dice and Rocket the player can choose to adjust the win chance to fit the stake. The table never changes the odds automatically.
+
 ## Playing during a live draw
 
 Guests can start a local practice round before the vault responds. You can switch games mid-animation. That cancels the local animation and spends no sats.
@@ -70,6 +74,8 @@ The Arcade descriptor sets `beacon.games` to `2`. Each vault has its own control
 The 58-byte order packet retains its layout. Byte 36 is the game code in Arcade. Bytes 0–31 are the payout witness program, bytes 32–35 are the little-endian stake, bytes 37–41 are the little-endian Unix refund deadline and bytes 42–57 distinguish the ticket. Admission copies the exact ordered tickets into packet 36 and writes the little-endian round to packet 37. Settlement publishes the 48-byte Quicknet proof in packet 45. See [Beacon transactions and trust assumptions](BEACON.md).
 
 Arcade receipts include the committed code and six-bit roll. The SDK's `verifyFlipReceipt` checks the Quicknet signature, ticket code, roll, stake and computed payment. `recoverBeaconReceipt` also follows the admission checkpoints and renewal lineage and checks the actual indexed settlement outputs. A client can quote a ticket with `quoteBeaconBet(stakeSats, code, edgeBps)` and derive the largest single stake with `maxBeaconStake(navSats, maxStakeBps, code, edgeBps)`.
+
+`beaconStakeCapacity(navSats, maxStakeBps, code, edgeBps, stakeSats)` uses `fixedOddsEquityRange` and `minFixedOddsWins` from `@arkade-os/spellbook/odds` to explain those limits. Its equity range applies to a single ticket. Batch admission still checks the combined exposure and vault balance.
 
 The keeper and receipt reader use Spellbook’s `createQuicknetVerifier()`. A consumer remembers up to 32 successful Quicknet proofs in memory. An exact match on the round and signature saves another pairing calculation. Each receipt still needs its own ticket, randomness, result and payout checks. Indexed replay also checks the settlement transaction and renewal chain. Reloading starts with an empty cache.
 

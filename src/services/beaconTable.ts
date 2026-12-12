@@ -2,7 +2,7 @@ import { arkade, type Wallet } from '@arkade-os/sdk'
 import { hex } from '@scure/base'
 import { timeOfRound } from '@arkade-os/spellbook/quicknet'
 import {
-  beaconOrderContract, executeBeaconStep, gameForBet, MAX_BEACON_FUNDING_INPUTS, maxBeaconStake, MIN_STAKE, recoverBeaconReceipt, refundExpiredBeaconOrder, stageBeaconOrder, verifyFlipReceipt,
+  beaconOrderContract, executeBeaconStep, gameForBet, MAX_BEACON_FUNDING_INPUTS, maxBeaconStake, MIN_STAKE, recoverBeaconReceipt, refundExpiredBeaconOrder, settlementDelayed, stageBeaconOrder, verifyFlipReceipt,
   type FlipReceipt, type Side,
 } from 'arkade-coinflip/beacon-vault'
 import {
@@ -19,6 +19,7 @@ export type { FlipReceipt }
 type ShareLot = ShareLotOutpoint & { shares: bigint; ready: boolean }
 export interface TableStatus {
   available: boolean
+  settlementDelayed?: boolean
   missingSnapshot?: 'unconfigured' | 'offline' | 'indexing'
   reason?: string
   navSats: number
@@ -40,7 +41,7 @@ export interface TableStatus {
   liquidityPending?: boolean
 }
 interface PublicState {
-  status?: 'unconfigured' | 'ready' | 'busy' | 'unavailable'
+  status?: 'unconfigured' | 'ready' | 'busy' | 'delayed' | 'unavailable'
   descriptor: PoolGameDescriptor | null
   snapshot: PoolGameSnapshot | null
   recent: FlipReceipt[]
@@ -166,8 +167,11 @@ export async function readTable(wallet?: Wallet): Promise<TableStatus> {
   if (!snapshot) return { ...unavailable, pending, liquidityPending, shareAssetId: descriptor.shareAssetId,
     edgeBps: descriptor.minHouseEdgeBps, missingSnapshot: 'indexing', reason: 'Waiting for the indexed vault.' }
   const navSats = Number(snapshot.navSats), maxStakeSats = maxBeaconStake(navSats, descriptor.maxStakeBps)
+  const delayed = !!snapshot.batch && (settlementDelayed(snapshot.batch.round) ||
+    (state.status === 'delayed' && state.snapshot?.batch?.round === snapshot.batch.round))
   return {
-    available: snapshot.readyForOperations, reason: snapshot.recoveryReason ??
+    available: snapshot.readyForOperations && !delayed, settlementDelayed: delayed,
+    reason: delayed ? 'Settlement is delayed. New wagers and pool transfers are paused. Saved tickets can still be checked.' : snapshot.recoveryReason ??
       (direct ? 'Using your saved vault. Your wallet connects directly to Arkade.' : undefined),
     navSats, maxStakeSats, minStakeSats: MIN_STAKE, maxStakeBps: descriptor.maxStakeBps,
     shareLots, supply: BigInt(snapshot.supply), busy: snapshot.phase !== 'idle', shareAssetId: descriptor.shareAssetId,
@@ -193,11 +197,20 @@ function selected(wallet: Wallet) {
   if (!descriptor) throw new Error('Refresh the table before confirming.')
   return descriptor
 }
-async function finish(wallet: Wallet, client: arkade.Arkade, key: string, progress: (text: string) => void) {
+export function drawProgress(round: number, now: number) {
+  if (settlementDelayed(round, now)) return 'Settlement delayed · ticket saved'
+  if (now >= timeOfRound(round) * 1000) return 'Waiting for settlement…'
+  return 'Awaiting draw ' + round.toLocaleString() + '…'
+}
+
+async function finish(wallet: Wallet, client: arkade.Arkade, key: string, progress: (text: string) => void, verified?: PoolGameDescriptor) {
   const order = saved(key)
   if (!order) throw new Error('No pending wager for this wallet.')
   const { descriptor, stage } = order
-  await verifyPoolBootstrap(createPoolGameVault(client, descriptor), descriptor, wallet.indexerProvider)
+  // A fresh order already verified this descriptor before it signed. Recheck every resumed or changed journal.
+  if (!verified || JSON.stringify(verified) !== JSON.stringify(descriptor)) {
+    await verifyPoolBootstrap(createPoolGameVault(client, descriptor), descriptor, wallet.indexerProvider)
+  }
   if (!stage.confirmed) {
     await submitPoolWalletStage(wallet, stage, next => {
       localStorage.setItem(key, JSON.stringify({ descriptor, stage: next }))
@@ -207,12 +220,12 @@ async function finish(wallet: Wallet, client: arkade.Arkade, key: string, progre
   releaseFundedPoolInput(wallet, key)
   const start = Date.now()
   let lastAttempt = start
-  let roundAt: number | undefined
+  let round: number | undefined, assistedRound: number | undefined
   progress('Joining a batch…')
   while (Date.now() - start < 75000) {
     const receipt = await recoverBeaconReceipt(client, descriptor, stage.arkTxid, event => {
-      roundAt = timeOfRound(event.round) * 1000
-      progress(event.phase === 'verifying' ? 'Verifying payout…' : 'Awaiting draw ' + event.round.toLocaleString() + '…')
+      round = event.round
+      progress(event.phase === 'verifying' ? 'Verifying payout…' : drawProgress(event.round, Date.now()))
     })
     if (receipt) {
       if (receipt !== 'refunded' && !verifyFlipReceipt(receipt)) throw new Error('The indexed draw could not be verified.')
@@ -220,8 +233,13 @@ async function finish(wallet: Wallet, client: arkade.Arkade, key: string, progre
       writeVaultCache(`${key}:vault:${descriptor.controlAssetId}`, JSON.stringify(descriptor))
       return receipt === 'refunded' ? undefined : receipt
     }
+    // Let the player leave a stalled draw after trying settlement and rechecking the index.
+    // Orders still awaiting admission keep polling through the unfilled-order refund window.
+    if (round !== undefined && assistedRound === round && settlementDelayed(round)) break
+    const roundAt = round === undefined ? undefined : timeOfRound(round) * 1000
     if (shouldAssistQueue(lastAttempt, roundAt, Date.now())) {
       lastAttempt = Date.now()
+      assistedRound = round
       try {
         if (roundAt !== undefined || (await refundExpiredBeaconOrder(client, descriptor, stage.arkTxid)).action === 'waiting') {
           await scanBeaconQueue(descriptor, () => executeBeaconStep(client, descriptor))
@@ -231,7 +249,9 @@ async function finish(wallet: Wallet, client: arkade.Arkade, key: string, progre
     const delay = nextReceiptCheckMs(start, roundAt, Date.now())
     await new Promise(resolve => setTimeout(resolve, delay))
   }
-  throw new Error('Your order is saved. Resume to check the indexed outcome or return the unfilled stake.')
+  throw new Error(round === undefined
+    ? 'Your order is saved. Resume to check the indexed outcome or return the unfilled stake.'
+    : 'Your ticket is in the draw. Settlement is delayed. Resume this wager to check again without paying twice.')
 }
 export async function playTable(wallet: Wallet, stake: number, side: Side | number, progress: (text: string) => void): Promise<FlipReceipt> {
   const key = await orderKey(wallet)
@@ -249,7 +269,7 @@ export async function playTable(wallet: Wallet, stake: number, side: Side | numb
         localStorage.setItem(key, JSON.stringify({ descriptor, stage }))
         progress(stage.confirmed ? 'Joining a batch…' : 'Submitting wager…')
       })
-      const receipt = await finish(wallet, client, key, progress)
+      const receipt = await finish(wallet, client, key, progress, descriptor)
       if (!receipt) throw new Error('No batch accepted this wager. Your stake was returned.')
       return receipt
     } catch (error) {

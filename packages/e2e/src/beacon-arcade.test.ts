@@ -204,7 +204,18 @@ it('settles six mixed arcade games, enforces exposure and admits a live wager ah
     expect(await recoverBeaconReceipt(bettorB, descriptor, expensive)).toBeUndefined()
 
     const queuedRound = queuedHead.state.batch!.round
-    await sleep(Math.max(0, timeOfRound(queuedRound) * 1000 - Date.now() + 1400))
+    // Let this exact draw go overdue. Admission must stop before any more wallet inputs are staged.
+    await sleep(Math.max(0, timeOfRound(queuedRound) * 1000 - Date.now() + 12_100))
+    const saveBlocked = jest.fn()
+    await expect(stageBeaconOrder(a, bettorA, descriptor, 500, 'heads', saveBlocked)).rejects.toThrow('Settlement is delayed')
+    expect(saveBlocked).not.toHaveBeenCalled()
+
+    // A signer unable to verify the draw can still release the separate, unadmitted order.
+    const rejectSettlement = jest.spyOn(founder.arkProvider, 'submitTx').mockRejectedValueOnce(new Error('Settlement refused'))
+    const refunded = await executeBeaconStep(keeper, descriptor).finally(() => rejectSettlement.mockRestore())
+    expect(refunded.action).toBe('refunded')
+    expect((await head(queuedHead.coin)).state).toEqual(queuedHead.state)
+    expect(await recoverBeaconReceipt(bettorB, descriptor, queued)).toBeUndefined()
     const queuedSettlement = await executeBeaconStep(keeper, descriptor)
     expect(queuedSettlement.action).toBe('settled')
     expect(queuedSettlement.receipts).toHaveLength(1)
@@ -215,8 +226,6 @@ it('settles six mixed arcade games, enforces exposure and admits a live wager ah
     const settledHead = await head({ txid: queuedSettlement.txid!, vout: 0 })
     expect(settledHead.state.navSats).toBe(current.state.navSats + BigInt(queuedStake - queuedReceipt.payoutSats))
 
-    const refunded = await executeBeaconStep(keeper, descriptor)
-    expect(refunded.action).toBe('refunded')
     const refundOutpoint = { txid: refunded.txid!, vout: 0 }
     const readRefund = () => indexer.getVtxos({ outpoints: [refundOutpoint], spendableOnly: false })
     const refundDeadline = Date.now() + 10_000

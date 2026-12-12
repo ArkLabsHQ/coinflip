@@ -30,7 +30,7 @@
         <header class="theatre-top">
           <h1 id="game-title">{{ current.title }}</h1>
           <div class="table-actions">
-            <div class="draw-source"><span class="casino-dot" :class="{ 'is-live': !practice && status?.available && !statusError }"></span>{{ practice ? 'Practice' : status?.available && !statusError ? 'drand Quicknet' : !status && !statusError ? 'Connecting…' : 'Offline' }}</div>
+            <div class="draw-source"><span class="casino-dot" :class="{ 'is-live': !practice && liveReady }"></span>{{ practice ? 'Practice' : liveReady ? 'drand Quicknet' : status?.settlementDelayed ? 'Delayed' : !status && !statusError ? 'Connecting…' : 'Offline' }}</div>
             <button v-if="game === 'coin'" type="button" class="casino-secondary duel-trigger" aria-haspopup="dialog"
               :aria-expanded="showDuel" @click="duelOpen = true">Challenge a friend</button>
           </div>
@@ -75,7 +75,7 @@
             <div class="range-ticks"><span>Higher payout</span><span>Better odds</span></div>
             <div class="rate-presets" role="group" aria-label="Multiplier presets">
               <button v-for="n in [4, 8, 16, 32]" :key="n" type="button" :aria-pressed="chances === n"
-                @click="chances = n">{{ formatRate(64 * (10000 - edge) / (10000 * n)) }}</button>
+                @click="chances = n">{{ formatRate(multiplier(n)) }}</button>
             </div>
           </fieldset>
           <fieldset v-else-if="game === 'wheel'" class="casino-fieldset" :disabled="locked">
@@ -98,17 +98,24 @@
 
           <div class="stake-stack">
             <div><label for="beacon-wager">Stake</label>
-              <small v-if="!practice && maximum !== undefined && maximum < minimum">No capacity for this bet</small>
+              <small v-if="!practice && maximum !== undefined && maximum < minimum">Live stake unavailable</small>
               <small v-else-if="!practice && maximum !== undefined">{{ formatAmount(minimum) }}–{{ formatAmount(maximum) }} sats</small>
             </div>
             <div class="casino-amount">
-              <input id="beacon-wager" v-model="stake" inputmode="numeric" autocomplete="off" :disabled="locked" />
+              <input id="beacon-wager" v-model="stake" inputmode="numeric" autocomplete="off" :disabled="locked"
+                :aria-describedby="capacityNotice ? 'wager-capacity' : undefined" />
               <span>sats</span>
               <div class="casino-amount-actions">
-                <button type="button" :disabled="!validStake || locked" @click="adjust(0.5)">½</button>
-                <button type="button" :disabled="!validStake || locked" @click="adjust(2)">2×</button>
+                <button type="button" :disabled="adjustmentDisabled" @click="adjust(0.5)">½</button>
+                <button type="button" :disabled="adjustmentDisabled" @click="adjust(2)">2×</button>
                 <button type="button" :disabled="maxNow === undefined || maxNow < minimum || locked" @click="stake = String(maxNow)">Max</button>
               </div>
+            </div>
+            <div v-if="capacityNotice" class="stake-capacity">
+              <p id="wager-capacity" class="casino-message" role="status">{{ capacityNotice.message }}</p>
+              <button v-if="capacityNotice.wins !== undefined" type="button" class="casino-text-button"
+                @click="chances = capacityNotice.wins">{{ 'Use ' + formatRate(multiplier(capacityNotice.wins)) }}</button>
+              <RouterLink v-else-if="capacityNotice.poolLink" class="casino-link" to="/pool">View liquidity pool</RouterLink>
             </div>
           </div>
           <dl class="wager-summary">
@@ -131,7 +138,7 @@
         <p v-else-if="!practice && button.label === 'Adjust stake'" class="casino-message" role="status">Your wallet can’t fund this amount. Use Max or choose a different stake.</p>
         <p v-else-if="!practice && status?.reason" class="casino-message" role="status">{{ status.reason }}</p>
         <p v-else-if="!practice && status?.busy" class="casino-message" role="status">A batch is settling. Unfilled stakes can be refunded after 45 seconds.</p>
-        <p v-else class="casino-muted casino-form-note">{{ practice ? 'Solo practice uses local draws and spends no sats.' : 'Gross payout includes your stake.' }}</p>
+        <p v-else-if="!capacityNotice" class="casino-muted casino-form-note">{{ practice ? 'Solo practice uses local draws and spends no sats.' : 'Gross payout includes your stake.' }}</p>
         <p v-if="practice && statusError" class="casino-message" role="status">
           Live table unavailable.
           <button type="button" class="casino-text-button" @click="refresh">Retry</button>
@@ -206,7 +213,7 @@ import { useArcadeTicket } from '@/composables/useArcadeTicket'
 import type { FlipReceipt } from '@/services/beaconTable'
 import RoundClock from '@/components/arcade/RoundClock.vue'
 import { lookupBeaconReceipt } from '@/services/beaconReceiptLookup'
-import { gameForBet, maxBeaconFundingStake, maxBeaconStake, quoteBeaconBet, selectBeaconFunding, verifyFlipReceipt, winsBeaconBet, type ArcadeGame } from 'arkade-coinflip/beacon-vault'
+import { beaconStakeCapacity, gameForBet, maxBeaconFundingStake, maxBeaconStake, quoteBeaconBet, selectBeaconFunding, verifyFlipReceipt, winsBeaconBet, type ArcadeGame } from 'arkade-coinflip/beacon-vault'
 import ArcadeStage from '@/components/arcade/ArcadeStage.vue'
 import GameIcon from '@/components/arcade/GameIcon.vue'
 import { games, menu, formatChance, formatRate, iconOf, wagerLabel, outcomeLabel } from '@/components/arcade/games'
@@ -305,7 +312,8 @@ const maxNow = computed(() => {
   return practice.value || cap === undefined || !fresh ? cap : maxBeaconFundingStake(fresh, cap)
 })
 const quote = computed(() => quoteBeaconBet(1, code.value, edge.value))
-const rate = computed(() => 64 * (10000 - edge.value) / (10000 * quote.value.wins))
+const multiplier = (wins: number) => 64 * (10000 - edge.value) / (10000 * wins)
+const rate = computed(() => multiplier(quote.value.wins))
 const gross = computed(() => {
   const wager = validStake.value
   if (wager === undefined || wager < minimum.value || maximum.value === undefined || wager > maximum.value) return undefined
@@ -321,6 +329,43 @@ const renewalMinimum = computed(() => {
   return status.value?.funding?.renewable.some(value => value === wager) ? wager : wager + 330
 })
 const locked = computed(() => flipping.value || (!practice.value && pending.value) || renewing.value)
+const adjustmentDisabled = computed(() => locked.value || !validStake.value ||
+  maximum.value === undefined || maximum.value < minimum.value)
+const capacityNotice = computed<{ message: string; wins?: number; poolLink?: boolean } | undefined>(() => {
+  const market = status.value
+  const cap = maximum.value
+  if (practice.value || !liveReady.value || !market || locked.value || market.pending || cap === undefined) return
+  const entered = validStake.value
+  const minimumStake = minimum.value
+  if (cap >= minimumStake && (entered === undefined || entered <= cap)) return
+
+  const wager = entered !== undefined && entered >= minimumStake ? entered : minimumStake
+  const { navSats, maxStakeBps } = market
+  const capacity = (sats: number) => maxStakeBps && sats <= 1_000_000
+    ? beaconStakeCapacity(navSats, maxStakeBps, code.value, edge.value, sats)
+    : undefined
+  const currentCapacity = capacity(wager)
+  const wins = currentCapacity?.minWins
+  if ((game.value === 'dice' || game.value === 'rocket') && wager === entered &&
+      wins !== undefined && wins > chances.value && wins <= maxChances.value) {
+    return { message: 'Choose a lower payout to keep your ' + formatAmount(wager) + '-sat stake.', wins }
+  }
+
+  const target = cap < minimumStake ? minimumStake : wager
+  const range = (target === wager ? currentCapacity : capacity(target))?.range
+  if (range && navSats > range.maxEquitySats) {
+    return { message: 'The vault is too close to its equity cap for a ' + formatAmount(target) + '-sat stake.' }
+  }
+  if (range && navSats < range.minEquitySats) {
+    return {
+      message: 'The pool needs ' + formatAmount(range.minEquitySats - navSats) +
+        ' sats more equity for a ' + formatAmount(target) + '-sat stake at these odds.',
+      poolLink: true,
+    }
+  }
+  return { message: cap >= minimumStake ? 'The pool can cover up to ' + formatAmount(cap) + ' sats at these odds.'
+    : 'No live stake fits the current pool limits at these odds.' }
+})
 const outcome = computed(() => {
   if (flipping.value) return undefined
   if (practice.value) return demoResult.value
@@ -413,11 +458,13 @@ const button = computed(() => {
   if (pending.value) return { disabled: true, label: 'Waiting for wallet…' }
   if (status.value?.pending) return { disabled: true, label: 'Wager in progress' }
   if (!liveReady.value) return { disabled: true, label: status.value || statusError.value ? 'Table unavailable' : 'Checking table…' }
+  if (maximum.value !== undefined && (maximum.value < minimum.value || (validStake.value ?? 0) > maximum.value)) {
+    return { disabled: true, label: 'Above pool limit' }
+  }
   if (!initialized.value) return { disabled: false, label: 'Set up wallet' }
   if (!wallet.value) return { disabled: false, label: 'Connect wallet' }
   if (balance.value === null) return { disabled: true, label: 'Syncing balance…' }
   if (balance.value < minimum.value) return { disabled: false, label: 'Fund wallet' }
-  if (maximum.value !== undefined && maximum.value < minimum.value) return { disabled: true, label: 'Above pool limit' }
   if (gross.value === undefined) return { disabled: true, label: 'Enter a valid stake' }
   if (needsRenewal.value) return { disabled: true, label: 'Renew wallet coins first' }
   if (validStake.value !== undefined && balance.value < validStake.value) return { disabled: false, label: 'Fund wallet' }
@@ -504,16 +551,17 @@ function setPractice(value: boolean) {
   cancelPracticeDraw()
   practice.value = value
   const cap = maximum.value
-  if (validStake.value === undefined || validStake.value < minimum.value || (cap !== undefined && validStake.value > cap)) {
+  if (validStake.value === undefined || validStake.value < minimum.value || (value && cap !== undefined && validStake.value > cap)) {
     stake.value = String(minimum.value)
   }
 }
 
 function adjust(factor: number) {
   const value = validStake.value
-  if (value === undefined) return
+  const cap = maximum.value
+  if (adjustmentDisabled.value || value === undefined || cap === undefined) return
   const next = Math.max(minimum.value, Math.floor(value * factor))
-  stake.value = String(Math.min(next, maximum.value ?? next))
+  stake.value = String(Math.min(next, cap))
 }
 
 async function submit() {
@@ -555,6 +603,17 @@ async function submit() {
 </script>
 
 <style scoped>
+.stake-capacity {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  column-gap: .7rem;
+  padding: .5rem .65rem;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+.stake-capacity > .casino-message { margin: 0; }
+.stake-capacity > :is(a, button) { display: inline-flex; align-items: center; min-height: 34px; }
 .table-actions { display: flex; align-items: center; gap: 12px; }
 .duel-trigger { min-height: 34px; padding-inline: 9px; white-space: nowrap; font-size: .79rem !important; color: #ffe0a2; }
 .duel-trigger[aria-expanded=true] { border-color: #9c8057; background: #373246; }

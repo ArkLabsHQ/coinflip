@@ -37,7 +37,7 @@ const entrypoints = {
   'beacon-order': ['encodeBeaconTicket', 'decodeBeaconTicket', 'encodeBeaconBatch', 'decodeBeaconBatch'],
   renewal: ['registerExecutorRenewals', 'buildExecutorRenewalTemplate', 'traceRenewalChain', 'traceRenewalOrigin'],
   funding: ['selectFunding', 'maxFundingAmount'],
-  odds: ['quoteFixedOdds', 'maxFixedOddsStake', 'selectWagerBatch', 'selectWagerBatchFromPages'],
+  odds: ['quoteFixedOdds', 'maxFixedOddsStake', 'fixedOddsEquityRange', 'minFixedOddsWins', 'selectWagerBatch', 'selectWagerBatchFromPages'],
 }
 for (const [path, primitives] of Object.entries(entrypoints)) {
   const id = name + '/' + path
@@ -108,8 +108,28 @@ assert.equal(await traceRenewalOrigin(latest, history, isRenewal, sameSubscriber
 assert.equal(await traceRenewalChain(subscription, [subscription], sameSubscriber), undefined)
 assert.equal(await traceRenewalOrigin(latest, [renewed], isRenewal, sameSubscriber), undefined)
 
-const { quoteFixedOdds, selectWagerBatch: selectBatchEsm, selectWagerBatchFromPages: selectPagesEsm } = await import('@arkade-os/spellbook/odds')
-const { selectWagerBatch: selectBatchCjs, selectWagerBatchFromPages: selectPagesCjs } = require('@arkade-os/spellbook/odds')
+const oddsId = name + '/odds'
+const oddsEsm = await import(oddsId)
+const oddsCjs = require(oddsId)
+// A 37-outcome draw pays 6,313 sats for 700 sats at four winning outcomes.
+// The pool must reserve 5,613 sats and keep room for 700 sats of incoming stake.
+const draw = { outcomes: 37, edgeBps: 250 }
+for (const { fixedOddsEquityRange, minFixedOddsWins } of [oddsEsm, oddsCjs]) {
+  const fourWins = { ...draw, wins: 4 }
+  assert.deepEqual(fixedOddsEquityRange(700, fourWins, 1250, 46000), {
+    minEquitySats: 44904, maxEquitySats: 45300,
+  })
+  assert.deepEqual(fixedOddsEquityRange(700, fourWins, 1250, 45604), {
+    minEquitySats: 44904, maxEquitySats: 44904,
+  })
+  assert.equal(fixedOddsEquityRange(700, fourWins, 1250, 45603), undefined)
+  // With a 2,000-sat budget, nine winning outcomes pay 2,805 sats and ten pay 2,525.
+  assert.equal(minFixedOddsWins(700, draw, 2000, 700), 10)
+  assert.equal(minFixedOddsWins(700, draw, 2000, 699), undefined)
+  assert.equal(minFixedOddsWins(700, draw, 699, 700), undefined)
+}
+const { quoteFixedOdds, selectWagerBatch: selectBatchEsm, selectWagerBatchFromPages: selectPagesEsm } = oddsEsm
+const { selectWagerBatch: selectBatchCjs, selectWagerBatchFromPages: selectPagesCjs } = oddsCjs
 const quoted = (id, stakeSats, outcomes) => ({
   id,
   stakeSats,
@@ -141,4 +161,4 @@ for (const select of [selectPagesEsm, selectPagesCjs]) {
   assert.deepEqual(await select([pagedQueue.slice(0, 4)], pageLimits), [pagedQueue[0], ...pagedQueue.slice(2, 4)])
   assert.deepEqual(await select([pagedQueue.slice(0, 4), pagedQueue.slice(4)], pageLimits), preferred)
 }
-console.log('Verified standalone Arcade receipts, Spellbook ESM and CommonJS, Quicknet proofs, cross-format tickets, renewal history, paged batch selection and six compiler sources')
+console.log('Verified standalone Arcade receipts, Spellbook ESM and CommonJS, Quicknet proofs, cross-format tickets, renewal history, fixed-odds capacity, paged batch selection and six compiler sources')

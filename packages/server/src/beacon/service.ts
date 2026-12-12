@@ -1,6 +1,6 @@
 import { arkade, type Wallet } from '@arkade-os/sdk'
 import type { PoolGameDescriptor, PoolGameSnapshot } from 'arkade-coinflip'
-import { executeBeaconStep, recoverBeaconReceipt, type FlipReceipt } from 'arkade-coinflip/dist/beacon-vault.js'
+import { executeBeaconStep, recoverBeaconReceipt, settlementDelayed, type FlipReceipt } from 'arkade-coinflip/dist/beacon-vault.js'
 import { registerBeaconRenewals, type BeaconExecutorConfig } from 'arkade-coinflip/dist/beacon-executor.js'
 import type { PoolAdapter } from '../pool/adapter.js'
 import type { SQLitePoolRepository } from '../pool/repository.js'
@@ -12,7 +12,7 @@ export interface BeaconPublicState {
   descriptor: PoolGameDescriptor | null
   snapshot: PoolGameSnapshot | null
   recent: FlipReceipt[]
-  status: 'unconfigured' | 'ready' | 'busy' | 'unavailable'
+  status: 'unconfigured' | 'ready' | 'busy' | 'delayed' | 'unavailable'
   error?: string
 }
 
@@ -78,7 +78,11 @@ export class BeaconService {
     const recent = await this.receipts.recent()
     try {
       const snapshot = await this.reader.read(descriptor)
-      if (snapshot) return { status: snapshot.phase === 'idle' ? 'ready' : 'busy', descriptor, snapshot, recent }
+      if (snapshot) {
+        const status = snapshot.phase === 'idle' ? 'ready'
+          : snapshot.batch && settlementDelayed(snapshot.batch.round) ? 'delayed' : 'busy'
+        return { status, descriptor, snapshot, recent }
+      }
     } catch (error) {
       this.logError(error)
     }

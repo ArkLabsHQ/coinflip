@@ -4,6 +4,10 @@ CoinFlip’s open table uses a future [drand Quicknet](https://docs.drand.love/d
 
 The [Arcade vault](ARCADE.md) supports mixed batches across six games.
 
+The component running the Arkade script VM must support BLS12-381 in `OP_CHECKSIGFROMSTACK`. For a separate arkd signer, check the signer's compiled `github.com/arkade-os/emulator/pkg/arkade` dependency. Version v0.2.2 supports the Quicknet key, while v0.2.0 rejects it. A healthy operator and successful admission alone do not prove settlement works. Verify an entire funded round on regtest.
+
+`GET /api/beacon` returns `busy` during a batch and `delayed` if it is still funded 12 seconds after the scheduled draw. The keeper continues to retry the same proof and process expired unaccepted orders. Keep the existing vault, order journals and Executor watches during recovery. Confirm the original round and ticket against the indexed settlement before reporting a payout.
+
 ## Who can move what
 
 The website and casino server can stop offering games or delay a batch. Anyone with the descriptor, an Arkade connection and an indexer can run the same keeper. A keeper needs no casino, bettor or LP private key. The server cannot change the terms of a funded vault through the application. An LP owns transferable units, bears game losses and can redeem only while no wagers are outstanding.
@@ -32,7 +36,7 @@ The constructor fixes the asset IDs, reserve destination, deposit and withdrawal
 
 The order extension’s packet 44 has 58 bytes. The SDK places the payout witness program in bytes 0–31, stake in 32–35, selection in 36 (0 heads, 1 tails, or an [Arcade code](ARCADE.md)), and the Unix order deadline in 37–41. Bytes 42–57 distinguish tickets. Integer fields are little-endian. The ID is committed before the draw and needs no reveal.
 
-Admission records the ordered tickets in packet 36 and the four-byte round in 37. Packet 32 is outstanding supply, 33 and 34 remain zero, and 35 is the idle or funded flag. The operator’s clock must be inside the twelve seconds preceding the round and more than one second before its scheduled time. Default selection adds four seconds then chooses the next scheduled round. The SDK places an order for 45 seconds. Unaccepted orders can be refunded after that time. A funded order cannot be cancelled.
+Admission records the ordered tickets in packet 36 and the four-byte round in 37. Packet 32 is outstanding supply, 33 and 34 remain zero, and 35 is the idle or funded flag. The operator’s clock must be inside the twelve seconds preceding the round and more than one second before its scheduled time. The keeper selects the first scheduled round strictly after the current whole Unix second plus two seconds. On Quicknet this is three to five whole seconds ahead. A late submission still has to pass the operator’s time check. The SDK places an order for 45 seconds. Unaccepted orders can be refunded after that time. A funded order cannot be cancelled.
 
 The contract verifies the compressed 48-byte signature against the pinned key and the SHA-256 digest of the eight-byte big-endian round. Packet 45 on settlement publishes the same signature. The round randomness is SHA-256 of the signature. Each ticket gets its own draw. For coinflip, the result uses the low bit of the first digest byte.
 

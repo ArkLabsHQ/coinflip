@@ -12,6 +12,7 @@ import {
 import type { PoolAdapter } from 'arkade-coinflip-server/dist/pool/adapter.js'
 
 jest.mock('arkade-coinflip/dist/beacon-vault.js', () => ({
+  settlementDelayed: jest.requireActual('arkade-coinflip/dist/beacon-vault.js').settlementDelayed,
   executeBeaconStep: jest.fn(),
   recoverBeaconReceipt: jest.fn(),
 }))
@@ -74,6 +75,21 @@ describe('Beacon server lifecycle', () => {
     beacon.stop()
     jest.restoreAllMocks()
     db.close()
+  })
+
+  it('reports a late funded batch without discarding its indexed head or disabling recovery', async () => {
+    const now = jest.spyOn(Date, 'now').mockReturnValue(Date.parse('2026-12-12T11:25:49Z'))
+    await request(app).post('/api/admin/beacon/bootstrap').send(setup).expect(200)
+    const funded = { ...snapshot, phase: 'funded', batch: { round: 34757129, ticketsHex: receipt.ticketHex } }
+    adapter.read.mockResolvedValue(funded)
+    now.mockReturnValue(Date.parse('2026-12-12T11:25:51Z'))
+    await request(publicApi).get('/api/beacon').expect(200).expect(({ body }) => {
+      expect(body).toMatchObject({ status: 'busy', snapshot: funded })
+    })
+    now.mockReturnValue(Date.parse('2026-12-12T11:26:03Z'))
+    await request(publicApi).get('/api/beacon').expect(200).expect(({ body }) => {
+      expect(body).toMatchObject({ status: 'delayed', descriptor, snapshot: funded })
+    })
   })
 
   it('reports an unconfigured Arcade without bootstrapping a vault or starting a keeper', async () => {

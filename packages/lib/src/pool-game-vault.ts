@@ -206,9 +206,13 @@ export function poolGameSnapshot(position: PoolGamePosition): PoolGameSnapshot {
 
 export async function readPoolGamePositionAt(contract: Contract, descriptor: PoolGameDescriptor,
   outpoint: { txid: string; vout: number }, indexer: Indexer): Promise<PoolGamePosition> {
-  const tx = await source(outpoint.txid, indexer), output = tx.getOutput(outpoint.vout)
+  const [tx, coins] = await Promise.all([
+    source(outpoint.txid, indexer),
+    indexer.getVtxos({ outpoints: [outpoint], spendableOnly: false }),
+  ])
+  const output = tx.getOutput(outpoint.vout)
   if (output.amount === undefined || output.amount > MAX_MONEY || output.amount < 0n) throw new Error('Invalid historical pool amount')
-  const indexed = (await indexer.getVtxos({ outpoints: [outpoint], spendableOnly: false })).vtxos.find(coin => coin.txid === outpoint.txid && coin.vout === outpoint.vout)
+  const indexed = coins.vtxos.find(coin => coin.txid === outpoint.txid && coin.vout === outpoint.vout)
   const sourceTx = tx.toBytes()
   const position: PoolGamePosition = { coin: { ...indexed, ...outpoint, value: Number(output.amount), script: hex.encode(contract.pkScript),
     assets: [{ assetId: descriptor.controlAssetId, amount: 1n }], sourceTx }, sourceTx, state: readState(tx, output.amount),

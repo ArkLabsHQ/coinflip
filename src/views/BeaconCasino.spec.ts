@@ -154,6 +154,19 @@ describe('Beacon casino', () => {
     expect(api.playTable).not.toHaveBeenCalled()
   })
 
+  it('keeps recovery and practice available while a delayed settlement blocks new live bets', async () => {
+    api.readTable.mockResolvedValue({
+      ...ready, available: false, settlementDelayed: true, busy: true, pending: 'saved', reason: 'Settlement is delayed.',
+    })
+    const table = await mount(BeaconTableView)
+    await vi.waitFor(() => expect(table.view.querySelector('.draw-source')?.textContent).toContain('Delayed'))
+    expect(table.button('Practice')?.disabled).toBe(false)
+    expect(table.button('Wager in progress')?.disabled).toBe(true)
+    await table.submit('Resume pending wager')
+    expect(api.resumeTable).toHaveBeenCalledOnce()
+    expect(api.playTable).not.toHaveBeenCalled()
+  })
+
   it('opens the linked game before the vault responds', async () => {
     const service = Promise.withResolvers<TableStatus>()
     api.readTable.mockReturnValue(service.promise)
@@ -215,6 +228,83 @@ describe('Beacon casino', () => {
     expect(summary()).toEqual(['50%', '1.98×', '3,173 sats'])
     await table.submit('Max')
     expect(stake.value).toBe('100000')
+  })
+
+  it('explains unavailable Lottery stakes and keeps the selected amount when pool equity grows', async () => {
+    api.readTable.mockResolvedValue({ ...arcade, navSats: 100_000 })
+    vi.useFakeTimers()
+    try {
+      vi.spyOn(document, 'hidden', 'get').mockReturnValue(false)
+      const table = await mount(BeaconTableView, false, '/?game=lottery')
+      const stake = table.view.querySelector<HTMLInputElement>('#beacon-wager')!
+      table.amount('beacon-wager', '721')
+      await vi.advanceTimersByTimeAsync(0)
+      table.button('Live')!.click()
+      await nextTick()
+      expect(stake.value).toBe('721')
+      expect(table.text()).toContain('The pool needs 55,900 sats more equity for a 500-sat stake')
+      expect(table.view.querySelector('#wager-capacity + a')?.getAttribute('href')).toBe('/pool')
+      expect(table.button('Above pool limit')?.disabled).toBe(true)
+      expect(table.button('Set up wallet')).toBeUndefined()
+      for (const label of ['½', '2×', 'Max']) {
+        expect(table.button(label)?.disabled).toBe(true)
+        table.button(label)?.click()
+      }
+      expect(stake.value).toBe('721')
+
+      api.readTable.mockResolvedValue(arcade)
+      await vi.advanceTimersByTimeAsync(6_000)
+      expect(table.view.querySelector('#wager-capacity')).toBeNull()
+      expect(stake.value).toBe('721')
+      expect(table.button('Set up wallet')?.disabled).toBe(false)
+      expect(api.playTable).not.toHaveBeenCalled()
+    } finally {
+      vi.restoreAllMocks()
+      vi.useRealTimers()
+    }
+  })
+
+  it.each([
+    { game: 'dice', action: 'Roll dice', code: 67 },
+    { game: 'rocket', action: 'Launch rocket', code: 195 },
+  ])('offers the closest playable $game payout at the entered stake', async ({ game, action, code }) => {
+    api.readTable.mockResolvedValue({ ...arcade, navSats: 100_000 })
+    const table = await mount(BeaconTableView, true, '/?game=' + game)
+    await table.submit('Live')
+    table.amount('beacon-wager', '750')
+    table.amount('win-steps', '1')
+    await nextTick()
+    expect(table.button('Above pool limit')?.disabled).toBe(true)
+    expect(table.view.querySelector<HTMLInputElement>('#win-steps')?.value).toBe('1')
+    expect(table.text()).toContain('Choose a lower payout to keep your 750-sat stake.')
+    await table.submit('Use 21.12×')
+    expect(table.view.querySelector<HTMLInputElement>('#beacon-wager')?.value).toBe('750')
+    expect(table.view.querySelector<HTMLInputElement>('#win-steps')?.value).toBe('3')
+    expect(table.view.querySelector('#wager-capacity')).toBeNull()
+    expect(api.playTable).not.toHaveBeenCalled()
+    await table.submit(action + ' · 750 sats')
+    expect(api.playTable).toHaveBeenCalledExactlyOnceWith(wallet, 750, code, expect.any(Function))
+  })
+
+  it('shows when the vault has too little remaining capacity for the minimum Lottery stake', async () => {
+    api.readTable.mockResolvedValue({ ...arcade, navSats: 999_700 })
+    const table = await mount(BeaconTableView, false, '/?game=lottery')
+    await table.submit('Live')
+    expect(table.text()).toContain('The vault is too close to its equity cap for a 500-sat stake.')
+    expect(table.text()).not.toContain('more equity')
+    expect(table.view.querySelector('#wager-capacity + a')).toBeNull()
+    expect(table.button('Above pool limit')?.disabled).toBe(true)
+    expect(table.button('Set up wallet')).toBeUndefined()
+  })
+
+  it('keeps recovery ahead of an unavailable Lottery stake', async () => {
+    api.readTable.mockResolvedValue({ ...arcade, navSats: 100_000, pending: 'saved' })
+    const table = await mount(BeaconTableView, true, '/?game=lottery')
+    await vi.waitFor(() => expect(table.button('Wager in progress')?.disabled).toBe(true))
+    expect(table.view.querySelector('#wager-capacity')).toBeNull()
+    await table.submit('Resume pending wager')
+    expect(api.resumeTable).toHaveBeenCalledOnce()
+    expect(api.playTable).not.toHaveBeenCalled()
   })
 
   it('keeps the first action in Practice after a live quote arrives for a connected wallet', async () => {

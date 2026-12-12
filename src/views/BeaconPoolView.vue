@@ -102,6 +102,7 @@
           :share-asset-id="status?.shareAssetId || undefined" :renew-shares="renewShares" :needed="!poolNotice && (needsRenewal || !!renewShares)"
           :disabled="pending || !!status?.pending || !!status?.liquidityPending" @busy="renewing = $event" @renewed="afterRenewal" />
         <p v-if="actionError" class="casino-message is-error" role="alert">{{ actionError }}</p>
+        <p v-else-if="!poolNotice && status?.settlementDelayed" class="casino-message" role="status">{{ status.reason }}</p>
         <p v-else-if="!poolNotice && status?.busy" class="casino-message" role="status">A batch is settling. Transfers reopen once the pool is ready.</p>
         <p v-else-if="!poolNotice && status?.reason" class="casino-message" role="status">{{ status.reason }}</p>
         <p v-if="!poolNotice" class="casino-muted casino-form-note">{{ withdrawing ? 'Share value changes with the pool’s results.' : 'Shares gain value when the pool wins and can lose value when players win.' }}</p>
@@ -175,6 +176,7 @@ const poolNotice = computed(() => {
 })
 const poolLabel = computed(() => {
   if (poolNotice.value) return poolNotice.value.label
+  if (status.value?.settlementDelayed) return 'Settlement delayed'
   if (status.value?.busy) return 'Settling a batch'
   return status.value?.available ? 'Pool active' : 'Transfers paused'
 })
@@ -257,6 +259,7 @@ const button = computed(() => {
   if (renewing.value) return { disabled: true, label: 'Renewing wallet coins…' }
   if (pending.value) return { disabled: true, label: progress.value || 'Waiting for wallet…' }
   if (status.value?.liquidityPending) return { disabled: true, label: 'Transfer in progress' }
+  if (status.value?.settlementDelayed) return { disabled: true, label: 'Transfers paused' }
   if (status.value?.busy) return { disabled: true, label: 'Settling a batch…' }
   if (!status.value?.available || poolNotice.value) return { disabled: true, label: 'Transfers paused' }
   if (!initialized.value) return { disabled: false, label: 'Set up wallet' }

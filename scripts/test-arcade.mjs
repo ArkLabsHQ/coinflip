@@ -3,6 +3,7 @@ import { execFileSync } from 'node:child_process'
 import { stack, checkProject } from './beacon-regtest.mjs'
 import { fileURLToPath } from 'node:url'
 import { chromium } from 'playwright-core'
+import { timeOfRound } from '@arkade-os/spellbook/quicknet'
 
 const port = Number(process.env.COINFLIP_BEACON_PORT || 49113)
 assert(Number.isInteger(port) && port > 0 && port < 65536)
@@ -218,15 +219,20 @@ async function play(page) {
     if (game === 'Wheel') await button(page, '8').click()
     if (game === 'Lottery') await page.getByLabel('Your number').selectOption({ label: '64' })
     const place = wagerButton(page, game === 'Coinflip' ? action : action + ' · 1,000 sats')
+    const started = Date.now()
     const held = game === 'Slots' ? await practiceDuringLiveWager(page, place) : await place.click()
     const id = await settledWager(page, held)
+    const verified = Date.now()
     if (held) assert.equal(id, held)
     assert(!orders.has(id))
     orders.add(id)
     const { receipt } = await api('beacon/receipts/' + id)
     assert.equal(receipt.code, code)
     assert.equal(receipt.stakeSats, 1000)
-    console.log(game, id, 'payout', receipt.payoutSats, 'sats')
+    const due = timeOfRound(receipt.round) * 1000
+    console.log(game, id, 'payout', receipt.payoutSats, 'sats', {
+      toScheduledDrawMs: due - started, drawToVerifiedMs: verified - due, totalMs: verified - started, heldRead: !!held,
+    })
   }
   return [...orders][0]
 }

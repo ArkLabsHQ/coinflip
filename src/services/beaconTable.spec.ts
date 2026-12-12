@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { Wallet } from '@arkade-os/sdk'
-import { readTable, restoreBeaconOrder, type FlipReceipt } from './beaconTable'
+import { timeOfRound } from '@arkade-os/spellbook/quicknet'
+import { drawProgress, readTable, restoreBeaconOrder, type FlipReceipt } from './beaconTable'
 
 const context = { publicKey: 'aa'.repeat(32), network: 'regtest', operatorUrl: 'http://localhost:37770' }
 const key = 'coinflip:beacon-order:v1:' + context.network + ':' + context.publicKey
@@ -22,6 +23,7 @@ function fixture() {
 
 afterEach(() => {
   localStorage.clear()
+  vi.restoreAllMocks()
   vi.unstubAllGlobals()
 })
 
@@ -69,6 +71,25 @@ describe('public Arcade table', () => {
       .mockResolvedValueOnce(Response.json({ status: 'unavailable', descriptor: { beacon: { games: 2 } }, snapshot: null, recent: [] })))
     expect(await readTable()).toMatchObject({ available: false, missingSnapshot: 'unconfigured' })
     expect(await readTable()).toMatchObject({ available: false, missingSnapshot: 'indexing' })
+  })
+
+  it('separates a future draw from slow settlement and reopens only after the funded batch clears', async () => {
+    const round = 34757129, due = timeOfRound(round) * 1000
+    const now = vi.spyOn(Date, 'now').mockReturnValue(due - 1)
+    vi.stubGlobal('fetch', vi.fn(async () => Response.json({
+      descriptor: { beacon: { games: 2 }, maxStakeBps: 2000, minHouseEdgeBps: 100 },
+      snapshot: { navSats: '100000', supply: '100000000000', readyForOperations: true, phase: 'funded', batch: { round } },
+      recent: [],
+    })))
+    expect(drawProgress(round, due - 1)).toMatch(/Awaiting draw/)
+    expect(drawProgress(round, due)).toBe('Waiting for settlement…')
+    now.mockReturnValue(due + 11999)
+    expect(await readTable()).toMatchObject({ busy: true, available: true, settlementDelayed: false })
+    now.mockReturnValue(due + 12000)
+    expect(drawProgress(round, Date.now())).toMatch(/Settlement delayed/)
+    expect(await readTable()).toMatchObject({ busy: true, available: false, settlementDelayed: true, navSats: 100000 })
+    serveTable(2)
+    expect(await readTable()).toMatchObject({ busy: false, available: true, settlementDelayed: false })
   })
 
   it('ignores a coin-only vault even when it reports ready', async () => {

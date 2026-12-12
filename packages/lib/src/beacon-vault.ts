@@ -26,6 +26,11 @@ const orderProgram = arkade.programFromArtifact(orderArtifact, { singleOperatorK
 const clock = () => Math.floor(Date.now() / 1000)
 export const MAX_BEACON_FUNDING_INPUTS = 8
 const MIN_CHANGE = 330
+
+// An admitted ticket must settle. Only an unfilled order can take the refund path.
+export function settlementDelayed(round: number, now = Date.now()) {
+  return now >= timeOfRound(round) * 1000 + 12_000
+}
 export interface BeaconOrder {
   coin: arkade.Utxo
   ticket: Uint8Array
@@ -118,8 +123,13 @@ export async function stageBeaconOrder(wallet: Wallet, client: Client, descripto
   save: (stage: PoolBootstrapStage) => Promise<void>, validFor = 45): Promise<string> {
   const code = betCode(side)
   const contract = createPoolGameVault(client, descriptor)
-  await verifyPoolBootstrap(contract, descriptor, index(client))
-  const position = await readPoolGamePosition(contract, descriptor, index(client))
+  const [, position] = await Promise.all([
+    verifyPoolBootstrap(contract, descriptor, index(client)),
+    readPoolGamePosition(contract, descriptor, index(client)),
+  ])
+  if (position?.state.batch && settlementDelayed(position.state.batch.round)) {
+    throw new Error('Settlement is delayed. New wagers are paused until the pool catches up.')
+  }
   if (!position || !poolGameSnapshot(position).readyForOperations || !Number.isSafeInteger(stake) || stake < MIN_STAKE ||
       stake > maxBeaconStake(Number(position.state.navSats), descriptor.maxStakeBps, code, descriptor.minHouseEdgeBps) ||
       quoteBeaconBet(stake, code, descriptor.minHouseEdgeBps).payoutSats <= stake) throw new Error('Stake is outside the available vault limit')
@@ -407,16 +417,18 @@ export async function executeBeaconStep(client: Client, descriptor: PoolGameDesc
   const head = await readPoolGamePosition(vault, descriptor, index(client), { includeExpired: true })
   const batch = head?.state.batch
   if (head && batch && timeOfRound(batch.round) <= clock() && !head.coin.isSwept) {
-    let signature: string
-    try { signature = (await fetchArcadeRound(batch.round, relayOptions)).signature }
-    catch (error) {
+    let settled
+    try {
+      const { signature } = await fetchArcadeRound(batch.round, relayOptions)
+      const { builder } = buildBeaconSettlement(client, descriptor, head, signature)
+      settled = await builder.send()
+    } catch (error) {
       relayOptions?.signal?.throwIfAborted()
+      // An operator rejecting settlement must not strand unadmitted orders behind it.
       const expired = await firstRefund(client, descriptor)
       if (expired) return sendRefund(client, descriptor, expired)
       throw error
     }
-    const { builder } = buildBeaconSettlement(client, descriptor, head, signature)
-    const settled = await builder.send()
     return { action: 'settled', txid: settled.txid, receipts: await receipts(client, descriptor, head, Transaction.fromPSBT(base64.decode(settled.signedArkTx))) }
   }
   let expired: BeaconOrder | undefined
@@ -425,7 +437,9 @@ export async function executeBeaconStep(client: Client, descriptor: PoolGameDesc
     const { selected } = plan
     expired = plan.expired
     if (selected.length) {
-      const result = await buildBeaconAdmission(client, descriptor, head, selected, futureRound(clock(), 4)).send()
+      // The next round strictly after two seconds is 3–5 whole seconds ahead.
+      // Admission still has to pass the contract's operator-time check.
+      const result = await buildBeaconAdmission(client, descriptor, head, selected, futureRound(clock(), 2)).send()
       return { action: 'admitted', txid: result.txid }
     }
   } else expired = await firstRefund(client, descriptor)

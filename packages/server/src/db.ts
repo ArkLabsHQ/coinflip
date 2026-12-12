@@ -8,6 +8,8 @@ import { BEACON_SCHEMA } from './beacon/repository.js'
 
 const DATA_DIR = process.env.DATA_DIR || './data'
 const DB_PATH = path.join(DATA_DIR, 'coinflip.db')
+const LANES_DIR = path.join(DATA_DIR, 'lanes')
+const LANE_PREFIX = 'lane-'
 
 let db: Database.Database
 
@@ -21,10 +23,14 @@ export async function initDb(): Promise<void> {
   if (requireExisting && !db.prepare('SELECT 1 FROM house_wallet WHERE id = 1').get()) {
     throw new Error('Existing operator wallet required. Check the data volume before starting.')
   }
-  db.pragma('journal_mode = WAL')
-  db.pragma('foreign_keys = ON')
+  initializeSchema(db)
+  await migrateArcadePool(getSqlExecutor())
+}
 
-  db.exec(`
+function initializeSchema(connection: Database.Database): void {
+  connection.pragma('journal_mode = WAL')
+  connection.pragma('foreign_keys = ON')
+  connection.exec(`
     CREATE TABLE IF NOT EXISTS house_wallet (
       id INTEGER PRIMARY KEY CHECK (id = 1),
       private_key_hex TEXT NOT NULL,
@@ -33,9 +39,51 @@ export async function initDb(): Promise<void> {
     )
   `)
 
-  db.exec(POOL_SCHEMA)
-  db.exec(BEACON_SCHEMA)
-  await migrateArcadePool(getSqlExecutor())
+  connection.exec(POOL_SCHEMA)
+  connection.exec(BEACON_SCHEMA)
+}
+
+export function isLaneId(id: string): boolean {
+  return id !== 'primary' && /^[a-z][a-z0-9-]{0,23}$/.exec(id)?.[0] === id
+}
+
+function assertDirectory(directory: string): void {
+  if (!fs.lstatSync(directory).isDirectory()) throw new Error('Arcade lane path must be a directory')
+}
+
+export function listLaneIds(): string[] {
+  if (!fs.lstatSync(LANES_DIR, { throwIfNoEntry: false })) return []
+  assertDirectory(LANES_DIR)
+  return fs.readdirSync(LANES_DIR)
+    .filter(name => name.startsWith(LANE_PREFIX))
+    .map(name => name.slice(LANE_PREFIX.length))
+    .filter(isLaneId)
+    .sort()
+}
+
+export function openLaneDb(id: string): { executor: SQLExecutor; close(): void } {
+  if (!isLaneId(id)) throw new Error('Invalid Arcade lane ID')
+  fs.mkdirSync(LANES_DIR, { recursive: true })
+  assertDirectory(LANES_DIR)
+  const directory = path.join(LANES_DIR, LANE_PREFIX + id)
+  const fresh = fs.mkdirSync(directory, { recursive: true }) !== undefined
+  assertDirectory(directory)
+  const filename = path.join(directory, 'coinflip.db')
+  if (!fresh) {
+    const info = fs.lstatSync(filename, { throwIfNoEntry: false })
+    if (!info?.isFile() || info.size === 0) throw new Error('Existing Arcade lane database required for ' + id)
+  }
+  const connection = new Database(filename, { fileMustExist: !fresh })
+  try {
+    if (!fresh && !connection.prepare('SELECT 1 FROM house_wallet WHERE id = 1').get()) {
+      throw new Error('Existing Arcade lane wallet required for ' + id)
+    }
+    initializeSchema(connection)
+    return { executor: executorFor(() => connection), close: () => { if (connection.open) connection.close() } }
+  } catch (error) {
+    connection.close()
+    throw error
+  }
 }
 
 function bindParams(params?: unknown[]): unknown[] {
@@ -50,15 +98,19 @@ export function closeDb(): void {
 }
 
 export function getSqlExecutor(): SQLExecutor {
+  return executorFor(() => db)
+}
+
+function executorFor(connection: () => Database.Database): SQLExecutor {
   return {
     run: async (sql: string, params?: unknown[]): Promise<void> => {
-      db.prepare(sql).run(...bindParams(params))
+      connection().prepare(sql).run(...bindParams(params))
     },
     get: async <T = Record<string, unknown>>(sql: string, params?: unknown[]): Promise<T | undefined> => {
-      return db.prepare(sql).get(...bindParams(params)) as T | undefined
+      return connection().prepare(sql).get(...bindParams(params)) as T | undefined
     },
     all: async <T = Record<string, unknown>>(sql: string, params?: unknown[]): Promise<T[]> => {
-      return db.prepare(sql).all(...bindParams(params)) as T[]
+      return connection().prepare(sql).all(...bindParams(params)) as T[]
     },
   }
 }

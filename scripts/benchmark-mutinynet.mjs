@@ -300,8 +300,16 @@ async function benchmark(browser, wager, mobile) {
     assert(stateResponse.ok(), 'Public Beacon API failed')
     const state = await stateResponse.json()
     await page.waitForFunction(() => performance.getEntriesByName('first-contentful-paint').length > 0, null, { timeout })
-    const liveBlocked = await page.getByRole('button', { name: 'Live', exact: true }).isDisabled()
-    if (state.status === 'delayed') assert(liveBlocked, 'Delayed settlement exposed Live for a guest')
+    let liveBlocked
+    if (state.status === 'delayed') {
+      const live = page.getByRole('button', { name: 'Live', exact: true })
+      await page.locator('.live-pause').waitFor({ timeout })
+      await live.click()
+      assert.equal(await live.getAttribute('aria-pressed'), 'true')
+      liveBlocked = await page.locator('.game-wager button[type=submit]').isDisabled()
+      assert(liveBlocked, 'Delayed settlement exposed live wagering')
+      await page.getByRole('button', { name: 'Practice', exact: true }).click()
+    }
     const load = await page.evaluate(() => {
       const nav = performance.getEntriesByType('navigation')[0]
       const resources = performance.getEntriesByType('resource').filter(entry => new URL(entry.name).origin === location.origin)

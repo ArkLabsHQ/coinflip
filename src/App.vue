@@ -17,6 +17,7 @@
       </div>
     </header>
 
+    <PoolSwitcher v-if="route.path === '/' || route.path === '/pool'" />
     <router-view v-slot="{ Component }">
       <transition name="fade" @leave="leaveImmediately">
         <component :is="Component" @open-wallet="walletOpen = true" />
@@ -38,6 +39,7 @@
 import { computed, defineAsyncComponent, ref, watch } from 'vue'
 import { useStore } from 'vuex'
 import { useRoute, useRouter } from 'vue-router'
+import PoolSwitcher from '@/components/arcade/PoolSwitcher.vue'
 import '@fontsource-variable/outfit'
 import '@fontsource/barlow-condensed/latin-800-italic.css'
 import '@/assets/styles/beacon-casino.css'
@@ -98,6 +100,12 @@ watch(walletOpen, open => {
   position: relative;
   display: flex;
   flex-direction: column;
+}
+
+@media (max-width: 580px) {
+  /* During practice, keep the pending ticket and play controls together above the fold. */
+  .pool-switch:has(+ main .live-ticket) { order: 1; margin: 0 auto 18px; }
+  .pool-switch:has(+ main .live-ticket) ~ .casino-footer { order: 2; }
 }
 
 .fade-enter-active { transition: opacity 120ms; }

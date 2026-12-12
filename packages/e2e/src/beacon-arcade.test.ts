@@ -1,6 +1,9 @@
 import { createHash } from 'node:crypto'
 import { arkade, asset, isVtxoSpent, SingleKey, Transaction, UnknownPacket, type Wallet } from '@arkade-os/sdk'
 import { base64, hex } from '@scure/base'
+import { BeaconService } from 'arkade-coinflip-server'
+import { makePoolAdapter } from 'arkade-coinflip-server/dist/pool/adapter.js'
+import type { FlipReceipt } from 'arkade-coinflip/dist/beacon-receipt.js'
 import {
   beaconOrderContract, buildBeaconAdmission, createBeaconReceiptReader, discoverBeaconOrders, executeBeaconStep, fundedBeaconExposure, maxBeaconStake, quoteBeaconBet,
   recoverBeaconReceipt, stageBeaconOrder, verifyFlipReceipt, verifyIndexedBeaconReceipt,
@@ -32,7 +35,7 @@ function grossPayout(stake: number, wins: number) {
   return Math.floor((stake * 64 * (10_000 - edgeBps)) / (10_000 * wins))
 }
 
-it('settles six mixed arcade games, enforces exposure and admits a live wager ahead of an expired refund', async () => {
+it('settles six arcade games, isolates a stalled batch and recovers its original draw', async () => {
   const url = regtest.ark
   expect(['localhost', '127.0.0.1', '[::1]']).toContain(new URL(url).hostname)
   const wallets: Wallet[] = []
@@ -339,6 +342,56 @@ it('settles six mixed arcade games, enforces exposure and admits a live wager ah
     expect(onSettlement).toHaveBeenLastCalledWith({ ...attempted, issue: 'unsupported-proof' })
     expect(refunded.action).toBe('refunded')
     expect((await head(queuedHead.coin)).state).toEqual(queuedHead.state)
+
+    const spareFounder = await createTestWallet(SingleKey.fromRandomBytes())
+    wallets.push(spareFounder)
+    const spareNav = 100_000
+    await fundWallet(spareFounder, spareNav * 2)
+    let spareJournal: PoolBootstrapJournal | undefined
+    const { descriptor: spare, snapshot: spareGenesis } = await bootstrapPool(spareFounder, {
+      name: 'Independent arcade regtest vault', network: 'regtest', operatorUrl: url, initialNavSats: String(spareNav),
+      operatorFeeBps: 0, minHouseEdgeBps: edgeBps, maxStakeBps: exposureBps,
+      beacon: { games: 2, depositFeeBps: 50, withdrawalFeeBps: 75 },
+    }, { load: async () => spareJournal, save: async next => { spareJournal = structuredClone(next) } })
+    expect(spare.operatorUrl).toBe(descriptor.operatorUrl)
+    expect(spare.controlAssetId).not.toBe(descriptor.controlAssetId)
+    expect(spare.shareAssetId).not.toBe(descriptor.shareAssetId)
+
+    const spareReceipts = new Map<string, FlipReceipt>()
+    const spareService = new BeaconService(spareFounder, {
+      bootstrap: async () => ({ status: 'ready', descriptor_json: JSON.stringify(spare), request_json: '{}', journal_json: null, error: null }),
+      activeRenewal: async () => undefined,
+    }, makePoolAdapter(spareFounder), {
+      receipt: async id => spareReceipts.get(id),
+      recent: async () => Array.from(spareReceipts.values()),
+      save: async receipts => { for (const receipt of receipts) spareReceipts.set(receipt.orderTxid, receipt) },
+    }, async () => {})
+    expect(await spareService.state()).toMatchObject({ status: 'ready', snapshot: { outpoint: spareGenesis.outpoint }, recent: [] })
+    const spareStake = 600
+    const spareOrder = await stageBeaconOrder(a, bettorA, spare, spareStake, 'heads', async () => {}, 120)
+    await waitForIndexedResult('orders and admission in the independent vault', async () => (await spareService.tick()) || undefined)
+    const spareAdmission = await waitForIndexedResult('funded independent vault', async () => {
+      const state = await spareService.state(true)
+      return state.snapshot?.batch ? state.snapshot : undefined
+    })
+    const spareRound = spareAdmission.batch!.round
+    expect(spareRound).toBeGreaterThan(queuedRound)
+    expect(spareAdmission.navSats).toBe(String(spareNav))
+    await sleep(Math.max(0, timeOfRound(spareRound) * 1000 - Date.now() + 1400))
+    expect(await spareService.tick()).toBe(true)
+    const answer = await spareService.receipt(spareOrder)
+    if (answer.status !== 'settled') throw new Error('Independent vault did not settle its wager')
+    const spareReceipt = answer.receipt
+    expect(spareReceipt).toMatchObject({ orderTxid: spareOrder, round: spareRound, stakeSats: spareStake })
+    expect(verifyFlipReceipt(spareReceipt)).toBe(true)
+    const verified = await waitForIndexedResult('independent wager proof', async () => {
+      const evidence = await verifyIndexedBeaconReceipt(bettorA, spare, spareReceipt)
+      return evidence === 'unavailable' ? undefined : evidence
+    })
+    expect(verified).toMatchObject({ admissionTxid: spareAdmission.outpoint.txid, settlementTxid: spareReceipt.txid, round: spareRound })
+    await expect(spareService.receipt(queued)).rejects.toThrow('Not a vault order')
+    expect((await head(queuedHead.coin)).state).toEqual(queuedHead.state)
+
     const txReads = jest.spyOn(b.indexerProvider, 'getVirtualTxs')
     const coinReads = jest.spyOn(b.indexerProvider, 'getVtxos')
     try {

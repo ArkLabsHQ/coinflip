@@ -116,8 +116,17 @@ async function fundWallet(admin) {
 async function main() {
   if (values.help) {
     console.log('node scripts/beacon-local.mjs [--api-port 49111] [--admin-port 49112] [--port 49113]')
+    console.log('Set BEACON_LANES=north,south to fund extra independent regtest vaults.')
     return
   }
+  const lanes = [...new Set((process.env.BEACON_LANES ?? '').split(',').map(id => id.trim()).filter(Boolean))]
+  if (lanes.some(id => id === 'primary' || !/^[a-z][a-z0-9-]{0,23}$/.test(id))) {
+    throw new Error('BEACON_LANES must contain valid extra lane IDs, such as north,south')
+  }
+  const previewLanes = [
+    { path: '', name: seed.name },
+    ...lanes.map(id => ({ path: `/lanes/${id}`, name: `${seed.name} · ${id}` })),
+  ]
   const ports = [values['api-port'] ?? basePort + 1, values['admin-port'] ?? basePort + 2, values.port ?? basePort + 3].map(Number)
   if (new Set(ports).size !== 3 || ports.some(port => !Number.isInteger(port) || port < 1024 || port > 65535)) {
     throw new Error('Choose three distinct ports from 1024 through 65535')
@@ -138,23 +147,32 @@ async function main() {
     PUBLIC_HOST: host, PUBLIC_PORT: String(apiPort), ADMIN_HOST: host, ADMIN_PORT: String(adminPort),
     DATA_DIR: join(root, `.dev-beacon-${apiPort}-data`),
     CLIENT_DIR: '',
+    BEACON_LANES: lanes.join(','),
     BEACON_EXECUTOR_URL: stack.executor, BEACON_EXECUTOR_ADMIN_URL: stack.admin,
   })
   const requireRunning = done => done.then(error => { throw new Error(error || 'Preview service stopped') })
   const serverStopped = requireRunning(serverDone)
-  await Promise.race([serverStopped, configureVault(api, admin)])
+  const vaultByLane = new Map()
+  for (const lane of previewLanes) {
+    const vault = await Promise.race([serverStopped, configureVault(api + lane.path, admin + lane.path, lane.name)])
+    if ([...vaultByLane.values()].includes(vault)) throw new Error(`The vault for ${lane.name} is already in use by another lane`)
+    vaultByLane.set(lane.path, vault)
+  }
   const appDone = launch('Vite', [vite, '--host', host, '--port', String(appPort), '--strictPort', '--force'], {
     NODE_ENV: 'development', COINFLIP_BEACON_PORT: String(appPort), COINFLIP_API_URL: api, VUE_APP_API_URL: '', BASE_URL: '/',
   })
   const appStopped = requireRunning(appDone)
-  await Promise.race([serverStopped, appStopped,
-    waitFor('the Vite API proxy', async () => (await json(`${app}/api/beacon`)).descriptor?.network === 'regtest')])
-  console.log(`Beacon table ${app}/`)
-  console.log(`Local admin ${admin}/`)
+  await Promise.race([serverStopped, appStopped, Promise.all([...vaultByLane].map(([lanePath, controlAssetId]) =>
+    waitFor(`the Vite API proxy at ${lanePath || '/'}`, async () =>
+      (await json(`${app}${lanePath}/api/beacon`)).descriptor?.controlAssetId === controlAssetId)))])
+  for (const lanePath of vaultByLane.keys()) {
+    console.log(`Beacon table ${app}${lanePath}/`)
+    console.log(`Local admin ${admin}${lanePath}/`)
+  }
   await Promise.race([serverStopped, appStopped])
 }
 
-async function configureVault(api, admin) {
+async function configureVault(api, admin, name) {
   const network = await waitFor('the Coinflip API', () => json(`${api}/api/network`))
   if (network.network !== 'regtest' || network.operatorUrl !== ark) throw new Error('Coinflip API is not using the verified local operator')
   const pool = await waitFor('the local admin API', () => json(`${admin}/api/admin/beacon`))
@@ -166,12 +184,13 @@ async function configureVault(api, admin) {
     await json(`${admin}/api/admin/beacon/bootstrap`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify(seed),
+      body: JSON.stringify({ ...seed, name }),
     }, 120_000)
   }
-  await waitFor('the indexed beacon vault', async () => {
+  return waitFor('the indexed beacon vault', async () => {
     const state = await json(`${api}/api/beacon`)
-    return state.descriptor?.network === 'regtest' && state.descriptor.operatorUrl === ark && state.descriptor.beacon?.games === 2 && state.snapshot
+    if (state.descriptor?.network === 'regtest' && state.descriptor.operatorUrl === ark
+      && state.descriptor.beacon?.games === 2 && state.snapshot) return state.descriptor.controlAssetId
   })
 }
 

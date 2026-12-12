@@ -2,6 +2,7 @@ import { createRouter, createWebHistory, type RouteRecordRaw } from 'vue-router'
 import BeaconTableView from '../views/BeaconTableView.vue'
 import BeaconPoolView from '../views/BeaconPoolView.vue'
 import store from '../store'
+import { arcadeBase } from '@/services/arcadeLane'
 import { setupDestination } from './guard'
 
 const routes: RouteRecordRaw[] = [
@@ -12,7 +13,7 @@ const routes: RouteRecordRaw[] = [
   { path: '/:rest(.*)*', redirect: '/' },
 ]
 
-const router = createRouter({ history: createWebHistory(process.env.BASE_URL), routes })
+const router = createRouter({ history: createWebHistory(arcadeBase), routes })
 
 router.beforeEach(to => {
   if (to.name === 'setup' && store.getters.isWalletInitialized) return setupDestination(to.query.returnTo, to.query.game)

@@ -73,7 +73,7 @@ Mount a dedicated persistent volume at `/app/data` to retain the vault wallet an
 
 The [standalone receipt verifier](docs/ARCADE.md#verify-draws-without-a-wallet) checks a Quicknet draw and quoted payout in a worker. For a wager's actual settlement, use a connected wallet to replay the indexed transactions.
 
-Open **Recent plays → Your wagers** with the same wallet and browser to recheck recent settlements or refunds. The browser keeps up to 12 completed wager IDs per wallet and network. The history view verifies each payment directly against Arkade and can work while the table API is offline.
+Open **Recent plays → Your wagers** with the same wallet and browser to recheck recent settlements or refunds. The browser keeps up to 12 completed wager IDs per wallet, network and pool. The history view verifies each payment directly against Arkade and can work while the table API is offline.
 
 The public API serves network configuration at `GET /api/network`, vault state and recent results at `GET /api/beacon`, [pool performance](docs/ARCADE.md#pool-performance) at `GET /api/beacon/activity` and result lookup at `GET /api/beacon/receipts/:orderTxid`. The admin console uses the following routes.
 
@@ -83,6 +83,17 @@ The public API serves network configuration at `GET /api/network`, vault state a
 | `POST /api/admin/beacon/bootstrap` | Create or resume an Arcade vault with the reviewed terms |
 | `GET /api/wallet` | Read the seed wallet's addresses and balance |
 | `POST /api/wallet/settle` | Settle a confirmed seed wallet deposit |
+
+### Independent pools
+
+A vault can fund one batch of up to six tickets at a time. A late draw holds that vault until settlement. To serve games independently, set `BEACON_LANES=north,south` to provision two additional pools. Each name must start with a lowercase letter and contain up to 24 lowercase letters, digits or hyphens. The original pool keeps its existing URLs, wallet and receipts. Its reserved ID is `primary`.
+
+- `GET /api/lanes` lists the pool IDs without waiting for any index reads. The Games and Liquidity pool pages let visitors select a pool. Its rules, equity, shares, activity and saved tickets belong to that pool alone.
+- Open `/lanes/north/` on the admin host to review and fund North separately. The public host uses the same prefix for the game, pool page and public API. The admin listener enforces the same authentication for every pool.
+- The server never moves equity between pools or funds a new vault by itself. Each needs its own seed and renewal watches. Before offering another pool, check that the shared operator can verify the Quicknet proof. An operator-wide failure can affect every pool.
+- Back up the entire data volume, including `lanes/lane-<id>/coinflip.db`. Existing pools reopen after a restart even if their names are removed from the environment, so their keepers continue to serve outstanding tickets. Restore a missing database from backup. Never replace a funded pool with an empty database.
+
+For a local test set `BEACON_LANES=north` when running `scripts/beacon-local.mjs`. The isolated regtest launcher funds both pools. Run `node scripts/test-arcade.mjs` against that preview to test the second pool with the first pool's state endpoint offline.
 
 ### Open a new pool
 

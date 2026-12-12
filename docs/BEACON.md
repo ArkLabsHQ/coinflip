@@ -8,6 +8,12 @@ The component running the Arkade script VM must support BLS12-381 in `OP_CHECKSI
 
 `GET /api/beacon` returns `busy` during a batch and `delayed` if it is still funded 12 seconds after the scheduled draw. The keeper continues to retry the same proof and process expired unaccepted orders. Keep the existing vault, order journals and Executor watches during recovery. Confirm the original round and ticket against the indexed settlement before reporting a payout.
 
+## Why a delayed batch holds one pool
+
+An accepted ticket no longer has a separate order output. Admission combines the balance, control asset and accepted stakes in one funded output. Settlement needs the original signed round. Renewal preserves the same commitments. A depositor or another player cannot split out the remaining balance while the batch is pending. The 20% exposure limit caps game risk but leaves the whole output committed.
+
+[Independent pools](../README.md#independent-pools) each have a separate control asset, share issuance, order script, keeper and renewal state. The browser keeps receipts and recovery journals with the chosen pool and restores any unconfirmed input reservations across all pools for the same wallet. It never redirects a signed wager or an LP transfer. A confirmed wager awaiting a draw can stay in its original pool while the wallet plays elsewhere. A different pool can absorb new traffic only if it has independent funding and its operator accepts the draw proof.
+
 ## Who can move what
 
 The website and casino server can stop offering games or delay a batch. Anyone with the descriptor, an Arkade connection and an indexer can run the same keeper. A keeper needs no casino, bettor or LP private key. The server cannot change the terms of a funded vault through the application. An LP owns transferable units, bears game losses and can redeem only while no wagers are outstanding.

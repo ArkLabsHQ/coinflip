@@ -78,6 +78,17 @@
           <button type="button" :aria-pressed="!practice" :disabled="renewing || !canViewLive" @click="setPractice(false)">Live</button>
           <button type="button" :aria-pressed="practice" :disabled="renewing" @click="setPractice(true)">Practice</button>
         </div>
+        <div v-if="status?.settlementDelayed" class="live-pause">
+          <div role="status">
+            <strong>Live wagers paused</strong>
+            <p v-if="status.draw">Quicknet round {{ formatAmount(status.draw.round) }} is awaiting settlement.</p>
+            <p v-if="status.reason">{{ status.reason }}</p>
+          </div>
+          <div class="live-pause-actions">
+            <RouterLink class="casino-link" to="/pool">View pool</RouterLink>
+            <button type="button" class="casino-text-button" :disabled="checkingLive" @click="checkLive">{{ checkingLive ? 'Checking…' : 'Check again' }}</button>
+          </div>
+        </div>
         <form class="casino-form" @submit.prevent="submit">
           <fieldset v-if="game === 'coin'" class="casino-fieldset" :disabled="locked">
             <legend>Choose a side</legend>
@@ -158,14 +169,14 @@
         </p>
 
         <p v-else-if="!practice && button.label === 'Adjust stake'" class="casino-message" role="status">Your wallet can’t fund this amount. Use Max or choose a different stake.</p>
-        <p v-else-if="!practice && status?.reason" class="casino-message" role="status">{{ status.reason }}</p>
-        <p v-else-if="!practice && status?.busy" class="casino-message" role="status">A batch is settling. Unfilled stakes can be refunded after 45 seconds.</p>
+        <p v-else-if="!practice && !status?.settlementDelayed && status?.reason" class="casino-message" role="status">{{ status.reason }}</p>
+        <p v-else-if="!practice && !status?.settlementDelayed && status?.busy" class="casino-message" role="status">A batch is settling. Unfilled stakes can be refunded after 45 seconds.</p>
         <p v-else-if="!capacityNotice" class="casino-muted casino-form-note">{{ practice ? 'Live Quicknet draws. Practice spends no sats.' : 'Gross payout includes your stake.' }}</p>
         <p v-if="practice && statusError" class="casino-message" role="status">
           Live table unavailable.
           <button type="button" class="casino-text-button" @click="refresh">Retry</button>
         </p>
-        <p v-else-if="practice && status && !status.available && status.reason" class="casino-muted">{{ status.reason }}</p>
+        <p v-else-if="practice && status && !status.settlementDelayed && !status.available && status.reason" class="casino-muted">{{ status.reason }}</p>
       </section>
     </div>
 
@@ -317,8 +328,8 @@ function gameFromQuery(value: unknown): ArcadeGame {
 const game = ref(gameFromQuery(router.currentRoute.value.query.game ?? (showDuel.value ? 'coin' : 'slots')))
 const current = computed(() => games[game.value])
 const preferredPractice = ref<boolean>()
-const liveReady = computed(() => !!status.value?.available && !statusError.value)
-const canViewLive = computed(() => liveReady.value || !!(status.value?.pending || ticket.value || lastReceipt.value || recovered.value || actionError.value))
+const liveReady = computed(() => !!status.value?.available && !status.value.settlementDelayed && !statusError.value)
+const canViewLive = computed(() => liveReady.value || !!(status.value?.settlementDelayed || status.value?.pending || ticket.value || lastReceipt.value || recovered.value || actionError.value))
 const practice = computed({
   get: () => !canViewLive.value || (preferredPractice.value ?? !(status.value?.pending || ticket.value)),
   set: (value: boolean) => { preferredPractice.value = value },
@@ -328,6 +339,13 @@ const {
   play: drawPractice, reset: cancelPracticeDraw,
 } = usePracticeDraw()
 const recovered = ref('')
+const checkingLive = ref(false)
+
+async function checkLive() {
+  if (checkingLive.value) return
+  checkingLive.value = true
+  try { await refresh() } finally { checkingLive.value = false }
+}
 const { proofResult, verifyProof, resetProof, showSettlement } = useSettlementCheck(wallet, status)
 const receiptList = ref<HTMLElement>()
 const lookedUp = shallowRef<FlipReceipt>()
@@ -519,6 +537,7 @@ const button = computed(() => {
   if (practice.value) return { disabled: gross.value === undefined, label: game.value === 'coin' ? 'Flip practice coin' : current.value.action }
   if (pending.value) return { disabled: true, label: 'Waiting for wallet…' }
   if (status.value?.pending) return { disabled: true, label: 'Wager in progress' }
+  if (status.value?.settlementDelayed) return { disabled: true, label: 'Wagers unavailable' }
   if (!liveReady.value) return { disabled: true, label: status.value || statusError.value ? 'Table unavailable' : 'Checking table…' }
   if (maximum.value !== undefined && (maximum.value < minimum.value || (validStake.value ?? 0) > maximum.value)) {
     return { disabled: true, label: 'Above pool limit' }
@@ -600,7 +619,7 @@ watch(() => router.currentRoute.value.hash, async hash => {
 }, { immediate: true, flush: 'post' })
 
 function copyReceiptLink(orderTxid: string) {
-  return copy(window.location.origin + '/#receipt/' + orderTxid.trim().toLowerCase(), 'Receipt link')
+  return copy(window.location.origin + router.resolve({ path: '/' }).href + '#receipt/' + orderTxid.trim().toLowerCase(), 'Receipt link')
 }
 
 function viewReceipt() {
@@ -748,6 +767,16 @@ async function submit() {
 }
 .stake-capacity > .casino-message { margin: 0; }
 .stake-capacity > :is(a, button) { display: inline-flex; align-items: center; min-height: 34px; }
+.live-pause {
+  padding: .65rem .75rem;
+  border: 1px solid var(--line);
+  border-left: 3px solid #ffbc42;
+  border-radius: 8px;
+  font-size: .85rem;
+}
+.live-pause p { margin: .25rem 0 0; color: var(--muted); }
+.live-pause-actions { display: flex; flex-wrap: wrap; align-items: center; gap: .75rem; }
+.live-pause-actions > :is(a, button) { display: inline-flex; align-items: center; min-height: 36px; }
 .table-actions { display: flex; align-items: center; gap: 12px; }
 .duel-trigger { min-height: 34px; padding-inline: 9px; white-space: nowrap; font-size: .79rem !important; color: #ffe0a2; }
 .duel-trigger[aria-expanded=true] { border-color: #9c8057; background: #373246; }

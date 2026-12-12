@@ -212,6 +212,33 @@ describe('Beacon casino', () => {
     expect(api.playTable).not.toHaveBeenCalled()
   })
 
+  it('shows the paused Live view without funding and resumes when the table recovers', async () => {
+    api.readTable.mockResolvedValue({
+      ...ready, settlementDelayed: true, busy: true,
+      draw: { round: 34_757_129, delayed: true, issue: 'unsupported-proof' },
+      reason: 'The operator could not verify the draw signature.',
+    })
+    const table = await mount(BeaconTableView)
+    await vi.waitFor(() => expect(table.view.querySelector('.live-pause')).not.toBeNull())
+    const notice = table.view.querySelector('.live-pause')
+    expect(notice?.textContent).toContain('Live wagers paused')
+    expect(notice?.textContent).toContain('34,757,129')
+    expect(notice?.querySelector('a')?.getAttribute('href')).toBe('/pool')
+    expect(table.button('Practice')?.getAttribute('aria-pressed')).toBe('true')
+    await table.submit('Live')
+    expect(table.button('Live')?.getAttribute('aria-pressed')).toBe('true')
+    expect(table.button('Wagers unavailable')?.disabled).toBe(true)
+    table.view.querySelector('.game-wager form')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))
+    await nextTick()
+    expect(api.playTable).not.toHaveBeenCalled()
+
+    api.readTable.mockResolvedValue(ready)
+    await table.submit('Check again')
+    await vi.waitFor(() => expect(table.view.querySelector('.live-pause')).toBeNull())
+    expect(table.button('Live')?.getAttribute('aria-pressed')).toBe('true')
+    expect(table.button('Spin reels · 500 sats')?.disabled).toBe(false)
+  })
+
   it('opens the linked game before the vault responds', async () => {
     const service = Promise.withResolvers<TableStatus>()
     api.readTable.mockReturnValue(service.promise)

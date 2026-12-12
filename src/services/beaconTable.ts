@@ -15,6 +15,7 @@ import {
 import { nextReceiptCheckMs, scanBeaconQueue, shouldAssistQueue } from './beaconQueue'
 import { readWagerHistory, rememberWager, wagerHistoryKey } from './wagerHistory'
 import { releaseFundedPoolInput, reserveFundedPoolInputs, type FundedPoolContext } from './fundedPoolJournal'
+import { poolId, validPool } from './arcadeLane'
 import { publicState, projectTable, readGuestTable, unavailable, type PublicState, type TableStatus } from './beaconMarket'
 
 export type { BeaconAdmission, FlipReceipt }
@@ -24,7 +25,15 @@ const prefix = 'coinflip:beacon-order:v1:'
 const active = new Set<string>()
 const table = new WeakMap<Wallet, PoolGameDescriptor>()
 async function orderKey(wallet: Wallet) {
-  return prefix + wallet.network.name + ':' + hex.encode(await wallet.identity.xOnlyPublicKey())
+  const base = prefix + wallet.network.name + ':' + hex.encode(await wallet.identity.xOnlyPublicKey())
+  return poolId === 'primary' ? base : base + ':lane:' + poolId
+}
+function journalKeys(base: string) {
+  const extra = base + ':lane:'
+  return [base, ...Object.keys(localStorage).filter(key => key.startsWith(extra) && validPool(key.slice(extra.length)))]
+}
+function walletKey(key: string) {
+  return key.split(':lane:')[0]
 }
 function saved(key: string, raw = localStorage.getItem(key)): SavedOrder | undefined {
   if (!raw) return
@@ -58,9 +67,10 @@ function completeWager(key: string, order: SavedOrder) {
   localStorage.removeItem(key)
 }
 export function restoreBeaconOrder(wallet: Wallet, context: FundedPoolContext) {
-  const key = prefix + context.network + ':' + context.publicKey
-  const order = saved(key)
-  if (order && !order.stage.confirmed) reserveFundedPoolInputs(wallet, key, order.stage.inputOutpoints)
+  for (const key of journalKeys(prefix + context.network + ':' + context.publicKey)) {
+    const order = saved(key)
+    if (order && !order.stage.confirmed) reserveFundedPoolInputs(wallet, key, order.stage.inputOutpoints)
+  }
 }
 async function connect(wallet: Wallet) {
   return arkade.Arkade.connect({ arkade: wallet.arkProvider, indexer: wallet.indexerProvider, network: wallet.network })
@@ -122,7 +132,9 @@ export async function readTable(wallet?: Wallet): Promise<TableStatus> {
   return projectTable(state, snapshot, { pending, shareLots, liquidityPending, direct, funding })
 }
 
-async function exclusive<T>(key: string, operation: () => Promise<T>) {
+async function exclusive<T>(journal: string, operation: () => Promise<T>) {
+  // Journals and receipt history are per pool. Serialize spending across tabs for the entire wallet.
+  const key = walletKey(journal)
   const run = async () => {
     if (active.has(key)) throw new Error('A wager is already in progress.')
     active.add(key)
@@ -230,6 +242,13 @@ export async function playTable(wallet: Wallet, stake: number, side: Side | numb
   const key = await orderKey(wallet)
   return exclusive(key, async () => {
     if (saved(key)) throw new Error('Resume your previous wager first.')
+    for (const other of journalKeys(walletKey(key))) {
+      if (other === key) continue
+      const prior = saved(other)
+      if (prior && !prior.stage.confirmed) {
+        throw new Error('Resume the unconfirmed wager in ' + (other.split(':lane:')[1] || 'Main') + ' first.')
+      }
+    }
     const descriptor = selected(wallet), client = await connect(wallet)
     try {
       const retired = localStorage.getItem(key)

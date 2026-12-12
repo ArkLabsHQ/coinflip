@@ -10,15 +10,28 @@ try {
   const page = await browser.newPage({ viewport: { width: 390, height: 844 }, locale: 'en-US' })
   page.setDefaultTimeout(5000)
   const calls = []
+  const northCalls = []
   const errors = []
   const wallet = { network: 'regtest', address: 'operator-test-address', balance: { available: 0, boarding: { total: 0 } } }
   const state = { status: 'unconfigured' }
+  const northWallet = { network: 'regtest', address: 'operator-north-address', balance: { available: 200660, boarding: { confirmed: 500, total: 500 } } }
   page.on('pageerror', error => errors.push(error.message))
   await page.route('**/*', route => {
     const request = route.request()
-    if (request.url() === origin + '/') return route.fulfill({ contentType: 'text/html', body: dashboard })
+    if ([origin + '/', origin + '/lanes/north/'].includes(request.url())) return route.fulfill({ contentType: 'text/html', body: dashboard })
+    if (request.method() === 'GET' && request.url() === origin + '/api/lanes') return route.fulfill({ json: { lanes: ['primary', 'north'] } })
     if (request.method() === 'GET' && request.url() === origin + '/api/wallet') return route.fulfill({ json: wallet })
     if (request.method() === 'GET' && request.url() === origin + '/api/admin/beacon') return route.fulfill({ json: state })
+    if (request.method() === 'GET' && request.url() === origin + '/lanes/north/api/wallet') return route.fulfill({ json: northWallet })
+    if (request.method() === 'GET' && request.url() === origin + '/lanes/north/api/admin/beacon') return route.fulfill({ json: { status: 'unconfigured' } })
+    if (request.method() === 'POST' && request.url() === origin + '/lanes/north/api/wallet/settle') {
+      northCalls.push({ action: 'settle', body: request.postDataJSON() })
+      return route.fulfill({ json: { txid: 'north-settlement' } })
+    }
+    if (request.method() === 'POST' && request.url() === origin + '/lanes/north/api/admin/beacon/bootstrap') {
+      northCalls.push({ action: 'bootstrap', body: request.postDataJSON() })
+      return route.fulfill({ json: { snapshot: {} } })
+    }
     if (request.method() === 'POST' && request.url() === 'https://faucet.mutinynet.arkade.sh/faucet') {
       calls.push(request.postDataJSON())
       return route.abort('timedout')
@@ -87,8 +100,38 @@ try {
   state.snapshot.phase = 'idle'
   await refreshStatus()
   assert.equal(await issue.innerText(), '')
+
+  const primaryLink = page.getByRole('link', { name: 'Main pool' })
+  const northLink = page.getByRole('link', { name: 'Pool north' })
+  await primaryLink.waitFor()
+  assert.equal(await primaryLink.getAttribute('aria-current'), 'page')
+  assert.equal(await page.locator('#address').innerText(), wallet.address)
+  await northLink.click()
+  await page.waitForURL(origin + '/lanes/north/')
+  await page.locator('#setup').waitFor()
+  await northLink.waitFor()
+  assert.equal(await northLink.getAttribute('aria-current'), 'page')
+  assert.equal(await page.locator('#pool-label').innerText(), 'Pool north')
+  assert.equal(await page.locator('#address').innerText(), northWallet.address)
+  await page.locator('#settle').click()
+  await page.getByText('Deposit settled. Transaction north-settlement').waitFor()
+  await page.locator('#equity').fill('200000')
+  await review.click()
+  await page.getByRole('button', { name: 'Fund vault' }).click()
+  await page.getByText('Vault setup confirmed.').waitFor()
+  assert.deepEqual(northCalls, [
+    { action: 'settle', body: {} },
+    { action: 'bootstrap', body: {
+      name: 'Beacon Arcade', initialNavSats: '200000',
+      beacon: { depositFeeBps: 50, withdrawalFeeBps: 75, games: 2 },
+    } },
+  ])
+  await primaryLink.click()
+  await page.waitForURL(origin + '/')
+  await page.getByText(wallet.address, { exact: true }).waitFor()
+  assert.equal(await page.locator('#pool-label').innerText(), 'Main pool')
   assert.deepEqual(errors, [])
-  console.log('Verified operator funding, fee review, resume and settlement notices with intercepted requests.')
+  console.log('Verified operator funding, fee review, resume, settlement notices, and pool isolation with intercepted requests.')
 } finally {
   await browser.close()
 }

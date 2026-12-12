@@ -28,8 +28,9 @@
     <section class="casino-docs-section">
       <h2>Why is my wager still queued?</h2>
       <p>The pool needs enough funds to pay every winner. This table starts with the oldest eligible ticket, then looks for a group that fits the payout limit. A large potential win can leave a ticket waiting while several smaller wagers go through.</p>
-      <p>You can queue while a batch settles. An unaccepted ticket becomes refundable after 45 seconds. Once accepted, your ticket stays in its original draw. If settlement is more than 12 seconds late, new wagers pause until the batch clears.</p>
-      <p>Return to Games with the same browser and wallet. The page checks funded tickets automatically while it’s visible. Select <strong>Resume pending wager</strong> to finish interrupted funding, help settle the draw or recover an unfilled stake.</p>
+      <p>You can queue while a batch settles. An unaccepted ticket becomes refundable after 45 seconds. Once accepted, your ticket stays in its original draw. If settlement is more than 12 seconds late, that pool pauses new wagers until the batch clears.</p>
+      <p>Each pool holds its balance and accepted tickets together. Skipping a draw would let someone discard a winning ticket. If another pool is open, select it above the games for a new wager. Your existing ticket and shares stay with the original pool.</p>
+      <p>Return to Games in the original pool with the same browser and wallet. The page checks funded tickets automatically while it’s visible. Select <strong>Resume pending wager</strong> to finish interrupted funding, help settle the draw or recover an unfilled stake.</p>
     </section>
 
     <section class="casino-docs-section">

@@ -46,6 +46,19 @@ describe('Arcade wager recovery', () => {
     expect(localStorage.getItem(key)).toBe(order)
   })
 
+  it('restores holds from another pool without confusing its cached vault with a ticket', () => {
+    const { wallet, reserveVtxos } = fixture()
+    const other = key + ':lane:north'
+    const unconfirmed = saveOrder(2)
+    localStorage.setItem(other, unconfirmed)
+    localStorage.setItem(other + ':vault', JSON.stringify({ beacon: { games: 2 } }))
+    const confirmed = saveOrder(2, true)
+    restoreBeaconOrder(wallet, context)
+    expect(reserveVtxos).toHaveBeenCalledExactlyOnceWith([point])
+    expect(localStorage.getItem(other)).toBe(unconfirmed)
+    expect(localStorage.getItem(key)).toBe(confirmed)
+  })
+
   it('does not reserve inputs of an already confirmed Arcade wager', () => {
     const { wallet, reserveVtxos } = fixture()
     saveOrder(2, true)

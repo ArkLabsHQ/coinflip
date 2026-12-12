@@ -22,6 +22,10 @@
     header, .section-head, .actions, .copy-row { display: flex; align-items: center; gap: .75rem; justify-content: space-between }
     header, .actions { flex-wrap: wrap }
     .brand { color: var(--green); font-size: .75rem; font-weight: 750; letter-spacing: .15em; text-transform: uppercase }
+    #pools { display: flex; flex-wrap: wrap; gap: .5rem; margin-top: 1rem }
+    #pools:empty { display: none }
+    #pools a { color: var(--green) }
+    #pools a[aria-current="page"] { color: inherit; text-decoration: none }
     h1 { font-size: clamp(1.7rem, 5vw, 2.45rem); letter-spacing: -.04em; margin: .25rem 0 0 }
     h2 { font-size: 1.15rem; margin: 0 }
     p { margin: .5rem 0; line-height: 1.5 }
@@ -57,9 +61,10 @@
 <body>
 <main>
   <header>
-    <div><div class="brand">CoinFlip Arcade</div><h1>Operator console</h1></div>
+    <div><div class="brand">CoinFlip Arcade</div><h1>Operator console</h1><p class="muted" id="pool-label"></p></div>
     <button id="refresh" type="button">Refresh status</button>
   </header>
+  <nav id="pools" aria-label="Operator pools"></nav>
   <p id="notice" role="status" aria-live="polite"></p>
   <div class="panels">
     <section aria-labelledby="vault-title">
@@ -121,6 +126,11 @@
 <script>
   const byId = id => document.getElementById(id)
   const set = (id, value) => { byId(id).textContent = value ?? '—' }
+  const lanePattern = /^[a-z][a-z0-9-]{0,23}$/
+  const lanePath = /^\/lanes\/([a-z][a-z0-9-]{0,23})\/?$/.exec(location.pathname)
+  const lane = location.pathname === '/' ? 'primary' :
+    lanePath?.[0] === location.pathname && lanePath[1] !== 'primary' ? lanePath[1] : undefined
+  const poolName = id => id === 'primary' ? 'Main pool' : 'Pool ' + id
   const sats = value => value == null ? '—' : BigInt(value).toLocaleString() + ' sats'
   const percent = value => Number(value) / 100 + '%'
   const statusNames = {
@@ -152,15 +162,31 @@
     return 'arcade:mutinynet:faucet:' + wallet.address
   }
 
-  async function request(url, body) {
+  async function request(url, body, prefix = lane === 'primary' ? '' : '/lanes/' + lane) {
+    if (!lane) throw new Error('Open the operator console from a configured pool URL.')
     const options = { cache: 'no-store', signal: AbortSignal.timeout(body === undefined ? 10000 : 120000) }
     if (body !== undefined) Object.assign(options, {
       method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
     })
-    const response = await fetch(url, options)
+    const response = await fetch(prefix + url, options)
     const result = await response.json().catch(() => null)
     if (!response.ok || !result) throw new Error(result?.error || 'Request failed (' + response.status + ').')
     return result
+  }
+
+  async function showPools() {
+    const { lanes } = await request('/api/lanes', undefined, '')
+    if (!Array.isArray(lanes)) return
+    const ids = [...new Set(lanes)].filter(id => typeof id === 'string' && lanePattern.exec(id)?.[0] === id)
+    if (ids.length < 2) return
+    for (const id of ids) {
+      const link = document.createElement('a')
+      link.href = id === 'primary' ? '/' : '/lanes/' + id + '/'
+      link.className = 'badge'
+      link.textContent = poolName(id)
+      if (id === lane) link.setAttribute('aria-current', 'page')
+      byId('pools').append(link)
+    }
   }
 
   function notice(message, error = false) {
@@ -348,7 +374,14 @@
       })
     }
   })
-  refresh().catch(error => notice(error.message, true))
+  if (lane) {
+    set('pool-label', poolName(lane))
+    void showPools().catch(() => undefined)
+    refresh().catch(error => notice(error.message, true))
+  } else {
+    byId('refresh').disabled = true
+    notice('Open the operator console from a configured pool URL.', true)
+  }
 </script>
 </body>
 </html>

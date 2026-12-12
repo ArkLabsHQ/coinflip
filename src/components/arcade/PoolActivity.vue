@@ -74,6 +74,7 @@
 </template>
 
 <script setup lang="ts">
+import { arcadeApi } from '@/services/arcadeLane'
 import { guestRequest } from '@/services/guestRequest'
 import { computed, onScopeDispose, ref, shallowRef, watch } from 'vue'
 import { POOL_SHARE_UNITS_PER_SAT } from 'arkade-coinflip'
@@ -147,7 +148,7 @@ function isActivity(value: unknown, head: string): value is Activity {
 }
 
 async function readHistory(signal: AbortSignal): Promise<unknown> {
-  const response = await guestRequest((process.env.VUE_APP_API_URL || '') + '/api/beacon/activity', signal)
+  const response = await guestRequest(arcadeApi + '/api/beacon/activity', signal)
   if (!response.ok) throw new Error('Pool history unavailable')
   return response.json()
 }

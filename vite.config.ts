@@ -46,7 +46,7 @@ export default defineConfig(({ mode }) => {
       alias: { '@': fileURLToPath(new URL('./src', import.meta.url)) },
       dedupe: ['vue', '@arkade-os/sdk'],
     },
-    server: { proxy: { '/api': process.env.COINFLIP_API_URL || 'http://localhost:3001' } },
+    server: { proxy: { '^/(?:lanes/[a-z][a-z0-9-]{0,23}/)?api/': process.env.COINFLIP_API_URL || 'http://localhost:3001' } },
     optimizeDeps: {
       include: [
         'arkade-coinflip',

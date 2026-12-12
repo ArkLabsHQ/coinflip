@@ -87,17 +87,20 @@ async function settlementNotice() {
     await page.reload({ waitUntil: 'domcontentloaded' })
     const notice = page.getByText('The operator could not verify the draw signature.', { exact: false })
     await notice.waitFor()
-    assert(await button(page, 'Live').isDisabled())
+    await button(page, 'Live').click()
+    assert.equal(await button(page, 'Live').getAttribute('aria-pressed'), 'true')
+    assert(await button(page, 'Wagers unavailable').isDisabled())
     assert(await page.evaluate(() => document.documentElement.scrollWidth) <= width, 'Settlement notice overflows')
     state = { ...state, snapshot: { ...funded, valueSats: snapshot.navSats } }
     await page.reload({ waitUntil: 'domcontentloaded' })
     await page.getByText('The pending stakes could not be reconciled.', { exact: false }).waitFor()
-    assert(await button(page, 'Live').isDisabled())
+    await button(page, 'Live').click()
+    assert(await button(page, 'Wagers unavailable').isDisabled())
     state = { ...vault, ...issue, snapshot: { ...snapshot, phase: 'idle', batch: null, readyForOperations: true } }
-    await page.reload({ waitUntil: 'domcontentloaded' })
-    await page.waitForFunction(() => [...document.querySelectorAll('button')]
-      .some(el => el.textContent.trim() === 'Live' && !el.disabled))
-    assert.equal(await notice.count(), 0)
+    await button(page, 'Check again').click()
+    await page.locator('.live-pause').waitFor({ state: 'hidden' })
+    assert.equal(await button(page, 'Live').getAttribute('aria-pressed'), 'true')
+    assert(!await button(page, 'Set up wallet').isDisabled())
     console.log('Settlement notice is visible on mobile and clears when the funded batch is gone')
   } finally { await page.close() }
 }
@@ -617,7 +620,58 @@ async function guestSettlement(orderTxid) {
   } finally { await guest.close() }
 }
 
+async function independentPool() {
+  const { lanes } = await api('lanes')
+  const id = lanes.find(name => name !== 'primary')
+  if (!id) return
+  assert.match(id, /^[a-z][a-z0-9-]{0,23}$/)
+  const base = app + '/lanes/' + id
+  const read = async path => {
+    const response = await fetch(base + '/api/' + path, { redirect: 'error', signal: AbortSignal.timeout(10_000) })
+    assert(response.ok)
+    return response.json()
+  }
+  const other = await read('beacon')
+  assert.equal(other.descriptor?.network, 'regtest')
+  assert.equal(other.descriptor.operatorUrl, operator)
+  assert.notEqual(other.descriptor.controlAssetId, vault.descriptor.controlAssetId)
+  assert.notEqual(other.descriptor.shareAssetId, vault.descriptor.shareAssetId)
+  const original = (await api('beacon')).snapshot.outpoint
+  const page = await openTable(390)
+  try {
+    await page.route(app + '/api/beacon', route => route.abort())
+    await page.reload()
+    const link = page.locator('[data-pool="' + id + '"]')
+    await link.filter({ hasText: 'Open' }).click()
+    await page.waitForURL(base + '/')
+    await fund(page)
+    await wagerButton(page, 'Spin reels · 1,000 sats').click()
+    const order = await settledWager(page)
+    const result = await read('beacon/receipts/' + order)
+    assert.equal(result.receipt.orderTxid, order)
+    assert.equal(result.receipt.stakeSats, 1000)
+    assert.deepEqual((await api('beacon')).snapshot.outpoint, original)
+    const histories = await page.evaluate(() => Object.keys(localStorage).filter(key => key.startsWith('coinflip:wager-history:')))
+    assert.equal(histories.length, 1)
+    assert(histories[0].endsWith(':lane:' + id))
+    await page.getByRole('link', { name: 'Liquidity pool', exact: true }).click()
+    await page.waitForURL(base + '/pool')
+    await page.locator('[data-pool="primary"]').filter({ hasText: 'Offline' }).waitFor()
+    await page.reload()
+    await page.getByText('Pool equity', { exact: true }).first().waitFor()
+    assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth))
+    const guest = await openTable(320)
+    try {
+      await guest.goto(base + '/#receipt/' + order)
+      await guest.locator('.casino-lookup').getByText('Draw verified.', { exact: false }).waitFor()
+      assert(await guest.evaluate(() => document.documentElement.scrollWidth <= innerWidth))
+    } finally { await guest.close() }
+    console.log('Verified funded play, share view and guest receipt in a separate pool with the main state endpoint offline')
+  } finally { await page.close() }
+}
+
 async function fullArcade() {
+  await independentPool()
   for (const width of [320, 390, 1440]) await practice(width)
   await settlementNotice()
   const page = await openTable(1440)

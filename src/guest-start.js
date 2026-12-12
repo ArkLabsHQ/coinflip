@@ -2,13 +2,14 @@
   const { base, api } = document.currentScript.dataset
   const root = new URL(decodeURIComponent(base), location.href).pathname.replace(/\/$/, '')
   const path = location.pathname.replace(/\/$/, '')
-  const pool = path.toLowerCase() === root.toLowerCase() + '/pool'
-  if (path !== root && !pool) return
+  const lane = path.startsWith(root + '/') ? /^\/lanes\/[a-z][a-z0-9-]{0,23}(?=\/|$)/.exec(path.slice(root.length))?.[0] || '' : ''
+  const pool = path === root + lane + '/pool'
+  if (path !== root + lane && !pool) return
 
   const requests = new Map()
   const expires = performance.now() + 3000
   const start = suffix => {
-    const url = decodeURIComponent(api) + '/api/beacon' + suffix
+    const url = decodeURIComponent(api) + lane + '/api/beacon' + suffix
     const signal = AbortSignal.timeout(8000)
     const result = fetch(url, { cache: 'no-store', signal }).catch(() => undefined)
     requests.set(url, { expires, result })

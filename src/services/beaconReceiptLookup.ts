@@ -1,3 +1,4 @@
+import { arcadeApi } from './arcadeLane'
 import { guestRequest } from './guestRequest'
 import type { Wallet } from '@arkade-os/sdk'
 import type { BeaconAdmission, BeaconReceiptEvidence } from 'arkade-coinflip/beacon-vault'
@@ -48,8 +49,7 @@ export async function lookupBeaconReceipt(input: string, wallet?: Wallet | null)
     if (indexed === 'refunded') return { status: 'refunded' }
     return { status: 'settled', receipt: indexed, evidence: evidence?.settlementTxid === indexed.txid ? evidence : undefined }
   }
-  const base = process.env.VUE_APP_API_URL || ''
-  const response = await guestRequest(`${base}/api/beacon/receipts/${orderTxid}`)
+  const response = await guestRequest(`${arcadeApi}/api/beacon/receipts/${orderTxid}`)
   if (!response.ok || !response.headers.get('content-type')?.includes('json')) {
     throw new Error('Receipt lookup is unavailable. Try again shortly.')
   }

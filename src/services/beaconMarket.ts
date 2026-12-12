@@ -1,3 +1,4 @@
+import { arcadeApi } from './arcadeLane'
 import { guestRequest } from './guestRequest'
 import { poolRenewalSchedule } from 'arkade-coinflip'
 import { fundedBeaconExposure, gameForBet, maxBeaconStake, MIN_STAKE, settlementDelayed, type FlipReceipt } from 'arkade-coinflip/beacon-market'
@@ -76,7 +77,7 @@ function readableReceipt(receipt: FlipReceipt) {
 }
 
 function stateUrl() {
-  return (process.env.VUE_APP_API_URL || '') + '/api/beacon'
+  return arcadeApi + '/api/beacon'
 }
 
 async function parseState(response: Response): Promise<PublicState> {

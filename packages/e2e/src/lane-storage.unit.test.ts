@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync, unlinkSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, rmSync, unlinkSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -19,7 +19,9 @@ afterAll(() => {
 })
 
 it('preserves independent lane wallet and receipt data across reopen', async () => {
-  await expect(initDb()).rejects.toThrow()
+  // Native SQLite errors can originate outside the Jest VM's Error realm.
+  await expect(initDb()).rejects.toMatchObject({ code: 'SQLITE_CANTOPEN' })
+  expect(existsSync(join(directory, 'coinflip.db'))).toBe(false)
   expect(listLaneIds()).toEqual([])
   const first = openLaneDb('first')
   const second = openLaneDb('second')

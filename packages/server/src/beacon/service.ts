@@ -30,6 +30,8 @@ export class BeaconService {
   private registering = false
   private nextRegistration = 0
   private registrationDelay = 5000
+  private lastRegisteredAt: number | null = null
+  private registeredCount = 0
   private renewalWatchIds: string[] = []
   private executorHead?: string
   private view?: { expires: number; result: Promise<BeaconPublicState> }
@@ -41,7 +43,7 @@ export class BeaconService {
     private readonly reader: Pick<PoolAdapter, 'read'>,
     private readonly receipts: Pick<SQLiteBeaconReceipts, 'receipt' | 'recent' | 'save'>,
     private readonly maintain: (canStart?: PoolRenewalGate) => Promise<void>,
-    private readonly executor?: BeaconExecutorConfig,
+    private readonly executor?: BeaconExecutorConfig & { fetch?: typeof globalThis.fetch },
   ) {}
 
   private async descriptor(): Promise<PoolGameDescriptor | undefined> {
@@ -139,6 +141,17 @@ export class BeaconService {
     return this.executorHead !== key
   }
 
+  executorStatus() {
+    const status = !this.executor ? 'disabled' : this.registering ? 'registering' :
+      !this.nextRegistration ? 'waiting' : this.registeredCount ? 'registered' : 'retrying'
+    return {
+      status,
+      watchCount: status === 'registered' ? this.registeredCount : 0,
+      lastRegisteredAt: this.lastRegisteredAt,
+      nextAttemptAt: this.registering ? null : this.nextRegistration || null,
+    }
+  }
+
   private registerRenewals(descriptor: PoolGameDescriptor, executor: BeaconExecutorConfig): void {
     if (this.registering || Date.now() < this.nextRegistration) return
     this.registering = true
@@ -148,9 +161,13 @@ export class BeaconService {
         console.log('[beacon] Executor watches active:', Object.values(registrations).map(({ id }) => id).join(', '))
       }
       this.registrationDelay = 5000
-      this.nextRegistration = Date.now() + 600_000
+      this.registeredCount = Object.keys(registrations).length
+      this.lastRegisteredAt = Date.now()
+      this.nextRegistration = this.lastRegisteredAt + 600_000
     }).catch(error => {
       this.logError(error)
+      // Keep the last known IDs for the fallback intent check while registration retries.
+      this.registeredCount = 0
       this.nextRegistration = Date.now() + this.registrationDelay
       this.registrationDelay = Math.min(this.registrationDelay * 2, 60_000)
     }).finally(() => { this.registering = false })

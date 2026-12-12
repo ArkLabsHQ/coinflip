@@ -2,7 +2,7 @@ import type { PoolGameSnapshot } from 'arkade-coinflip'
 import type { BeaconExecutorConfig } from 'arkade-coinflip/dist/beacon-executor.js'
 
 export async function executorRenewalAttempt(
-  executor: BeaconExecutorConfig, watchIds: string[], outpoint: PoolGameSnapshot['outpoint'],
+  executor: BeaconExecutorConfig & { fetch?: typeof globalThis.fetch }, watchIds: string[], outpoint: PoolGameSnapshot['outpoint'],
 ): Promise<'pending' | 'clear' | 'unknown'> {
   const key = `${outpoint.txid}:${outpoint.vout}`
   const request = executor.fetch ?? globalThis.fetch

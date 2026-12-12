@@ -9,7 +9,7 @@ const entrypoints = {
   quicknet: ['verifyQuicknet', 'createQuicknetVerifier', 'deriveQuicknetDraw', 'fetchRound'],
   'token-vault': ['quoteVaultDeposit', 'quoteVaultWithdrawal'],
   'beacon-order': ['encodeBeaconTicket', 'decodeBeaconTicket', 'encodeBeaconBatch', 'decodeBeaconBatch'],
-  renewal: ['buildExecutorRenewalTemplate', 'traceRenewalChain', 'traceRenewalOrigin'],
+  renewal: ['registerExecutorRenewals', 'buildExecutorRenewalTemplate', 'traceRenewalChain', 'traceRenewalOrigin'],
   funding: ['selectFunding', 'maxFundingAmount'],
   odds: ['quoteFixedOdds', 'maxFixedOddsStake', 'selectWagerBatch', 'selectWagerBatchFromPages'],
 }

@@ -29,7 +29,11 @@
       <section class="game-theatre" aria-labelledby="game-title">
         <header class="theatre-top">
           <h1 id="game-title">{{ current.title }}</h1>
-          <div class="draw-source"><span class="casino-dot" :class="{ 'is-live': !practice && status?.available && !statusError }"></span>{{ practice ? 'Practice' : status?.available && !statusError ? 'drand Quicknet' : !status && !statusError ? 'Connecting…' : 'Offline' }}</div>
+          <div class="table-actions">
+            <div class="draw-source"><span class="casino-dot" :class="{ 'is-live': !practice && status?.available && !statusError }"></span>{{ practice ? 'Practice' : status?.available && !statusError ? 'drand Quicknet' : !status && !statusError ? 'Connecting…' : 'Offline' }}</div>
+            <button v-if="game === 'coin'" type="button" class="casino-secondary duel-trigger" aria-haspopup="dialog"
+              :aria-expanded="showDuel" @click="duelOpen = true">Challenge a friend</button>
+          </div>
         </header>
         <ArcadeStage :key="game" :game="game" :spinning="flipping" :waiting="!practice && waiting" :code="code" :roll="outcome?.roll" :won="outcome && outcome.payout > 0" />
         <div class="casino-result" role="status" aria-live="polite">
@@ -127,7 +131,7 @@
         <p v-else-if="!practice && button.label === 'Adjust stake'" class="casino-message" role="status">Your wallet can’t fund this amount. Use Max or choose a different stake.</p>
         <p v-else-if="!practice && status?.reason" class="casino-message" role="status">{{ status.reason }}</p>
         <p v-else-if="!practice && status?.busy" class="casino-message" role="status">A batch is settling. Unfilled stakes can be refunded after 45 seconds.</p>
-        <p v-else class="casino-muted casino-form-note">{{ practice ? 'Practice uses local draws and spends no sats.' : 'Gross payout includes your stake.' }}</p>
+        <p v-else class="casino-muted casino-form-note">{{ practice ? 'Solo practice uses local draws and spends no sats.' : 'Gross payout includes your stake.' }}</p>
         <p v-if="practice && statusError" class="casino-message" role="status">
           Live table unavailable.
           <button type="button" class="casino-text-button" @click="refresh">Retry</button>
@@ -184,11 +188,13 @@
         <p v-if="lookupMessage" class="casino-message" :class="{ 'is-error': lookupFailed }" role="status">{{ lookupMessage }}</p>
       </details>
     </section>
+    <CoinDuel v-if="showDuel" :initial-side="side === 'heads' ? 0 : 1" @close="closeDuel" />
   </main>
 </template>
 
 <script setup lang="ts">
 import { computed, onBeforeUnmount, watch, ref } from 'vue'
+import CoinDuel from '@/components/arcade/CoinDuel.vue'
 import { useRouter } from 'vue-router'
 import WalletRenewal from '@/components/arcade/WalletRenewal.vue'
 import { formatAmount, needsCoinRenewal, parseSats, useBeaconTable } from '@/composables/useBeaconTable'
@@ -205,6 +211,16 @@ type Side = 'heads' | 'tails'
 
 const emit = defineEmits<{ 'open-wallet': [] }>()
 const router = useRouter()
+const duelOpen = ref(false)
+const showDuel = computed(() => {
+  const { duel } = router.currentRoute.value.query
+  return duelOpen.value || (typeof duel === 'string' && /^[a-f0-9]{32}$/.test(duel))
+})
+function closeDuel() {
+  duelOpen.value = false
+  const { query: { duel, ...query }, hash } = router.currentRoute.value
+  if (duel !== undefined) void router.replace({ query, hash })
+}
 const table = useBeaconTable()
 const {
   status, statusError, actionError, pending, progress, initialized, wallet, balance, lastReceipt,
@@ -222,7 +238,7 @@ const faces = [{ id: 'heads', label: 'Heads' }, { id: 'tails', label: 'Tails' }]
 function gameFromQuery(value: unknown): ArcadeGame {
   return typeof value === 'string' && menu.includes(value as ArcadeGame) ? value as ArcadeGame : 'slots'
 }
-const game = ref(gameFromQuery(router.currentRoute.value.query.game))
+const game = ref(gameFromQuery(router.currentRoute.value.query.game ?? (showDuel.value ? 'coin' : 'slots')))
 const current = computed(() => games[game.value])
 const preferredPractice = ref<boolean>()
 const liveReady = computed(() => !!status.value?.available && !statusError.value)
@@ -532,3 +548,13 @@ async function submit() {
   await run({ code: code.value, stake: sats })
 }
 </script>
+
+<style scoped>
+.table-actions { display: flex; align-items: center; gap: 12px; }
+.duel-trigger { min-height: 34px; padding-inline: 9px; white-space: nowrap; font-size: .79rem !important; color: #ffe0a2; }
+.duel-trigger[aria-expanded=true] { border-color: #9c8057; background: #373246; }
+@media (max-width: 420px) {
+  .table-actions { gap: 6px; flex-wrap: wrap; justify-content: flex-end; }
+  .duel-trigger { min-height: 44px; padding-inline: 7px; }
+}
+</style>

@@ -8,6 +8,22 @@ Guests can start a local practice round before the vault responds. You can switc
 
 Once you place a live wager, the timer shows elapsed time from your tap. The table shows the draw number when the indexed admission contains your ticket. You can select **Practice** or another game while you wait. A separate live ticket follows the original stake. **View live** returns to the wager and **View result** restores its game, selection and stake after verification. A practice round can finish independently. You can only have one active live wager per wallet. After a reload, use **Resume pending wager** with the same wallet and browser profile.
 
+## Two-player Coinflip
+
+Choose **Coinflip → Challenge a friend**, select Heads or Tails and create an invite. Opening the link shows the available seat. Only an explicit join takes it. The first guest takes the opposite side and locks the draw. Later visitors can watch. A rematch creates a separate invitation.
+
+This is a practice game. It spends no sats, uses no vault and requires no wallet. The server coordinates seats and selects the first Quicknet round strictly after the join time plus three seconds. It keeps at most 2,048 rooms in memory for 15 minutes from creation or the first join. A restart clears the rooms. The player identifiers are public random values stored for a browser tab session. They do not authenticate a person. Anyone with the invitation can claim an open seat.
+
+Both browsers fetch and verify the BLS proof for the locked round independently. An unavailable or invalid proof leaves the draw unresolved. Retry checks the same round. To reproduce the outcome, read `GET /api/duels/:id`, verify the signature against the indicated Quicknet round, then compute
+
+```text
+ticket = hexDecode(id || host || guest)
+digest = SHA256(UTF8("coinflip/duel/v1") || proof || ticket || uint8(side))
+winner = digest[0] % 2
+```
+
+Each identifier encodes 16 bytes. The last byte of the input is the host side. Heads is 0 and Tails is 1. The proof verifies the draw for the supplied room details. Both players still rely on the server to give them the same room and a future round. A funded match would need an enforceable joint stake commitment and a refund path for an unmatched offer.
+
 ## Games and payouts
 
 Every ticket produces a roll from 0 to 63. The number of winning rolls determines the offered payout.

@@ -49,12 +49,14 @@ export async function fundWallet(wallet: Wallet, sats: number): Promise<void> {
   execFileSync(process.execPath, [script, 'faucet', address, String(sats / 1e8), '--confirm', '--env', envFile],
     { stdio: ['ignore', 'pipe', 'pipe'] })
   await waitForBalance(wallet, 'boarding', sats)
-  // The balance index can report confirmation before the spendable input query catches up.
+  // The wallet index and operator can see a mined boarding transaction at different times.
   const deadline = Date.now() + 30_000
   for (;;) {
     try { await wallet.settle(); break }
     catch (error) {
-      if (!(error instanceof Error) || !error.message.includes('No inputs found') || Date.now() >= deadline) throw error
+      if (!(error instanceof Error) || Date.now() >= deadline) throw error
+      const notIndexed = /failed to validate boarding input: tx [a-f0-9]{64} not confirmed\b/i.test(error.message)
+      if (!notIndexed && !error.message.includes('No inputs found')) throw error
       await sleep(1_000)
     }
   }

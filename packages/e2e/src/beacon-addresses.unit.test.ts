@@ -42,26 +42,28 @@ it('pins the deployed Arcade script addresses and registers their renewal templa
     const payload = init?.body && JSON.parse(String(init.body))
     switch (url.pathname) {
       case '/v1/info':
-        return Response.json({ network: 'regtest', operatorPubkey: hex.encode(client.operatorKey) })
+        return Response.json({ version: 'v0.0.8', network: 'regtest', operatorPubkey: '02' + hex.encode(client.operatorKey),
+          batchCosignerPubkey: '02' + hex.encode(client.operatorKey) })
       case '/v1/artifact':
         artifacts.push(JSON.parse(payload.document).contractName)
-        return Response.json({ artifact: { id: String(artifacts.length).repeat(64) } })
+        return Response.json({ artifact: { document: payload.document, id: String(artifacts.length).repeat(64) } })
       case '/v1/template':
         templateBindings.push(JSON.parse(payload.document).inputs[0].contract.definition.artifact)
-        return Response.json({ template: { id: String(templateBindings.length).repeat(64), status: 'active' } })
+        return Response.json({ template: { document: payload.document, type: 'proof', id: String(templateBindings.length).repeat(64), status: 'active' } })
       case '/v1/delegation': {
         const id = Number(payload.templateId[0])
         const watch = watches[id - 1]
         return Response.json({ delegation: { id: String(id), templateId: payload.templateId, status: 'active',
-          inputs: [{ script: hex.encode(watch.pkScript), address: watch.address }] } })
+          inputs: [{ name: 'funds', script: hex.encode(watch.pkScript), address: watch.address }] } })
       }
       default:
         throw new Error('Unexpected Executor API request')
     }
   }
-  const urls = { adminUrl: 'http://admin.invalid', publicUrl: 'http://executor.invalid', fetch: fetcher }
-  const result = await registerBeaconRenewals(client, descriptor, urls)
-  expect(artifacts).toEqual(['BeaconMember', 'BeaconOrder', 'BeaconArcade'])
-  expect(templateBindings).toEqual(['3', '3', '2', '1'].map(id => id.repeat(64)))
+  const urls = { adminUrl: 'http://admin.invalid', publicUrl: 'http://executor.invalid' }
+  const mockFetch = jest.spyOn(globalThis, 'fetch').mockImplementation(fetcher)
+  const result = await registerBeaconRenewals(client, descriptor, urls).finally(() => mockFetch.mockRestore())
+  expect(artifacts).toEqual(['BeaconArcade', 'BeaconOrder', 'BeaconMember'])
+  expect(templateBindings).toEqual(['1', '1', '2', '3'].map(id => id.repeat(64)))
   expect([result.idle.address, result.funded.address, result.orders.address, result.members.address]).toEqual(watches.map(watch => watch.address))
 })

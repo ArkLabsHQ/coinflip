@@ -2,6 +2,8 @@
 
 Play slots, coinflip, dice, wheel, rocket or a fixed-odds lottery against a shared Bitcoin vault. Start in **Practice** while the table connects. Switch to **Live** to submit a ticket that fixes the stake, game and selection before the draw. Up to six funded orders share one future drand Quicknet round and settle with one verified BLS proof. You can try another game while waiting and return to the original ticket with **View live** or **View result**. Open the wallet from the drawer when you need it.
 
+For a two-player practice round, open **Coinflip → Challenge a friend**, choose your side and send the invitation. Your opponent takes the other side. Both browsers independently verify [one shared Quicknet draw](docs/ARCADE.md#two-player-coinflip). Duels require no wallet or sats.
+
 At `/pool`, liquidity providers buy and redeem transferable Arkade shares. Game outcomes change net asset value and entry and exit fees stay in the pool. The contract address commits to the payout formula, exposure limit, fees and share IDs.
 
 The Arkade operator still controls the signing key and clock and must enforce the VM. Public randomness does not provide a unilateral Bitcoin exit or guarantee availability. Executor watches require an online operator and a compatible fee policy.
@@ -23,7 +25,7 @@ node scripts/beacon-local.mjs
 
 Open [the local Arcade](http://127.0.0.1:49113/). The preview reuses or creates an isolated Quicknet-compatible regtest operator and uses public drand relays for signed rounds.
 
-With Chrome installed and the preview running, use `npm run test:arcade` for the six-game browser walkthrough and `npm run test:arcade:latency` for the desktop and throttled mobile responsiveness checks. [Regtest setup and funded tests](docs/REGTEST_BEACON.md)
+With Chrome installed and the preview running, use `npm run test:arcade` for the six-game browser walkthrough, `npm run test:duel` for two browsers with a simulated relay outage and `npm run test:arcade:latency` for the desktop and throttled mobile responsiveness checks. [Regtest setup and funded tests](docs/REGTEST_BEACON.md)
 
 ## Install and build
 
@@ -37,7 +39,7 @@ npm run test:unit
 npm run test:packages:unit
 ```
 
-The root lockfile pins the [local Spellbook package archive](vendor/arkade-os-spellbook-0.1.0-bfb310477820.tgz). This unpublished build comes from [Spellbook PR #1379](https://github.com/arkade-os/ts-sdk/pull/1379) at [6ee02db4](https://github.com/arkade-os/ts-sdk/commit/6ee02db460832dab57bc8d14a0d19b3f151a0508). npm installs the archive from this checkout. See the installed package's README at `node_modules/@arkade-os/spellbook/README.md` for its imports and compiler compatibility.
+The root lockfile pins the [local Spellbook package archive](vendor/arkade-os-spellbook-0.1.0-3acf25f2ecd1.tgz). This unpublished build comes from [Spellbook PR #1379](https://github.com/arkade-os/ts-sdk/pull/1379) at [03418cb5](https://github.com/arkade-os/ts-sdk/commit/03418cb5969027409b06bb9fd14ae319c7b1c49f). npm installs the archive from this checkout. See the installed package's README at `node_modules/@arkade-os/spellbook/README.md` for its imports and compiler compatibility.
 
 | Path | Responsibility |
 | --- | --- |

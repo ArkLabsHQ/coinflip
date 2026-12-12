@@ -11,6 +11,7 @@
   },
   "dependencies": {
     "@arkade-os/sdk": "0.5.22",
+    "@arkade-os/spellbook": "0.1.0",
     "@scure/base": "^2.0.0",
     "arkade-coinflip": "0.3.20",
     "better-sqlite3": "^11.8.1",

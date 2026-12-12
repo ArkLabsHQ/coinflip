@@ -15,7 +15,13 @@
         <li><strong>Quicknet publishes its signed round.</strong> The compiled Arkade contract checks the signature and calculates the result and payout for each accepted wager.</li>
       </ol>
       <p>The table shows the gross payout including your stake. If you lose, the pool keeps your stake.</p>
-      <p>Practice uses local randomness in your browser and leaves your wallet balance unchanged. While a live ticket settles, select Practice or another game to keep playing. The live ticket stays above the game. Select View result to see its verified outcome.</p>
+      <p>Solo practice uses local randomness in your browser and leaves your wallet balance unchanged. While a live ticket settles, select Practice or another game to keep playing. The live ticket stays above the game. Select View result to see its verified outcome.</p>
+    </section>
+
+    <section class="casino-docs-section">
+      <h2>Can I play a friend?</h2>
+      <p>Open <RouterLink class="casino-link" to="/?game=coin">Coinflip</RouterLink>, choose <strong>Challenge a friend</strong> and share the invite. Your opponent takes the other side when they join. Both browsers verify the same future Quicknet round before showing the winner. Duels are practice only and use no sats.</p>
+      <p>The first person to join gets the open seat. Anyone else with the link can watch. Rooms last 15 minutes from creation or joining and disappear if the server restarts.</p>
     </section>
 
     <section class="casino-docs-section">

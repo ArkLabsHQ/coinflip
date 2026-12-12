@@ -39,8 +39,17 @@ describe('Beacon server lifecycle', () => {
   let receipts: SQLiteBeaconReceipts
   let beacon: BeaconService
   let app: ReturnType<typeof express>
+  let publicApi: ReturnType<typeof express>
+  let service: PoolService
   let adapter: { read: jest.Mock; bootstrap: jest.Mock }
   const maintain = jest.fn(async (_canStart?: (head: PoolGameSnapshot) => Promise<boolean>) => {})
+
+  function serve(config?: NonNullable<ConstructorParameters<typeof BeaconService>[5]>) {
+    beacon = new BeaconService({} as Wallet, pool, adapter, receipts, maintain, config)
+    publicApi = express().use(createBeaconRoutes(beacon))
+    app = express().use(express.json()).use(createBeaconRoutes(beacon))
+      .use(createBeaconAdminRoutes(service, beacon))
+  }
 
   beforeEach(() => {
     jest.clearAllMocks()
@@ -57,10 +66,8 @@ describe('Beacon server lifecycle', () => {
     receipts = new SQLiteBeaconReceipts(sql)
     adapter = { read: jest.fn().mockResolvedValue(snapshot), bootstrap: jest.fn().mockResolvedValue({ descriptor, snapshot }) }
     jest.spyOn(arkade.Arkade, 'connect').mockResolvedValue({} as arkade.Arkade)
-    const service = new PoolService(pool, adapter as unknown as PoolAdapter)
-    beacon = new BeaconService({} as Wallet, pool, adapter, receipts, maintain)
-    app = express().use(express.json()).use(createBeaconRoutes(beacon))
-      .use(createBeaconAdminRoutes(service, beacon))
+    service = new PoolService(pool, adapter as unknown as PoolAdapter)
+    serve()
   })
 
   afterEach(() => {
@@ -75,6 +82,7 @@ describe('Beacon server lifecycle', () => {
     })
     await request(app).get('/api/admin/beacon').expect(200, {
       status: 'unconfigured', bootstrapStatus: 'unconfigured', descriptor: null, snapshot: null, recent: [],
+      executor: { status: 'disabled', watchCount: 0, lastRegisteredAt: null, nextAttemptAt: null },
     })
     expect(await beacon.tick()).toBe(false)
     expect(adapter.bootstrap).not.toHaveBeenCalled()
@@ -181,6 +189,56 @@ describe('Beacon server lifecycle', () => {
     expect(registerBeaconRenewals).toHaveBeenCalledWith(expect.anything(), descriptor, config)
     const active = { id: '1', address: 'regtest', templateId: 'aa'.repeat(32) }
     confirmed({ funded: active, idle: active, orders: active, members: active })
+  })
+
+  it('reports the Executor watch lifecycle on the admin API only', async () => {
+    const now = jest.spyOn(Date, 'now').mockReturnValue(1_800_000_000_000)
+    serve({ publicUrl: 'https://executor.invalid', adminUrl: 'http://127.0.0.1:7088' })
+    const adminStatus = async () => (await request(app).get('/api/admin/beacon').expect(200)).body.executor
+    expect(await adminStatus()).toEqual({
+      status: 'waiting', watchCount: 0, lastRegisteredAt: null, nextAttemptAt: null,
+    })
+    await request(publicApi).get('/api/admin/beacon').expect(404)
+    expect(await beacon.tick()).toBe(false)
+    expect(registerBeaconRenewals).not.toHaveBeenCalled()
+
+    await pool.beginBootstrap(setup)
+    await pool.finishBootstrap(descriptor)
+    const active = { id: '1', address: 'regtest', templateId: 'aa'.repeat(32) }
+    const registrations = {
+      funded: active,
+      idle: { ...active, id: '2' },
+      orders: { ...active, id: '3' },
+      members: { ...active, id: '4' },
+    }
+    let confirm!: (value: typeof registrations) => void
+    jest.mocked(registerBeaconRenewals)
+      .mockImplementationOnce(() => new Promise(resolve => { confirm = resolve }))
+      .mockRejectedValueOnce(new Error('Executor offline'))
+      .mockResolvedValueOnce(registrations)
+    jest.mocked(executeBeaconStep).mockResolvedValue({ action: 'waiting' })
+
+    await beacon.tick()
+    expect(await adminStatus()).toMatchObject({
+      status: 'registering', watchCount: 0, lastRegisteredAt: null,
+    })
+    confirm(registrations)
+    const registeredAt = Date.now()
+    const registered = await adminStatus()
+    expect(registered).toMatchObject({ status: 'registered', watchCount: 4, lastRegisteredAt: registeredAt })
+    expect(registered.nextAttemptAt).toBeGreaterThan(registeredAt)
+    expect((await request(publicApi).get('/api/beacon').expect(200)).body).not.toHaveProperty('executor')
+
+    now.mockReturnValue(registered.nextAttemptAt)
+    await beacon.tick()
+    const retry = await adminStatus()
+    expect(retry).toMatchObject({ status: 'retrying', watchCount: 0, lastRegisteredAt: registeredAt })
+    expect(retry.nextAttemptAt).toBeGreaterThan(Date.now())
+    await beacon.tick()
+    expect(registerBeaconRenewals).toHaveBeenCalledTimes(2)
+    now.mockReturnValue(retry.nextAttemptAt)
+    await beacon.tick()
+    expect(await adminStatus()).toMatchObject({ status: 'registered', watchCount: 4, lastRegisteredAt: Date.now() })
   })
 
   it('only starts local fallback after the handoff window and without a known Executor attempt for the head', async () => {

@@ -14,10 +14,8 @@ export function createAdminRoutes(wallet: Wallet) {
       const [address, boardingAddress, balance] = await Promise.all([
         wallet.getAddress(), wallet.getBoardingAddress(), wallet.getBalance(),
       ])
-      const executorConfigured = Boolean(process.env.BEACON_EXECUTOR_URL?.trim() &&
-        process.env.BEACON_EXECUTOR_ADMIN_URL?.trim())
       res.json({
-        network: wallet.network.name, address, boardingAddress, executorConfigured,
+        network: wallet.network.name, address, boardingAddress,
         balance: { available: balance.available, boarding: balance.boarding },
       })
     } catch { res.status(503).json({ error: 'Unable to read the vault wallet.' }) }

@@ -45,6 +45,8 @@
     button:disabled { opacity: .48; cursor: default }
     :focus-visible { outline: 2px solid var(--green); outline-offset: 3px }
     #notice { overflow-wrap: anywhere }
+    #executor-detail:empty { display: none }
+    #executor-detail { display: block; margin-top: .2rem; overflow-wrap: anywhere }
     #notice:not(:empty) { border-left: 2px solid var(--green); padding: .45rem .7rem; margin-top: 1rem; background: var(--panel) }
     #notice[data-error="true"] { border-color: #ffb6a4 }
     @media (max-width: 670px) { .panels { grid-template-columns: minmax(0, 1fr) } }
@@ -64,7 +66,7 @@
         <div><dt>Vault</dt><dd id="vault-name">—</dd></div>
         <div><dt>Equity</dt><dd id="nav" class="amount">—</dd></div>
         <div><dt>Share supply</dt><dd id="supply">—</dd></div>
-        <div><dt>Executor renewal</dt><dd id="executor">—</dd></div>
+        <div><dt>Executor renewal</dt><dd><span id="executor">—</span><small class="muted" id="executor-detail"></small></dd></div>
         <div><dt>Deposits / withdrawals</dt><dd id="fees">—</dd></div>
         <div><dt>House edge / exposure</dt><dd id="terms">—</dd></div>
         <div><dt>Head expiry</dt><dd id="expiry">—</dd></div>
@@ -120,6 +122,10 @@
     unconfigured: 'Unconfigured', initializing: 'Setup in progress', ready: 'Idle',
     busy: 'Settling a round', unavailable: 'Unavailable',
   }
+  const executorNames = {
+    disabled: 'Disabled', waiting: 'Waiting for vault setup', registering: 'Registering watches',
+    registered: 'Watches registered', retrying: 'Retrying registration',
+  }
   let state
   let wallet
   let busy = false
@@ -144,8 +150,28 @@
 
   function updateButtons() {
     byId('refresh').disabled = refreshing
+    set('refresh', refreshing ? 'Refreshing…' : 'Refresh status')
     byId('settle').disabled = busy || refreshing || !wallet?.balance.boarding.confirmed
     byId('review').disabled = busy || refreshing || !state
+  }
+
+  function renderExecutor(executor) {
+    set('executor', executorNames[executor?.status] || 'Unavailable')
+    if (!executor) {
+      set('executor-detail', '')
+      return
+    }
+    const detail = []
+    if (executor.watchCount > 0) {
+      detail.push(executor.watchCount.toLocaleString() + (executor.watchCount === 1 ? ' watch' : ' watches'))
+    }
+    if (executor.lastRegisteredAt != null) {
+      detail.push('Last registered ' + new Date(executor.lastRegisteredAt).toLocaleString())
+    }
+    if (executor.status === 'retrying' && executor.nextAttemptAt != null) {
+      detail.push('Next retry ' + new Date(executor.nextAttemptAt).toLocaleString())
+    }
+    set('executor-detail', detail.join(' · '))
   }
 
   function render() {
@@ -155,7 +181,7 @@
     set('vault-name', descriptor?.name)
     set('nav', sats(snapshot?.navSats))
     set('supply', snapshot ? (Number(snapshot.supply) / 1000000).toLocaleString(undefined, { maximumFractionDigits: 6 }) : null)
-    set('executor', !wallet ? null : wallet.executorConfigured ? 'Configured' : 'Unconfigured')
+    renderExecutor(state?.executor)
     set('fees', descriptor ? percent(descriptor.beacon.depositFeeBps) + ' / ' + percent(descriptor.beacon.withdrawalFeeBps) : null)
     set('terms', descriptor ? percent(descriptor.minHouseEdgeBps) + ' / ' + percent(descriptor.maxStakeBps) : null)
     set('expiry', snapshot?.expiresAt ? new Date(snapshot.expiresAt).toLocaleString()

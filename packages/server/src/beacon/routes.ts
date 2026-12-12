@@ -1,9 +1,11 @@
 import { Router } from 'express'
+import { createDuelRoutes } from './duels.js'
 import { PoolError, type PoolService } from '../pool/service.js'
 import type { BeaconService } from './service.js'
 
 export function createBeaconRoutes(beacon: Pick<BeaconService, 'state' | 'receipt'>): Router {
   const router = Router()
+  router.use(createDuelRoutes())
   router.get('/api/beacon', async (_req, res) => {
     res.set('Cache-Control', 'no-store')
     try {
@@ -28,7 +30,7 @@ export function createBeaconRoutes(beacon: Pick<BeaconService, 'state' | 'receip
   return router
 }
 
-export function createBeaconAdminRoutes(pool: Pick<PoolService, 'bootstrap' | 'bootstrapStatus'>, beacon: Pick<BeaconService, 'state'>): Router {
+export function createBeaconAdminRoutes(pool: Pick<PoolService, 'bootstrap' | 'bootstrapStatus'>, beacon: Pick<BeaconService, 'state' | 'executorStatus'>): Router {
   const router = Router()
   router.get('/api/admin/beacon', async (_req, res) => {
     res.set('Cache-Control', 'no-store')
@@ -36,7 +38,7 @@ export function createBeaconAdminRoutes(pool: Pick<PoolService, 'bootstrap' | 'b
       const bootstrapStatus = await pool.bootstrapStatus()
       const state = await beacon.state(true)
       const status = bootstrapStatus === 'creating' || bootstrapStatus === 'unknown' ? 'initializing' : state.status
-      res.json({ ...state, status, bootstrapStatus })
+      res.json({ ...state, status, bootstrapStatus, executor: beacon.executorStatus() })
     } catch {
       res.status(503).json({ error: 'Beacon setup status is unavailable' })
     }

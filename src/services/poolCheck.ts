@@ -50,32 +50,69 @@ export function requestPositionCosts(evidence: PoolEvidence, lots: PoolShareLot[
   })
 }
 
+let serial = 0
+let idle: { worker: Worker; descriptor: string; timeout: ReturnType<typeof setTimeout> } | undefined
+
+function takeWorker(descriptor: string) {
+  const prior = idle
+  if (prior) {
+    idle = undefined
+    clearTimeout(prior.timeout)
+    if (prior.descriptor === descriptor) return prior.worker
+    prior.worker.terminate()
+  }
+  return new Worker(new URL('./poolCheck.worker.ts', import.meta.url), { type: 'module' })
+}
+
+function retainWorker(worker: Worker, descriptor: string) {
+  if (idle) {
+    clearTimeout(idle.timeout)
+    idle.worker.terminate()
+  }
+  const discard = () => {
+    if (idle?.worker !== worker) return
+    clearTimeout(idle.timeout)
+    idle = undefined
+    worker.terminate()
+  }
+  worker.onmessage = null
+  worker.onerror = worker.onmessageerror = discard
+  idle = { worker, descriptor, timeout: setTimeout(discard, 60_000) }
+}
+
 function requestIndexCheck(request: PoolCheckRequest, done: (data: unknown) => void) {
+  const id = ++serial
+  let descriptor: string
   let worker: Worker | undefined
   let active = true
   const timer = setTimeout(() => finish('unavailable'), 30_000)
-  function stop() {
+  function stop(reuse = false) {
     if (!active) return
     active = false
     clearTimeout(timer)
-    worker?.terminate()
+    if (worker && reuse) retainWorker(worker, descriptor)
+    else worker?.terminate()
+    worker = undefined
   }
   function finish(result: unknown) {
     if (!active) return
-    stop()
+    stop(result === 'verified')
     done(result)
   }
   try {
-    worker = new Worker(new URL('./poolCheck.worker.ts', import.meta.url), { type: 'module' })
-    worker.onmessage = ({ data }) => finish(data)
+    descriptor = JSON.stringify(request.descriptor)
+    worker = takeWorker(descriptor)
+    worker.onmessage = ({ data }) => {
+      if (data?.id === id) finish(data.result)
+    }
     worker.onerror = worker.onmessageerror = () => finish('unavailable')
     // Strip Vue proxies from the public JSON. Lot units travel as structured-cloned bigints.
     if ('lots' in request) {
       const { lots, ...evidence } = request
-      worker.postMessage({ ...JSON.parse(JSON.stringify(evidence)), lots })
-    } else worker.postMessage(JSON.parse(JSON.stringify(request)))
+      worker.postMessage({ id, request: { ...JSON.parse(JSON.stringify(evidence)), lots } })
+    } else worker.postMessage({ id, request: JSON.parse(JSON.stringify(request)) })
   } catch {
     finish('unavailable')
   }
-  return stop
+  return () => stop()
 }

@@ -94,7 +94,15 @@ try {
   assert(matchesPoolActivity(recovered, report))
   checkReplay()
   assert.deepEqual(await replay(), recovered)
-  assert.deepEqual(groups.map(ids => ids.toSorted()), [bootstrap.toSorted()])
+  assert.deepEqual(groups.splice(0).map(ids => ids.toSorted()), [bootstrap.toSorted()])
+  const next = await arkade.Arkade.connect({ arkade: new RestOperatorProvider(stack.ark), indexer, network: networks.regtest })
+  try {
+    const verify = overrides => readPoolActivity(next, descriptor, { ...snapshot, ...overrides }, { requireCurrent: true })
+    await assert.rejects(verify({ expiresAt: snapshot.expiresAt + 1000 }), /expiry or renewal policy/)
+    await assert.rejects(verify({ navSats: String(BigInt(snapshot.navSats) + 1n) }), /does not reconcile/)
+    assert.deepEqual(await verify({}), recovered)
+    assert.deepEqual(groups.map(ids => ids.toSorted()), Array(3).fill(bootstrap.toSorted()))
+  } finally { await next.dispose() }
   assert(peak <= 4)
   if (report.events.length > 24) assert.equal(peak >= 2, true)
   console.log('Verified batched bootstrap, history error recovery and prefix reuse', { head: report.head, peak })

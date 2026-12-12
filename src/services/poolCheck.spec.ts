@@ -1,0 +1,128 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { reactive } from 'vue'
+import type { PendingTicket, PoolCheckRequest, PoolEvidence } from './poolCheck'
+
+const head = 'a'.repeat(64)
+const evidence = {
+  descriptor: { network: 'regtest', bootstrapTxid: head },
+  snapshot: { outpoint: { txid: head, vout: 0 } },
+} as PoolEvidence
+const activity = { head } as Extract<PoolCheckRequest, { activity: unknown }>['activity']
+const ticket = { timeline: { headTxid: head } } as PendingTicket
+
+class CheckWorker {
+  static instances: CheckWorker[] = []
+  onmessage?: (message: { data: unknown }) => void
+  onerror?: () => void
+  onmessageerror?: () => void
+  postMessage = vi.fn<(message: { id: number; request: PoolCheckRequest }) => void>()
+  terminate = vi.fn()
+
+  constructor() {
+    CheckWorker.instances.push(this)
+  }
+
+  get latest() {
+    return this.postMessage.mock.lastCall![0]
+  }
+
+  reply(result: unknown, id = this.latest.id) {
+    this.onmessage?.({ data: { id, result } })
+  }
+}
+
+let checks: typeof import('./poolCheck')
+beforeEach(async () => {
+  vi.resetModules()
+  vi.useFakeTimers()
+  vi.stubGlobal('Worker', CheckWorker)
+  CheckWorker.instances = []
+  checks = await import('./poolCheck')
+})
+
+afterEach(() => {
+  vi.clearAllTimers()
+  vi.useRealTimers()
+  vi.unstubAllGlobals()
+})
+
+describe('pool verification worker', () => {
+  it('reuses the worker across ticket and pool checks and ignores a stale reply', () => {
+    const admission = vi.fn(), pool = vi.fn(), again = vi.fn()
+    checks.requestTicketCheck(evidence, ticket, admission)
+    const [worker] = CheckWorker.instances
+    const first = worker.latest.id
+    expect(worker.latest.request).toMatchObject({ ticket })
+    worker.reply('verified')
+    expect(admission).toHaveBeenCalledExactlyOnceWith('verified')
+
+    checks.requestPoolCheck(structuredClone(evidence), activity, pool)
+    expect(CheckWorker.instances).toHaveLength(1)
+    expect(worker.latest.id).not.toBe(first)
+    expect(worker.latest.request).toMatchObject({ activity })
+    worker.reply('verified', first)
+    expect(pool).not.toHaveBeenCalled()
+    worker.reply('verified')
+    expect(pool).toHaveBeenCalledExactlyOnceWith('verified')
+
+    checks.requestPoolCheck(evidence, activity, again)
+    expect(CheckWorker.instances).toHaveLength(1)
+    worker.reply('mismatch')
+    expect(again).toHaveBeenCalledExactlyOnceWith('mismatch')
+  })
+
+  it('expires the idle worker and uses a different worker for a different vault', () => {
+    checks.requestPoolCheck(evidence, activity, vi.fn())
+    const [first] = CheckWorker.instances
+    first.reply('verified')
+    const other = { ...evidence, descriptor: { ...evidence.descriptor, bootstrapTxid: 'b'.repeat(64) } }
+    checks.requestPoolCheck(other, activity, vi.fn())
+    expect(CheckWorker.instances).toHaveLength(2)
+    const otherWorker = CheckWorker.instances[1]
+    otherWorker.reply('verified')
+    vi.advanceTimersByTime(60_000)
+    expect(otherWorker.terminate).toHaveBeenCalledTimes(1)
+    checks.requestPoolCheck(other, activity, vi.fn())
+    expect(CheckWorker.instances).toHaveLength(3)
+  })
+
+  it('isolates overlapping calls and ignores a cancelled response', () => {
+    const blocked = vi.fn(), live = vi.fn()
+    const cancel = checks.requestPoolCheck(evidence, activity, blocked)
+    const [first] = CheckWorker.instances
+    const late = first.onmessage
+    checks.requestTicketCheck(evidence, ticket, live)
+    expect(CheckWorker.instances).toHaveLength(2)
+    const second = CheckWorker.instances[1]
+    cancel()
+    expect(first.terminate).toHaveBeenCalledTimes(1)
+    late?.({ data: { id: first.latest.id, result: 'verified' } })
+    expect(blocked).not.toHaveBeenCalled()
+    expect(live).not.toHaveBeenCalled()
+    second.reply('verified')
+    expect(live).toHaveBeenCalledExactlyOnceWith('verified')
+  })
+
+  it.each(['timeout', 'error', 'messageerror'] as const)('discards the worker after %s', failure => {
+    const done = vi.fn()
+    checks.requestPoolCheck(evidence, activity, done)
+    const [first] = CheckWorker.instances
+    if (failure === 'timeout') vi.advanceTimersByTime(30_000)
+    else first[failure === 'error' ? 'onerror' : 'onmessageerror']?.()
+    expect(done).toHaveBeenCalledExactlyOnceWith('unavailable')
+    expect(first.terminate).toHaveBeenCalledTimes(1)
+    checks.requestPoolCheck(evidence, activity, vi.fn())
+    expect(CheckWorker.instances).toHaveLength(2)
+  })
+
+  it('preserves bigint lots while stripping Vue proxies before sending', () => {
+    const lots = reactive([{ txid: head, vout: 1, shares: 12n }])
+    const done = vi.fn()
+    checks.requestPositionCosts(reactive(evidence), lots, done)
+    const [worker] = CheckWorker.instances
+    expect(() => structuredClone(worker.latest)).not.toThrow()
+    expect(worker.latest.request).toEqual({ ...evidence, lots })
+    worker.reply([3n])
+    expect(done).toHaveBeenCalledExactlyOnceWith([3n])
+  })
+})

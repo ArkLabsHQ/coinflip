@@ -363,26 +363,34 @@ async function benchmark(browser, wager, mobile) {
       settlementIssue: state.settlementIssue, settlementIssueAt: state.settlementIssueAt, guestLiveBlocked: liveBlocked,
     }
     const relays = new Set(QUICKNET_RELAYS.map(base => `${base}/${QUICKNET.chainHash}/public/${wager.round}`))
-    let reads = 0, workers = 0
+    let reads = 0, workers = 0, indexWorkers = 0, infoReads = 0, outputReads = 0
     const batches = []
     const countReads = request => {
       if (request.method() !== 'GET') return
       if (relays.has(request.url())) reads++
       const url = new URL(request.url())
-      if (url.origin === 'https://mutinynet.arkade.sh' && url.pathname === '/v1/indexer/virtualTxs') {
+      if (url.origin !== 'https://mutinynet.arkade.sh') return
+      if (url.pathname === '/v1/info') infoReads++
+      if (url.pathname === '/v1/indexer/vtxos') outputReads++
+      if (url.pathname === '/v1/indexer/virtualTxs') {
         batches.push(url.searchParams.getAll('txids').length)
       }
     }
     context.on('request', countReads)
     page.on('worker', worker => {
-      if (new URL(worker.url()).pathname.includes('wagerProof.worker')) workers++
+      const path = new URL(worker.url()).pathname
+      if (path.includes('wagerProof.worker')) workers++
+      if (path.includes('poolCheck.worker')) indexWorkers++
     })
     const receipt = await readReceipt(page, wager, mobile)
     const receiptReads = reads, receiptWorkers = workers
     receipt.indexBatchSizes = batches.splice(0)
+    receipt.indexReads = { indexWorkers, infoReads, outputReads }
+    indexWorkers = infoReads = outputReads = 0
     const pool = await readPool(page, mobile, wager)
     context.off('request', countReads)
     pool.indexBatchSizes = batches
+    pool.indexReads = { indexWorkers, infoReads, outputReads }
     const proofReads = receipt.browserProof === 'Quicknet proof verified' &&
       pool.batch?.round === wager.round && pool.batch.browserProof === receipt.browserProof
       ? { round: wager.round, receiptReads, receiptWorkers, poolReads: reads - receiptReads, poolWorkers: workers - receiptWorkers }

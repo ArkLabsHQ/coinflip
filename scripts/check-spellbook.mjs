@@ -58,7 +58,7 @@ const name = '@arkade-os/spellbook'
 const entrypoints = {
   quicknet: ['verifyQuicknet', 'verifyStoredQuicknetProof', 'createQuicknetVerifier', 'deriveQuicknetDraw', 'fetchRound', 'QuicknetProofUnavailableError', 'quicknetOrderTiming', 'waitForQuicknetRound'],
   'txid-reader': ['createTxidBatchReader'],
-  'token-vault': ['quoteVaultDeposit', 'quoteVaultWithdrawal', 'summarizeVaultActivity', 'assertVaultActivityTotals', 'vaultSharePerformance', 'traceVaultLineage', 'quoteVaultPosition'],
+  'token-vault': ['quoteVaultDeposit', 'quoteVaultWithdrawal', 'summarizeVaultActivity', 'assertVaultActivityTotals', 'vaultSharePerformance', 'traceVaultLineage', 'pinVaultLineage', 'quoteVaultPosition'],
   'beacon-order': ['encodeBeaconTicket', 'decodeBeaconTicket', 'encodeBeaconBatch', 'decodeBeaconBatch', 'identifyBeaconAdmission', 'planBeaconSettlement', 'assertBeaconSettlement', 'createTxidBatchReader'],
   renewal: ['renewalSchedule', 'registerExecutorRenewals', 'buildExecutorRenewalTemplate', 'traceRenewalChain', 'traceRenewalOrigin'],
   funding: ['selectFunding', 'maxFundingAmount'],
@@ -117,7 +117,13 @@ for (const [path, primitives] of Object.entries(entrypoints)) {
         { txid: seed, value: 1000, settledBy: commitment },
         { txid: renewed, value: 1000, commitmentTxIds: [commitment], arkTxId: tip },
       ]
-      assert.deepEqual(api.traceVaultLineage(chain, seed, tip).map(c => c.txid), [seed, renewed, tip])
+      const ordered = api.traceVaultLineage(chain, seed, tip)
+      assert.deepEqual(ordered.map(c => c.txid), [seed, renewed, tip])
+      const pin = api.pinVaultLineage(ordered.slice(0, 2))
+      assert.equal(pin.version, 1)
+      assert.equal(pin.matchesPrefix(ordered), true)
+      assert.equal(pin.matchesPrefix([{ ...ordered[0], arkTxId: renewed }, ...ordered.slice(1)]), false)
+      assert.equal(pin.matchesPrefix(ordered.slice(0, 1)), false)
       assert.throws(() => api.traceVaultLineage(chain.slice(0, 2), seed, tip))
       const totals = api.summarizeVaultActivity([
         { navSats: 100000n, supply: 100000n, lockedStakeSats: 0n },

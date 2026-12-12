@@ -6,6 +6,8 @@ import { fundedBeaconExposure } from 'arkade-coinflip/beacon-market'
 import type { PoolCheckRequest, PoolCheckResult, PositionCosts, SettlementCheck } from './poolCheck'
 import { poolIndexTarget } from './poolIndexTarget'
 
+let provider: { url: string; indexer: RestIndexerProvider } | undefined
+
 async function verify(request: PoolCheckRequest): Promise<PoolCheckResult | PositionCosts | SettlementCheck> {
   const { descriptor } = request
   const url = poolIndexTarget(descriptor, self.location.hostname)
@@ -13,8 +15,9 @@ async function verify(request: PoolCheckRequest): Promise<PoolCheckResult | Posi
       ('activity' in request && request.activity.head !== request.snapshot.outpoint.txid)) return 'mismatch'
   const info = await new RestOperatorProvider(url).getInfo()
   if (info.network !== descriptor.network) return 'mismatch'
+  if (provider?.url !== url) provider = { url, indexer: new RestIndexerProvider(url) }
   const client = await arkade.Arkade.connect({
-    arkade: { getInfo: async () => info }, indexer: new RestIndexerProvider(url),
+    arkade: { getInfo: async () => info }, indexer: provider.indexer,
   })
   try {
     if ('receipt' in request) return await verifyIndexedBeaconReceipt(client, descriptor, request.receipt)
@@ -42,11 +45,12 @@ async function verify(request: PoolCheckRequest): Promise<PoolCheckResult | Posi
   }
 }
 
-self.onmessage = async ({ data }: MessageEvent<PoolCheckRequest>) => {
+self.onmessage = async ({ data: { id, request } }: MessageEvent<{ id: number; request: PoolCheckRequest }>) => {
   try {
-    self.postMessage(await verify(data))
+    self.postMessage({ id, result: await verify(request) })
   } catch (error) {
-    self.postMessage(error instanceof PoolHeadChanged ? 'changed' :
-      error instanceof PoolReportMismatch ? 'mismatch' : 'unavailable')
+    const result = error instanceof PoolHeadChanged ? 'changed' :
+      error instanceof PoolReportMismatch ? 'mismatch' : 'unavailable'
+    self.postMessage({ id, result })
   }
 }

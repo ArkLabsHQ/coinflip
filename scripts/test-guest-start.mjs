@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { chromium } from 'playwright-core'
+import { asset } from '@arkade-os/sdk'
 import { QUICKNET, QUICKNET_RELAYS, timeOfRound } from '@arkade-os/spellbook/quicknet-clock'
 import { encodeTicket } from 'arkade-coinflip/beacon-receipt'
 import { POOL_RESERVE_SATS } from 'arkade-coinflip/dist/pool-protocol.js'
@@ -164,12 +165,81 @@ async function checkPoolDrawProof(valid) {
   }
 }
 
+async function checkPoolHistory() {
+  const context = await browser.newContext({
+    viewport: { width: 390, height: 844 }, locale: 'en-US', reducedMotion: 'reduce', serviceWorkers: 'block',
+  })
+  const operator = new URL(stack.ark).origin
+  const writes = []
+  const errors = []
+  let workers = 0
+  let reads
+  let omitTransaction = false
+  try {
+    await context.route('**/*', async route => {
+      const request = route.request()
+      const url = new URL(request.url())
+      if (!['GET', 'HEAD', 'OPTIONS'].includes(request.method())) {
+        writes.push(request.method() + ' ' + url.pathname)
+        return route.abort()
+      }
+      if (url.origin !== app && url.origin !== operator) return route.abort()
+      if (reads && url.origin === operator && request.method() === 'GET') {
+        if (url.pathname === '/v1/info') reads.info++
+        if (url.pathname === '/v1/indexer/vtxos') reads.vtxos++
+        if (url.pathname === '/v1/indexer/virtualTxs') {
+          reads.transactions.push(url.searchParams.getAll('txids'))
+          if (omitTransaction) {
+            const response = await route.fetch()
+            const body = await response.json()
+            return route.fulfill({ response, json: { ...body, txs: body.txs.slice(1) } })
+          }
+        }
+      }
+      return route.continue()
+    })
+    const page = await context.newPage()
+    page.on('worker', worker => {
+      if (/\/poolCheck\.worker[-.]/.test(new URL(worker.url()).pathname)) workers++
+    })
+    page.on('pageerror', error => errors.push(error.message))
+    await page.goto(app + '/pool', { waitUntil: 'domcontentloaded', timeout })
+    const panel = page.locator('.pool-index-check')
+    async function verify(status, expectedWorkers) {
+      reads = { info: 0, vtxos: 0, transactions: [] }
+      await panel.getByRole('button', { name: /^(Check with Arkade|Check again)$/ }).click({ timeout })
+      await page.locator('.pool-index-check[data-index-status="' + status + '"]').waitFor({ timeout })
+      assert.equal(workers, expectedWorkers, 'Unexpected number of pool verification workers')
+      assert.equal(reads.info, 1, 'Expected fresh operator policy')
+      assert(reads.vtxos >= 1, 'Expected fresh vault outputs')
+      return reads.transactions
+    }
+
+    const genesis = Buffer.from(asset.AssetId.fromString(state.descriptor.controlAssetId).txid).toString('hex')
+    const cold = await verify('verified', 1)
+    const warm = await verify('verified', 1)
+    assert(warm.length < cold.length, 'Warm verification fetched full history again')
+    assert.deepEqual(warm, [[genesis, state.descriptor.bootstrapTxid]])
+    omitTransaction = true
+    assert.deepEqual(await verify('unavailable', 1), warm)
+    omitTransaction = false
+    const sorted = calls => calls.map(ids => ids.join(',')).toSorted()
+    assert.deepEqual(sorted(await verify('verified', 2)), sorted(cold))
+    assert.deepEqual(errors, [], 'Browser errors during pool history verification')
+    assert.deepEqual(writes, [], 'Unexpected writes during pool history verification')
+    console.log('Verified fresh pool reads, worker reuse and recovery after a missing transaction')
+  } finally {
+    await context.close()
+  }
+}
+
 try {
   await check('/', [statePath], page => page.getByRole('heading', { name: 'Triple Spin', exact: true }))
   await check('/pool', [statePath, statePath + '/activity'], page => page.locator('.pool-performance .performance-result'))
   await check('/#receipt/' + order, [statePath, receiptPath],
     page => page.locator('.casino-lookup').getByRole('button', { name: 'View receipt', exact: true }))
   await check('/how-it-works', [], page => page.getByRole('heading', { name: 'How it works', exact: true }))
+  await checkPoolHistory()
   await checkPoolDrawProof(true)
   await checkPoolDrawProof(false)
 } finally {

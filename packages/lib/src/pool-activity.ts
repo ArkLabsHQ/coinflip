@@ -1,17 +1,18 @@
 import { asset, Extension, getAllNormalizedVtxos, isVtxoSpent, type arkade } from '@arkade-os/sdk'
 import { poolInputPolicy } from './fresh-pool-input'
-import { summarizeVaultActivity, traceVaultLineage } from '@arkade-os/spellbook/token-vault'
+import { pinVaultLineage, summarizeVaultActivity, traceVaultLineage } from '@arkade-os/spellbook/token-vault'
 import { hex } from '@scure/base'
 import {
   createPoolGameVault, POOL_RESERVE_SATS, createPoolSourceInspector, createPoolTransactionReader, readPoolBootstrapSources,
   type PoolGameDescriptor, type PoolGameSnapshot, type PoolGameState,
 } from './pool-game-vault'
 
-// Keep only decoded states, never the PSBTs. A client reading a new vault or a
-// different lineage must rebuild the history before replacing this prefix.
+// Only decoded states and their incoming links survive a successful replay.
 interface Deposit { shares: bigint; costSats: bigint; script: string; value: bigint }
 type Point = PoolGameState & { txid: string; lockedStakeSats: bigint; deposit?: Deposit }
-const verified = new WeakMap<arkade.Arkade, { policy: string; points: Point[] }>()
+const verified = new WeakMap<NonNullable<arkade.Arkade['indexer']>, {
+  policy: string; pin: ReturnType<typeof pinVaultLineage>; points: Point[]
+}>()
 
 export class PoolHeadChanged extends Error {}
 export class PoolReportMismatch extends Error {}
@@ -28,8 +29,8 @@ async function poolHistory(client: arkade.Arkade, descriptor: PoolGameDescriptor
   const vault = createPoolGameVault(client, descriptor)
   const script = hex.encode(vault.pkScript)
   const head = snapshot.outpoint.txid
-  const cached = verified.get(client), policy = JSON.stringify(descriptor)
-  const knownHead = cached?.policy === policy && cached.points[cached.points.length - 1]?.txid === head
+  const cached = verified.get(indexer), policy = JSON.stringify([descriptor, script])
+  const knownHead = cached?.policy === policy && cached.pin.headTxid === head
   const [bootstrap, coins] = await Promise.all([
     readPoolBootstrapSources(vault, descriptor, indexer, knownHead ? undefined : head),
     getAllNormalizedVtxos(indexer, [script], { spendableOnly: false }),
@@ -50,9 +51,7 @@ async function poolHistory(client: arkade.Arkade, descriptor: PoolGameDescriptor
   const chain = traceVaultLineage(outputs, descriptor.bootstrapTxid, head)
 
   const read = createPoolTransactionReader(indexer)
-  const prefix = cached?.policy === policy && cached.points.every((p, i) =>
-    chain[i]?.txid === p.txid && BigInt(chain[i].value) === POOL_RESERVE_SATS + p.navSats + p.lockedStakeSats)
-    ? cached.points : []
+  const prefix = cached?.policy === policy && cached.pin.matchesPrefix(chain) ? cached.points : []
   const start = Math.max(1, prefix.length)
   const end = chain.length - (bootstrap.headSource ? 1 : 0)
   const sources = await read.requireAll(chain.slice(start, end).map(c => c.txid))
@@ -108,7 +107,7 @@ async function poolHistory(client: arkade.Arkade, descriptor: PoolGameDescriptor
       throw new Error('Pool history checkpoint does not match the previous vault')
     }
   })
-  verified.set(client, { policy, points })
+  verified.set(indexer, { policy, pin: pinVaultLineage(chain), points })
   const { events, ...totals } = summary
   const report = {
     head, initialSupply: bootstrap.supply.toString(), supply: tip.supply.toString(),

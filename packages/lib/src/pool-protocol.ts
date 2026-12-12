@@ -1,5 +1,6 @@
 import { validateTokenVaultFees, type TokenVaultFees } from './token-vault'
 
+export const POOL_RESERVE_SATS = 330n
 export const POOL_SHARE_UNITS_PER_SAT = 1_000_000n
 
 export interface BeaconVaultPolicy extends TokenVaultFees {

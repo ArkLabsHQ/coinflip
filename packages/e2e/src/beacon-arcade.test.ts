@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto'
 import { arkade, asset, isVtxoSpent, SingleKey, Transaction, UnknownPacket, type Wallet } from '@arkade-os/sdk'
 import { base64, hex } from '@scure/base'
 import {
-  beaconOrderContract, buildBeaconAdmission, createBeaconReceiptReader, discoverBeaconOrders, executeBeaconStep, maxBeaconStake, quoteBeaconBet,
+  beaconOrderContract, buildBeaconAdmission, createBeaconReceiptReader, discoverBeaconOrders, executeBeaconStep, fundedBeaconExposure, maxBeaconStake, quoteBeaconBet,
   recoverBeaconReceipt, stageBeaconOrder, verifyFlipReceipt,
 } from 'arkade-coinflip/dist/beacon-vault'
 import { readPoolActivity } from 'arkade-coinflip/dist/pool-activity'
@@ -139,6 +139,13 @@ it('settles six mixed arcade games, enforces exposure and admits a live wager ah
     expect(poolGameSnapshot(idle).admittedAt).toBeUndefined()
     expect(poolGameSnapshot(funded).admittedAt).toBeGreaterThan(0)
     expect(funded.coin.value).toBe(idle.coin.value + stakes)
+    const pendingBatch = fundedBeaconExposure(descriptor, poolGameSnapshot(funded))
+    const maxPayoutSats = plays.reduce((sum, play) => sum + grossPayout(play.stake, play.wins), 0)
+    expect(pendingBatch).toEqual({
+      count: 6, stakeSats: stakes, maxPayoutSats, maxLossSats: maxPayoutSats - stakes, limitSats: limit,
+      exposureSats: plays.reduce((sum, play) => sum + Math.max(play.stake, grossPayout(play.stake, play.wins) - play.stake), 0),
+      games: { coin: 1, slots: 1, wheel: 1, dice: 1, lottery: 1, rocket: 1 },
+    })
     expect(funded.state.navSats).toBe(idle.state.navSats)
     expect(funded.state.batch).toEqual({ round: acceptedRound, ticketsHex: Buffer.concat(selected.map(candidate => candidate.ticket)).toString('hex') })
     for (const [client, slot] of [[bettorA, 0], [bettorB, plays.length - 1]] as const) {
@@ -163,6 +170,7 @@ it('settles six mixed arcade games, enforces exposure and admits a live wager ah
         load: async () => renewal, save: async next => { renewal = structuredClone(next) },
       })
       expect(renewed.snapshot.batch).toEqual(funded.state.batch)
+      expect(fundedBeaconExposure(descriptor, renewed.snapshot)).toEqual(pendingBatch)
       expect(renewed.snapshot.admittedAt).toBeUndefined()
       expect(renewed.nextHead.txid).not.toBe(funded.coin.txid)
       activeHead = renewed.nextHead.txid

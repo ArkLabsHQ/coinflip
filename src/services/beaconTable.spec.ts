@@ -1,5 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { Wallet } from '@arkade-os/sdk'
+import { hex } from '@scure/base'
+import { encodeBeaconTicket } from '@arkade-os/spellbook/beacon-order'
 import { timeOfRound } from '@arkade-os/spellbook/quicknet'
 import { drawProgress, readTable, restoreBeaconOrder, type FlipReceipt } from './beaconTable'
 
@@ -76,9 +78,11 @@ describe('public Arcade table', () => {
   it('separates a future draw from slow settlement and reopens only after the funded batch clears', async () => {
     const round = 34757129, due = timeOfRound(round) * 1000
     const now = vi.spyOn(Date, 'now').mockReturnValue(due - 1)
+    const ticketsHex = hex.encode(encodeBeaconTicket(hex.decode('5120' + 'aa'.repeat(32)), 500, 0, due / 1000 + 30, new Uint8Array(16)))
     vi.stubGlobal('fetch', vi.fn(async () => Response.json({
       descriptor: { beacon: { games: 2 }, maxStakeBps: 2000, minHouseEdgeBps: 100 },
-      snapshot: { outpoint: point, navSats: '100000', supply: '100000000000', readyForOperations: true, phase: 'funded', batch: { round }, admittedAt: due / 1000 - 5 },
+      snapshot: { outpoint: point, navSats: '100000', valueSats: '100830', supply: '100000000000', readyForOperations: true, phase: 'funded', batch: { round, ticketsHex }, admittedAt: due / 1000 - 5 },
+      settlementIssueAt: due / 1000 + 10,
       settlementIssue: Date.now() >= due + 12000 ? 'unsupported-proof' : undefined,
       recent: [],
     })))
@@ -90,10 +94,25 @@ describe('public Arcade table', () => {
     expect(drawProgress(round, Date.now())).toMatch(/Settlement delayed/)
     expect(await readTable()).toMatchObject({
       busy: true, available: false, settlementDelayed: true, navSats: 100000,
-      draw: { round, admittedAt: due / 1000 - 5, delayed: true, issue: 'unsupported-proof' },
+      draw: {
+        round, admittedAt: due / 1000 - 5, delayed: true, issue: 'unsupported-proof', issueAt: due / 1000 + 10,
+        exposure: { count: 1, stakeSats: 500, maxPayoutSats: 990, maxLossSats: 490, exposureSats: 500, games: { coin: 1 } },
+      },
     })
     serveTable(2)
     expect(await readTable()).toMatchObject({ busy: false, available: true, settlementDelayed: false, draw: undefined })
+  })
+
+  it('keeps a malformed funded head closed without losing the draw for recovery', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => Response.json({
+      descriptor: { beacon: { games: 2 }, maxStakeBps: 2000, minHouseEdgeBps: 100 },
+      snapshot: { outpoint: point, navSats: '100000', supply: '100000000000', valueSats: '100830', phase: 'funded',
+        batch: { round: 34757129, ticketsHex: '00' }, readyForOperations: true },
+      recent: [],
+    })))
+    expect(await readTable()).toMatchObject({
+      available: false, busy: true, draw: { round: 34757129, exposure: undefined }, reason: expect.stringMatching(/reconciled/),
+    })
   })
 
   it('ignores a coin-only vault even when it reports ready', async () => {

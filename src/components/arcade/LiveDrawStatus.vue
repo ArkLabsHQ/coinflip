@@ -11,8 +11,44 @@
           <dt>Scheduled draw</dt>
           <dd><time :datetime="scheduled.iso">{{ scheduled.label }}</time></dd>
         </div>
+        <div v-if="issueTime">
+          <dt>Last failed attempt</dt>
+          <dd><time :datetime="issueTime.iso">{{ issueTime.label }}</time></dd>
+        </div>
       </dl>
     </header>
+    <template v-if="draw.exposure">
+      <div class="batch-games">
+        <strong>{{ draw.exposure.count }} {{ draw.exposure.count === 1 ? 'ticket' : 'tickets' }}</strong>
+        <span v-for="game in activeGames" :key="game">
+          <GameIcon :game="game" />{{ games[game].label }} × {{ draw.exposure.games[game] }}
+        </span>
+      </div>
+      <dl class="batch-totals" aria-label="Pending stakes and potential payouts">
+        <div><dt>Stakes held</dt><dd>{{ number.format(draw.exposure.stakeSats) }} sats</dd></div>
+        <div><dt>Max payouts</dt><dd>{{ number.format(draw.exposure.maxPayoutSats) }} sats</dd></div>
+        <div><dt>Max pool loss</dt><dd>{{ number.format(draw.exposure.maxLossSats) }} sats</dd></div>
+      </dl>
+      <details class="batch-explainer">
+        <summary>How the pool limits losses</summary>
+        <p>These are the amounts if every ticket wins. Payouts include the stakes above. The pool covers the difference.</p>
+        <p>This batch reserves {{ number.format(draw.exposure.exposureSats) }} of the {{ number.format(draw.exposure.limitSats) }} sats allowed.
+          Each ticket reserves the larger of its stake and its possible net win.</p>
+      </details>
+    </template>
+    <p v-else class="batch-missing">Couldn’t reconcile this batch’s stakes.</p>
+    <div class="batch-proof" :data-round="draw.round" aria-live="polite">
+      <span class="casino-dot" :class="{ 'is-live': proof === 'verified' }" aria-hidden="true"></span>
+      <template v-if="proof === 'verified'">
+        <strong>Quicknet proof verified</strong>
+        <a class="casino-link" :href="proofUrl" target="_blank" rel="noopener noreferrer">View proof ↗</a>
+      </template>
+      <template v-else-if="proof === 'unavailable'">
+        <strong>Couldn’t verify this draw</strong>
+        <button type="button" class="casino-text-button" @click="retry++">Retry proof</button>
+      </template>
+      <span v-else>{{ proof === 'checking' ? 'Checking Quicknet proof…' : 'Waiting for the Quicknet draw' }}</span>
+    </div>
     <div class="draw-status" :class="{ 'is-delayed': draw.delayed || draw.issue }" role="status">
       <span class="casino-dot" aria-hidden="true"></span>
       <div>
@@ -24,12 +60,23 @@
 </template>
 
 <script setup lang="ts">
-import { computed } from 'vue'
-import { timeOfRound } from '@arkade-os/spellbook/quicknet'
+import { computed, ref } from 'vue'
+import { QUICKNET, QUICKNET_RELAYS, timeOfRound } from '@arkade-os/spellbook/quicknet'
+import { useWagerProof } from '@/composables/useWagerProof'
+import type { TableStatus } from '@/services/beaconMarket'
+import GameIcon from './GameIcon.vue'
+import { games, menu } from './games'
 
-const props = defineProps<{
-  draw: { round: number; admittedAt?: number; issue?: 'unsupported-proof' | 'proof-unavailable'; delayed: boolean }
-}>()
+const props = defineProps<{ draw: NonNullable<TableStatus['draw']> }>()
+const activeGames = computed(() => menu.filter(game => props.draw.exposure?.games[game]))
+const retry = ref(0)
+const drawSchedule = computed(() => {
+  const { round } = props.draw
+  try { return { round, drawAt: timeOfRound(round) } }
+  catch { return undefined }
+})
+const proof = useWagerProof(drawSchedule, ref(true), retry)
+const proofUrl = computed(() => `${QUICKNET_RELAYS[0]}/${QUICKNET.chainHash}/public/${props.draw.round}`)
 const number = new Intl.NumberFormat()
 const utc = new Intl.DateTimeFormat(undefined, {
   year: 'numeric', month: 'short', day: 'numeric',
@@ -44,10 +91,8 @@ function timestamp(seconds: number | undefined) {
 }
 
 const admission = computed(() => timestamp(props.draw.admittedAt))
-const scheduled = computed(() => {
-  try { return timestamp(timeOfRound(props.draw.round)) }
-  catch { return undefined }
-})
+const scheduled = computed(() => timestamp(drawSchedule.value?.drawAt))
+const issueTime = computed(() => props.draw.issue ? timestamp(props.draw.issueAt) : undefined)
 const status = computed(() => {
   if (props.draw.issue === 'unsupported-proof') {
     return {
@@ -105,6 +150,24 @@ const status = computed(() => {
 }
 .draw-times dt { font-size: .75rem; color: var(--muted); }
 .draw-times dd { margin: 2px 0 0; font-size: .86rem; }
+.batch-games, .batch-proof { display: flex; flex-wrap: wrap; align-items: center; gap: 7px 14px; font-size: .9rem; }
+.batch-games { border-top: 1px solid var(--line); margin-top: 15px; padding-top: 13px; }
+.batch-games span { display: inline-flex; align-items: center; gap: 5px; color: var(--muted); }
+.batch-games .game-icon { width: 23px; height: 23px; }
+.batch-totals { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 9px; margin: 12px 0 6px; }
+.batch-totals > div { background: var(--surface); padding: 10px 12px; border-radius: 9px; }
+.batch-totals dt, .batch-explainer, .batch-missing { font-size: .83rem; color: var(--muted); }
+.batch-totals dd { margin: 2px 0 0; font-weight: 650; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.batch-explainer summary { padding: 7px 0; color: var(--brass); cursor: pointer; }
+.batch-explainer p { margin: 2px 0 7px; }
+.batch-proof { margin-top: 12px; gap: 7px; }
+.batch-proof .casino-dot.is-live + strong { color: var(--green-lit); }
+.batch-proof :is(a, button) { margin-left: auto; font-size: .84rem; }
+@media (max-width: 520px) {
+  .batch-totals { grid-template-columns: 1fr; gap: 5px; }
+  .batch-totals > div { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: 0 8px; padding: 5px 9px; }
+  .batch-totals dd { font-size: .91rem; }
+}
 .draw-status {
   display: flex;
   align-items: flex-start;

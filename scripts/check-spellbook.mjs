@@ -44,7 +44,7 @@ const entrypoints = {
   'beacon-order': ['encodeBeaconTicket', 'decodeBeaconTicket', 'encodeBeaconBatch', 'decodeBeaconBatch', 'identifyBeaconAdmission', 'planBeaconSettlement', 'assertBeaconSettlement', 'createTxidBatchReader'],
   renewal: ['registerExecutorRenewals', 'buildExecutorRenewalTemplate', 'traceRenewalChain', 'traceRenewalOrigin'],
   funding: ['selectFunding', 'maxFundingAmount'],
-  odds: ['quoteFixedOdds', 'maxFixedOddsStake', 'fixedOddsEquityRange', 'minFixedOddsWins', 'selectWagerBatch', 'selectWagerBatchFromPages'],
+  odds: ['quoteFixedOdds', 'maxFixedOddsStake', 'fixedOddsEquityRange', 'minFixedOddsWins', 'summarizeWagerBatch', 'selectWagerBatch', 'selectWagerBatchFromPages'],
 }
 for (const [path, primitives] of Object.entries(entrypoints)) {
   const id = name + '/' + path
@@ -58,6 +58,14 @@ for (const [path, primitives] of Object.entries(entrypoints)) {
       assert.equal(observed.orderToAdmissionSec, 4)
       assert.equal(observed.admissionToDrawSec, 5)
       assert.equal(observed.orderToSettlementSec, null)
+    }
+    if (path === 'odds') {
+      const limits = { maxOrders: 6, capacitySats: 900000, exposureSats: 20000 }
+      const ticket = { stakeSats: 500, payoutSats: 990 }
+      assert.deepEqual(api.summarizeWagerBatch([ticket], limits), {
+        count: 1, stakeSats: 500, maxPayoutSats: 990, maxLossSats: 490, exposureSats: 500,
+      })
+      assert.throws(() => api.summarizeWagerBatch([ticket], { ...limits, exposureSats: 499 }), /exposure/i)
     }
     if (path === 'token-vault') {
       const totals = api.summarizeVaultActivity([

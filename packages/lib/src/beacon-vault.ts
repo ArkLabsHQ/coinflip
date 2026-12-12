@@ -6,7 +6,7 @@ import { base64, hex } from '@scure/base'
 import { assertBeaconSettlement, createTxidBatchReader, encodeBeaconBatch, decodeBeaconBatch, identifyBeaconAdmission, planBeaconSettlement } from '@arkade-os/spellbook/beacon-order'
 import { traceRenewalChain, traceRenewalOrigin } from '@arkade-os/spellbook/renewal'
 import { selectWagerBatch, selectWagerBatchFromPages, type WagerCandidate } from '@arkade-os/spellbook/odds'
-import { selectBeaconFunding, settlementDelayed } from './beacon-market'
+import { beaconBatchLimits, quoteBeaconBatch, selectBeaconFunding, settlementDelayed } from './beacon-market'
 import { futureRound, quicknetOrderTiming, quicknetRandomness, QuicknetProofUnavailableError, timeOfRound, type QuicknetFetchOptions } from './beacon'
 import {
   assetFields, createPoolGameVault, poolGamePositionFromSource, poolGameSnapshot, poolInputPolicy, poolStatePackets, readPoolGamePosition, readPoolGamePositionAt,
@@ -51,14 +51,6 @@ function exposure(descriptor: PoolGameDescriptor, ticket: Uint8Array) {
   return quote.exposureSats
 }
 
-function batchLimits(descriptor: PoolGameDescriptor, navSats: number) {
-  return {
-    maxOrders: MAX_BATCH,
-    capacitySats: 1_000_000 - navSats,
-    exposureSats: Math.floor(navSats * descriptor.maxStakeBps / 10_000),
-  }
-}
-
 type Wager = WagerCandidate & { order: BeaconOrder }
 
 function timely(order: BeaconOrder, minTTL: number, now: number) {
@@ -80,7 +72,7 @@ function wagerCandidates(orders: BeaconOrder[], descriptor: PoolGameDescriptor, 
 }
 
 async function chooseOrders(client: Client, descriptor: PoolGameDescriptor, navSats: number) {
-  const limits = batchLimits(descriptor, navSats), minTTL = poolInputPolicy(client).minTTL
+  const limits = beaconBatchLimits(descriptor, navSats), minTTL = poolInputPolicy(client).minTTL
   let expired: BeaconOrder | undefined
   async function* pages() {
     const seen = new Set<string>()
@@ -203,13 +195,11 @@ export function buildBeaconAdmission(client: Client, descriptor: PoolGameDescrip
     throw new Error('Invalid batch')
   }
   const vault = createPoolGameVault(client, descriptor), order = beaconOrderContract(client, descriptor)
-  const stakes = orders.reduce((n, o) => n + decodeArcadeTicket(o.ticket).stakeSats, 0)
-  const risk = orders.reduce((n, o) => n + exposure(descriptor, o.ticket), 0)
-  const limits = batchLimits(descriptor, Number(position.state.navSats))
-  if (risk > limits.exposureSats || stakes > limits.capacitySats) throw new Error('Batch exceeds vault exposure')
+  const tickets = orders.map(o => o.ticket)
+  const { stakeSats: stakes } = quoteBeaconBatch(descriptor, Number(position.state.navSats), tickets)
   const tx = vault.functions.admit({ arkadeScript: [round] }).from(position.coin)
   for (const o of orders) tx.from(o.coin, order.unlock.fill())
-  tx.to(vault.pkScript, BigInt(position.coin.value + stakes)).withPacket(new UnknownPacket(36, encodeBeaconBatch(orders.map(o => o.ticket), MAX_BATCH)))
+  tx.to(vault.pkScript, BigInt(position.coin.value + stakes)).withPacket(new UnknownPacket(36, encodeBeaconBatch(tickets, MAX_BATCH)))
     .withPacket(new UnknownPacket(37, fixed(round, 4)))
   return continuation(tx, descriptor, position, true)
 }

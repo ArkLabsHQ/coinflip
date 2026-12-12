@@ -1,11 +1,10 @@
 import { onScopeDispose, ref, watch, type Ref } from 'vue'
 import { requestRoundProof } from '@/services/roundProof'
-import type { WagerTimelineData } from '@/services/beaconReceiptLookup'
 
 type ProofState = 'scheduled' | 'checking' | 'verified' | 'unavailable'
 
-/** One verification per visible lookup. Never substitute a later Quicknet round. */
-export function useWagerProof(timeline: Ref<WagerTimelineData | undefined>, open: Ref<boolean>) {
+/** A proof is bound to the round. A refreshed snapshot or renewed head need not repeat the BLS check. */
+export function useWagerProof(timeline: Ref<{ round: number; drawAt: number } | undefined>, open: Ref<boolean>, retry = ref(0)) {
   const proof = ref<ProofState>('scheduled')
   const visible = ref(!document.hidden)
   const update = () => { visible.value = !document.hidden }
@@ -13,10 +12,10 @@ export function useWagerProof(timeline: Ref<WagerTimelineData | undefined>, open
   onScopeDispose(() => document.removeEventListener('visibilitychange', update))
 
   let verified: number | undefined
-  watch([timeline, open, visible], ([ticket, expanded, foreground], _, cleanup) => {
+  const sources = [() => timeline.value?.round, () => timeline.value?.drawAt, open, visible, retry] as const
+  watch(sources, ([round, drawAt, expanded, foreground], _, cleanup) => {
     proof.value = 'scheduled'
-    if (!ticket || !expanded || !foreground) return
-    const { round, drawAt } = ticket
+    if (round === undefined || drawAt === undefined || !expanded || !foreground) return
     if (verified === round) {
       proof.value = 'verified'
       return
@@ -36,7 +35,7 @@ export function useWagerProof(timeline: Ref<WagerTimelineData | undefined>, open
       if (ok) verified = round
       proof.value = ok ? 'verified' : 'unavailable'
     }
-    function check() {
+    const check = () => {
       if (!active) return
       const wait = drawAt * 1000 - Date.now()
       if (wait > 0) {

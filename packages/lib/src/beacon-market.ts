@@ -1,12 +1,61 @@
 // Shared by the read-only market and the signing path. Keep the wallet SDK out of this module.
 import { selectFunding, maxFundingAmount } from '@arkade-os/spellbook/funding'
 import { timeOfRound } from './beacon'
+import { hex } from '@scure/base'
+import { BEACON_TICKET_SIZE, decodeBeaconBatch } from '@arkade-os/spellbook/beacon-order'
+import { summarizeWagerBatch } from '@arkade-os/spellbook/odds'
+import { MAX_BATCH, decodeArcadeTicket } from './beacon-receipt'
+import { quoteBeaconBet, type ArcadeGame } from './beacon-games'
+import { POOL_RESERVE_SATS } from './pool-protocol'
+import type { PoolGameDescriptor, PoolGameSnapshot } from './pool-game-vault'
 
 export * from './beacon-games'
 export { MAX_BATCH, MIN_STAKE, verifyFlipReceipt, type FlipReceipt } from './beacon-receipt'
 
 export const MAX_BEACON_FUNDING_INPUTS = 8
 const MIN_CHANGE = 330
+
+type BatchPolicy = Pick<PoolGameDescriptor, 'minHouseEdgeBps' | 'maxStakeBps'>
+
+export function beaconBatchLimits(policy: Pick<BatchPolicy, 'maxStakeBps'>, navSats: number) {
+  if (!Number.isSafeInteger(navSats) || navSats < 1 || navSats > 1_000_000 ||
+    !Number.isInteger(policy.maxStakeBps) || policy.maxStakeBps < 1 || policy.maxStakeBps > 2000) {
+    throw new RangeError('Invalid vault exposure policy')
+  }
+  return {
+    maxOrders: MAX_BATCH,
+    capacitySats: 1_000_000 - navSats,
+    exposureSats: Math.floor(navSats * policy.maxStakeBps / 10_000),
+  }
+}
+
+/** Price the committed tickets without deriving a draw or publishing a player's selection. */
+export function quoteBeaconBatch(policy: BatchPolicy, navSats: number, tickets: readonly Uint8Array[]) {
+  const limits = beaconBatchLimits(policy, navSats)
+  if (tickets.length < 1 || tickets.length > MAX_BATCH) throw new RangeError('Invalid batch size')
+  const games: Partial<Record<ArcadeGame, number>> = {}
+  const quotes = tickets.map(ticket => {
+    const { code, stakeSats } = decodeArcadeTicket(ticket)
+    const { game, payoutSats } = quoteBeaconBet(stakeSats, code, policy.minHouseEdgeBps)
+    games[game] = (games[game] ?? 0) + 1
+    return { stakeSats, payoutSats }
+  })
+  return { ...summarizeWagerBatch(quotes, limits), limitSats: limits.exposureSats, games }
+}
+
+/** Check the funded value against the quoted batch. Index verification stays with the caller. */
+export function fundedBeaconExposure(policy: BatchPolicy, snapshot: Pick<PoolGameSnapshot, 'phase' | 'batch' | 'navSats' | 'valueSats'>) {
+  const { batch: committed } = snapshot
+  if (snapshot.phase !== 'funded' || !committed || typeof committed.ticketsHex !== 'string' ||
+      committed.ticketsHex.length > MAX_BATCH * BEACON_TICKET_SIZE * 2 ||
+      !Number.isSafeInteger(committed.round) || committed.round < 1 || committed.round > 0xffffffff ||
+      typeof snapshot.navSats !== 'string' || !/^[1-9]\d{0,6}$/.test(snapshot.navSats)) throw new Error('Invalid funded batch')
+  const batch = quoteBeaconBatch(policy, Number(snapshot.navSats), decodeBeaconBatch(hex.decode(committed.ticketsHex), MAX_BATCH))
+  if (snapshot.valueSats !== String(BigInt(snapshot.navSats) + POOL_RESERVE_SATS + BigInt(batch.stakeSats))) {
+    throw new Error('Funded value does not match pending stakes')
+  }
+  return batch
+}
 
 // An admitted ticket must settle. Only an unfilled order can take the refund path.
 export function settlementDelayed(round: number, now = Date.now()) {

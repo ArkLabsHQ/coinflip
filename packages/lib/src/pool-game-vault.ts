@@ -11,7 +11,7 @@ import { sha256 } from '@scure/btc-signer/utils.js'
 import arcadeArtifact from './artifact/beacon_arcade.json'
 import orderArtifact from './artifact/beacon_order.json'
 import memberArtifact from './artifact/beacon_member.json'
-import { POOL_SHARE_UNITS_PER_SAT, validateBeaconVaultPolicy, type BeaconVaultPolicy, type PoolBootstrapRequest } from './pool-protocol'
+import { POOL_RESERVE_SATS, POOL_SHARE_UNITS_PER_SAT, validateBeaconVaultPolicy, type BeaconVaultPolicy, type PoolBootstrapRequest } from './pool-protocol'
 import { createDurablePoolRenewalSession, PoolRenewalAbandonedError, renewalAbandonable, withIndexedState, type PoolRenewalSessionPersistence } from './pool-renewal-session'
 import { createDurablePoolBatchReplay, createPoolTreeNonceReplayGuard, type PoolBatchReplayPersistence } from './pool-batch-replay'
 import { assetFields, POOL_FRESH_MIN_TTL, poolFreshInputContext, poolInputPolicy, type PoolFreshAuthorization } from './fresh-pool-input'
@@ -70,7 +70,7 @@ export interface PoolGameSnapshot {
   recoveryMarginSeconds: number
 }
 
-export const POOL_RESERVE_SATS = 330n
+export { POOL_RESERVE_SATS } from './pool-protocol'
 const MAX_NAV = 1_000_000n
 const MAX_SUPPLY = 1_000_000_000_000n
 const MAX_MONEY = 2_100_000_000_000_000n

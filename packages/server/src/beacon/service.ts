@@ -15,6 +15,7 @@ export interface BeaconPublicState {
   recent: FlipReceipt[]
   status: 'unconfigured' | 'ready' | 'busy' | 'delayed' | 'unavailable'
   settlementIssue?: BeaconSettlementAttempt['issue']
+  settlementIssueAt?: number
   error?: string
 }
 
@@ -31,7 +32,7 @@ export class BeaconService {
   private priorError?: string
   private nextMaintenance = 0
   private drawAtMs?: number
-  private lastAttempt?: BeaconSettlementAttempt
+  private lastIssue?: BeaconSettlementAttempt & { issue: NonNullable<BeaconSettlementAttempt['issue']>; observedAt: number }
   private ledger?: { head: string; result: ReturnType<typeof readPoolActivity> }
   private registering = false
   private nextRegistration = 0
@@ -85,12 +86,12 @@ export class BeaconService {
     try {
       const snapshot = await this.reader.read(descriptor)
       if (snapshot) {
-        const attempt = this.lastAttempt
-        const settlementIssue = attempt && snapshot.phase === 'funded' && snapshot.batch?.round === attempt.round &&
-          snapshot.outpoint.txid === attempt.txid && snapshot.outpoint.vout === attempt.vout ? attempt.issue : undefined
+        const latest = this.lastIssue
+        const issue = latest && snapshot.phase === 'funded' && snapshot.batch?.round === latest.round &&
+          snapshot.outpoint.txid === latest.txid && snapshot.outpoint.vout === latest.vout ? latest : undefined
         const status = snapshot.phase === 'idle' ? 'ready'
-          : settlementIssue === 'unsupported-proof' || (snapshot.batch && settlementDelayed(snapshot.batch.round)) ? 'delayed' : 'busy'
-        return { status, descriptor, snapshot, recent, settlementIssue }
+          : issue?.issue === 'unsupported-proof' || (snapshot.batch && settlementDelayed(snapshot.batch.round)) ? 'delayed' : 'busy'
+        return { status, descriptor, snapshot, recent, settlementIssue: issue?.issue, settlementIssueAt: issue?.observedAt }
       }
     } catch (error) {
       this.logError(error)
@@ -159,7 +160,8 @@ export class BeaconService {
       if (this.executor) this.registerRenewals(descriptor, this.executor)
       const result = await executeBeaconStep(await this.connect(), descriptor, {
         onSettlement: attempt => {
-          this.lastAttempt = attempt
+          const { issue } = attempt
+          this.lastIssue = issue ? { ...attempt, issue, observedAt: Math.floor(Date.now() / 1000) } : undefined
           this.view = undefined
         },
       })

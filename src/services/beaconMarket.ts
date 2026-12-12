@@ -1,4 +1,4 @@
-import { gameForBet, maxBeaconStake, MIN_STAKE, settlementDelayed, type FlipReceipt } from 'arkade-coinflip/beacon-market'
+import { fundedBeaconExposure, gameForBet, maxBeaconStake, MIN_STAKE, settlementDelayed, type FlipReceipt } from 'arkade-coinflip/beacon-market'
 import type { BeaconSettlementIssue } from 'arkade-coinflip/beacon-vault'
 import type { PoolGameDescriptor, PoolGameSnapshot } from 'arkade-coinflip/dist/pool-game-vault.js'
 import type { ShareLotOutpoint } from './beaconLiquidity'
@@ -8,7 +8,14 @@ export interface TableStatus {
   poolHead?: string
   available: boolean
   settlementDelayed?: boolean
-  draw?: { round: number; admittedAt?: number; issue?: BeaconSettlementIssue; delayed: boolean }
+  draw?: {
+    round: number
+    admittedAt?: number
+    issue?: BeaconSettlementIssue
+    issueAt?: number
+    delayed: boolean
+    exposure?: ReturnType<typeof fundedBeaconExposure>
+  }
   missingSnapshot?: 'unconfigured' | 'offline' | 'indexing'
   reason?: string
   navSats: number
@@ -31,6 +38,7 @@ export interface TableStatus {
 }
 export interface PublicState {
   settlementIssue?: BeaconSettlementIssue
+  settlementIssueAt?: number
   status?: 'unconfigured' | 'ready' | 'busy' | 'delayed' | 'unavailable'
   descriptor: PoolGameDescriptor | null
   snapshot: PoolGameSnapshot | null
@@ -79,17 +87,27 @@ export function projectTable(state: PublicState, snapshot = state.snapshot, acco
   const navSats = Number(snapshot.navSats), maxStakeSats = maxBeaconStake(navSats, descriptor.maxStakeBps)
   const sameBatch = snapshot.phase === 'funded' && snapshot.batch && state.snapshot?.batch?.round === snapshot.batch.round &&
     state.snapshot.outpoint?.txid === snapshot.outpoint?.txid && state.snapshot.outpoint?.vout === snapshot.outpoint?.vout
-  const issue = sameBatch && snapshot.outpoint ? state.settlementIssue : undefined
-  const delayed = !!snapshot.batch && (settlementDelayed(snapshot.batch.round) || (state.status === 'delayed' && !!sameBatch))
+  const issue = sameBatch && snapshot.outpoint && (state.settlementIssue === 'unsupported-proof' || state.settlementIssue === 'proof-unavailable')
+    ? state.settlementIssue : undefined
+  const checkedAt = state.settlementIssueAt
+  const issueAt = issue && checkedAt && Number.isSafeInteger(checkedAt) && checkedAt > 0 && checkedAt <= 8640000000000
+    ? checkedAt : undefined
+  const round = snapshot.phase === 'funded' && snapshot.batch && Number.isSafeInteger(snapshot.batch.round) &&
+    snapshot.batch.round > 0 && snapshot.batch.round <= 0xffffffff ? snapshot.batch.round : undefined
+  let exposure: ReturnType<typeof fundedBeaconExposure> | undefined
+  if (round) {
+    try { exposure = fundedBeaconExposure(descriptor, snapshot) } catch { /* Preserve recovery while the head is inconsistent. */ }
+  }
+  const inconsistent = snapshot.phase === 'funded' && !exposure
+  const delayed = !!round && (settlementDelayed(round) || (state.status === 'delayed' && !!sameBatch))
   const reason = issue === 'unsupported-proof' ? 'The operator could not verify the draw signature. The original round stays locked while settlement retries.'
     : issue === 'proof-unavailable' ? 'Waiting for a verified draw from Quicknet. The original round stays locked.'
       : 'Settlement is delayed. New wagers and pool transfers are paused. Saved tickets can still be checked.'
   return {
-    poolHead: snapshot.outpoint?.txid, available: snapshot.readyForOperations && !delayed, settlementDelayed: delayed,
-    draw: snapshot.phase === 'funded' && snapshot.batch && Number.isSafeInteger(snapshot.batch.round) &&
-      snapshot.batch.round > 0 && snapshot.batch.round <= 0xffffffff
-      ? { round: snapshot.batch.round, admittedAt: snapshot.admittedAt, issue, delayed } : undefined,
-    reason: delayed ? reason : snapshot.recoveryReason ??
+    poolHead: snapshot.outpoint?.txid, available: snapshot.readyForOperations && !delayed && !inconsistent, settlementDelayed: delayed,
+    draw: round ? { round, admittedAt: snapshot.admittedAt, issue, issueAt, delayed, exposure } : undefined,
+    reason: inconsistent ? 'The pending stakes could not be reconciled. Saved wagers can still be checked.'
+      : delayed ? reason : snapshot.recoveryReason ??
       (direct ? 'Using your saved vault. Your wallet connects directly to Arkade.' : undefined),
     navSats, maxStakeSats, minStakeSats: MIN_STAKE, maxStakeBps: descriptor.maxStakeBps,
     shareLots, supply: BigInt(snapshot.supply), busy: snapshot.phase !== 'idle', shareAssetId: descriptor.shareAssetId,

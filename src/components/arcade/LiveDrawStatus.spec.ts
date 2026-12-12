@@ -1,6 +1,9 @@
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createApp, h, nextTick, ref } from 'vue'
 import LiveDrawStatus from './LiveDrawStatus.vue'
+
+const requestProof = vi.hoisted(() => vi.fn<typeof import('@/services/roundProof').requestRoundProof>(() => vi.fn()))
+vi.mock('@/services/roundProof', () => ({ requestRoundProof: requestProof }))
 
 type Draw = InstanceType<typeof LiveDrawStatus>['$props']['draw']
 const round = 34757129
@@ -19,9 +22,42 @@ function mount(initial: Draw) {
 afterEach(() => {
   dispose?.()
   dispose = undefined
+  vi.restoreAllMocks()
+  requestProof.mockClear()
 })
 
 describe('Live draw status', () => {
+  it('keeps the proof on the same round across keeper retries and clears it on a new draw', async () => {
+    vi.spyOn(document, 'hidden', 'get').mockReturnValue(false)
+    vi.spyOn(Date, 'now').mockReturnValue((admittedAt + 60) * 1000)
+    const { view, draw } = mount({
+      round, admittedAt, issueAt: admittedAt + 10, issue: 'unsupported-proof', delayed: true,
+      exposure: { count: 1, games: { coin: 1 }, stakeSats: 500, maxPayoutSats: 990, maxLossSats: 490, exposureSats: 500, limitSats: 20000 },
+    })
+    expect(Array.from(view.querySelectorAll('.batch-totals dd'), el => el.textContent)).toEqual(['500 sats', '990 sats', '490 sats'])
+    expect(view.querySelector('.batch-games')?.textContent).toContain('Coinflip × 1')
+    expect(requestProof).toHaveBeenCalledWith(round, expect.any(Function))
+    draw.value = { ...draw.value, issueAt: admittedAt + 20 }
+    await nextTick()
+    expect(view.querySelectorAll('time')[2].dateTime).toBe('2026-12-12T11:26:06.000Z')
+    expect(requestProof).toHaveBeenCalledTimes(1)
+    requestProof.mock.calls[0][1]()
+    await nextTick()
+    view.querySelector('button')!.click()
+    await nextTick()
+    expect(requestProof.mock.calls[1][0]).toBe(round)
+    requestProof.mock.calls[1][1]('ab'.repeat(32))
+    await nextTick()
+    expect(view.querySelector('.batch-proof a')?.getAttribute('href')).toMatch(/\/34757129$/)
+    expect(view.textContent).toContain('Quicknet proof verified')
+    expect(view.textContent).toContain('Operator rejected the draw proof')
+    draw.value = { round: round + 1, delayed: false }
+    await nextTick()
+    expect(view.querySelector('.batch-totals')).toBeNull()
+    expect(view.textContent).not.toContain('Quicknet proof verified')
+    expect(requestProof.mock.calls[2][0]).toBe(round + 1)
+  })
+
   it('shows the indexed admission and scheduled UTC draw for an operator rejection', () => {
     const { view } = mount({ round, admittedAt, issue: 'unsupported-proof', delayed: true })
     expect(view.querySelector('h2')?.textContent).toContain(new Intl.NumberFormat().format(round))

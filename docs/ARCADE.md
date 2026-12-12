@@ -121,6 +121,10 @@ Supply the edge from the vault descriptor you expect. A losing ticket has zero p
 
 Open [Liquidity pool](https://coinflip.mutinynet.arkade.sh/pool) without a wallet to see the active pool's profit or loss, transfers and fees. Expand a row for the full transaction ID and the settlement or fee breakdown. The latest 60 changes are available in groups of six. Totals cover the whole active vault.
 
+While a draw is pending, anyone can see its ticket counts by game, stakes held, maximum gross payouts and maximum loss to the pool. The browser checks the committed batch against the public vault snapshot and uses the same limits as admission. For example, a 500-sat ticket paying up to 990 sats puts 490 sats of pool equity at risk. Admission reserves the larger of the stake and the possible net win, so that ticket uses 500 sats of the limit. A mismatch disables new play while saved wagers remain accessible.
+
+The browser independently checks the Quicknet signature for that round. A verified proof confirms the draw. Only an indexed settlement confirms payouts. If the keeper reports a failure for the current vault head and round, the pool shows the time of its latest failed attempt in UTC.
+
 Game profit or loss is settled stakes minus payouts. A winning player can put the pool in the red. Stakes awaiting settlement are shown separately. To check the current equity, start with opening equity, add gross deposits, subtract what withdrawing LPs received, then add signed game profit or loss. Fees stay in the pool and are already reflected in those cash flows. Adding them again would overstate equity.
 
 The share price is the pool equity divided by issued shares. The opening price uses the supply and equity in the verified activation transaction. The percentage compares both prices using the exact ratios before rounding. Pending stakes are excluded. Fees kept in the vault are already reflected in share value. Redemption quotes additionally deduct the withdrawal fee.

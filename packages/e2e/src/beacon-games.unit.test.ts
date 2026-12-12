@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto'
 import {
-  betCode, drawFlip, encodeTicket, gameForBet, maxBeaconStake, quoteBeaconBet, verifyFlipReceipt, winsBeaconBet,
+  betCode, drawFlip, encodeTicket, fundedBeaconExposure, gameForBet, maxBeaconStake, quoteBeaconBet, verifyFlipReceipt, winsBeaconBet,
   type ArcadeGame, type FlipReceipt, type Side,
 } from 'arkade-coinflip/dist/beacon-vault.js'
 
@@ -47,6 +47,43 @@ const nonce = Buffer.alloc(16, 0x43)
 const expires = 1_797_011_000
 const stake = 1001
 const edgeBps = 100
+
+describe('funded Arcade exposure', () => {
+  const descriptor = { minHouseEdgeBps: 100, maxStakeBps: 2000 }
+  const ticket = (code: number, amount = 500) =>
+    Buffer.from(encodeTicket(payoutScript, amount, code, expires, nonce)).toString('hex')
+  const snapshot = {
+    phase: 'funded' as const, navSats: '100000', valueSats: '100830',
+    batch: { round: published.round, ticketsHex: ticket(0) },
+  }
+
+  it('distinguishes all-win payout and loss from admission reserve without revealing a ticket', () => {
+    const expected = {
+      count: 1, stakeSats: 500, maxPayoutSats: 990, maxLossSats: 490,
+      exposureSats: 500, limitSats: 20_000, games: { coin: 1 },
+    }
+    expect(fundedBeaconExposure(descriptor, snapshot)).toEqual(expected)
+    expect(fundedBeaconExposure(descriptor, { ...snapshot, batch: { ...snapshot.batch, ticketsHex: ticket(1) } })).toEqual(expected)
+    const mixed = { ...snapshot, valueSats: '101830', batch: { ...snapshot.batch, ticketsHex: ticket(0) + ticket(1) + ticket(2) } }
+    expect(fundedBeaconExposure(descriptor, mixed)).toEqual({
+      count: 3, stakeSats: 1500, maxPayoutSats: 9900, maxLossSats: 8400,
+      exposureSats: 8420, limitSats: 20_000, games: { coin: 2, slots: 1 },
+    })
+  })
+
+  it('rejects mismatched escrow, oversized batches, invalid selections, cap violations and nonpaying odds', () => {
+    expect(() => fundedBeaconExposure(descriptor, { ...snapshot, valueSats: '100500' })).toThrow(/pending stakes/)
+    expect(() => fundedBeaconExposure(descriptor, { ...snapshot, phase: 'idle' })).toThrow()
+    expect(() => fundedBeaconExposure(descriptor, { ...snapshot, navSats: '1e5' })).toThrow()
+    expect(() => fundedBeaconExposure(descriptor, { ...snapshot, navSats: '999501', valueSats: '1000331' })).toThrow(/capacity/)
+    const malformed = ticket(0).slice(0, 72) + '03' + ticket(0).slice(74)
+    for (const ticketsHex of ['', '01', 'zz'.repeat(58), ticket(0).repeat(7), malformed, ticket(191)]) {
+      expect(() => fundedBeaconExposure(descriptor, { ...snapshot, batch: { ...snapshot.batch, ticketsHex } })).toThrow()
+    }
+    expect(() => fundedBeaconExposure({ ...descriptor, minHouseEdgeBps: 1000 },
+      { ...snapshot, batch: { ...snapshot.batch, ticketsHex: ticket(255) } })).toThrow(/payout/)
+  })
+})
 
 function ticketBytes(code: number) {
   const ticket = Buffer.alloc(58)

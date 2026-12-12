@@ -92,7 +92,7 @@ async function readReceipt(page, wager, mobile) {
   return { status, ...times, receiptApiMs: await resourceMs(page, url), message, browserProof }
 }
 
-async function readPool(page, mobile) {
+async function readPool(page, mobile, wager) {
   const requests = []
   const capture = response => {
     if (response.url() === activityUrl && response.ok()) {
@@ -119,6 +119,24 @@ async function readPool(page, mobile) {
       const amounts = Object.entries(ledger).filter(([key]) => key.endsWith('Sats'))
       assertVaultActivityTotals(Object.fromEntries(amounts.map(([key, value]) => [key, BigInt(value)])), nav)
     }
+    let batch
+    if (ledger && ledger.head === wager.headTxid && wager.status === 'pending') {
+      const card = page.locator('.live-draw')
+      const proof = card.locator('.batch-proof[data-round="' + wager.round + '"]')
+      await proof.waitFor({ timeout })
+      const amounts = await card.locator('.batch-totals dd').allTextContents()
+      assert.equal(amounts.length, 3, 'Missing public stakes and potential payouts')
+      const [stakes, payouts, loss] = amounts.map(value => BigInt(value.replace(/\D/g, '')))
+      assert.equal(stakes, BigInt(ledger.lockedStakeSats), 'Live draw differs from the indexed pool')
+      assert.equal(loss, payouts - stakes, 'Pool loss must exclude player stakes')
+      let browserProof = 'scheduled'
+      if (Date.now() >= wager.drawAt * 1000) {
+        const label = proof.locator('strong')
+        await label.waitFor({ timeout })
+        browserProof = await label.innerText()
+      }
+      batch = { round: wager.round, browserProof, maxPayoutSats: String(payouts), maxLossSats: String(loss) }
+    }
     assert(await noOverflow(page), 'Liquidity pool overflows')
     return {
       ...times,
@@ -128,6 +146,7 @@ async function readPool(page, mobile) {
       activityReconciled: !!ledger && snapshot.historyVisible,
       gamePnlSats: ledger?.gamePnlSats,
       lockedStakeSats: ledger?.lockedStakeSats,
+      batch,
       events: ledger?.events.length,
     }
   } finally { page.off('response', capture) }
@@ -181,7 +200,7 @@ async function benchmark(browser, wager, mobile) {
       settlementIssue: state.settlementIssue, guestLiveBlocked: liveBlocked,
     }
     const receipt = await readReceipt(page, wager, mobile)
-    const pool = await readPool(page, mobile)
+    const pool = await readPool(page, mobile, wager)
     assert.deepEqual(writes, [], 'Benchmark attempted a write')
     assert.deepEqual(errors, [], 'Application reported browser errors')
     console.log(JSON.stringify({ viewport, cpuThrottle: mobile ? 4 : 1, navigation: pageTiming, receipt, pool }))

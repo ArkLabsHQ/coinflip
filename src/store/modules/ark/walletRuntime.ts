@@ -448,12 +448,14 @@ export async function refreshBalance({ commit, state, dispatch }: ArkCtx, payloa
     // getBalance() drives a real sync on its way through (getVtxos ->
     // getContractsWithVtxos -> syncContracts), so the sync state read here
     // describes THAT sync — which is what makes a zero balance believable.
-    commit('SET_BALANCE_SYNCED', isSyncConfirmed(await readSyncState()))
+    const synced = isSyncConfirmed(await readSyncState())
+    if (wallet !== sdkWallet) return
+    commit('SET_BALANCE_SYNCED', synced)
 
     // settlementConfig is false, so the SDK won't auto-settle boarding.
     // Settle it ourselves once funds land (guarded against concurrency).
     // Fire-and-forget: the round is slow; the next refresh shows the result.
-    if (balance.boarding.total > 0 && !settleOnce.active) {
+    if (balance.boarding.confirmed > 0 && !settleOnce.active) {
       settleOnce()
         .then(() => dispatch('refreshBalance', { light: true }))
         .catch((e) => console.warn('boarding settle failed:', e))

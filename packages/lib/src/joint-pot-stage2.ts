@@ -3,7 +3,7 @@ import artifact from './artifact/contest.json'
 import { CompiledCoinflipScript, contractArgs, type GameContractOptions } from './compiled-contract'
 
 export type StageTwoOptions = GameContractOptions
-export const contestProgram = arkade.programFromArtifact(artifact)
+export const contestProgram = arkade.programFromArtifact(artifact, { singleOperatorKey: false })
 
 export class StageTwoScript extends CompiledCoinflipScript {
   constructor(readonly options: StageTwoOptions) {

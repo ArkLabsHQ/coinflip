@@ -1,6 +1,6 @@
 <template>
   <nav class="game-mode-nav" aria-label="Game modes">
-    <RouterLink to="/" exact-active-class="active" aria-current-value="page">Play</RouterLink>
+    <RouterLink to="/" exact-active-class="active" aria-current-value="page">Beacon table</RouterLink>
     <RouterLink to="/bankroll" exact-active-class="active" aria-current-value="page">Bankroll</RouterLink>
   </nav>
 </template>

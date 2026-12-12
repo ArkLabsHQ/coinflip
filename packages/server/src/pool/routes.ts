@@ -32,6 +32,6 @@ export function createPoolAdminRoutes(pool: PoolService): Router {
     operationId: req.body?.operationId, expectedHead: req.body?.expectedHead, memberOutpoint: req.body?.memberOutpoint,
     command: { kind: 'redeem', burnShares: req.body?.burnShares, minSats: req.body?.minSats },
   }), true) })
-  router.post('/api/admin/pool/bootstrap', (req, res) => { void respond(res, () => pool.bootstrap(req.body)) })
+  router.post('/api/admin/pool/bootstrap', (req, res) => { void respond(res, () => pool.bootstrap(req.body, 'legacy')) })
   return router
 }

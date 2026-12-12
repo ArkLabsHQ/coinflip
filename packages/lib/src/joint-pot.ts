@@ -1,14 +1,18 @@
-import { arkade, type TapLeafScript } from '@arkade-os/sdk'
+import type { TapLeafScript } from '@arkade-os/sdk'
 import artifact from './artifact/coinflip.json'
 import { CompiledCoinflipScript, contractArgs, exitSequence, type GameContractOptions } from './compiled-contract'
 import { StageTwoScript } from './joint-pot-stage2'
+import { legacyProgramWithContinuation } from './legacy-compiler-artifact'
 
 export interface CoinflipJointPotOptions extends GameContractOptions {
   cancelDelay: bigint
   exitDelay: bigint
 }
 
-export const coinflipProgram = arkade.programFromArtifact(artifact)
+export const coinflipProgram = legacyProgramWithContinuation(artifact, 'CoinflipContest', [
+  'player', 'playerHash', 'houseHash', 'playerPayout.program', 'playerPayout.version', 'housePayout.program',
+  'housePayout.version', 'playerStake', 'houseStake', 'oddsN', 'oddsLo', 'oddsTarget', 'finalExpiration',
+])
 
 export class CoinflipJointPotScript extends CompiledCoinflipScript {
   readonly stageTwo: StageTwoScript
@@ -22,7 +26,7 @@ export class CoinflipJointPotScript extends CompiledCoinflipScript {
     if (children.length !== 1) throw new Error('Coinflip artifact must pin exactly one contest continuation')
     const args = contractArgs(coinflipProgram, options, {
       cancelDelay: options.cancelDelay,
-      SERVER_EXIT_DELAY: exitSequence(options.exitDelay),
+      OPERATOR_EXIT_DELAY: exitSequence(options.exitDelay),
       [children[0].name]: stageTwo.tweakedPublicKey,
     })
     super(coinflipProgram, args, { serverKey: options.serverPubkey, emulatorKey: options.emulatorPubkey })

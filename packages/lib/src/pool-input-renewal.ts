@@ -1,5 +1,5 @@
 import { ArkAddress, asset, Batch, Estimator, Extension, isVtxoSpent, Proof, Transaction, VtxoScript, withPrevTxs,
-  toOffchainInputFeeParams, type NormalizedExtendedVirtualCoin, type SignerSession, type Wallet } from '@arkade-os/sdk'
+  toOffchainInputFeeParams, type NormalizedExtendedVirtualCoin, type SignerSession, type VtxoReservation, type Wallet } from '@arkade-os/sdk'
 import { base64, hex } from '@scure/base'
 import { createDurablePoolRenewalSession, PoolRenewalAbandonedError, renewalAbandonable, withIndexedState, type PoolRenewalSessionPersistence } from './pool-renewal-session'
 export { isPoolRenewalAbandoned, renewalAbandonable } from './pool-renewal-session'
@@ -33,9 +33,9 @@ const key = (coin: { txid: string; vout: number }) => `${coin.txid}:${coin.vout}
 const holdings = (values: Array<{ assetId: string; amount: bigint | string }> = []) => values.map(value => ({ assetId: value.assetId, amount: String(value.amount) })).sort((a, b) => a.assetId.localeCompare(b.assetId))
 const sourcesFor = (coins: NormalizedExtendedVirtualCoin[]): PoolInputRenewalSource[] => coins.map(coin => ({ txid: coin.txid, vout: coin.vout, value: coin.value, script: coin.script, assets: holdings(coin.assets) }))
 const equal = (first: unknown, second: unknown) => JSON.stringify(first) === JSON.stringify(second)
-const holds = new WeakMap<Wallet, Map<string, ReturnType<Wallet['reserveVtxos']>>>()
+const holds = new WeakMap<Wallet, Map<string, VtxoReservation>>()
 const running = new WeakSet<Wallet>()
-function reserve(wallet: Wallet, sources: Array<{ txid: string; vout: number }>, reservation?: ReturnType<Wallet['reserveVtxos']>): void {
+function reserve(wallet: Wallet, sources: Array<{ txid: string; vout: number }>, reservation?: VtxoReservation): void {
   const id = sources.map(key).sort().join('|')
   if (reservation && reservation.outpoints.map(key).sort().join('|') !== id) throw new Error('Wallet input renewal reservation changed its selected sources')
   let owned = holds.get(wallet)
@@ -73,7 +73,7 @@ function validate(journal: PoolInputRenewalJournal): Transaction {
   if (proof.outputsLength !== recipientsFor(journal).length + (groups.length ? 1 : 0) || groups.length && !equal([...Extension.fromTx(proof).getAssetPacket()!.serialize()], [...asset.Packet.create(groups).serialize()])) throw new Error('Wallet input renewal changed its asset conservation')
   return proof
 }
-export function restorePoolInputRenewalHolds(wallet: Wallet, journal: PoolInputRenewalJournal, reservation?: ReturnType<Wallet['reserveVtxos']>): void {
+export function restorePoolInputRenewalHolds(wallet: Wallet, journal: PoolInputRenewalJournal, reservation?: VtxoReservation): void {
   validate(journal)
   if (journal.status === 'confirmed') release(wallet, journal)
   else reserve(wallet, journal.sources, reservation)
@@ -130,7 +130,7 @@ async function prepare(wallet: Wallet, plan: PoolInputRenewalPlan, persistence: 
   validate(journal); await persistence.save(journal)
   return journal
 }
-export async function renewPoolInputs(wallet: Wallet, persistence: PoolInputRenewalPersistence, options: { plan?: PoolInputRenewalPlan; signal?: AbortSignal; reservation?: ReturnType<Wallet['reserveVtxos']> } = {}): Promise<PoolInputRenewalReceipt> {
+export async function renewPoolInputs(wallet: Wallet, persistence: PoolInputRenewalPersistence, options: { plan?: PoolInputRenewalPlan; signal?: AbortSignal; reservation?: VtxoReservation } = {}): Promise<PoolInputRenewalReceipt> {
   if (running.has(wallet)) throw new Error('Wallet input renewal is already running')
   running.add(wallet)
   let journal: PoolInputRenewalJournal | undefined

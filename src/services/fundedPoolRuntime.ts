@@ -4,6 +4,7 @@ import {
 } from '@arkade-os/sdk'
 import { base64, hex } from '@scure/base'
 import { sha256 } from '@scure/btc-signer/utils.js'
+import { validateTokenVaultFees } from 'arkade-coinflip'
 import type { PoolCommand, PoolPreparedGame, PoolPublicResponse } from 'arkade-coinflip/dist/pool-protocol.js'
 import type { PoolGamePosition, PoolRenewalJournal } from 'arkade-coinflip/dist/pool-game-vault.js'
 import type { PoolFreshAuthorization } from 'arkade-coinflip/dist/fresh-pool-input.js'
@@ -74,8 +75,10 @@ function descriptor(value: unknown, scope: FundedPoolContext): FundedPoolDescrip
   for (const [value, min, max] of [[d.operatorFeeBps, 0, 3000], [d.minHouseEdgeBps, 0, 1000], [d.maxStakeBps, 1, 2000]]) {
     if (!Number.isInteger(value) || value < min || value > max) throw new Error('Invalid pool policy bounds')
   }
+  const beacon = d.beacon === undefined ? undefined : validateTokenVaultFees(d.beacon)
+  if (beacon && d.operatorFeeBps !== 0) throw new Error('Beacon vault fees belong to liquidity providers')
   return { ...base, operatorPubkey: d.operatorPubkey, operatorPayoutPkScript: d.operatorPayoutPkScript,
-    operatorFeeBps: d.operatorFeeBps, minHouseEdgeBps: d.minHouseEdgeBps, maxStakeBps: d.maxStakeBps }
+    operatorFeeBps: d.operatorFeeBps, minHouseEdgeBps: d.minHouseEdgeBps, maxStakeBps: d.maxStakeBps, ...(beacon ? { beacon } : {}) }
 }
 
 function shares(coins: readonly VirtualCoin[], id: string): bigint {
@@ -186,7 +189,7 @@ export function createFundedPoolRuntime(options: FundedPoolRuntimeOptions) {
       vault = await import('arkade-coinflip/dist/pool-game-vault.js'); assertCurrent()
       const manager = await wallet.getContractManager(); assertCurrent()
       client = await arkade.Arkade.connect({ arkade: { getInfo: async () => info }, indexer: wallet.indexerProvider,
-        network: wallet.network, emulatorPubkey: process.env.VUE_APP_EMULATOR_PUBKEY?.trim() || undefined }); assertCurrent()
+        network: wallet.network, emulatorPubkey: hex.encode(trusted) }); assertCurrent()
       contract = vault.createPoolGameVault(client, selected)
       await vault.verifyPoolBootstrap(contract, selected, wallet.indexerProvider); assertCurrent()
       connection = network
@@ -321,7 +324,7 @@ export function createFundedPoolRuntime(options: FundedPoolRuntimeOptions) {
         const cashRelease = prepareCashRelease(built, part.member, part.member.assets![0].amount - part.burn, part.id, false)
         const quote: FundedPoolQuote = Object.freeze({ id: part.id, kind: 'redeem', transactionCount: cashRelease ? 3 : 2,
           cashReleasedSats: cashRelease?.cashSats ?? '0', head, expiresAt,
-          amountSats: result.payoutSats.toString(), feeSats: '0', mintedShares: '0', burnShares: part.burn.toString(), minShares: '0',
+          amountSats: result.payoutSats.toString(), feeSats: result.feeSats.toString(), mintedShares: '0', burnShares: part.burn.toString(), minShares: '0',
           minSats: result.payoutSats.toString(), payoutSats: result.payoutSats.toString(), equitySats: '0', ownershipBps: '0',
           playerStakeSats: '0', houseStakeSats: '0', expectedPayoutSats: result.payoutSats.toString(), oddsN: null, oddsLo: null, oddsTarget: null })
         parts.push({ quote, descriptor: value.descriptor, position: next, member: freshStage.stagedInput, built, cashRelease, freshStage,
@@ -331,6 +334,7 @@ export function createFundedPoolRuntime(options: FundedPoolRuntimeOptions) {
       }
       const heldAfter = BigInt(state.memberShares!) - amount
       const quote: FundedPoolQuote = Object.freeze({ ...parts[0].quote, id, transactionCount: parts.reduce((sum, part) => sum + (part.quote.transactionCount ?? 1), 0),
+        feeSats: parts.reduce((sum, part) => sum + BigInt(part.quote.feeSats), 0n).toString(),
         cashReleasedSats: parts.reduce((sum, part) => sum + BigInt(part.cashRelease?.cashSats ?? '0'), 0n).toString(),
         burnShares: amount.toString(), amountSats: payout.toString(), minSats: payout.toString(), payoutSats: payout.toString(), expectedPayoutSats: payout.toString(),
         equitySats: next ? (heldAfter * next.state.navSats / next.state.supply).toString() : '0',
@@ -371,16 +375,16 @@ export function createFundedPoolRuntime(options: FundedPoolRuntimeOptions) {
       const freshStage = prepareFreshStage(sourceMember, id, { validUntil: Math.floor(Date.now() / 1000) + 60, minTTL: value.vault.poolInputPolicy(client!).minTTL })
       const member = freshStage.stagedInput
       const head = { txid: value.position.coin.txid, vout: value.position.coin.vout }
-      let minted = 0n, payout = 0n, game: PoolPreparedGame | undefined, secret: string | undefined
+      let minted = 0n, payout = 0n, feeSats = 0n, game: PoolPreparedGame | undefined, secret: string | undefined
       let builder: arkade.ArkadeTransactionBuilder, command: PoolCommand
       let expiresAt = freshStage.authorization.validUntil * 1000
       if (kind === 'subscribe') {
         const result = value.vault.buildPoolSubscription(value.contract, value.descriptor, value.position, member, amount, undefined, freshStage.authorization)
-        builder = result.builder; minted = result.mintedShares
+        builder = result.builder; minted = result.mintedShares; feeSats = result.feeSats
         command = { kind, depositSats: amount.toString(), minShares: minted.toString() }
       } else if (kind === 'redeem') {
         const result = value.vault.buildPoolRedemption(value.contract, value.descriptor, value.position, member, amount, undefined, freshStage.authorization)
-        builder = result.builder; payout = result.payoutSats
+        builder = result.builder; payout = result.payoutSats; feeSats = result.feeSats
         command = { kind, burnShares: amount.toString(), minSats: payout.toString() }
       } else {
         if (!bet || !Number.isInteger(bet.oddsN) || bet.oddsN < 2 || bet.oddsN > 256 || !Number.isInteger(bet.oddsLo) || !Number.isInteger(bet.oddsTarget) ||
@@ -411,7 +415,7 @@ export function createFundedPoolRuntime(options: FundedPoolRuntimeOptions) {
       const nextShares = BigInt(state.memberShares ?? '0') + minted - (kind === 'redeem' ? amount : 0n)
       const nextNav = value.position.state.navSats + (kind === 'subscribe' ? amount : 0n) - payout
       const quote: FundedPoolQuote = Object.freeze({ id, kind, transactionCount: cashRelease ? 3 : 2, cashReleasedSats: cashRelease?.cashSats ?? '0', head: Object.freeze(head), expiresAt,
-        amountSats: kind === 'redeem' ? payout.toString() : amount.toString(), feeSats: '0', mintedShares: minted.toString(),
+        amountSats: kind === 'redeem' ? payout.toString() : amount.toString(), feeSats: feeSats.toString(), mintedShares: minted.toString(),
         burnShares: kind === 'redeem' ? amount.toString() : '0', minShares: minted.toString(), minSats: payout.toString(), payoutSats: payout.toString(),
         equitySats: nextSupply ? (nextShares * nextNav / nextSupply).toString() : '0', ownershipBps: nextSupply ? (nextShares * 10000n / nextSupply).toString() : '0',
         playerStakeSats: game?.playerStakeSats ?? '0', houseStakeSats: game?.houseStakeSats ?? '0',

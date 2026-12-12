@@ -240,7 +240,7 @@ export function createPoolTreeNonceReplayGuard(session: SignerSession, savedEven
     try { return await base.onTreeSigningStarted(event, tree) }
     catch (error) {
       const acceptedSigning = saved.find(value => value.type === EventType.TreeSigningStarted)
-      // SDK 0.5.4 validates and initializes the session before getNonces; only its nonce RPC follows.
+      // SDK 0.5.22 validates and initializes the session before getNonces. Only its nonce RPC follows.
       if (!attempt.nonces || !attempt.publicKey || saved.some(value => value.id !== event.id) ||
           !saved.some(value => value.type === EventType.BatchStarted) ||
           !acceptedSigning || !equal(encodePoolBatchReplayEvent(acceptedSigning), encodePoolBatchReplayEvent(event)) ||

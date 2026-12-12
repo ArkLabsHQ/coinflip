@@ -1,4 +1,6 @@
-# Joint-pot protocol
+# Classic joint-pot protocol
+
+The main table uses the [Beacon protocol](BEACON.md). This page covers the legacy game at `/classic`.
 
 This document describes the current normal game and its boundary with the adjacent community-bankroll mode. `v4` remains the normal game's wire-protocol identifier; older game modes and their recovery formats are not supported by this fresh-install rewrite. The pool uses its own covenant, state and operation journal; see [BANKROLL.md](BANKROLL.md).
 

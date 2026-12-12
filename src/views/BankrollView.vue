@@ -76,7 +76,7 @@
       <div class="live-boundary"><svg viewBox="0 0 20 20" aria-hidden="true"><rect x="4" y="8" width="12" height="9" rx="2"/><path d="M7 8V5a3 3 0 0 1 6 0v3"/></svg><div><strong>Live contributions and redemptions are unavailable.</strong><p>Pool transactions are still in development. You can inspect verified equity and estimate shares here; adding or withdrawing Bitcoin will come later.</p></div></div>
     </section>
 
-    <footer class="bankroll-footer"><RouterLink to="/how-it-works">How CoinFlip works</RouterLink><span>Normal games use their own house bankroll.</span></footer>
+    <footer class="bankroll-footer"><RouterLink to="/classic-rules">Classic pool rules</RouterLink><span>Classic games use their own house bankroll.</span></footer>
     <p v-if="notice" class="bankroll-notice" role="status" aria-live="polite">{{ notice }}</p>
 
     <BankrollActionDialog v-if="dialog" :title="dialogTitle" :confirm-label="dialog.kind === 'practice' ? `Confirm practice ${dialog.action === 'join' ? 'contribution' : 'redemption'}` : dialog.kind === 'reset' ? 'Reset practice session' : undefined" :disabled="stalePreview" :error="dialogError" @close="closeDialog" @confirm="confirmAction">

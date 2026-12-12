@@ -1,0 +1,64 @@
+<template>
+  <main class="casino-content casino-docs">
+    <header class="casino-page-heading">
+      <div>
+        <h1>How it works</h1>
+        <p>Each live wager has a public draw, a fixed payout rule and an Arkade transaction.</p>
+      </div>
+    </header>
+
+    <section class="casino-docs-section">
+      <h2>From wager to result</h2>
+      <ol>
+        <li><strong>Choose a game and stake.</strong> Your wallet signs a ticket that fixes your selection, stake and payout destination.</li>
+        <li><strong>Your ticket joins the queue.</strong> The pool can accept up to six wagers together. When it accepts a batch, it locks in the tickets and a future drand Quicknet round.</li>
+        <li><strong>Quicknet publishes its signed round.</strong> The compiled Arkade contract checks the signature and calculates the result and payout for each accepted wager.</li>
+      </ol>
+      <p>The table shows the gross payout including your stake. If you lose, the pool keeps your stake.</p>
+      <p>Practice uses local randomness in your browser and leaves your wallet balance unchanged. While a live ticket settles, select Practice or another game to keep playing. The live ticket stays above the game. Select View result to see its verified outcome.</p>
+    </section>
+
+    <section class="casino-docs-section">
+      <h2>Why is my wager still queued?</h2>
+      <p>The pool needs enough funds to pay every winner. This table starts with the oldest eligible ticket, then looks for a group that fits the payout limit. A large potential win can leave a ticket waiting while several smaller wagers go through.</p>
+      <p>You can queue while a batch settles. If your ticket is still waiting after 45 seconds, it becomes eligible for a refund. Keep the table open or return with the same wallet to check the outcome.</p>
+    </section>
+
+    <section class="casino-docs-section">
+      <h2>What wins?</h2>
+      <p>Each Arcade ticket draws one of 64 equally likely results. The table shows your chance of winning and the payout after the house edge and rounding down to whole sats. Larger potential payouts reduce the maximum stake.</p>
+      <dl class="arcade-rules">
+        <div><dt>Slots</dt><dd>Match all three symbols. There are four winning combinations out of 64.</dd></div>
+        <div><dt>Coinflip</dt><dd>Call heads or tails. Each side wins half the draws.</dd></div>
+        <div><dt>Dice</dt><dd>Roll below your target. Read the dice as a row and column in an eight-by-eight grid. The first pair, 1 and 1, gives 1. The last, 8 and 8, gives 64.</dd></div>
+        <div><dt>Wheel</dt><dd>Pick the pocket that stops under the arrow. Each pocket wins one in eight draws.</dd></div>
+        <div><dt>Rocket</dt><dd>Pick your multiplier before launch. The rocket must reach the target. There is no mid-flight cash-out.</dd></div>
+        <div><dt>Lottery</dt><dd>Match the ball from 1 to 64. Each winning ticket pays its own fixed prize, even if other players picked the same number.</dd></div>
+      </dl>
+      <p>On older coin-only vaults, the other five games are available in Practice.</p>
+    </section>
+
+    <section class="casino-docs-section">
+      <h2>Verify a draw</h2>
+      <p>Open a receipt below the table or find it by wager transaction ID. Your browser can check the Quicknet signature and reproduce the draw and quoted payout from the round, signature, wager ticket and batch slot.</p>
+      <p>For an independent check, get the round from a Quicknet relay and verify its BLS12-381 signature against the Quicknet group key. The round randomness is the SHA-256 hash of those signature bytes. With a connected wallet, Verify the draw also reads the admission checkpoints and settlement outputs directly from the Arkade indexer.</p>
+    </section>
+
+    <section class="casino-docs-section">
+      <h2>Provide liquidity</h2>
+      <p>A deposit earns pool shares at the pool’s current equity per share, after the deposit fee. Pool wins raise share value and player payouts reduce it. The pool retains deposit and withdrawal fees.</p>
+      <p>Your withdrawal redeems shares from one spendable lot. Share value can change before redemption. The pool shows a quote before sending a transaction so you can review the fees and estimated payout.</p>
+      <RouterLink class="casino-link" to="/pool">View the liquidity pool</RouterLink>
+    </section>
+
+    <section class="casino-docs-section">
+      <h2>Renewal and recovery</h2>
+      <p>If a wager does not finish, open the table in the same browser with the original wallet to resume the pending order. Accepted orders must settle against the chosen round. Keep the wallet’s recovery phrase backed up.</p>
+      <p>Your own coins and share lots may need a new Arkade batch before they can fund a wager or withdrawal. Review the fee, the amount returning to your wallet and any share units, then sign. To renew a share lot, open the pool and choose Withdraw. Renewal never places a wager or sells your shares.</p>
+      <p>After checking the vault, your browser saves its rules so the wallet can recover pending transfers and redeem shares directly through Arkade if the casino API is down. The casino’s keeper can submit batches. A client can also submit a permitted contract transition. Quicknet supplies the draw, and the contract fixes where the payout goes.</p>
+      <p>The Arkade operator’s key is used for both contract emulation and Arkade cosigning. Correct enforcement depends on that signer running the contract checks. The Arkade operator and executor must remain available for offchain recovery and timely renewal of virtual outputs. Settlement also depends on Quicknet publishing the chosen round.</p>
+      <p>Classic games and the previous community pool use their own contracts and recovery paths.</p>
+      <RouterLink class="casino-link" to="/classic-rules">Read the classic game and pool rules</RouterLink>
+    </section>
+  </main>
+</template>

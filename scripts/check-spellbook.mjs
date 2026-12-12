@@ -1,0 +1,118 @@
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import { createRequire } from 'node:module'
+
+// Exercise the actual npm archive as installed, including both module formats.
+const require = createRequire(import.meta.url)
+const name = '@arkade-os/spellbook'
+const entrypoints = {
+  quicknet: ['verifyQuicknet', 'createQuicknetVerifier', 'deriveQuicknetDraw', 'fetchRound'],
+  'token-vault': ['quoteVaultDeposit', 'quoteVaultWithdrawal'],
+  'beacon-order': ['encodeBeaconTicket', 'decodeBeaconTicket', 'encodeBeaconBatch', 'decodeBeaconBatch'],
+  renewal: ['buildExecutorRenewalTemplate', 'traceRenewalChain', 'traceRenewalOrigin'],
+  funding: ['selectFunding', 'maxFundingAmount'],
+  odds: ['quoteFixedOdds', 'maxFixedOddsStake', 'selectWagerBatch', 'selectWagerBatchFromPages'],
+}
+for (const [path, primitives] of Object.entries(entrypoints)) {
+  const id = name + '/' + path
+  for (const api of [await import(id), require(id)]) {
+    for (const key of primitives) assert.equal(typeof api[key], 'function', id + '.' + key)
+  }
+}
+// Published proof for the pinned Quicknet chain, round 34739869.
+const proofRound = 34_739_869
+const proofSignature = 'b4e8d7936bbd0a2b935855bc4bff29855c95ad2e4ec86d19474f959e518af12227cbf88be4cdd70c22d7752ed4e22438'
+const quicknetId = name + '/quicknet'
+for (const { createQuicknetVerifier } of [await import(quicknetId), require(quicknetId)]) {
+  const { verify, fetchRound } = createQuicknetVerifier(2)
+  const remote = await fetchRound(proofRound, {
+    relays: ['https://fixture.invalid'],
+    fetch: async () => Response.json({ round: proofRound, signature: proofSignature }),
+  })
+  assert.equal(remote.signature, proofSignature)
+  const proofBytes = Uint8Array.from(Buffer.from(proofSignature, 'hex'))
+  assert.equal(verify(proofRound, proofSignature), true)
+  assert.equal(verify(proofRound, proofBytes), true)
+  assert.equal(verify(proofRound, proofSignature.toUpperCase()), true)
+  assert.equal(verify(proofRound + 1, proofSignature), false)
+  proofBytes[30] ^= 1
+  assert.equal(verify(proofRound, proofBytes), false)
+  assert.equal(verify(proofRound, proofSignature), true)
+}
+
+const book = await import(name)
+const common = require(name)
+for (const key of ['DIA', 'Quicknet', 'TokenVault', 'BeaconBatch', 'BeaconMember', 'BeaconOrder']) {
+  const { path, files } = book[key]
+  assert.deepEqual(book[key], common[key])
+  const source = readFileSync(new URL('../node_modules/' + path, import.meta.url), 'utf8').replaceAll('\r\n', '\n')
+  assert.equal(files[path], source, key + ' source and compiler imports disagree')
+}
+const { encodeBeaconTicket } = await import('@arkade-os/spellbook/beacon-order')
+const ticket = encodeBeaconTicket(Uint8Array.of(81, 32, ...new Uint8Array(32)), 900, 2, 1_800_000_000, new Uint8Array(16))
+const { decodeBeaconTicket } = require('@arkade-os/spellbook/beacon-order')
+assert.equal(decodeBeaconTicket(ticket).stakeSats, 900)
+
+// A staged subscription token keeps its subscriber commitment across renewal.
+const { traceRenewalChain } = await import('@arkade-os/spellbook/renewal')
+const { traceRenewalOrigin } = require('@arkade-os/spellbook/renewal')
+const subscription = {
+  txid: '11'.repeat(32),
+  vout: 0,
+  value: 330,
+  script: '5120' + '22'.repeat(32),
+  assets: [{ assetId: '33'.repeat(32) + ':0', amount: 25n }],
+  commitmentTxIds: [],
+  settledBy: '44'.repeat(32),
+  subscriber: 'ada',
+}
+const renewed = {
+  ...subscription,
+  txid: '55'.repeat(32),
+  commitmentTxIds: [subscription.settledBy],
+  settledBy: undefined,
+  renewal: true,
+}
+const sameSubscriber = (candidate, previous) => candidate.subscriber === previous.subscriber
+const isRenewal = coin => coin.renewal === true
+const history = [renewed, subscription]
+const latest = await traceRenewalChain(subscription, history, sameSubscriber)
+assert.equal(latest, renewed)
+assert.equal(await traceRenewalOrigin(latest, history, isRenewal, sameSubscriber), subscription)
+assert.equal(await traceRenewalChain(subscription, [subscription], sameSubscriber), undefined)
+assert.equal(await traceRenewalOrigin(latest, [renewed], isRenewal, sameSubscriber), undefined)
+
+const { quoteFixedOdds, selectWagerBatch: selectBatchEsm, selectWagerBatchFromPages: selectPagesEsm } = await import('@arkade-os/spellbook/odds')
+const { selectWagerBatch: selectBatchCjs, selectWagerBatchFromPages: selectPagesCjs } = require('@arkade-os/spellbook/odds')
+const quoted = (id, stakeSats, outcomes) => ({
+  id,
+  stakeSats,
+  exposureSats: quoteFixedOdds(stakeSats, { outcomes, wins: 1, edgeBps: 50 }).exposureSats,
+})
+const queue = [
+  quoted('oldest', 750, 2), quoted('high-exposure', 1600, 4),
+  quoted('first', 900, 2), quoted('second', 875, 2), quoted('third', 825, 2),
+]
+for (const select of [selectBatchEsm, selectBatchCjs]) {
+  const limits = { maxOrders: 3, capacitySats: 2525, exposureSats: 5518 }
+  assert.deepEqual(select(queue, limits), [queue[0], queue[2], queue[3]])
+  assert.deepEqual(select(queue, { ...limits, capacitySats: 2475 }), [queue[0], queue[2], queue[4]])
+  assert.deepEqual(select(queue, { ...limits, exposureSats: 2499 }), [queue[0], queue[2], queue[4]])
+}
+const pagedQueue = [1, 8, 2, 2, 1].map((stakeSats, index) => ({
+  id: String(index),
+  stakeSats,
+  exposureSats: stakeSats,
+}))
+const pageLimits = { maxOrders: 3, capacitySats: 10, exposureSats: 10 }
+const preferred = [pagedQueue[0], pagedQueue[1], pagedQueue[4]]
+for (const select of [selectPagesEsm, selectPagesCjs]) {
+  async function* completePage() {
+    yield preferred
+    throw new Error('Unnecessary page read after filling the batch in queue order')
+  }
+  assert.deepEqual(await select(completePage(), pageLimits), preferred)
+  assert.deepEqual(await select([pagedQueue.slice(0, 4)], pageLimits), [pagedQueue[0], ...pagedQueue.slice(2, 4)])
+  assert.deepEqual(await select([pagedQueue.slice(0, 4), pagedQueue.slice(4)], pageLimits), preferred)
+}
+console.log('Verified Spellbook ESM, CommonJS, Quicknet proof verification, cross-format tickets, renewal history, paged batch selection and six compiler sources')

@@ -1,5 +1,5 @@
 import { ArkAddress, Estimator, isVtxoSpent, toOffchainInputFeeParams,
-  type NormalizedExtendedVirtualCoin, type Wallet } from '@arkade-os/sdk'
+  type NormalizedExtendedVirtualCoin, type VtxoReservation, type Wallet } from '@arkade-os/sdk'
 import { hex } from '@scure/base'
 import type { PoolRenewalSessionJournal } from 'arkade-coinflip/dist/pool-renewal-session.js'
 import type { PoolBatchReplayJournal } from 'arkade-coinflip/dist/pool-batch-replay.js'
@@ -52,7 +52,7 @@ async function save(record: SavedRenewal): Promise<void> {
     transaction.onabort = transaction.onerror = () => reject(failure ?? transaction.error ?? new Error('Wallet renewal recovery could not be saved'))
   })
 }
-function hold(wallet: Wallet, quote: FundedPoolInputRenewalQuote): ReturnType<Wallet['reserveVtxos']> {
+function hold(wallet: Wallet, quote: FundedPoolInputRenewalQuote): VtxoReservation {
   try { quote.inputs.forEach((input, index) => reserveFundedPoolInput(wallet, `wallet-renew:${quote.id}:${index}`, input.outpoint)) }
   catch (error) { release(wallet, quote); throw error }
   return { outpoints: quote.inputs.map(input => input.outpoint), release: () => release(wallet, quote) }
@@ -110,7 +110,7 @@ async function feeFor(wallet: Wallet, coins: NormalizedExtendedVirtualCoin[], ad
 }
 
 export function createFundedPoolInputRenewal(options: {
-  wallet: Wallet; context: FundedPoolContext; shareAssetId: string; minimumLifetimeSeconds: number; isCurrent(): boolean
+  wallet: Wallet; context: FundedPoolContext; shareAssetId?: string; beacon?: boolean; minimumLifetimeSeconds: number; isCurrent(): boolean
   onState(state: FundedPoolInputRenewalDisplay): void
 }) {
   const { wallet } = options, plans = new Map<string, Plan>()
@@ -122,8 +122,11 @@ export function createFundedPoolInputRenewal(options: {
   const publish = (status: FundedPoolInputRenewalDisplay['status'], error: string | null = null, intentId: string | null = null) => {
     if (current()) options.onState({ status, error, intentId })
   }
-  const eligible = (coin: NormalizedExtendedVirtualCoin) => !coin.isUnrolled && !isVtxoSpent(coin) &&
-    (!coin.assets?.length || coin.assets.length === 1 && coin.assets[0].assetId === options.shareAssetId && coin.assets[0].amount > 0n)
+  const plainOnly = options.shareAssetId === undefined
+  const eligible = (coin: NormalizedExtendedVirtualCoin) => (!options.beacon || !coin.isSwept) && !coin.isUnrolled && !isVtxoSpent(coin) &&
+    (plainOnly ? !coin.assets?.length && !coin.isSwept :
+      !coin.assets?.length || coin.assets.length === 1 && coin.assets[0].assetId === options.shareAssetId && coin.assets[0].amount > 0n)
+  const spendable = () => wallet.getSpendableVtxos({ requireSynced: true, withRecoverable: !plainOnly && !options.beacon, genericallySpendableOnly: true })
   function persistence(record: SavedRenewal): PoolInputRenewalPersistence {
     return {
       load: async () => (await records(context)).find(value => value.key === record.key)?.journal,
@@ -163,7 +166,7 @@ export function createFundedPoolInputRenewal(options: {
     if (busy || (await records(context)).some(record => record.state === 'pending')) throw new Error('Reconcile the pending wallet renewal first')
     publish('preparing')
     try {
-    const available = (await wallet.getSpendableVtxos({ requireSynced: true, withRecoverable: true, genericallySpendableOnly: true })).filter(eligible); assertCurrent()
+    const available = (await spendable()).filter(eligible); assertCurrent()
     const aging = available.filter(coin => !coin.expiresAt || coin.expiresAtHeight != null || coin.expiresAt.getTime() <= Date.now() + (options.minimumLifetimeSeconds + 120) * 1000)
     const source = requirement?.kind === 'shares' ? aging.filter(coin => coin.assets?.length) : requirement?.kind === 'plain' ? aging.filter(coin => !coin.assets?.length) : aging
     source.sort((a, b) => requirement?.kind === 'shares' ? Number((b.assets?.[0].amount ?? 0n) - (a.assets?.[0].amount ?? 0n)) : b.value - a.value)
@@ -185,7 +188,14 @@ export function createFundedPoolInputRenewal(options: {
       chosen.push(sponsor); fee = await feeFor(wallet, chosen, address)
     }
     assertCurrent()
-    const total = chosen.reduce((sum, coin) => sum + BigInt(coin.value), 0n)
+    let total = chosen.reduce((sum, coin) => sum + BigInt(coin.value), 0n)
+    if (plainOnly && requirement?.kind === 'plain' && total - fee < requirement.amount) {
+      for (const extra of source.slice(chosen.length, 100)) {
+        chosen.push(extra); total += BigInt(extra.value)
+        fee = await feeFor(wallet, chosen, address); assertCurrent()
+        if (total - fee >= requirement.amount) break
+      }
+    }
     if (requirement?.kind === 'plain' && total - fee < requirement.amount) throw new Error('The reviewed renewal fee leaves too little bitcoin for this pool action')
     const quote: FundedPoolInputRenewalQuote = Object.freeze({ id: crypto.randomUUID(), expiresAt: Date.now() + 60_000, network: context.network,
       operatorUrl: context.operatorUrl, inputs: Object.freeze(chosen.map(coin => {
@@ -206,7 +216,7 @@ export function createFundedPoolInputRenewal(options: {
     let record: SavedRenewal | undefined, held = false
     const controller = new AbortController(); active = controller
     try {
-      const available = await wallet.getSpendableVtxos({ requireSynced: true, withRecoverable: true, genericallySpendableOnly: true }); assertCurrent()
+      const available = await spendable(); assertCurrent()
       const coins = quote.inputs.map(input => available.find(coin => pointKey(coin) === pointKey(input.outpoint)))
       if (coins.some((coin, index) => !coin || !eligible(coin) || !sameSource(coin, quote.inputs[index]))) throw new Error('Wallet renewal inputs changed; review them again')
       const reservation = hold(wallet, quote); held = true
@@ -237,6 +247,10 @@ export function createFundedPoolInputRenewal(options: {
     try {
       const core = await import('arkade-coinflip/dist/pool-input-renewal.js'); assertCurrent()
       for (const record of (await records(context)).filter(value => value.state === 'pending')) {
+        if ((plainOnly || options.beacon) && record.quote.inputs.some(input =>
+          input.assets.some(asset => asset.assetId !== options.shareAssetId))) {
+          throw new Error('Resume the saved share renewal from its original pool.')
+        }
         if (!record.journal) throw new Error('No saved wallet renewal intent is available; refresh its recovery state')
         const reservation = hold(wallet, record.quote); publish('renewing', null, record.journal.intentId ?? null)
         try { await core.renewPoolInputs(wallet, persistence(record), { signal: controller.signal, reservation }); assertCurrent() }

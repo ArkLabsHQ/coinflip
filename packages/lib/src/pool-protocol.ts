@@ -1,5 +1,6 @@
 import type { CommittedGameEconomics } from './stake-math'
 import type { PoolGameDescriptor, PoolGameSnapshot } from './pool-game-vault'
+import { validateTokenVaultFees, type TokenVaultFees } from './token-vault'
 
 export interface PoolHeadRef {
   txid: string
@@ -27,6 +28,7 @@ export interface PoolOperatorCoin {
   valueSats: string
   shares: string
   equitySats: string
+  redeemableSats?: string
   fullRedemptionPayoutSats: string
 }
 
@@ -124,12 +126,24 @@ export interface PoolRevealResponse {
   winner?: 'player' | 'pool'
 }
 
+export interface BeaconVaultPolicy extends TokenVaultFees {
+  games?: 2
+}
+
+export function validateBeaconVaultPolicy(policy: BeaconVaultPolicy): BeaconVaultPolicy {
+  const fees = validateTokenVaultFees(policy)
+  if (policy.games === undefined) return fees
+  if (policy.games !== 2) throw new Error('Unsupported Beacon games version')
+  return { ...fees, games: 2 }
+}
+
 export interface PoolBootstrapRequest {
   name: string
   initialNavSats: string
   operatorFeeBps?: number
   minHouseEdgeBps?: number
   maxStakeBps?: number
+  beacon?: BeaconVaultPolicy
 }
 
 export interface PoolCapabilities {

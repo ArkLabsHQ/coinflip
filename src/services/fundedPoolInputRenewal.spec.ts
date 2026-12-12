@@ -18,7 +18,7 @@ async function fixture(values: Array<{ value: number; shares?: bigint; otherAsse
     const source = new Transaction({ allowUnknownInputs: true, allowUnknownOutputs: true })
     source.addInput({ txid: (index + 20).toString(16).padStart(64, '0'), index: 0 }); source.addOutput({ script: script.pkScript, amount: BigInt(value.value) })
     return { txid: source.id, vout: 0, value: value.value, prevTx: source.toBytes(),
-      script: hex.encode(script.pkScript), tapTree: script.encode(), forfeitTapLeafScript: script.forfeit(), intentTapLeafScript: script.forfeit(),
+      script: hex.encode(script.pkScript), tapTree: script.encode(), forfeitTapLeafScript: script.forfeit(), proofTapLeafScript: script.forfeit(),
       assets: value.shares ? [{ assetId: value.otherAsset ? asset.AssetId.create('33'.repeat(32), 0).toString() : shareAssetId, amount: value.shares }] : [],
       createdAt: new Date(), expiresAt: new Date(Date.now() + (value.lifetime ?? 5000) * 1000), isSpent: false, isUnrolled: false, isSwept: false,
       isPreconfirmed: false, spentBy: '', commitmentTxIds: [], status: { confirmed: false } } as NormalizedExtendedVirtualCoin
@@ -148,5 +148,14 @@ describe('reviewed wallet input renewal', () => {
     await expect(other.service.prepare()).rejects.toThrow(/No eligible/)
     const stale = await fixture(), quote = await stale.service.prepare(); stale.stale()
     await expect(stale.service.confirm(quote)).rejects.toThrow(/context changed/); expect(stale.registerIntent).not.toHaveBeenCalled()
+  })
+  it('funds a plain renewal with aging spendable coins and includes room for the fee', async () => {
+    const f = await fixture([{ value: 25000, shares: 500n }, { value: 10000 }, { value: 550 }, { value: 20000, lifetime: 7000 }])
+    const plain = createFundedPoolInputRenewal({ ...f.options, shareAssetId: undefined })
+    const quote = await plain.prepare({ kind: 'plain', amount: 10000n })
+    expect(quote.inputs.map(input => input.valueSats)).toEqual(['10000', '550'])
+    expect(quote.inputs.flatMap(input => input.assets)).toEqual([])
+    expect(quote).toMatchObject({ estimatedFeeSats: '25', estimatedOutputSats: '10525' })
+    expect(f.wallet.getSpendableVtxos).toHaveBeenCalledWith(expect.objectContaining({ withRecoverable: false }))
   })
 })

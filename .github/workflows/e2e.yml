@@ -58,6 +58,7 @@ jobs:
           const include = files.map(file => ({
             file: 'src/' + file.replaceAll('\\', '/'),
             name: file.replace(/\.test\.ts$/, ''),
+            quicknet: /(^|\/)beacon/i.test(file),
           }));
           fs.appendFileSync(process.env.GITHUB_OUTPUT, 'integration=' + JSON.stringify({ include }) + '\n');
           const liveFiles = fs.readdirSync('src', { recursive: true })
@@ -67,6 +68,7 @@ jobs:
           const live = liveFiles.map(file => ({
             file: 'src/' + file.replaceAll('\\', '/'),
             name: file.replace(/\.live\.spec\.ts$/, ''),
+            quicknet: /(^|\/)beacon/i.test(file),
           }));
           fs.appendFileSync(process.env.GITHUB_OUTPUT, 'frontend_live=' + JSON.stringify({ include: live }) + '\n');
           NODE
@@ -81,12 +83,15 @@ jobs:
       max-parallel: 4
       matrix: ${{ fromJSON(needs.unit-tests.outputs.frontend_live) }}
     env:
-      ARK_SERVER_URL: http://localhost:7070
-      ESPLORA_URL: http://localhost:3000/api
-      EMULATOR_URL: http://localhost:7073
-      REGTEST_ENV: ${{ github.workspace }}/.env.regtest
-      REGTEST_PROJECT: arkade-regtest
-      REGTEST_CONTAINER_PREFIX: ''
+      ARK_SERVER_URL: ${{ matrix.quicknet && 'http://localhost:46870' || 'http://localhost:7070' }}
+      ESPLORA_URL: ${{ matrix.quicknet && 'http://localhost:46800/api' || 'http://localhost:3000/api' }}
+      EMULATOR_URL: ${{ matrix.quicknet && 'http://localhost:46885' || 'http://localhost:7073' }}
+      COINFLIP_REGTEST_QUICKNET: ${{ matrix.quicknet && '1' || '0' }}
+      REGTEST_ENV: ${{ github.workspace }}/.env.regtest${{ matrix.quicknet && '.quicknet' || '' }}
+      REGTEST_PROJECT: ${{ matrix.quicknet && 'coinflip-beacon-regtest' || 'arkade-regtest' }}
+      REGTEST_CONTAINER_PREFIX: ${{ matrix.quicknet && 'cfbeacon-' || '' }}
+      REGTEST_BTC_CONTAINER: ${{ matrix.quicknet && 'cfbeacon-bitcoin' || 'bitcoin' }}
+      BEACON_TEST_LP_RENEWAL: ${{ matrix.file == 'src/services/beaconLiquidity.live.spec.ts' && '1' || '0' }}
       TEST_FILE: ${{ matrix.file }}
     steps:
       - uses: actions/checkout@v4
@@ -97,15 +102,23 @@ jobs:
       - run: npm ci --include=dev
       - run: npm run build:server
       - name: Start a fresh frontend test stack
-        run: npm run regtest -- start --profile ark --profile emulator
+        run: |
+          if [[ "$BEACON_TEST_LP_RENEWAL" == 1 ]]; then
+            export ARKD_VTXO_TREE_EXPIRY=7168
+          fi
+          if [[ "$COINFLIP_REGTEST_QUICKNET" == 1 ]]; then
+            npm run regtest -- start --profile ark --profile emulator --profile executor
+          else
+            npm run regtest -- start --profile ark --profile emulator
+          fi
       - name: Run the complete frontend live file
         run: npm run test:live -- --run "$TEST_FILE" --dangerouslyIgnoreUnhandledErrors=false
       - name: Capture service logs
         if: failure()
         run: |
           docker ps -a
-          docker logs arkd --tail 200 || true
-          docker logs emulator --tail 200 || true
+          docker logs "${REGTEST_CONTAINER_PREFIX}arkd" --tail 200 || true
+          docker logs "${REGTEST_CONTAINER_PREFIX}emulator" --tail 200 || true
       - name: Remove this test stack
         if: always()
         run: npm run regtest -- clean
@@ -120,10 +133,15 @@ jobs:
       max-parallel: 4
       matrix: ${{ fromJSON(needs.unit-tests.outputs.integration) }}
     env:
-      ARK_SERVER_URL: http://localhost:7070
-      ESPLORA_URL: http://localhost:3000/api
-      EMULATOR_URL: http://localhost:7073
-      EMULATOR_PUBLIC_URL: http://localhost:7073
+      ARK_SERVER_URL: ${{ matrix.quicknet && 'http://localhost:46870' || 'http://localhost:7070' }}
+      ESPLORA_URL: ${{ matrix.quicknet && 'http://localhost:46800/api' || 'http://localhost:3000/api' }}
+      EMULATOR_URL: ${{ matrix.quicknet && 'http://localhost:46885' || 'http://localhost:7073' }}
+      EMULATOR_PUBLIC_URL: ${{ matrix.quicknet && 'http://localhost:46885' || 'http://localhost:7073' }}
+      COINFLIP_REGTEST_QUICKNET: ${{ matrix.quicknet && '1' || '0' }}
+      REGTEST_ENV: ${{ github.workspace }}/.env.regtest${{ matrix.quicknet && '.quicknet' || '' }}
+      REGTEST_CONTAINER_PREFIX: ${{ matrix.quicknet && 'cfbeacon-' || '' }}
+      REGTEST_BTC_CONTAINER: ${{ matrix.quicknet && 'cfbeacon-bitcoin' || 'bitcoin' }}
+      BEACON_TEST_RENEWAL: ${{ (matrix.file == 'src/beacon-vault.test.ts' || matrix.file == 'src/beacon-arcade.test.ts') && '1' || '0' }}
       EXIT_PROBE: '1'
       LOAD_WALLETS: '5'
       LOAD_GAMES: '20'
@@ -151,9 +169,14 @@ jobs:
           if [[ "$TEST_FILE" == 'src/pool-rescue.test.ts' ]]; then
             export ARKD_VTXO_TREE_EXPIRY=6656
           fi
+          if [[ "$TEST_FILE" == 'src/beacon-executor.test.ts' || "$BEACON_TEST_RENEWAL" == 1 ]]; then
+            export ARKD_VTXO_TREE_EXPIRY=7168
+          fi
           if [[ "$TEST_FILE" == 'src/lightning.test.ts' ]]; then
             npm run regtest -- start --profile intent-solver
             node scripts/regtest-relay.mjs
+          elif [[ "$COINFLIP_REGTEST_QUICKNET" == 1 ]]; then
+            npm run regtest -- start --profile ark --profile emulator --profile executor
           else
             npm run regtest -- start --profile ark --profile emulator
           fi
@@ -164,8 +187,8 @@ jobs:
         if: failure()
         run: |
           docker ps -a
-          docker logs arkd --tail 200 || true
-          docker logs emulator --tail 200 || true
+          docker logs "${REGTEST_CONTAINER_PREFIX}arkd" --tail 200 || true
+          docker logs "${REGTEST_CONTAINER_PREFIX}emulator" --tail 200 || true
           docker logs intent-solver --tail 100 || true
       - name: Remove this test stack
         if: always()

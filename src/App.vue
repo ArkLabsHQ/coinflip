@@ -1,6 +1,23 @@
 <template>
-  <div id="app" class="app">
-    <button v-if="isInitialized && !hasPageWallet" class="float-pill mono" @click="walletOpen = true" :title="connTitle">
+  <div class="app" :class="{ 'casino-site': casinoRoute }">
+    <header v-if="casinoRoute" class="casino-nav">
+      <div class="casino-nav-inner">
+        <RouterLink class="casino-logo" to="/" aria-label="CoinFlip home"><svg viewBox="0 0 42 38" fill="none" aria-hidden="true"><path d="M37 9a15 15 0 1 0-5 24l-4-7a8 8 0 1 1 3-12z" fill="#ffb331"/><path d="M36 5a15 15 0 1 0-5 24l-4-7a8 8 0 1 1 3-12z" fill="#ffe59a"/><path d="M26 3 14 21h8l-3 15 15-22h-9l7-11z" fill="#ffbc42" stroke="#13172b" stroke-width="1.8" stroke-linejoin="round"/></svg>CoinFlip</RouterLink>
+        <nav class="casino-nav-links" aria-label="Casino">
+          <RouterLink to="/">Games</RouterLink>
+          <RouterLink to="/pool">Liquidity pool</RouterLink>
+          <RouterLink to="/how-it-works">How it works</RouterLink>
+        </nav>
+        <button v-if="isInitialized" type="button" class="casino-wallet-button" @click="walletOpen = true" :title="connTitle" aria-label="Open wallet">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M20 8H5a2 2 0 0 1 0-4h13v4M3 6v12a2 2 0 0 0 2 2h15V8m0 4h-5a2 2 0 0 0 0 4h5" stroke-linejoin="round" /><path d="M15 14h.01" stroke-linecap="round" /></svg>
+          <span v-if="balanceKnown">{{ formatSats(walletBalance) }} <small>sats</small></span>
+          <span v-else>Wallet</span>
+        </button>
+        <RouterLink v-else class="casino-wallet-button" :to="setupLink">Wallet</RouterLink>
+      </div>
+    </header>
+
+    <button v-if="!casinoRoute && isInitialized && !hasPageWallet" class="float-pill mono" @click="walletOpen = true" :title="connTitle">
       <span class="conn-dot" :class="arkStatus"></span>
       <span class="wallet-ico" aria-hidden="true">👛</span>
       <span class="balance-num">{{ balanceKnown ? formatSats(walletBalance) : '—' }}</span>
@@ -14,9 +31,16 @@
       </transition>
     </router-view>
 
-    <!-- Back link only on the history page; the play page reaches history
-         via the in-HUD button next to the P/L pill. -->
-    <router-link v-if="isInitialized && $route.path === '/history'" to="/" class="corner-link history-corner">
+    <footer v-if="casinoRoute" class="casino-footer">
+      <div class="casino-footer-inner">
+        <RouterLink to="/classic">Classic games</RouterLink>
+        <RouterLink to="/bankroll">Legacy pool</RouterLink>
+        <a href="https://github.com/ArkLabsHQ/coinflip" target="_blank" rel="noopener noreferrer">Source code</a>
+        <span class="casino-footer-network">Arkade<span v-if="network"> · {{ network }}</span></span>
+      </div>
+    </footer>
+
+    <router-link v-if="isInitialized && $route.path === '/history'" to="/classic" class="corner-link history-corner">
       &laquo; play
     </router-link>
 
@@ -29,6 +53,10 @@ import { defineComponent, computed, ref, watch, onBeforeUnmount } from 'vue'
 import { useStore } from 'vuex'
 import { useRoute, useRouter } from 'vue-router'
 import WalletDrawer from '@/components/WalletDrawer.vue'
+import '@fontsource-variable/outfit'
+import '@fontsource/barlow-condensed/latin-800-italic.css'
+import '@/assets/styles/beacon-casino.css'
+import '@/assets/styles/arcade.css'
 import { useBankrollPool } from '@/composables/useBankrollPool'
 import { useFundedPool } from '@/composables/useFundedPool'
 
@@ -50,10 +78,14 @@ export default defineComponent({
     })
     const arkStatus = computed(() => store.state.ark?.status as string)
     const balanceKnown = computed(() => arkStatus.value === 'connected' && store.state.ark?.balanceSynced === true)
-    const isPlayRoute = computed(() => route.path === '/')
+    const isPlayRoute = computed(() => route.path === '/classic')
     const hasPageWallet = computed(() => isPlayRoute.value || route.path === '/bankroll')
+    const casinoRoute = computed(() => ['/', '/pool', '/how-it-works'].includes(route.path))
+    const setupLink = computed(() => route.path === '/pool' ? { path: '/setup', query: { returnTo: '/pool' } } : '/setup')
+    const network = computed(() => arkStatus.value === 'connected' ? store.state.ark?.info?.network : undefined)
     watch(() => [route.path, route.query.view, isInitialized.value, store.state.wallet?.publicKey], () => {
-      if (route.path === '/bankroll' && route.query.view !== 'practice' && isInitialized.value && arkStatus.value === 'disconnected') {
+      const needsWallet = route.path === '/' || route.path === '/pool' || (route.path === '/bankroll' && route.query.view !== 'practice')
+      if (needsWallet && isInitialized.value && arkStatus.value === 'disconnected') {
         void store.dispatch('ark/checkConnection').catch(() => {})
       }
     }, { immediate: true })
@@ -98,7 +130,7 @@ export default defineComponent({
 
     function formatSats(n: number): string { return n.toLocaleString() }
 
-    return { isInitialized, walletBalance, balanceKnown, formatSats, walletOpen, forceWalletOpen, arkStatus, connTitle, hasPageWallet }
+    return { isInitialized, walletBalance, balanceKnown, formatSats, walletOpen, forceWalletOpen, arkStatus, connTitle, hasPageWallet, casinoRoute, setupLink, network }
   },
 })
 </script>

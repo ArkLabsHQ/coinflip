@@ -55,7 +55,7 @@ async function mountShell(path: string, options: { initialized?: boolean; synced
   })
   const router = createRouter({
     history: createMemoryHistory(),
-    routes: ['/', '/bankroll', '/history', '/setup'].map(route => ({ path: route, component: page })),
+    routes: ['/', '/pool', '/how-it-works', '/classic', '/bankroll', '/history', '/setup'].map(route => ({ path: route, component: page })),
   })
   await router.push(path)
   const host = document.createElement('div')
@@ -93,7 +93,7 @@ describe('App wallet and mode lifecycle', () => {
   })
 
   it('opens the funding drawer only after an empty wallet is confirmed', async () => {
-    const { store, drawer } = await mountShell('/')
+    const { store, drawer } = await mountShell('/classic')
     store.state.ark.balanceSynced = true
     await nextTick()
     expect(drawer().dataset.open).toBe('true')
@@ -101,7 +101,7 @@ describe('App wallet and mode lifecycle', () => {
   })
 
   it('closes automatic funding on bankroll navigation and ignores later empty balance updates', async () => {
-    const { router, store, drawer } = await mountShell('/', { synced: true })
+    const { router, store, drawer } = await mountShell('/classic', { synced: true })
     expect(drawer().dataset.open).toBe('true')
     await router.push('/bankroll')
     await nextTick()
@@ -112,6 +112,15 @@ describe('App wallet and mode lifecycle', () => {
     store.state.ark.balanceSynced = true
     await nextTick()
     expect(drawer().dataset.open).toBe('false')
+  })
+
+  it.each(['/', '/pool'])('keeps the wallet optional at %s even with a confirmed zero balance', async path => {
+    const { drawer, host } = await mountShell(path, { synced: true })
+    expect(drawer().dataset.open).toBe('false')
+    host.querySelector<HTMLButtonElement>('.casino-wallet-button')!.click()
+    await nextTick()
+    expect(drawer().dataset.open).toBe('true')
+    expect(drawer().dataset.dismissible).toBe('true')
   })
 
   it('keeps wallet-free bankroll practice free of automatic funding UI', async () => {
@@ -149,7 +158,7 @@ describe('App wallet and mode lifecycle', () => {
   })
 
   it('allows the funding drawer to close once funds arrive', async () => {
-    const { host, store, drawer } = await mountShell('/', { synced: true })
+    const { host, store, drawer } = await mountShell('/classic', { synced: true })
     store.state.balance = 10_000
     await nextTick()
     expect(drawer().dataset.dismissible).toBe('true')

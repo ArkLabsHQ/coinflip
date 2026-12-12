@@ -1,6 +1,6 @@
 /** SDK-backed input holds and the house liability ledger. Rebuilt from durable games on startup. */
 
-import { canSpendOffchain, isVtxoSpent, type NormalizedExtendedVirtualCoin, type Wallet, type VtxoReservation } from '@arkade-os/sdk'
+import { canSpendOffchain, isVtxoSpent, type NormalizedExtendedVirtualCoin, type Outpoint, type Wallet, type VtxoReservation } from '@arkade-os/sdk'
 import type { V4State } from './v4/types.js'
 import type { AppDeps } from './deps.js'
 import {
@@ -125,12 +125,14 @@ interface Reservation {
   holds: Map<string, VtxoReservation>
 }
 
+type ReservationWallet = { reserveVtxos(outpoints: readonly Outpoint[]): VtxoReservation }
+
 /** In-memory reservation ledger keyed by gameId. */
 export class VtxoReservations {
   private readonly byGame = new Map<string, Reservation>()
-  private wallet?: Pick<Wallet, 'reserveVtxos'>
+  private wallet?: ReservationWallet
 
-  bindWallet(wallet: Pick<Wallet, 'reserveVtxos'>): void {
+  bindWallet(wallet: ReservationWallet): void {
     if (this.wallet === wallet) return
     if (this.byGame.size) throw new Error('Cannot replace a wallet while game reservations exist')
     this.wallet = wallet

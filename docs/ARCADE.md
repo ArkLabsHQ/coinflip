@@ -1,0 +1,73 @@
+# Beacon Arcade
+
+Arcade vaults accept six games through one Quicknet batch. The ticket fixes the game, selection, stake and payout destination before acceptance. A player can fund an order while the previous batch settles. The vault admits up to six orders, binds them to a future drand round and settles all six with the same verified signature.
+
+## Playing during a live draw
+
+Guests can start a local practice round before the vault responds. You can switch games mid-animation. That cancels the local animation and spends no sats.
+
+Once you place a live wager, the timer shows elapsed time from your tap. The table shows the draw number when the indexed admission contains your ticket. You can select **Practice** or another game while you wait. A separate live ticket follows the original stake. **View live** returns to the wager and **View result** restores its game, selection and stake after verification. A practice round can finish independently. You can only have one active live wager per wallet. After a reload, use **Resume pending wager** with the same wallet and browser profile.
+
+## Games and payouts
+
+Every ticket produces a roll from 0 to 63. The number of winning rolls determines the offered payout.
+
+| Game | Ticket code | Win rule | Winning rolls |
+| --- | --- | --- | --- |
+| Coin | 0 or 1 | Roll parity matches heads or tails | 32 |
+| Slots | 2 | All three reels show the same symbol | 4 |
+| Wheel | 8–15 | Roll modulo 8 equals the code minus 8 | 8 |
+| Dice | 65–127 | Roll is below the selected threshold | Code minus 64 |
+| Lottery | 128–191 | Roll equals the code minus 128 | 1 |
+| Rocket | 193–255 | Roll is below the threshold for the chosen multiplier | Code minus 192 |
+
+Slots derive three independent and uniformly distributed symbols from the base-four digits of the roll. Lottery labels numbers 1 through 64 and pays each correct ticket at fixed odds. Dice lets the player choose a winning threshold from 1 to 63. Rocket lets the player choose a target multiplier before launch. The ticket fixes the corresponding threshold. There is no mid-flight cash-out. Wheel labels its eight segments from 1 through 8.
+
+For each winning ticket, the gross payment includes the stake. At a 1% edge, 1,000 sats returns 1,980 sats for a winning coin ticket or 15,840 sats for a winning slots ticket. A lost ticket pays zero. Integer rounding can reduce the effective return for small stakes.
+
+A wager uses one fresh, asset-free Arkade output when it can cover the stake. If the wallet balance is split, funding starts with the largest eligible output and adds up to seven more. Funding must match the stake exactly or leave at least 330 sats of change for the wallet. **Max** uses the same funding rules and the vault limit. If signing is interrupted, **Resume pending wager** reuses the saved transaction with its original inputs and vault.
+
+```text
+digest = SHA256(UTF8("coinflip/quicknet/v1") || proof || ticket || uint8(slot))
+roll = digest[0] % 64
+gross = floor(stake * 64 * (10000 - edgeBps) / (10000 * winningRolls))
+exposure = max(stake, gross - stake)
+nextNAV = previousNAV + sum(stakes) - sum(winnerPayments)
+```
+
+The signer sums exposure across all selected tickets before accepting a batch. Exposure must fit `floor(previousNAV * maxStakeBps / 10000)`. The sum of stakes plus previous NAV must also fit the 1,000,000-sat vault ceiling. For a 600,000-sat vault with a 20% aggregate exposure limit and 1% edge, a 500-sat lottery slip uses 31,180 sats of that budget. An order outside the remaining batch budget can stay queued for the next eligible round until its deadline. After that deadline anyone can return its stake to the committed wallet address.
+
+## Which orders enter the next batch?
+
+The keeper sorts funded orders by creation time and then transaction ID. It skips orders that are too close to their refund deadline or renewal window. Spellbook's `selectWagerBatch` keeps the oldest order that fits both limits. If a simple pass fills all six slots, the keeper uses that result. Otherwise it searches the first 16 individually eligible orders for the largest feasible group containing the oldest. Ties favor earlier orders. The keeper fills any remaining slots from the rest of the queue and keeps the simple pass whenever it admits at least as many orders.
+
+The keeper sorts the complete list of spendable output metadata, then fetches the source transactions for just the first six orders. If all six fit in order, those six are final for this scan. Otherwise the keeper reads additional groups of up to 32 transactions. If filling the slots required skipping an earlier eligible order, the keeper keeps reading because a later ticket could allow that earlier order to fit. The selected tickets always retain their relative order. A selected ticket that becomes too old during a slow scan triggers a fresh eligibility check against a complete snapshot before admission. During settlement, refund scans stop at the first page with a refundable order. Calling `discoverBeaconOrders` directly still returns the complete queue.
+
+For example, consider a 1,000-sat flip followed by a 1,900-sat lottery slip and five more 1,000-sat flips. At the terms above, taking the first two would use 119,484 of 120,000 sats of exposure and leave 516 sats. The [funded selection test](../packages/e2e/src/beacon-selection.test.ts) admits all six flips instead, verifies their receipts in queue order and settles the lottery in the following round.
+
+This policy applies before the draw round is chosen. It leaves all unselected orders intact. A different keeper can choose another qualifying group. The contract still enforces the original caps and ordered ticket bytes. Once a batch is funded, its tickets and slots cannot be rearranged.
+
+## Contract and receipt versions
+
+An Arcade descriptor sets `beacon.games` to `2`. This selects the Arcade vault script at bootstrap. A descriptor without a game version selects the original Beacon coinflip program and its original payout rules. Each vault has its own control and share assets, and the same descriptor must be used for receipt recovery, LP operations and Executor registration. Existing LPs continue using the terms of their original vault. Moving into an Arcade vault means redeeming existing shares and subscribing to the Arcade vault separately. Save the verified descriptor with the wallet backup to recover older receipts and pending orders against their original vault.
+
+The 58-byte order packet retains its layout. Byte 36 is the game code in Arcade. Bytes 0–31 are the payout witness program, bytes 32–35 are the little-endian stake, bytes 37–41 are the little-endian Unix refund deadline and bytes 42–57 distinguish the ticket. Admission copies the exact ordered tickets into packet 36 and writes the little-endian round to packet 37. Settlement publishes the 48-byte Quicknet proof in packet 45. See [Beacon transactions and trust assumptions](BEACON.md).
+
+Arcade receipts include the committed code and six-bit roll. The SDK's `verifyFlipReceipt` checks the Quicknet signature, ticket code, roll, stake and computed payment. `recoverBeaconReceipt` also follows the admission checkpoints and renewal lineage and checks the actual indexed settlement outputs. A client can quote a ticket with `quoteBeaconBet(stakeSats, code, edgeBps)` and derive the largest single stake with `maxBeaconStake(navSats, maxStakeBps, code, edgeBps)`.
+
+The keeper and receipt reader use Spellbook’s `createQuicknetVerifier()`. A consumer remembers up to 32 successful Quicknet proofs in memory. An exact match on the round and signature saves another pairing calculation. Each receipt still needs its own ticket, randomness, result and payout checks. Indexed replay also checks the settlement transaction and renewal chain. Reloading starts with an empty cache.
+
+The optional fourth argument to `recoverBeaconReceipt(client, descriptor, orderTxid, report)` receives `{ phase, round }` for indexed milestones. The `admitted` phase follows the ticket check against the funded batch. The `verifying` phase starts when the index shows a settlement. Callbacks can repeat across reads. Display an outcome only after the method returns a receipt. A return value of `undefined` means the result is still unknown. A return value of `'refunded'` means the stake was returned.
+
+The same Arkade operator key authorizes contract execution and cosigns native spends. Correct enforcement depends on that signer running the contract checks. The Executor watches the particular derived vault, order and member scripts so its publisher can renew pending obligations without changing their terms.
+
+## Regtest validation
+
+The [funded Arcade suite](../packages/e2e/src/beacon-arcade.test.ts) stages a mixed batch across independent wallets, including a split-funded ticket. It checks both SDK and signer rejection above the exposure limit, verifies receipts against a real Quicknet round and reconciles each winning output with the vault's new balance. It also checks that the keeper admits a fresh wager ahead of an expired lottery order and returns the full lottery stake to its original payout address. Follow [the local regtest guide](REGTEST_BEACON.md) to start the operator and configure the environment.
+
+```sh
+npm run build:server
+npm run test -w arkade-coinflip-e2e -- --runTestsByPath src/beacon-arcade.test.ts
+```
+
+Set `BEACON_TEST_RENEWAL=1` on the short 7,168-second profile to exercise native renewal of a funded mixed-game batch before settlement.

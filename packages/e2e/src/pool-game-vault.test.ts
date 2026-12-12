@@ -1,7 +1,7 @@
 import { createHash, randomBytes, randomUUID } from 'crypto'
 import { base64, hex } from '@scure/base'
 import {
-  ArkAddress, Extension, RestEmulatorProvider, RestIndexerProvider, RestOperatorProvider,
+  ArkAddress, Extension, REGTEST_EMULATOR_PUBKEY, RestEmulatorProvider, RestIndexerProvider, RestOperatorProvider,
   SingleKey, Transaction, UnknownPacket, arkade, asset, networks, buildOffchainTx,
   type ArkTxInput, type NormalizedExtendedVirtualCoin, type Wallet,
 } from '@arkade-os/sdk'
@@ -18,6 +18,7 @@ import {
 import type { PoolPreparedGame } from 'arkade-coinflip/dist/pool-protocol'
 import { createTestWallet, fundWallet, sleep } from './helpers'
 import { signCheckpointsByOutpoint } from './test-helpers/checkpoint-signers'
+import { expectEmulatorScriptRefusal } from './test-helpers/emulator-refusal'
 import { stagePoolTestInput, submitPoolTestSpend } from './test-helpers/pool-fresh'
 
 const ARK = process.env.ARK_SERVER_URL || 'http://localhost:7070'
@@ -42,11 +43,11 @@ it('enforces a funded pool through games, carried losses, fees, refunds and comp
     wallets.push(founderWallet, memberWallet)
     await fundWallet(founderWallet, 200_000)
     await fundWallet(memberWallet, 300_000)
-    const founderClient = await arkade.Arkade.connect({ arkade: operator, indexer, emulator,
+    const founderClient = await arkade.Arkade.connect({ arkade: operator, indexer, emulator, emulatorPubkey: REGTEST_EMULATOR_PUBKEY,
       identity: founder, network: networks.regtest, contractManager: await founderWallet.getContractManager() })
-    const memberClient = await arkade.Arkade.connect({ arkade: operator, indexer, emulator,
+    const memberClient = await arkade.Arkade.connect({ arkade: operator, indexer, emulator, emulatorPubkey: REGTEST_EMULATOR_PUBKEY,
       identity: member, network: networks.regtest, contractManager: await memberWallet.getContractManager() })
-    const restoredClient = await arkade.Arkade.connect({ arkade: operator, indexer, emulator, network: networks.regtest })
+    const restoredClient = await arkade.Arkade.connect({ arkade: operator, indexer, emulator, emulatorPubkey: REGTEST_EMULATOR_PUBKEY, network: networks.regtest })
     clients.push(founderClient, memberClient, restoredClient)
     let bootstrapJournal: PoolBootstrapJournal | undefined
     const bootstrapped = await bootstrapPool(founderWallet, { name: 'Funded regtest pool', initialNavSats: '100000',
@@ -285,8 +286,7 @@ async function refused(built: Built, head: PoolGamePosition, contract: arkade.Ar
   }
   const response = await fetch(`${EMULATOR}/v1/tx`, { method: 'POST', headers: { 'content-type': 'application/json' },
     body: JSON.stringify(await prepareSettleForEmulator(built, indexer)), signal: AbortSignal.timeout(30_000) })
-  expect(response.status).toBe(500)
-  expect(await response.json()).toMatchObject({ code: 13, message: 'internal error' })
+  await expectEmulatorScriptRefusal(response)
   expect((await waitHead(contract, descriptor, indexer)).coin.txid).toBe(head.coin.txid)
 }
 

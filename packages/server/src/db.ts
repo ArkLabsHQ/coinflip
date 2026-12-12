@@ -13,6 +13,7 @@ import fs from 'fs'
 import path from 'path'
 import type { SQLExecutor } from './repositories/types.js'
 import { POOL_SCHEMA } from './pool/repository.js'
+import { BEACON_SCHEMA } from './beacon/repository.js'
 
 const DATA_DIR = process.env.DATA_DIR || './data'
 const DB_PATH = path.join(DATA_DIR, 'coinflip.db')
@@ -67,6 +68,7 @@ export async function initDb(): Promise<void> {
   db.exec('CREATE INDEX IF NOT EXISTS idx_games_player ON games(player_pubkey)')
   db.exec('CREATE INDEX IF NOT EXISTS idx_games_status ON games(status, created_at)')
   db.exec(POOL_SCHEMA)
+  db.exec(BEACON_SCHEMA)
   const poolBootstrapColumns = db.prepare('PRAGMA table_info(pool_bootstrap)').all() as { name: string }[]
   if (!poolBootstrapColumns.some(column => column.name === 'journal_json')) db.exec('ALTER TABLE pool_bootstrap ADD COLUMN journal_json TEXT')
   const poolOperationColumns = db.prepare('PRAGMA table_info(pool_operations)').all() as { name: string }[]

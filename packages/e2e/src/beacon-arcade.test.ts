@@ -1,0 +1,239 @@
+import { createHash } from 'node:crypto'
+import { arkade, asset, isVtxoSpent, SingleKey, Transaction, UnknownPacket, type Wallet } from '@arkade-os/sdk'
+import { base64, hex } from '@scure/base'
+import {
+  beaconOrderContract, buildBeaconAdmission, discoverBeaconOrders, executeBeaconStep, maxBeaconStake, quoteBeaconBet,
+  recoverBeaconReceipt, stageBeaconOrder, verifyFlipReceipt,
+} from 'arkade-coinflip/dist/beacon-vault'
+import { futureRound, timeOfRound } from 'arkade-coinflip/dist/beacon'
+import {
+  bootstrapPool, createPoolGameVault, poolStatePackets, readPoolGamePosition, renewPool,
+  type PoolBootstrapJournal, type PoolRenewalJournal,
+} from 'arkade-coinflip/dist/pool-game-vault'
+import { waitForIndexedResult, waitForVaultHead } from './test-helpers/await-beacon-index'
+import { createTestWallet, fundWallet, sleep } from './helpers'
+
+const initialNav = 600_000
+const edgeBps = 100
+const exposureBps = 2_000
+const freshRound = () => futureRound(Math.floor(Date.now() / 1000), 6)
+
+const plays = [
+  { code: 0, stake: 1000, wins: 32, win: (roll: number) => roll % 2 === 0 },
+  { code: 2, stake: 900, wins: 4, win: (roll: number) => roll % 21 === 0 },
+  { code: 11, stake: 1100, wins: 8, win: (roll: number) => roll % 8 === 3 },
+  { code: 101, stake: 1300, wins: 37, win: (roll: number) => roll < 37 },
+  { code: 191, stake: 500, wins: 1, win: (roll: number) => roll === 63 },
+  { code: 255, stake: 700, wins: 63, win: (roll: number) => roll < 63 },
+]
+
+function grossPayout(stake: number, wins: number) {
+  return Math.floor((stake * 64 * (10_000 - edgeBps)) / (10_000 * wins))
+}
+
+it('settles six mixed arcade games, enforces exposure and admits a live wager ahead of an expired refund', async () => {
+  const url = process.env.ARK_SERVER_URL ?? ''
+  expect(new URL(url).hostname).toMatch(/^(localhost|127\.0\.0\.1)$/)
+  const wallets: Wallet[] = []
+  const clients: arkade.Arkade[] = []
+  try {
+    for (const sats of [700_000, 50_000, 50_000]) {
+      const wallet = await createTestWallet(SingleKey.fromRandomBytes())
+      wallets.push(wallet)
+      expect((await wallet.getArkadeInfo({ requireLive: true })).network).toBe('regtest')
+      await fundWallet(wallet, sats)
+      clients.push(await arkade.Arkade.connect({ arkade: wallet.arkProvider, indexer: wallet.indexerProvider, network: wallet.network }))
+    }
+
+    const [founder, a, b] = wallets
+    const [keeper, bettorA, bettorB] = clients
+    const indexer = founder.indexerProvider
+    const split = await createTestWallet(SingleKey.fromRandomBytes())
+    wallets.push(split)
+    const splitAddress = await split.getAddress()
+    await b.send({ recipients: [{ address: splitAddress, amount: 700 }] })
+    await b.send({ recipients: [{ address: splitAddress, amount: 700 }] })
+    let journal: PoolBootstrapJournal | undefined
+    const { descriptor, snapshot } = await bootstrapPool(founder, {
+      name: 'Quicknet arcade regtest', network: 'regtest', operatorUrl: url, initialNavSats: String(initialNav),
+      operatorFeeBps: 0, minHouseEdgeBps: edgeBps, maxStakeBps: exposureBps,
+      beacon: { games: 2, depositFeeBps: 50, withdrawalFeeBps: 75 },
+    }, { load: async () => journal, save: async next => { journal = structuredClone(next) } })
+    expect(descriptor.beacon?.games).toBe(2)
+    const vault = createPoolGameVault(keeper, descriptor)
+    const order = beaconOrderContract(keeper, descriptor)
+    const head = (expected: { txid: string; vout: number }) =>
+      waitForVaultHead(() => readPoolGamePosition(vault, descriptor, indexer), expected)
+    const receiptFor = (client: arkade.Arkade, order: string) =>
+      waitForIndexedResult(`receipt for ${order}`, () => recoverBeaconReceipt(client, descriptor, order))
+    const idle = await head(snapshot.outpoint)
+    expect(idle.state.navSats).toBe(BigInt(initialNav))
+
+    const cap = maxBeaconStake(initialNav, exposureBps, 191, edgeBps)
+    const limit = initialNav * exposureBps / 10_000
+    expect(cap).toBeGreaterThan(1800)
+    expect(grossPayout(cap, 1) - cap).toBeLessThanOrEqual(limit)
+    expect(grossPayout(cap + 1, 1) - cap - 1).toBeGreaterThan(limit)
+    await expect(stageBeaconOrder(a, bettorA, descriptor, cap + 1, 191, async () => {})).rejects.toThrow()
+
+    const readSplitCoins = () => split.getSpendableVtxos({ requireSynced: true, genericallySpendableOnly: true })
+    const coinDeadline = Date.now() + 15_000
+    let splitCoins = await readSplitCoins()
+    while (splitCoins.length < 2 && Date.now() < coinDeadline) {
+      await sleep(500)
+      splitCoins = await readSplitCoins()
+    }
+    expect(splitCoins.map(coin => coin.value)).toEqual([700, 700])
+    const saveDust = jest.fn()
+    await expect(stageBeaconOrder(split, bettorA, descriptor, 1100, 0, saveDust, 120)).rejects.toThrow()
+    expect(saveDust).not.toHaveBeenCalled()
+
+    const ids: string[] = []
+    for (let i = 0; i < plays.length; i += 2) {
+      const left = plays[i], right = plays[i + 1]
+      ids.push(...await Promise.all([
+        stageBeaconOrder(i === 0 ? split : a, bettorA, descriptor, left.stake, left.code, async () => {}, 120),
+        stageBeaconOrder(b, bettorB, descriptor, right.stake, right.code, async () => {}, 120),
+      ]))
+    }
+    const spent = (await indexer.getVtxos({ outpoints: splitCoins.map(({ txid, vout }) => ({ txid, vout })), spendableOnly: false })).vtxos
+    expect(spent).toHaveLength(2)
+    for (const coin of spent) {
+      expect(isVtxoSpent(coin)).toBe(true)
+      expect(coin.arkTxId).toBe(ids[0])
+    }
+    const changeOutpoint = { txid: ids[0], vout: 1 }
+    const { vtxos: change } = await indexer.getVtxos({ outpoints: [changeOutpoint], spendableOnly: false })
+    expect(change).toEqual([expect.objectContaining({ ...changeOutpoint, value: 400, script: splitCoins[0].script })])
+    const expensive = await stageBeaconOrder(a, bettorA, descriptor, 1800, 191, async () => {}, 35)
+    const orders = await discoverBeaconOrders(keeper, descriptor)
+    const selected = ids.map(id => orders.find(candidate => candidate.coin.txid === id)!)
+    expect(selected.map(candidate => candidate.ticket[36])).toEqual(plays.map(play => play.code))
+    const extra = orders.find(candidate => candidate.coin.txid === expensive)!
+    expect(extra.ticket[36]).toBe(191)
+    const aboveLimit = selected.map(candidate => candidate.coin.txid === ids[4] ? extra : candidate)
+    await expect(async () => buildBeaconAdmission(keeper, descriptor, idle, aboveLimit, freshRound()).send()).rejects.toThrow(/exposure|liability|risk|budget/i)
+
+    const riskRound = freshRound()
+    const overBudget = vault.functions.admit({ arkadeScript: [riskRound] }).from(idle.coin)
+    for (const candidate of aboveLimit) overBudget.from(candidate.coin, order.unlock.fill())
+    const value = idle.coin.value + aboveLimit.reduce((sum, candidate) => sum + candidate.coin.value, 0)
+    const roundPacket = Buffer.alloc(4)
+    roundPacket.writeUInt32LE(riskRound)
+    const control = asset.AssetGroup.create(asset.AssetId.fromString(descriptor.controlAssetId), null,
+      [asset.AssetInput.create(0, 1n)], [asset.AssetOutput.create(0, 1n)], [])
+    overBudget.to(vault.pkScript, BigInt(value))
+      .withPacket(new UnknownPacket(36, Buffer.concat(aboveLimit.map(candidate => candidate.ticket))))
+      .withPacket(new UnknownPacket(37, roundPacket))
+      .withPacket(asset.Packet.create([control]))
+    for (const packet of poolStatePackets({ ...idle.state, phase: 'funded' })) overBudget.withPacket(packet)
+    await expect(overBudget.send()).rejects.toThrow(/failed to execute arkade script:.*opcode=OP_VERIFY/i)
+    expect((await head(idle.coin)).coin.txid).toBe(idle.coin.txid)
+
+    const acceptedRound = freshRound()
+    const accepted = await buildBeaconAdmission(keeper, descriptor, idle, selected, acceptedRound).send()
+    const funded = await head({ txid: accepted.txid, vout: 0 })
+    const stakes = plays.reduce((sum, play) => sum + play.stake, 0)
+    expect(funded.coin.txid).toBe(accepted.txid)
+    expect(funded.coin.value).toBe(idle.coin.value + stakes)
+    expect(funded.state.navSats).toBe(idle.state.navSats)
+    expect(funded.state.batch).toEqual({ round: acceptedRound, ticketsHex: Buffer.concat(selected.map(candidate => candidate.ticket)).toString('hex') })
+    if (process.env.BEACON_TEST_RENEWAL === '1') {
+      let renewal: PoolRenewalJournal | undefined
+      const renewed = await renewPool(b, descriptor, undefined, {
+        load: async () => renewal, save: async next => { renewal = structuredClone(next) },
+      })
+      expect(renewed.snapshot.batch).toEqual(funded.state.batch)
+      expect(renewed.nextHead.txid).not.toBe(funded.coin.txid)
+    }
+
+    await sleep(Math.max(0, timeOfRound(acceptedRound) * 1000 - Date.now() + 1400))
+    const settled = await executeBeaconStep(keeper, descriptor)
+    expect(settled.action).toBe('settled')
+    expect(settled.receipts).toHaveLength(6)
+    const payoutTx = await waitForIndexedResult(`settlement transaction ${settled.txid}`, async () => {
+      const { txs } = await indexer.getVirtualTxs([settled.txid!])
+      return txs.map(value => Transaction.fromPSBT(base64.decode(value))).find(value => value.id === settled.txid)
+    })
+    let output = 1, total = 0
+    for (const [slot, play] of plays.entries()) {
+      const receipt = settled.receipts![slot]
+      const ticket = Buffer.from(selected[slot].ticket)
+      const roll = createHash('sha256').update('coinflip/quicknet/v1').update(Buffer.from(receipt.signature, 'hex'))
+        .update(ticket).update(Buffer.of(slot)).digest()[0] % 64
+      const gross = grossPayout(play.stake, play.wins)
+      const payout = play.win(roll) ? gross : 0
+      expect(quoteBeaconBet(play.stake, play.code, edgeBps)).toMatchObject({
+        wins: play.wins, payoutSats: gross, exposureSats: Math.max(play.stake, gross - play.stake),
+      })
+      expect(receipt).toMatchObject({
+        orderTxid: ids[slot], txid: settled.txid, ticketHex: ticket.toString('hex'), slot, round: acceptedRound,
+        code: play.code, roll, stakeSats: play.stake, payoutSats: payout,
+      })
+      expect(verifyFlipReceipt(receipt)).toBe(true)
+      expect(verifyFlipReceipt({ ...receipt, roll: (roll + 1) % 64 })).toBe(false)
+      expect(verifyFlipReceipt({ ...receipt, code: play.code === 1 ? 0 : 1 })).toBe(false)
+      expect(verifyFlipReceipt({ ...receipt, payoutSats: payout + 1 })).toBe(false)
+      expect(await receiptFor(bettorA, ids[slot])).toEqual(receipt)
+      if (payout) {
+        const txout = payoutTx.getOutput(output++)
+        expect(txout.amount).toBe(BigInt(payout))
+        expect(hex.encode(txout.script!)).toBe('5120' + ticket.subarray(0, 32).toString('hex'))
+        total += payout
+      }
+    }
+    const current = await head({ txid: settled.txid!, vout: 0 })
+    expect(payoutTx.outputsLength).toBe(output + 2)
+    expect(current.state.navSats).toBe(BigInt(initialNav + stakes - total))
+    expect(current.state.supply).toBe(idle.state.supply)
+    expect(current.state.phase).toBe('idle')
+
+    await sleep(Math.max(0, extra.expires * 1000 - Date.now() + 1000))
+    const queuedStake = 800
+    const queued = await stageBeaconOrder(b, bettorB, descriptor, queuedStake, 'tails', async () => {}, 120)
+    const queuedOrders = await discoverBeaconOrders(keeper, descriptor)
+    expect(queuedOrders.map(candidate => candidate.coin.txid)).toEqual([expensive, queued])
+    const queuedTicket = hex.encode(queuedOrders[1].ticket)
+    const admission = await executeBeaconStep(keeper, descriptor)
+    expect(admission.action).toBe('admitted')
+    const queuedHead = await head({ txid: admission.txid!, vout: 0 })
+    expect(queuedHead.coin.txid).toBe(admission.txid)
+    expect(queuedHead.state.phase).toBe('funded')
+    expect(queuedHead.state.batch?.ticketsHex).toBe(queuedTicket)
+    expect(queuedHead.coin.value).toBe(current.coin.value + queuedStake)
+    expect(await recoverBeaconReceipt(bettorB, descriptor, expensive)).toBeUndefined()
+
+    const queuedRound = queuedHead.state.batch!.round
+    await sleep(Math.max(0, timeOfRound(queuedRound) * 1000 - Date.now() + 1400))
+    const queuedSettlement = await executeBeaconStep(keeper, descriptor)
+    expect(queuedSettlement.action).toBe('settled')
+    expect(queuedSettlement.receipts).toHaveLength(1)
+    const queuedReceipt = queuedSettlement.receipts![0]
+    expect(queuedReceipt).toMatchObject({ orderTxid: queued, round: queuedRound, ticketHex: queuedTicket, stakeSats: queuedStake })
+    expect(verifyFlipReceipt(queuedReceipt)).toBe(true)
+    expect(await receiptFor(bettorB, queued)).toEqual(queuedReceipt)
+    const settledHead = await head({ txid: queuedSettlement.txid!, vout: 0 })
+    expect(settledHead.state.navSats).toBe(current.state.navSats + BigInt(queuedStake - queuedReceipt.payoutSats))
+
+    const refunded = await executeBeaconStep(keeper, descriptor)
+    expect(refunded.action).toBe('refunded')
+    const refundOutpoint = { txid: refunded.txid!, vout: 0 }
+    const readRefund = () => indexer.getVtxos({ outpoints: [refundOutpoint], spendableOnly: false })
+    const refundDeadline = Date.now() + 10_000
+    let { vtxos: returned } = await readRefund()
+    while (!returned.length && Date.now() < refundDeadline) {
+      await sleep(250)
+      returned = (await readRefund()).vtxos
+    }
+    expect(returned).toEqual([expect.objectContaining({
+      ...refundOutpoint, value: extra.coin.value, script: '5120' + hex.encode(extra.ticket.subarray(0, 32)),
+    })])
+    expect(await receiptFor(bettorB, expensive)).toBe('refunded')
+    const afterRefund = await head(settledHead.coin)
+    expect(afterRefund.coin.txid).toBe(settledHead.coin.txid)
+    expect(afterRefund.state).toEqual(settledHead.state)
+  } finally {
+    for (const client of clients) client.dispose()
+    for (const wallet of wallets) await wallet.dispose()
+  }
+}, 180_000)

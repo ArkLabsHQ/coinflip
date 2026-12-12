@@ -1,10 +1,14 @@
 # Local CoinFlip demo
 
+For the [six-game Arcade](docs/ARCADE.md), use the [funded Beacon runbook](docs/REGTEST_BEACON.md). It starts an isolated operator, configures renewal, and initializes a tokenized vault.
+
+## Classic demo
+
 This demo uses a fresh database and the current compiled joint-pot game. Do not attach a data volume from an older installation with unresolved funds or games.
 
 ## Start the services
 
-Install Node 22.12 or newer and Docker, then run from the repository root:
+Install Node 22.13 through 26 and Docker, then run from the repository root:
 
 ```sh
 npm ci --include=dev

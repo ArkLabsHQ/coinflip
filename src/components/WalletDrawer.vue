@@ -380,6 +380,7 @@ import { useRouter } from 'vue-router'
 import { isValidArkAddress, type ArkTransaction } from '@arkade-os/sdk'
 import { createLnDeposit as doLnDeposit, waitForDeposit, sendPayment, invoiceSats } from '@/services/swaps'
 import { getSDKWallet } from '@/store/modules/ark/walletRuntime'
+import { useBoardingConfirmation } from '@/composables/useBoardingConfirmation'
 import { copyToClipboard } from '@/utils/clipboard'
 import { isCredentialBackupSupported, saveWalletToBrowser } from '@/utils/credentialBackup'
 import type { GameSummary } from '@/services/api'
@@ -530,6 +531,10 @@ export default defineComponent({
     // doesn't gain anything by settling them mid-session.
     const hasConfirmedBoarding = computed(() => Number(store.state.ark.walletBalance?.boarding?.confirmed ?? 0) > 0)
     const hasUnconfirmedBoarding = computed(() => Number(store.state.ark.walletBalance?.boarding?.unconfirmed ?? 0) > 0)
+    useBoardingConfirmation(
+      () => props.open && arkStatus.value === 'connected' && hasUnconfirmedBoarding.value,
+      () => store.dispatch('ark/refreshBalance', { light: true }),
+    )
     const hasRecoverable = computed(() => Number(store.state.ark.walletBalance?.recoverable ?? 0) > 0)
     const recoverableAmount = computed(() => Number(store.state.ark.walletBalance?.recoverable ?? 0))
     const unconfirmedBoardingAmount = computed(() => Number(store.state.ark.walletBalance?.boarding?.unconfirmed ?? 0))
@@ -1031,9 +1036,6 @@ export default defineComponent({
       nextTick(() => bodyEl.value?.scrollTo({ top: 0, behavior: 'smooth' }))
     }
 
-    // Balance updates are push-based via the SDK contract watcher (one SSE
-    // stream + a 60s failsafe poll, wired in ark.ts `notifyIncomingFunds`), so
-    // the drawer no longer needs its own balance poll.
     onUnmounted(() => {
       if (depositCleanup) depositCleanup()
     })

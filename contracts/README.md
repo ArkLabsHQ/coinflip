@@ -1,5 +1,39 @@
 # Coinflip contracts
 
+## Beacon
+
+`beacon_arcade.ark` implements [six games in one batch](../docs/ARCADE.md) with a shared exposure limit. `beacon_vault.ark` retains the original coin-only rules. CoinFlip's two vaults define game selection, admission, payout and exposure checks. They use these Arkade sources from `@arkade-os/spellbook`.
+
+| Package path | Purpose |
+| --- | --- |
+| `lib/token_vault.ark` | Owner-authorized liquidity changes and share accounting |
+| `lib/beacon_batch.ark` | Control asset continuity and state preservation across renewal |
+| `lib/quicknet.ark` | BLS proof verification for the round recorded at admission |
+| `contracts/beacon_member.ark` | Owner-authorized staged wallet inputs |
+| `contracts/beacon_order.ark` | Independent funded tickets and refunds after the deadline |
+
+All spendable programs use a single tweaked operator key. See the [packet layout and trust assumptions](../docs/BEACON.md).
+
+```mermaid
+flowchart LR
+  Wallet --> Order[Stake and fixed payout]
+  Order -->|Deadline before admission| Return[Full stake to owner]
+  Order -->|1 to 6 orders| Join[Admit future round]
+  Vault[Idle control head] --> Join
+  Join --> Funded[Control head plus stakes]
+  Funded -->|One Quicknet proof| Settle
+  Settle --> Winners[Exact winner payments]
+  Settle --> Vault
+  Vault -->|Deposit or burn shares| LP[Authenticated member]
+  LP --> Vault
+  Funded -->|Renew preserving tickets| Funded
+  Vault -->|Renew preserving supply| Vault
+```
+
+Run `npm ci --include=dev` before compiling so the pinned Spellbook archive is available in `node_modules`. `BEACON_ARKADEC_SOURCE` may point to a clean checkout of the pinned 0.3 compiler. The [build script](../scripts/compile-contracts.mjs) pins each compiler revision. Run `npm run contracts:check` to reproduce both generations. The Spellbook extraction preserves all four Beacon code hashes. Retain the deployed programs and signing mode for existing vaults and orders.
+
+## Classic contracts
+
 The normal game funds one pot atomically from the player and house. Both sides commit a secret digit before funding; revealing both secrets fixes the outcome. The compiled covenant pays the entire pot to that winner. The player may instead reveal into a contest, where the house settles honestly or the player claims the pot after the deadline. A timed refund returns both original stakes if no reveal advances the pot.
 
 ```mermaid

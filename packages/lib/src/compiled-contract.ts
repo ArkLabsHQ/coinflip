@@ -42,7 +42,7 @@ export function contractArgs(program: Program, options: GameContractOptions, ext
     throw new Error('finalExpiration must be a Unix-second CLTV timestamp')
   }
   const values: Record<string, ConstructorValue> = {
-    player: options.playerPubkey, house: options.creatorPubkey, server: options.serverPubkey,
+    player: options.playerPubkey, house: options.creatorPubkey, operatorKey: options.serverPubkey,
     playerHash: options.playerHash, houseHash: options.creatorHash,
     'playerPayout.program': options.playerPayoutPkScript.slice(2), 'playerPayout.version': 1n,
     'housePayout.program': options.housePayoutPkScript.slice(2), 'housePayout.version': 1n,

@@ -1,0 +1,107 @@
+# Beacon table
+
+CoinFlip’s open table uses a future [drand Quicknet](https://docs.drand.love/developer/) round and a circulating Arkade asset for claims on the pool. The game has no house secret, player reveal, or casino signing key. The [Heroes beacon](https://github.com/Kukks/Arkade-Heroes/tree/main/packages/beacon) inspired the design. This implementation uses Quicknet’s three-second BLS12-381 rounds, with a group key pinned in Spellbook's `lib/quicknet.ark` and `quicknet` TypeScript export. See the [contract layout](../contracts/README.md#beacon).
+
+The default local preview uses the [Arcade vault](ARCADE.md). It supports mixed batches of six games. The original coin-only vault remains available with its own address, share asset and recovery path.
+
+## Who can move what
+
+The website and casino server can stop offering games or delay a batch. Anyone with the descriptor, an Arkade connection and an indexer can run the same keeper. A keeper needs no casino, bettor or LP private key. The server cannot change the terms of a funded vault through the application. An LP owns transferable units, bears game losses and can redeem only while no wagers are outstanding.
+
+**The underlying Arkade operator is trusted to run its VM honestly.** Each collaborative leaf uses the operator key tweaked by that function. The operator controls the signing key, clock and availability. Bitcoin does not independently enforce BLS verification, the share ledger or the vault’s payout rules. There is no unilateral Bitcoin exit distributing a shared vault among all LPs. This is a regtest implementation, with no claim of safety against a malicious Arkade signer.
+
+The beacon depends on drand’s threshold assumptions and the unpredictability of a future signature. A relay cannot choose a different valid outcome by changing its JSON randomness. If the committed round never appears, the admitted batch stays outstanding. A timeout that let a party discard a known losing result would change the game.
+
+## Transactions
+
+| Transition | Inputs | Value outputs | Authorization |
+| --- | --- | --- | --- |
+| Bootstrap | Founder coins, then newly issued control and share outputs | Vault with one control unit, founder with all initial shares | Founder wallet signs both transactions |
+| Queue | One to eight fresh plain wallet coins | Exact stake at order output 0, optional change to the same wallet | Wallet signs a ticket with a fixed return script and deadline |
+| Admit | Idle control output at 0, then one to six orders | Same control script at 0 holding previous balance plus every stake | Anyone, before the chosen round and each order deadline |
+| Settle | One funded vault | Same idle vault at 0, then one output per winning ticket in slot order | Anyone with the committed Quicknet proof |
+| Refund | One unfilled order after its deadline | Entire stake at the recorded payout script | Anyone |
+| Subscribe or redeem | Idle head and an authenticated member stage | New control head with the updated balance and a member carrier with the exact asset change | Wallet signs the transaction and its bounds |
+| Renew | Registration proof for the expiring output | Same script, value, assets and state in a new batch | Executor or another keeper, within the renewal window |
+
+Offchain transactions also carry a zero-value extension and anchor. The last LP can retire the vault, burning the control unit and all remaining shares. They receive the remaining NAV, and the original 330-sat carrier goes to its pinned destination. See [LP accounting](TOKEN_VAULT.md) for fee rounding, units, examples and the last burn.
+
+The constructor fixes the asset IDs, reserve destination, deposit and withdrawal fees, recovery margin, edge and maximum aggregate exposure. The default application sets a 100-basis-point edge and 2,000-basis-point exposure limit. Neither the casino nor an LP can switch a head to different rules. Changing terms means issuing a separate vault. Activation verification checks the original issuance, direct checkpoint spends and starting supply.
+
+## Reproducing a draw
+
+The order extension’s packet 44 has 58 bytes. The SDK places the payout witness program in bytes 0–31, stake in 32–35, selection in 36 (0 heads, 1 tails, or an [Arcade code](ARCADE.md)), and the Unix order deadline in 37–41. Bytes 42–57 distinguish tickets. Integer fields are little-endian. The ID is committed before the draw and needs no reveal.
+
+Admission records the ordered tickets in packet 36 and the four-byte round in 37. Packet 32 is outstanding supply, 33 and 34 remain zero, and 35 is the idle or funded flag. The operator’s clock must be inside the twelve seconds preceding the round and more than one second before its scheduled time. Default selection adds four seconds then chooses the next scheduled round. The SDK places an order for 45 seconds. Unaccepted orders can be refunded after that time. A funded order cannot be cancelled.
+
+The contract verifies the compressed 48-byte signature against the pinned key and the SHA-256 digest of the eight-byte big-endian round. Packet 45 on settlement publishes the same signature. The round randomness is SHA-256 of the signature. Each ticket gets its own draw. For coinflip, the following calculation applies to both vault versions.
+
+```text
+digest = SHA256(UTF8("coinflip/quicknet/v1") || signature || ticket || uint8(slot))
+result = digest[0] & 1
+payout = result == side ? floor(stake * 2 * (10000 - edgeBps) / 10000) : 0
+nextVault = priorVault + sum(stakes) - sum(payouts)
+```
+
+Batch positions start at zero. Other Arcade games use the low six bits of the same byte and the [payout table](ARCADE.md). The first hash byte yields an unbiased bit under the hash assumption. The gross payout includes the stake. At a 1% edge a 1,000-sat winner receives 1,980 sats. Rounding down can reduce the return on small wagers. Each stake counts against the batch exposure cap. Arcade charges the higher of the stake and the potential net win against this cap. The sum of stakes must also fit the space left below 1,000,000 sats of NAV. A single control output serializes batches. Wallet funding and submission of orders can run in parallel while the previous batch settles. Routine reads request spendable outputs for the control script. Historical lookup is reserved for missing heads, renewals and receipt reconstruction.
+
+## SDK and verification
+
+Applications can use the `@arkade-os/spellbook` subpaths below without importing the CoinFlip server or UI.
+
+| Subpath | Purpose |
+| --- | --- |
+| `/quicknet` | Round timing, signature verification, proof retrieval and draw hashing |
+| `/beacon-order` | Ticket and batch encoding |
+| `/token-vault` | Integer deposit and redemption quotes |
+| `/odds` | Integer payouts and maximum stakes for fixed odds |
+| `/funding` | Bounded funding input selection with a minimum change amount |
+| `/renewal` | Executor templates for a matching contract's renewal leaf |
+
+CoinFlip supplies the game code mappings, draw domain, funding and exposure limits, transaction builders, indexed receipt lookup and operator registration. The program commits the funded tickets and round before settlement.
+
+```ts
+import { arkade } from '@arkade-os/sdk'
+import { executeBeaconStep, recoverBeaconReceipt, verifyFlipReceipt } from 'arkade-coinflip/beacon-vault'
+import { createPoolGameVault, verifyPoolBootstrap } from 'arkade-coinflip/dist/pool-game-vault.js'
+
+const client = await arkade.Arkade.connect({
+  arkade: wallet.arkProvider, indexer: wallet.indexerProvider, network: wallet.network,
+})
+try {
+  const vault = createPoolGameVault(client, descriptor)
+  await verifyPoolBootstrap(vault, descriptor, wallet.indexerProvider)
+  const receipt = await recoverBeaconReceipt(client, descriptor, orderTxid)
+  if (receipt && receipt !== 'refunded' && !verifyFlipReceipt(receipt)) throw Error('Invalid draw')
+  // An optional keeper may also advance the public queue.
+  await executeBeaconStep(client, descriptor)
+} finally {
+  client.dispose()
+}
+```
+
+The public API serves the descriptor and recent results at `GET /api/beacon` and individual outcomes at `GET /api/beacon/receipts/:orderTxid`. A standalone receipt verifies the beacon and arithmetic. Use the indexed recovery function to connect those fields to the funded ticket, the actual slot and payout outputs. A missing result is pending. Recheck the same ID before submitting anything else.
+
+With a connected wallet, the table replays receipts from the Arkade indexer. A visitor without a wallet can check the signature and reproduce the draw. The browser keeps the verified public descriptors it has used for that wallet and network. In **Recent plays**, open **Find a receipt by transaction ID** and enter the wager transaction ID. The table looks up the original order script and uses the matching saved vault to verify the draw and indexed settlement. This works after the casino switches to another vault and during a casino API outage while the Arkade indexer is reachable.
+
+A pending wager keeps its original descriptor and can be resumed from the same browser profile. Keep the original application data and a copy of the descriptor for independent recovery. A fresh profile that has never seen the original vault needs its descriptor to recover a historical receipt.
+
+The keeper settles a batch when its Quicknet proof becomes available. When the vault is ready for a new batch, it admits eligible tickets before processing expired orders. It processes refunds while waiting for the draw, when no relay supplies the proof, or when no eligible batch can be admitted.
+
+While waiting for a receipt, the browser can advance the queue directly through Arkade. Tabs on the same origin use a Web Lock for each vault and share a 3.5-second scan interval when browser storage is available. Each pending wager continues checking its own indexed outcome and can request its own refund. The original vault in the saved wager determines which queue to advance, including during a casino API outage. Separate browser profiles and the server keeper can still scan independently.
+
+An unfilled ticket can also be returned directly with `refundExpiredBeaconOrder(client, descriptor, orderTxid)` after its deadline. This returns the full stake to the ticket's original payout script without spending the vault.
+
+## Receipt recovery across renewals
+
+A proof renewal replaces an outpoint while retaining its value and contract state. For a wager lookup, CoinFlip follows the funded vault forward from the original admission with Spellbook's `traceRenewalChain`. It keeps that admission to verify the order checkpoints against the settlement. A keeper starting from a renewed vault instead uses `traceRenewalOrigin` to find the original admission. Both paths check the control asset, supply, funding phase, round and ordered ticket bytes. Every renewal must carry a proof input.
+
+An incomplete index leaves the receipt pending and the signed order in the wallet journal. Retry the lookup after the indexer publishes the successor. An ambiguous chain or a cycle stops verification. Receipt recovery does not submit a replacement wager.
+
+## Renewal and operation
+
+Set `BEACON_EXECUTOR_URL` and `BEACON_EXECUTOR_ADMIN_URL` to an Executor for the same operator and network. Keep the admin listener private. Registration checks the derived contract addresses and installs separate idle, funded, order and member watches. The vault’s renewal window is the larger of 7,200 seconds and the recovery margin plus 4,800 seconds. New activity requires a separate lifetime margin. The test stack charges zero for proof renewals. Fee-charging operators need working sponsorship. Wallet-owned coins and LP share carriers still depend on wallet management.
+
+Monitor the time to expiry and the indexed successor outpoint. Registration alone does not establish that a renewal landed. A stopped operator, a delayed Executor, a lost journal, or a fee change can interrupt recovery. The SDK tracks a funded head across renewal before matching its settlement with the admitting checkpoints. Keep the original application data and wallet backup until every claim is resolved.
+
+For a reproducible installation and funded walk-through, see [local regtest](REGTEST_BEACON.md). The [funded batch test](../packages/e2e/src/beacon-vault.test.ts) exercises six tickets, a rejected past round, all winner outputs, independent receipt recovery, and a timed refund. Set `BEACON_TEST_RENEWAL=1` on a short-lifetime stack with 7,168-second expiry to renew the funded vault before settlement. The [Executor test](../packages/e2e/src/beacon-executor.test.ts) uses that short profile to check actual renewals.

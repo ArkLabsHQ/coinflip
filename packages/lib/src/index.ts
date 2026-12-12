@@ -8,6 +8,7 @@ export * from './game-types'
 export * from './pool-protocol'
 export type * from './pool-game-vault'
 export * from './bankroll'
+export * from './token-vault'
 export { CoinflipJointPotScript, coinflipProgram, type CoinflipJointPotOptions } from './joint-pot'
 export { StageTwoScript, contestProgram, type StageTwoOptions } from './joint-pot-stage2'
 export {

@@ -29,7 +29,7 @@
         </div>
         <div class="hud-right">
           <button class="history-btn" title="Game history" @click="openHistory">&#9827;</button>
-          <router-link to="/how-it-works" class="history-btn help-btn" title="How it works">?</router-link>
+          <router-link to="/classic-rules" class="history-btn help-btn" title="Classic rules">?</router-link>
         </div>
       </div>
     </div>

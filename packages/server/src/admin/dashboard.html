@@ -911,7 +911,8 @@
     const selected = document.getElementById('communityFounderCoin').value;
     const coin = position.coins.find(value => value.outpoint.txid + ':' + value.outpoint.vout === selected);
     if (!position.capabilities.redeem || !position.head || !coin) { document.getElementById('communityOperatorState').textContent = position.capabilities.reason || 'No redeemable founder share output.'; return; }
-    reviewCommunityAction({ method: 'POST', path: '/api/admin/pool/redeem', body: { operationId: communityId(), expectedHead: position.head.outpoint, memberOutpoint: coin.outpoint, burnShares: coin.shares, minSats: coin.equitySats }, financial: true }, 'Redeem selected founder shares?', 'Burn ' + BigInt(coin.shares).toLocaleString() + ' share units for at least ' + BigInt(coin.equitySats).toLocaleString() + ' sats of pool equity. The original Bitcoin carrier returns too; total receiver output: ' + BigInt(coin.fullRedemptionPayoutSats).toLocaleString() + ' sats.');
+    const redeemableSats = coin.redeemableSats ?? coin.equitySats;
+    reviewCommunityAction({ method: 'POST', path: '/api/admin/pool/redeem', body: { operationId: communityId(), expectedHead: position.head.outpoint, memberOutpoint: coin.outpoint, burnShares: coin.shares, minSats: redeemableSats }, financial: true }, 'Redeem selected founder shares?', 'Burn ' + BigInt(coin.shares).toLocaleString() + ' share units for at least ' + BigInt(redeemableSats).toLocaleString() + ' sats of pool equity. The original Bitcoin carrier returns too; total receiver output: ' + BigInt(coin.fullRedemptionPayoutSats).toLocaleString() + ' sats.');
   }
   async function confirmCommunityAction() {
     if (!communityAction || communityPoolBusy) return;

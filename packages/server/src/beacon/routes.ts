@@ -1,0 +1,43 @@
+import { Router } from 'express'
+import { PoolError, type PoolService } from '../pool/service.js'
+import type { BeaconService } from './service.js'
+
+export function createBeaconRoutes(beacon: Pick<BeaconService, 'state' | 'receipt'>): Router {
+  const router = Router()
+  router.get('/api/beacon', async (_req, res) => {
+    res.set('Cache-Control', 'no-store')
+    try {
+      res.json(await beacon.state())
+    } catch {
+      res.status(503).json({ error: 'Beacon table is unavailable' })
+    }
+  })
+  router.get('/api/beacon/receipts/:orderTxid', async (req, res) => {
+    res.set('Cache-Control', 'no-store')
+    const orderTxid = req.params.orderTxid
+    if (!/^[\da-f]{64}$/i.test(orderTxid)) {
+      res.status(400).json({ error: 'Invalid order transaction ID' })
+      return
+    }
+    try {
+      res.json(await beacon.receipt(orderTxid.toLowerCase()))
+    } catch {
+      res.status(503).json({ error: 'Receipt lookup is unavailable' })
+    }
+  })
+  return router
+}
+
+export function createBeaconAdminRoutes(pool: Pick<PoolService, 'bootstrap'>, beacon: Pick<BeaconService, 'state'>): Router {
+  const router = Router()
+  router.post('/api/admin/beacon/bootstrap', async (req, res) => {
+    try {
+      await pool.bootstrap(req.body, 'beacon')
+      res.json(await beacon.state(true))
+    } catch (error) {
+      res.status(error instanceof PoolError ? error.status : 503)
+        .json({ error: error instanceof PoolError ? error.message : 'Beacon setup is unavailable' })
+    }
+  })
+  return router
+}

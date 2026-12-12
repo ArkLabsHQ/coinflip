@@ -122,7 +122,7 @@ async function runtimeFixture(options: { value?: number; shares?: bigint[]; with
       if (existing) { expect(existing.value).toBe(Number(output.amount)); expect(existing.script).toBe(script); continue }
       const tapTree = script === hex.encode(contract.pkScript) ? contract.tapTree : script === hex.encode(freshContract.pkScript) ? freshContract.tapTree : locking.encode()
       coins.set(`${transaction.id}:${vout}`, { txid: transaction.id, vout, value: Number(output.amount), script,
-        assets: outputAssets(transaction, vout), tapTree, forfeitTapLeafScript: locking.forfeit(), intentTapLeafScript: locking.forfeit(), sourceTx: transaction.toBytes(),
+        assets: outputAssets(transaction, vout), tapTree, forfeitTapLeafScript: locking.forfeit(), proofTapLeafScript: locking.forfeit(), sourceTx: transaction.toBytes(),
         expiresAt: new Date(Date.now() + 12_000_000), isSpent: false, isSwept: false, isUnrolled: false, isPreconfirmed: true,
         createdAt: new Date(), status: { confirmed: false, isLeaf: false },
         spentBy: '', arkTxId: '', settledBy: '', commitmentTxIds: [] } as NormalizedExtendedVirtualCoin)

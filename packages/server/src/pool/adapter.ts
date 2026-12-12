@@ -1,6 +1,7 @@
 import { arkade, ArkAddress, Estimator, isVtxoSpent, RestEmulatorProvider, Transaction, resolveEmulatorPubkey, toOffchainInputFeeParams, toXOnly, type NormalizedExtendedVirtualCoin } from '@arkade-os/sdk'
 import { base64, hex } from '@scure/base'
 import { randomUUID } from 'node:crypto'
+import { quoteVaultWithdrawal } from 'arkade-coinflip'
 import type { PoolBootstrapRequest, PoolGameDescriptor, PoolGameSnapshot, PoolPreparedGame, PoolSubmitRequest,
   PoolOperationReceipt, PoolOperatorActionRequest, PoolOperatorCoin } from 'arkade-coinflip'
 import * as vault from 'arkade-coinflip/dist/pool-game-vault.js'
@@ -126,9 +127,9 @@ export function makePoolAdapter(deps: AppDeps): PoolAdapter {
       return { ...(sponsor ? { sponsor } : {}), reservation: holdInputs(sponsor ? [sponsor] : []) }
     },
     renew: async (descriptor, persistence, sponsor, signal, sponsorReservation) => {
-      const config = await pinnedEmulator()
+      const emulator = descriptor.beacon ? undefined : new RestEmulatorProvider((await pinnedEmulator()).url)
       try {
-        const receipt = await vault.renewPool(deps.wallet, descriptor, new RestEmulatorProvider(config.url), persistence, { sponsor, sponsorReservation, signal })
+        const receipt = await vault.renewPool(deps.wallet, descriptor, emulator, persistence, { sponsor, sponsorReservation, signal })
         reservations.release(`pool-maint:restored:${receipt.proofTxid}`)
         return receipt
       } catch (error) { if (isPoolRenewalAbandoned(error)) await releaseRestored(persistence); throw error }
@@ -188,12 +189,15 @@ export function makePoolAdapter(deps: AppDeps): PoolAdapter {
       const coins = await indexedUnspent(await deps.wallet.getSpendableVtxos({ requireSynced: true, genericallySpendableOnly: true }))
       return coins.filter(coin => coin.assets?.length === 1 && coin.assets[0].assetId === descriptor.shareAssetId && coin.assets[0].amount > 0n)
         .map(coin => {
-          const shares = coin.assets![0].amount, equity = shares * nav / supply
+          const shares = coin.assets![0].amount
+          const quote = quoteVaultWithdrawal(nav, supply, shares, descriptor.beacon?.withdrawalFeeBps)
           return { outpoint: { txid: coin.txid, vout: coin.vout }, valueSats: String(coin.value), shares: String(shares),
-            equitySats: String(equity), fullRedemptionPayoutSats: String(BigInt(coin.value) + equity) }
+            equitySats: String(quote.grossSats), fullRedemptionPayoutSats: String(BigInt(coin.value) + quote.payoutSats),
+            ...(descriptor.beacon ? { redeemableSats: String(quote.payoutSats) } : {}) }
         })
     },
     operatorAction: async (descriptor, request) => {
+      if (descriptor.beacon) throw new Error('Redeem Beacon shares directly from their wallet')
       await pinnedEmulator()
       if (request.command.kind === 'sweepFees') return vault.buildPoolOperatorAction(deps.wallet, descriptor, request)
       if (!('memberOutpoint' in request)) throw new Error('Founder redemption requires an explicit share outpoint')
@@ -268,7 +272,7 @@ export function makePoolAdapter(deps: AppDeps): PoolAdapter {
     },
     read: descriptor => vault.readPoolState(deps.wallet, descriptor),
     bootstrap: async (request, persistence) => {
-      await pinnedEmulator()
+      if (!request.beacon) await pinnedEmulator()
       return vault.bootstrapPool(deps.wallet, {
       ...request, network: deps.arkInfo.network,
       operatorUrl: process.env.ARK_SERVER_PUBLIC_URL || process.env.ARK_SERVER_URL || 'http://localhost:7070',

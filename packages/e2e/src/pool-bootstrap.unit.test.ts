@@ -28,7 +28,7 @@ async function fixture() {
         assetId: (group.assetId ?? asset.AssetId.create(value.id, index)).toString(), amount: item.amount })))
       coins.set(`${value.id}:${vout}`, { txid: value.id, vout, value: Number(output.amount), script: hex.encode(output.script!), assets,
         isSpent: false, isSwept: false, isUnrolled: false, isPreconfirmed: true, status: { confirmed: false }, createdAt: new Date(), expiresAt: new Date(Date.now() + 86_400_000),
-        tapTree: script.encode(), forfeitTapLeafScript: script.forfeit(), intentTapLeafScript: script.forfeit(), commitmentTxIds: [], spentBy: '' } as NormalizedExtendedVirtualCoin)
+        tapTree: script.encode(), forfeitTapLeafScript: script.forfeit(), proofTapLeafScript: script.forfeit(), commitmentTxIds: [], spentBy: '' } as NormalizedExtendedVirtualCoin)
     }
   }
   const funding = new Transaction({ version: 3 })

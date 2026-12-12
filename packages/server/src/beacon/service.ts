@@ -1,0 +1,188 @@
+import { arkade, type Wallet } from '@arkade-os/sdk'
+import type { PoolGameDescriptor, PoolGameSnapshot } from 'arkade-coinflip'
+import { executeBeaconStep, recoverBeaconReceipt, type FlipReceipt } from 'arkade-coinflip/dist/beacon-vault.js'
+import { registerBeaconRenewals, type BeaconExecutorConfig } from 'arkade-coinflip/dist/beacon-executor.js'
+import type { PoolAdapter } from '../pool/adapter.js'
+import type { SQLitePoolRepository } from '../pool/repository.js'
+import type { PoolRenewalGate } from '../pool/renewal.js'
+import type { SQLiteBeaconReceipts } from './repository.js'
+import { executorRenewalAttempt } from './renewal.js'
+
+export interface BeaconPublicState {
+  descriptor: PoolGameDescriptor | null
+  snapshot: PoolGameSnapshot | null
+  recent: FlipReceipt[]
+  status: 'unconfigured' | 'ready' | 'busy' | 'unavailable'
+  error?: string
+}
+
+export type BeaconReceiptState =
+  | { status: 'settled'; receipt: FlipReceipt }
+  | { status: 'pending' | 'refunded' }
+
+export class BeaconService {
+  private client?: Promise<arkade.Arkade>
+  private timer?: ReturnType<typeof setTimeout>
+  private running = false
+  private stopped = true
+  private priorError?: string
+  private nextMaintenance = 0
+  private registering = false
+  private nextRegistration = 0
+  private registrationDelay = 5000
+  private renewalWatchIds: string[] = []
+  private executorHead?: string
+  private view?: { expires: number; result: Promise<BeaconPublicState> }
+  private readonly recovering = new Map<string, Promise<BeaconReceiptState>>()
+
+  constructor(
+    private readonly wallet: Wallet,
+    private readonly pool: Pick<SQLitePoolRepository, 'bootstrap' | 'activeRenewal'>,
+    private readonly reader: Pick<PoolAdapter, 'read'>,
+    private readonly receipts: Pick<SQLiteBeaconReceipts, 'receipt' | 'recent' | 'save'>,
+    private readonly maintain: (canStart?: PoolRenewalGate) => Promise<void>,
+    private readonly executor?: BeaconExecutorConfig,
+  ) {}
+
+  private async descriptor(): Promise<PoolGameDescriptor | undefined> {
+    const bootstrap = await this.pool.bootstrap()
+    if (bootstrap?.status !== 'ready' || !bootstrap.descriptor_json) return
+    const descriptor = JSON.parse(bootstrap.descriptor_json) as PoolGameDescriptor
+    return descriptor.beacon ? descriptor : undefined
+  }
+
+  private connect(): Promise<arkade.Arkade> {
+    this.client ??= arkade.Arkade.connect({
+      arkade: this.wallet.arkProvider,
+      indexer: this.wallet.indexerProvider,
+      network: this.wallet.network,
+    }).catch(error => {
+      this.client = undefined
+      throw error
+    })
+    return this.client
+  }
+
+  state(refresh = false): Promise<BeaconPublicState> {
+    if (!refresh && this.view && Date.now() < this.view.expires) return this.view.result
+    const view = { expires: Infinity, result: this.readState().finally(() => { view.expires = Date.now() + 300 }) }
+    this.view = view
+    return view.result
+  }
+
+  private async readState(): Promise<BeaconPublicState> {
+    const descriptor = await this.descriptor()
+    if (!descriptor) return { status: 'unconfigured', descriptor: null, snapshot: null, recent: [] }
+    const recent = await this.receipts.recent()
+    try {
+      const snapshot = await this.reader.read(descriptor)
+      if (snapshot) return { status: snapshot.phase === 'idle' ? 'ready' : 'busy', descriptor, snapshot, recent }
+    } catch (error) {
+      this.logError(error)
+    }
+    return { status: 'unavailable', descriptor, snapshot: null, recent, error: 'The current vault state is unavailable' }
+  }
+
+  async receipt(orderTxid: string): Promise<BeaconReceiptState> {
+    const cached = await this.receipts.receipt(orderTxid)
+    if (cached) return { status: 'settled', receipt: cached }
+    const existing = this.recovering.get(orderTxid)
+    if (existing) return existing
+    if (this.recovering.size >= 24) throw new Error('Receipt lookups are busy')
+    const pending = this.recoverReceipt(orderTxid).finally(() => { this.recovering.delete(orderTxid) })
+    this.recovering.set(orderTxid, pending)
+    return pending
+  }
+
+  private async recoverReceipt(orderTxid: string): Promise<BeaconReceiptState> {
+    const descriptor = await this.descriptor()
+    if (!descriptor) return { status: 'pending' }
+    const recovered = await recoverBeaconReceipt(await this.connect(), descriptor, orderTxid)
+    if (!recovered) return { status: 'pending' }
+    if (recovered === 'refunded') return { status: 'refunded' }
+    await this.receipts.save([recovered])
+    return { status: 'settled', receipt: recovered }
+  }
+
+  async tick(): Promise<boolean> {
+    if (this.running) return false
+    this.running = true
+    try {
+      const descriptor = await this.descriptor()
+      if (!descriptor) return false
+      if (Date.now() >= this.nextMaintenance) {
+        this.nextMaintenance = Date.now() + 5000
+        await this.maintain(this.executor ? head => this.canStartLocalRenewal(head) : undefined)
+      }
+      if (await this.pool.activeRenewal()) return false
+      if (this.executor) this.registerRenewals(descriptor, this.executor)
+      const result = await executeBeaconStep(await this.connect(), descriptor)
+      if (result.receipts?.length) await this.receipts.save(result.receipts)
+      if (result.action !== 'waiting') this.view = undefined
+      this.priorError = undefined
+      return result.action !== 'waiting'
+    } finally {
+      this.running = false
+    }
+  }
+
+  private async canStartLocalRenewal(head: PoolGameSnapshot): Promise<boolean> {
+    if (!this.executor) return true
+    const fallbackLead = Math.max(7200, head.recoveryMarginSeconds + 4800) - 600
+    if (head.expiresAt === null || head.expiresAt > Date.now() + fallbackLead * 1000 || this.registering ||
+        (!this.renewalWatchIds.length && !this.nextRegistration)) return false
+    const key = `${head.outpoint.txid}:${head.outpoint.vout}`
+    const attempt = await executorRenewalAttempt(this.executor, this.renewalWatchIds, head.outpoint)
+    if (attempt === 'pending') this.executorHead = key
+    if (attempt === 'clear') this.executorHead = undefined
+    // Arkade accepts one live intent for each outpoint if Executor recovers between this check and registration.
+    return this.executorHead !== key
+  }
+
+  private registerRenewals(descriptor: PoolGameDescriptor, executor: BeaconExecutorConfig): void {
+    if (this.registering || Date.now() < this.nextRegistration) return
+    this.registering = true
+    void this.connect().then(client => registerBeaconRenewals(client, descriptor, executor)).then(registrations => {
+      this.renewalWatchIds = [registrations.idle.id, registrations.funded.id]
+      if (!this.nextRegistration || this.registrationDelay > 5000) {
+        console.log('[beacon] Executor watches active:', Object.values(registrations).map(({ id }) => id).join(', '))
+      }
+      this.registrationDelay = 5000
+      this.nextRegistration = Date.now() + 600_000
+    }).catch(error => {
+      this.logError(error)
+      this.nextRegistration = Date.now() + this.registrationDelay
+      this.registrationDelay = Math.min(this.registrationDelay * 2, 60_000)
+    }).finally(() => { this.registering = false })
+  }
+
+  start(): void {
+    if (!this.stopped) return
+    this.stopped = false
+    const scan = async () => {
+      let delay = 1000
+      try {
+        if (await this.tick()) delay = 100
+      } catch (error) {
+        delay = 3000
+        this.logError(error)
+      }
+      if (!this.stopped) {
+        this.timer = setTimeout(() => { void scan() }, delay)
+        this.timer.unref()
+      }
+    }
+    void scan()
+  }
+
+  stop(): void {
+    this.stopped = true
+    if (this.timer) clearTimeout(this.timer)
+  }
+
+  private logError(error: unknown): void {
+    const message = error instanceof Error ? error.message : String(error)
+    if (this.priorError !== message) console.error('[beacon]', message)
+    this.priorError = message
+  }
+}

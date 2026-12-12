@@ -6,7 +6,7 @@ import express from 'express'
 import request from 'supertest'
 import { base64, hex } from '@scure/base'
 import {
-  ArkAddress, CSVMultisigTapscript, RestEmulatorProvider, RestIndexerProvider, RestOperatorProvider,
+  ArkAddress, CSVMultisigTapscript, REGTEST_EMULATOR_PUBKEY, RestEmulatorProvider, RestIndexerProvider, RestOperatorProvider,
   SingleKey, Transaction, arkade, decodeTapscript, networks,
   type NormalizedExtendedVirtualCoin, type Wallet,
 } from '@arkade-os/sdk'
@@ -59,7 +59,7 @@ it('serves real pool capital and wagers beside normal play, recovering the exact
     await memberWallet.send({ recipients: [{ address: await memberWallet.getAddress(), amount: 100_000 }] })
     memberClient = await arkade.Arkade.connect({
       arkade: new RestOperatorProvider(ARK), indexer: memberWallet.indexerProvider,
-      emulator: new RestEmulatorProvider(EMULATOR), identity: member, network: networks.regtest,
+      emulator: new RestEmulatorProvider(EMULATOR), emulatorPubkey: REGTEST_EMULATOR_PUBKEY, identity: member, network: networks.regtest,
       contractManager: await memberWallet.getContractManager(),
     })
     let apps = applications(server, deps)
@@ -195,7 +195,7 @@ it('serves real pool capital and wagers beside normal play, recovering the exact
     expect(remaining.value - memberShares.value).toBe(Number(redemption.payoutSats))
 
     operatorClient = await arkade.Arkade.connect({
-      arkade: new RestOperatorProvider(ARK), indexer, emulator: new RestEmulatorProvider(EMULATOR),
+      arkade: new RestOperatorProvider(ARK), indexer, emulator: new RestEmulatorProvider(EMULATOR), emulatorPubkey: REGTEST_EMULATOR_PUBKEY,
       identity: deps.identity, network: networks.regtest, contractManager: await deps.wallet.getContractManager(),
     })
     const operatorVault = createPoolGameVault(operatorClient, descriptor)

@@ -1,0 +1,93 @@
+pragma arkade ^0.3.0;
+import { BeaconBatch } from "@arkade-os/spellbook/lib/beacon_batch.ark";
+import { BeaconOrder } from "@arkade-os/spellbook/contracts/beacon_order.ark";
+import { Quicknet } from "@arkade-os/spellbook/lib/quicknet.ark";
+
+contract BeaconArcade(
+  AssetId controlId, AssetId shareId, ScriptPubKey reservePayout,
+  int depositFeeBps, int withdrawalFeeBps, int recoveryMargin, int edgeBps, int maxStakeBps
+) is BeaconBatch(controlId, shareId, reservePayout, depositFeeBps, withdrawalFeeBps, recoveryMargin) {
+  private function prize(int code, int sats) int {
+    int chances = code % 64;
+    if (code <= 1) { chances = 32; }
+    if (code == 2) { chances = 4; }
+    if (code >= 8 && code <= 15) { chances = 8; }
+    if (code >= 128 && code <= 191) { chances = 1; }
+    return sats * 64 * (10000 - edgeBps) / (10000 * chances);
+  }
+
+  private function wins(int code, int roll) bool {
+    return (code <= 1 && roll % 2 == code) ||
+      (code == 2 && roll % 21 == 0) ||
+      (code >= 8 && code <= 15 && roll % 8 == code - 8) ||
+      (code >= 128 && code <= 191 && roll == code - 128) ||
+      (((code >= 65 && code <= 127) || code >= 193) && roll < code % 64);
+  }
+
+  function admit(int round) {
+    control();
+    tail(1);
+    require(tx.inputs[0].packet(35) == 0x00 && tx.packet(35) == 0x01, "idle to funded");
+    require(tx.numInputs >= 2 && tx.numInputs <= 7 && !checkTime(this.expiry - max(6000, recoveryMargin + 3600)), "capacity");
+    require(edgeBps >= 0 && edgeBps <= 1000 && maxStakeBps > 0 && maxStakeBps <= 2000, "immutable game rules");
+    int scheduled = Quicknet.timeOfRound(round);
+    require(checkTime(scheduled - 12) && !checkTime(scheduled - 1), "upcoming round");
+    require(tx.packet(37) == int2bytes(round, 4), "round commitment");
+    bytes orders = tx.packet(36);
+    require(size(orders) == 58 * (tx.numInputs - 1), "one ticket per order");
+    int stakes = 0;
+    int exposure = 0;
+    for (i) in 1..7 {
+      if (i < tx.numInputs) {
+        require(tx.inputs[i].script == new BeaconOrder(controlId, recoveryMargin) && tx.inputs[i].assets.length == 0, "order");
+        bytes ticket = substr(orders, (i - 1) * 58, 58);
+        require(tx.inputs[i].packet(44) == ticket, "ticket");
+        int stake = tx.inputs[i].value;
+        require(stake >= 500 && stake <= 1000000 && substr(ticket, 32, 4) == int2bytes(stake, 4), "stake");
+        int code = bytes2uint(substr(ticket, 36, 1));
+        require(code <= 2 || (code >= 8 && code <= 15) || (code >= 65 && code <= 191) || code >= 193, "selection");
+        int gross = prize(code, stake);
+        require(gross > stake, "positive winnings");
+        exposure = exposure + max(stake, gross - stake);
+        stakes = stakes + stake;
+      }
+    }
+    int nav = tx.inputs[0].value - 330;
+    require(exposure <= nav * maxStakeBps / 10000 && nav + stakes <= 1000000, "aggregate exposure");
+    require(tx.outputs[0].value == tx.inputs[0].value + stakes, "escrow all stakes");
+  }
+
+  function settle(bytes proof) {
+    control();
+    require(tx.numInputs == 1 && tx.inputs[0].packet(35) == 0x01 && tx.packet(35) == 0x00, "funded to idle");
+    require(!tx.packet.has(36) && !tx.packet.has(37), "clear batch");
+    bytes orders = tx.inputs[0].packet(36);
+    int round = bytes2int(tx.inputs[0].packet(37));
+    Quicknet.verify(round, proof);
+    require(tx.packet(45) == proof, "publish proof");
+    int payouts = 0;
+    int output = 1;
+    for (i) in 0..6 {
+      if (size(orders) > 58 * i) {
+        bytes ticket = substr(orders, 58 * i, 58);
+        bytes32 draw = sha256("coinflip/quicknet/v1" + proof + ticket + int2bytes(i, 1));
+        int code = bytes2uint(substr(ticket, 36, 1));
+        if (wins(code, bytes2uint(left(draw, 1)) % 64)) {
+          int payout = prize(code, bytes2int(substr(ticket, 32, 4)));
+          ScriptPubKey winner = {version: 1, program: left(ticket, 32)};
+          require(tx.outputs[output].script == winner && tx.outputs[output].value == payout, "winner payment");
+          payouts = payouts + payout;
+          output = output + 1;
+        }
+      }
+    }
+    require(tx.outputs[0].value == tx.inputs[0].value - payouts, "all remainder stays in vault");
+    tail(output);
+  }
+
+  function renew() {
+    requireRenewal(max(7200, recoveryMargin + 4800));
+    int i = this.activeInputIndex;
+    preserveBatch(i);
+  }
+}

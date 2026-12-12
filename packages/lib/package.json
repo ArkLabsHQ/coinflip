@@ -16,6 +16,26 @@
       "import": "./dist/arkade-win.js",
       "require": "./dist/arkade-win.js"
     },
+    "./beacon": {
+      "types": "./dist/beacon/index.d.ts",
+      "import": "./dist/beacon/index.js",
+      "require": "./dist/beacon/index.js"
+    },
+    "./token-vault": {
+      "types": "./dist/token-vault/index.d.ts",
+      "import": "./dist/token-vault/index.js",
+      "require": "./dist/token-vault/index.js"
+    },
+    "./beacon-vault": {
+      "types": "./dist/beacon-vault.d.ts",
+      "import": "./dist/beacon-vault.js",
+      "require": "./dist/beacon-vault.js"
+    },
+    "./beacon-executor": {
+      "types": "./dist/beacon-executor.d.ts",
+      "import": "./dist/beacon-executor.js",
+      "require": "./dist/beacon-executor.js"
+    },
     "./dist/*": "./dist/*",
     "./package.json": "./package.json"
   },
@@ -24,10 +44,12 @@
     "clean": "node ../../scripts/clean-dist.mjs lib"
   },
   "dependencies": {
-    "@arkade-os/sdk": "0.5.4",
-    "@noble/curves": "^2.0.1",
+    "@arkade-os/spellbook": "0.1.0",
+    "@arkade-os/sdk": "0.5.22",
+    "@noble/curves": "2.5.0",
     "@scure/base": "^2.0.0",
-    "@scure/btc-signer": "^2.0.1"
+    "@scure/btc-signer": "^2.0.1",
+    "@noble/hashes": "2.5.0"
   },
   "devDependencies": {
     "@types/node": "^22.19.15",

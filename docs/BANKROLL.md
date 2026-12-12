@@ -1,6 +1,8 @@
-# Community bankroll
+# Legacy community bankroll
 
-**Play** and **Bankroll** are adjacent modes with separate funds and contracts. Play uses the casino's normal joint pots. `/bankroll` opens the community pool, where members hold issued shares and a pool-backed wager changes their redemption value. Practice and read-only vault inspection remain separate tabs.
+This guide covers existing commit–reveal pools and their recovery paths. The current [Beacon liquidity vault](TOKEN_VAULT.md) uses Quicknet and a separate share series. Existing shares and pending games stay on their original contracts.
+
+`/classic` opens the casino's normal joint pots. `/bankroll` opens the legacy community pool, where members hold issued shares and a pool-backed wager changes their redemption value. Practice and read-only vault inspection remain separate tabs.
 
 New pool contributions and wagers are disabled by default while the fairness policy is unresolved. Two-party commit–reveal protects a bettor against an operator changing its committed secret; it does not protect shareholders against an operator colluding with that bettor. The current contract enforces payouts, supply and accounting, not independent randomness. The admin policy can explicitly select `honest-operator` for a private software proof; that setting does not solve collusion or establish suitability for public deposits. Existing usable idle shares and accrued fees can be redeemed without enabling new admission.
 

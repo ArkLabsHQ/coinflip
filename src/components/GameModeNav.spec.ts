@@ -11,7 +11,7 @@ async function mountNav(path: string, initialized = true) {
   const router = createRouter({
     history: createMemoryHistory(),
     routes: [
-      { path: '/', name: 'play', component: { render: () => h('div') }, meta: { requiresWallet: true } },
+      { path: '/', name: 'beacon', component: { render: () => h('div') } },
       { path: '/bankroll', name: 'bankroll', component: { render: () => h('div') } },
       { path: '/setup', name: 'setup', component: { render: () => h('div') } },
     ],
@@ -29,11 +29,11 @@ async function mountNav(path: string, initialized = true) {
 }
 
 describe('GameModeNav', () => {
-  it('identifies normal play as the current mode', async () => {
+  it('identifies the Beacon table as the current mode', async () => {
     const { host } = await mountNav('/')
     const play = host.querySelector<HTMLAnchorElement>('a[href="/"]')!
     const bankroll = host.querySelector<HTMLAnchorElement>('a[href="/bankroll"]')!
-    expect(play.textContent?.trim()).toBe('Play')
+    expect(play.textContent?.trim()).toBe('Beacon table')
     expect(bankroll.textContent?.trim()).toBe('Bankroll')
     expect(play.getAttribute('aria-current')).toBe('page')
     expect(bankroll.hasAttribute('aria-current')).toBe(false)
@@ -49,13 +49,12 @@ describe('GameModeNav', () => {
     expect(host.querySelector('a[href="/"]')?.hasAttribute('aria-current')).toBe(false)
   })
 
-  it('allows wallet-free bankroll practice while keeping funded play gated', async () => {
+  it('allows visitors without a wallet to return from bankroll to the Beacon table', async () => {
     const { host, router } = await mountNav('/bankroll', false)
     expect(router.currentRoute.value.path).toBe('/bankroll')
     host.querySelector<HTMLAnchorElement>('a[href="/"]')!.click()
-    await vi.waitFor(() => expect(router.currentRoute.value.path).toBe('/setup'))
+    await vi.waitFor(() => expect(router.currentRoute.value.path).toBe('/'))
     await nextTick()
-    expect(router.currentRoute.value.path).toBe('/setup')
-    expect(host.querySelectorAll('[aria-current="page"]')).toHaveLength(0)
+    expect(host.querySelector('a[href="/"]')?.getAttribute('aria-current')).toBe('page')
   })
 })

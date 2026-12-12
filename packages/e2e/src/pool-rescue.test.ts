@@ -1,4 +1,4 @@
-import { arkade, networks, RestEmulatorProvider, RestIndexerProvider, RestOperatorProvider, SingleKey, type Wallet } from '@arkade-os/sdk'
+import { arkade, networks, REGTEST_EMULATOR_PUBKEY, RestEmulatorProvider, RestIndexerProvider, RestOperatorProvider, SingleKey, type Wallet } from '@arkade-os/sdk'
 import {
   bootstrapPool, createPoolGameVault, poolGameSnapshot, readPoolGamePosition, readPoolRenewalPredecessor, renewPool,
   type PoolBootstrapJournal, type PoolRenewalJournal,
@@ -26,7 +26,7 @@ it('lets a non-operator rescue the pool only after admission closes, preserving 
       operatorFeeBps: 2000, minHouseEdgeBps: 100, maxStakeBps: 1000, network: 'regtest', operatorUrl: ARK }, {
       load: async () => bootstrapJournal, save: async value => { bootstrapJournal = structuredClone(value) },
     })
-    const observer = await arkade.Arkade.connect({ arkade: operator, indexer, emulator, network: networks.regtest })
+    const observer = await arkade.Arkade.connect({ arkade: operator, indexer, emulator, emulatorPubkey: REGTEST_EMULATOR_PUBKEY, network: networks.regtest })
     clients.push(observer)
     const contract = createPoolGameVault(observer, descriptor)
     const before = (await readPoolGamePosition(contract, descriptor, indexer))!

@@ -84,16 +84,21 @@ export function fundedPoolContextKey(context: FundedPoolContext): string {
 }
 
 export function reserveFundedPoolInput(wallet: Wallet, id: string, outpoint: PoolOutpoint): VtxoReservation {
+  return reserveFundedPoolInputs(wallet, id, [outpoint])
+}
+
+export function reserveFundedPoolInputs(wallet: Wallet, id: string, outpoints: PoolOutpoint[]): VtxoReservation {
   let holds = walletHolds.get(wallet)
   if (!holds) { holds = new Map(); walletHolds.set(wallet, holds) }
   const existing = holds.get(id)
   if (existing) {
-    if (existing.outpoints.length !== 1 || existing.outpoints[0].txid !== outpoint.txid || existing.outpoints[0].vout !== outpoint.vout) {
+    if (existing.outpoints.length !== outpoints.length || existing.outpoints.some((point, index) =>
+      point.txid !== outpoints[index].txid || point.vout !== outpoints[index].vout)) {
       throw new Error('Pool operation hold does not match its saved input')
     }
     return existing
   }
-  const hold = wallet.reserveVtxos([outpoint])
+  const hold = wallet.reserveVtxos(outpoints)
   holds.set(id, hold)
   return hold
 }
@@ -118,6 +123,10 @@ export async function restorePoolHolds(wallet: Wallet, context: FundedPoolContex
   }
   const { restorePoolInputRenewalHolds } = await import('./fundedPoolInputRenewal')
   await restorePoolInputRenewalHolds(wallet, context)
+  const { restoreBeaconLiquidityHolds } = await import('./beaconLiquidity')
+  restoreBeaconLiquidityHolds(wallet, context)
+  const { restoreBeaconOrder } = await import('./beaconTable')
+  restoreBeaconOrder(wallet, context)
 }
 
 const recordKey = (context: FundedPoolContext, id: string) => `${fundedPoolContextKey(context)}:${id}`

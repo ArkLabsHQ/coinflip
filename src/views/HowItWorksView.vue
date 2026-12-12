@@ -1,7 +1,7 @@
 <template>
   <main class="how page">
     <div class="hiw-wrap">
-      <div class="how-navigation"><router-link to="/" class="back-link">&laquo; Back to play</router-link><GameModeNav /></div>
+      <div class="how-navigation"><router-link to="/classic" class="back-link">&laquo; Back to classic play</router-link><GameModeNav /></div>
       <header>
         <p class="eyebrow">THE JOINT POT</p>
         <h1>Two secrets. One outcome.</h1>

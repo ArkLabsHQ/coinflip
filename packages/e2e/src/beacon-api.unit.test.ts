@@ -1,0 +1,219 @@
+import Database from 'better-sqlite3'
+import express from 'express'
+import request from 'supertest'
+import { arkade, type Wallet } from '@arkade-os/sdk'
+import type { PoolGameDescriptor, PoolGameSnapshot } from 'arkade-coinflip'
+import { executeBeaconStep, recoverBeaconReceipt, type FlipReceipt } from 'arkade-coinflip/dist/beacon-vault.js'
+import { registerBeaconRenewals } from 'arkade-coinflip/dist/beacon-executor.js'
+import {
+  BEACON_SCHEMA, BeaconService, POOL_SCHEMA, PoolService, SQLiteBeaconReceipts, SQLitePoolRepository,
+  createBeaconAdminRoutes, createBeaconRoutes, createPoolAdminRoutes, type AppDeps, type PoolAdapter,
+} from 'arkade-coinflip-server'
+
+jest.mock('arkade-coinflip/dist/beacon-vault.js', () => ({
+  executeBeaconStep: jest.fn(),
+  recoverBeaconReceipt: jest.fn(),
+}))
+jest.mock('arkade-coinflip/dist/beacon-executor.js', () => ({ registerBeaconRenewals: jest.fn() }))
+
+const setup = { name: 'Local Beacon vault', initialNavSats: '100000', beacon: { depositFeeBps: 50, withdrawalFeeBps: 75 } }
+const descriptor: PoolGameDescriptor = {
+  version: 1, name: setup.name, network: 'regtest', operatorUrl: 'http://operator.invalid',
+  controlAssetId: `${'11'.repeat(32)}:0`, shareAssetId: `${'22'.repeat(32)}:1`,
+  operatorPubkey: '33'.repeat(32), operatorPayoutPkScript: `5120${'44'.repeat(32)}`, bootstrapTxid: '55'.repeat(32),
+  operatorFeeBps: 0, minHouseEdgeBps: 100, maxStakeBps: 2000, checkpointPsbts: ['', ''], beacon: setup.beacon,
+}
+const snapshot = {
+  outpoint: { txid: '66'.repeat(32), vout: 0 }, phase: 'idle', navSats: '100000',
+} as PoolGameSnapshot
+const receipt: FlipReceipt = {
+  round: 45, slot: 0, txid: '77'.repeat(32), orderTxid: 'aa'.repeat(32),
+  signature: '89'.repeat(48), randomness: 'ab'.repeat(32), stakeSats: 1000, payoutSats: 1980,
+  side: 'tails', result: 'tails', ticketHex: '10'.repeat(58), edgeBps: 100,
+}
+
+describe('Beacon server lifecycle', () => {
+  let db: Database.Database
+  let pool: SQLitePoolRepository
+  let receipts: SQLiteBeaconReceipts
+  let beacon: BeaconService
+  let app: ReturnType<typeof express>
+  let adapter: { read: jest.Mock; bootstrap: jest.Mock }
+  const maintain = jest.fn(async (_canStart?: (head: PoolGameSnapshot) => Promise<boolean>) => {})
+
+  beforeEach(() => {
+    jest.clearAllMocks()
+    maintain.mockReset().mockResolvedValue(undefined)
+    db = new Database(':memory:')
+    db.exec(POOL_SCHEMA)
+    db.exec(BEACON_SCHEMA)
+    const sql = {
+      run: async (query: string, values: unknown[] = []) => { db.prepare(query).run(...values) },
+      get: async <T>(query: string, values: unknown[] = []) => db.prepare(query).get(...values) as T | undefined,
+      all: async <T>(query: string, values: unknown[] = []) => db.prepare(query).all(...values) as T[],
+    }
+    pool = new SQLitePoolRepository(sql)
+    receipts = new SQLiteBeaconReceipts(sql)
+    adapter = { read: jest.fn().mockResolvedValue(snapshot), bootstrap: jest.fn().mockResolvedValue({ descriptor, snapshot }) }
+    jest.spyOn(arkade.Arkade, 'connect').mockResolvedValue({} as arkade.Arkade)
+    const service = new PoolService({ repos: { config: { get: async () => undefined } } } as unknown as AppDeps, pool, adapter as unknown as PoolAdapter)
+    beacon = new BeaconService({} as Wallet, pool, adapter, receipts, maintain)
+    app = express().use(express.json()).use(createBeaconRoutes(beacon))
+      .use(createBeaconAdminRoutes(service, beacon)).use(createPoolAdminRoutes(service))
+  })
+
+  afterEach(() => {
+    beacon.stop()
+    jest.restoreAllMocks()
+    db.close()
+  })
+
+  it('keeps the existing legacy pool active and refuses a second initialization', async () => {
+    const { beacon: _, ...legacy } = descriptor
+    await pool.beginBootstrap({ name: 'Legacy', initialNavSats: '100000' })
+    await pool.finishBootstrap(legacy)
+    await request(app).get('/api/beacon').expect(200, {
+      status: 'unconfigured', descriptor: null, snapshot: null, recent: [],
+    })
+    await request(app).post('/api/admin/beacon/bootstrap').send(setup).expect(409)
+    expect(await beacon.tick()).toBe(false)
+    expect(adapter.bootstrap).not.toHaveBeenCalled()
+    expect(arkade.Arkade.connect).not.toHaveBeenCalled()
+    expect(maintain).not.toHaveBeenCalled()
+  })
+
+  it('uses the dedicated initialization route and preserves the immutable fee policy', async () => {
+    await request(app).post('/api/admin/pool/bootstrap').send(setup).expect(400)
+    await request(app).post('/api/admin/beacon/bootstrap').send({ ...setup, minHouseEdgeBps: 101 }).expect(400)
+    await request(app).post('/api/admin/beacon/bootstrap').send(setup).expect(200)
+    expect(adapter.bootstrap).toHaveBeenCalledWith(
+      { ...setup, operatorFeeBps: 0, minHouseEdgeBps: 100, maxStakeBps: 2000 }, expect.anything(),
+    )
+    await request(app).post('/api/admin/beacon/bootstrap').send(setup).expect(200)
+    await request(app).post('/api/admin/beacon/bootstrap').send({ ...setup, beacon: { ...setup.beacon, depositFeeBps: 99 } }).expect(409)
+    await request(app).post('/api/admin/beacon/bootstrap').send({ ...setup, beacon: { ...setup.beacon, games: 2 } }).expect(409)
+    expect(adapter.bootstrap).toHaveBeenCalledTimes(1)
+    expect((await request(app).get('/api/beacon').expect(200)).body).toMatchObject({ status: 'ready', descriptor, snapshot })
+  })
+
+  it('persists the selected arcade policy and rejects unknown game versions before funding', async () => {
+    const beacon = { ...setup.beacon, games: 2 as const }
+    const arcade = { ...descriptor, beacon }
+    adapter.bootstrap.mockResolvedValue({ descriptor: arcade, snapshot })
+    const init = (games: unknown) => request(app).post('/api/admin/beacon/bootstrap')
+      .send({ ...setup, beacon: { ...setup.beacon, games } })
+    for (const invalid of [1, 3, '2', null]) {
+      const result = await init(invalid).expect(400)
+      expect(result.body.error).toMatch(/Unsupported Beacon games version/)
+    }
+    expect(adapter.bootstrap).not.toHaveBeenCalled()
+    await request(app).post('/api/admin/beacon/bootstrap')
+      .send({ ...setup, beacon: { ...beacon, redundant: true } }).expect(200)
+    expect(adapter.bootstrap).toHaveBeenCalledWith(
+      { ...setup, beacon, operatorFeeBps: 0, minHouseEdgeBps: 100, maxStakeBps: 2000 }, expect.anything(),
+    )
+    expect((await request(app).get('/api/beacon').expect(200)).body).toMatchObject({ status: 'ready', descriptor: arcade })
+    const saved = await pool.bootstrap()
+    expect(JSON.parse(saved!.request_json).beacon).toEqual(beacon)
+    expect(JSON.parse(saved!.descriptor_json!).beacon).toEqual(beacon)
+    await init(2).expect(200)
+    await request(app).post('/api/admin/beacon/bootstrap').send(setup).expect(409)
+    expect(adapter.bootstrap).toHaveBeenCalledTimes(1)
+  })
+
+  it('keeps the arcade selection and draw in latest and indexed receipts', async () => {
+    const arcadeReceipt = { ...receipt, code: 128, roll: 63 }
+    await receipts.save([arcadeReceipt])
+    await request(app).get(`/api/beacon/receipts/${receipt.orderTxid}`).expect(200, {
+      status: 'settled', receipt: arcadeReceipt,
+    })
+    expect(await receipts.recent()).toEqual([arcadeReceipt])
+  })
+
+  it('runs one executor at a time and stores the receipts by order identity', async () => {
+    await pool.beginBootstrap(setup)
+    await pool.finishBootstrap(descriptor)
+    let entered!: () => void
+    const executing = new Promise<void>(resolve => { entered = resolve })
+    let settle!: () => void
+    jest.mocked(executeBeaconStep).mockImplementationOnce(async () => {
+      entered()
+      await new Promise<void>(resolve => { settle = resolve })
+      return { action: 'settled', txid: receipt.txid, receipts: [receipt] }
+    })
+    const first = beacon.tick()
+    await executing
+    expect(await beacon.tick()).toBe(false)
+    settle()
+    expect(await first).toBe(true)
+    expect(maintain).toHaveBeenCalledTimes(1)
+    expect(executeBeaconStep).toHaveBeenCalledTimes(1)
+    await receipts.save([receipt])
+    expect(await receipts.recent()).toEqual([receipt])
+    await request(app).get(`/api/beacon/receipts/${receipt.orderTxid.toUpperCase()}`).expect(200, { status: 'settled', receipt })
+    expect(recoverBeaconReceipt).not.toHaveBeenCalled()
+  })
+
+  it('reconstructs an indexed receipt missing from the database and persists it', async () => {
+    await pool.beginBootstrap(setup)
+    await pool.finishBootstrap(descriptor)
+    jest.mocked(recoverBeaconReceipt).mockResolvedValueOnce(receipt).mockResolvedValueOnce('refunded')
+    await request(app).get('/api/beacon/receipts/invalid').expect(400)
+    await request(app).get(`/api/beacon/receipts/${receipt.orderTxid}`).expect(200, { status: 'settled', receipt })
+    expect(await receipts.receipt(receipt.orderTxid)).toEqual(receipt)
+    await request(app).get(`/api/beacon/receipts/${'bb'.repeat(32)}`).expect(200, { status: 'refunded' })
+    expect(recoverBeaconReceipt).toHaveBeenCalledTimes(2)
+  })
+
+  it('lets the game executor run while the independent renewal watches are registering', async () => {
+    await pool.beginBootstrap(setup)
+    await pool.finishBootstrap(descriptor)
+    let confirmed!: (registrations: Awaited<ReturnType<typeof registerBeaconRenewals>>) => void
+    jest.mocked(registerBeaconRenewals).mockImplementationOnce(() => new Promise(resolve => { confirmed = resolve }))
+    jest.mocked(executeBeaconStep).mockResolvedValue({ action: 'waiting' })
+    const config = { publicUrl: 'https://executor.invalid', adminUrl: 'http://127.0.0.1:7088' }
+    beacon = new BeaconService({} as Wallet, pool, adapter, receipts, maintain, config)
+    expect(await beacon.tick()).toBe(false)
+    expect(await beacon.tick()).toBe(false)
+    expect(executeBeaconStep).toHaveBeenCalledTimes(2)
+    expect(maintain).toHaveBeenCalledWith(expect.any(Function))
+    expect(registerBeaconRenewals).toHaveBeenCalledTimes(1)
+    expect(registerBeaconRenewals).toHaveBeenCalledWith(expect.anything(), descriptor, config)
+    const active = { id: '1', address: 'regtest', templateId: 'aa'.repeat(32) }
+    confirmed({ funded: active, idle: active, orders: active, members: active })
+  })
+
+  it('only starts local fallback after the handoff window and without a known Executor attempt for the head', async () => {
+    await pool.beginBootstrap(setup)
+    await pool.finishBootstrap(descriptor)
+    const now = jest.spyOn(Date, 'now').mockReturnValue(1_800_000_000_000)
+    const head = { ...snapshot, recoveryMarginSeconds: 2400, expiresAt: Date.now() + 6_615_000 }
+    const decisions: boolean[] = []
+    maintain.mockImplementation(async canStart => { decisions.push(await canStart!(head)) })
+    const configFetch = jest.fn(async () => Response.json({
+      attempts: [{ status: 'submitted', coins: [`${head.outpoint.txid}:${head.outpoint.vout}`] }],
+    }))
+    const active = { id: '1', address: 'regtest', templateId: 'aa'.repeat(32) }
+    jest.mocked(registerBeaconRenewals).mockResolvedValueOnce({ funded: active, idle: active, orders: active, members: active })
+    jest.mocked(executeBeaconStep).mockResolvedValue({ action: 'waiting' })
+    beacon = new BeaconService({} as Wallet, pool, adapter, receipts, maintain, {
+      publicUrl: 'https://executor.invalid', adminUrl: 'http://127.0.0.1:7088', fetch: configFetch,
+    })
+    await beacon.tick()
+    expect(decisions).toEqual([false])
+    expect(configFetch).not.toHaveBeenCalled()
+    await new Promise<void>(resolve => setImmediate(resolve))
+    now.mockReturnValue(Date.now() + 20_000)
+    await beacon.tick()
+    expect(decisions).toEqual([false, false])
+    expect(configFetch).toHaveBeenCalledTimes(2)
+    configFetch.mockRejectedValueOnce(new Error('Executor offline')).mockRejectedValueOnce(new Error('Executor offline'))
+    now.mockReturnValue(Date.now() + 5000)
+    await beacon.tick()
+    expect(decisions).toEqual([false, false, false])
+    configFetch.mockImplementation(async () => Response.json({ attempts: [{ status: 'failed', coins: [`${head.outpoint.txid}:0`] }] }))
+    now.mockReturnValue(Date.now() + 5000)
+    await beacon.tick()
+    expect(decisions).toEqual([false, false, false, true])
+  })
+})

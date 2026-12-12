@@ -11,6 +11,7 @@
 import type { OperatorInfo, Identity, IContractManager, Wallet } from '@arkade-os/sdk'
 import type { Repos } from './repositories/types.js'
 import type { PoolService } from './pool/service.js'
+import type { BeaconService } from './beacon/service.js'
 
 export interface AppDeps {
   repos: Repos
@@ -26,6 +27,7 @@ export interface AppDeps {
    */
   contractManager?: IContractManager
   pool?: PoolService
+  beacon?: BeaconService
 }
 
 /** Subset of AppDeps available before the wallet boots — used by initHouseWallet. */

@@ -30,6 +30,9 @@ import { SQLitePoolRepository } from './pool/repository.js'
 import { PoolService } from './pool/service.js'
 import { makePoolAdapter } from './pool/adapter.js'
 import { createPoolRoutes, createPoolAdminRoutes } from './pool/routes.js'
+import { SQLiteBeaconReceipts } from './beacon/repository.js'
+import { BeaconService } from './beacon/service.js'
+import { createBeaconRoutes, createBeaconAdminRoutes } from './beacon/routes.js'
 
 // Re-exports for in-process consumers (tests / embedded use). Keeping these
 // in the main entry rather than a separate `bootstrap.ts` so a test can do
@@ -72,6 +75,9 @@ export { PoolService, PoolError } from './pool/service.js'
 export { SQLitePoolRepository, POOL_SCHEMA } from './pool/repository.js'
 export { createPoolRoutes, createPoolAdminRoutes } from './pool/routes.js'
 export type { PoolAdapter } from './pool/adapter.js'
+export { SQLiteBeaconReceipts, BEACON_SCHEMA } from './beacon/repository.js'
+export { BeaconService, type BeaconPublicState, type BeaconReceiptState } from './beacon/service.js'
+export { createBeaconRoutes, createBeaconAdminRoutes } from './beacon/routes.js'
 
 const PUBLIC_PORT = parseInt(process.env.PUBLIC_PORT || '3001', 10)
 const PUBLIC_HOST = process.env.PUBLIC_HOST || '0.0.0.0'
@@ -104,8 +110,17 @@ export async function bootstrapDeps(options: BootstrapOptions = {}): Promise<App
   } catch (err) {
     console.warn('[contract] getContractManager failed; continuing without eager contract watch:', err instanceof Error ? err.message : err)
   }
-  deps.pool = new PoolService(deps, new SQLitePoolRepository(getSqlExecutor()), makePoolAdapter(deps))
-  await deps.pool.restoreStartupHolds()
+  const executor = getSqlExecutor()
+  const poolRepo = new SQLitePoolRepository(executor)
+  const poolAdapter = makePoolAdapter(deps)
+  const pool = new PoolService(deps, poolRepo, poolAdapter)
+  deps.pool = pool
+  const publicUrl = process.env.BEACON_EXECUTOR_URL?.trim()
+  const adminUrl = process.env.BEACON_EXECUTOR_ADMIN_URL?.trim()
+  if (!!publicUrl !== !!adminUrl) console.warn('[beacon] Both Executor URLs are needed for delegation; using local vault renewal')
+  deps.beacon = new BeaconService(wallet, poolRepo, poolAdapter, new SQLiteBeaconReceipts(executor),
+    canStart => pool.maintain('beacon', canStart), publicUrl && adminUrl ? { publicUrl, adminUrl } : undefined)
+  await pool.restoreStartupHolds()
   return deps
 }
 
@@ -142,6 +157,7 @@ async function main() {
     deps.pool!.reconcile().catch(error => console.error('[pool] reconcile:', error instanceof Error ? error.message : error))
       .finally(() => { poolTickRunning = false })
   }, 5000)
+  deps.beacon!.start()
 
   // Public API server
   const publicApp = express()
@@ -156,6 +172,7 @@ async function main() {
   publicApp.use(createPublicRoutes(deps))
   publicApp.use(createV4Routes(deps))
   publicApp.use(createPoolRoutes(deps.pool!))
+  publicApp.use(createBeaconRoutes(deps.beacon!))
 
   // Single-image mode: when CLIENT_DIR is set (the bundled image), the public
   // port also serves the built Vue client + an SPA fallback, so the player gets
@@ -183,6 +200,7 @@ async function main() {
 
   adminApp.use(createAdminRoutes(deps))
   adminApp.use(createPoolAdminRoutes(deps.pool!))
+  adminApp.use(createBeaconAdminRoutes(deps.pool!, deps.beacon!))
 
   const ADMIN_HOST = process.env.ADMIN_HOST || '127.0.0.1'
   adminApp.listen(ADMIN_PORT, ADMIN_HOST, () => {
@@ -194,6 +212,7 @@ async function main() {
   // file plus an un-applied -wal sidecar.
   const shutdown = (sig: string) => {
     clearInterval(poolTimer)
+    deps.beacon!.stop()
     console.log(`Received ${sig} — closing database and exiting.`)
     try { closeDb() } catch (err) { console.error('closeDb failed:', err) }
     process.exit(0)

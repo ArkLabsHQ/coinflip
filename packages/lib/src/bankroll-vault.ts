@@ -28,7 +28,7 @@ const MAX_MONEY = 2_100_000_000_000_000n
 const STATE_PACKET = 32
 const { AssetId, AssetRefType, AssetInputType, AssetGroup, AssetInput, AssetOutput, Packet } = asset
 
-export const bankrollVaultProgram = arkade.programFromArtifact(artifact)
+export const bankrollVaultProgram = arkade.programFromArtifact(artifact, { singleOperatorKey: false })
 
 function bounded(value: bigint, min: bigint, max: bigint, name: string): void {
   if (typeof value !== 'bigint' || value < min || value > max) throw new Error(`Invalid ${name}`)
@@ -172,7 +172,7 @@ export function buildBankrollSubscription(
     AssetGroup.create(control, null, [AssetInput.create(0, 1n)], [AssetOutput.create(0, 1n)], []),
     AssetGroup.create(shares, null, [], [AssetOutput.create(1, mintedShares)], []),
   ])
-  const builder = contract.functions.subscribe(deposit, minimum)
+  const builder = contract.functions.subscribe({ arkadeScript: [deposit, minimum] })
     .from({ ...position.coin, sourceTx: position.sourceTx }).fund([input])
     .to([{ script: contract.pkScript, amount: position.navSats + deposit },
       { script, amount: BigInt(member.value) - deposit }])
@@ -201,7 +201,7 @@ export function buildBankrollRedemption(
     AssetGroup.create(control, null, [AssetInput.create(0, 1n)], nextSupply ? [AssetOutput.create(0, 1n)] : [], []),
     AssetGroup.create(shares, null, [AssetInput.create(1, held)], remaining ? [AssetOutput.create(1, remaining)] : [], []),
   ])
-  const builder = contract.functions.redeem(burnShares, minimum)
+  const builder = contract.functions.redeem({ arkadeScript: [burnShares, minimum] })
     .from({ ...position.coin, sourceTx: position.sourceTx }).fund([input]).withPacket(packet)
   if (nextSupply === 0n) {
     builder.to(script, BigInt(member.value) + position.navSats)

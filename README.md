@@ -1,12 +1,39 @@
 # CoinFlip
 
-Bitcoin games on [Arkade](https://arkadeos.com), with two-party commit–reveal and payouts checked by compiled Arkade Script contracts. Coin, dice, slot, roulette and rocket are different presentations of the same joint-pot game.
+The Arcade at `/` offers slots, coinflip, dice, wheel, rocket and a fixed-odds lottery against a shared Bitcoin vault. Each ticket fixes the stake, game and selection before the draw. Up to six independently funded orders enter one batch before a future drand Quicknet round. A single BLS proof settles all winners, with no player reveal or house secret. Guests can start in Practice while the vault connects. During a live draw, switch games to keep practicing and use **View result** to return to the verified ticket. The wallet stays in a drawer.
 
-**Play** uses the casino's normal house bankroll. **Bankroll**, beside it at `/bankroll`, supports shared capital, issued shares, pool-backed wagers, loss carryforward, operator fees and redemptions through a separate compiled vault. Exact previews cover share issuance/burns and any additional transaction needed to return spendable wallet change. The wallet keeps pool equity separate from spendable Bitcoin. Practice and read-only capital-vault inspection remain separate tabs.
+At `/pool`, LPs buy and redeem transferable shares. Net asset value moves with game outcomes. Entry and exit fees stay in the pool. The contract address commits to the payout formula, exposure ceiling, fees and share IDs.
 
-New pool contributions and wagers are closed by default while fairness assumptions are unresolved. Commit–reveal does not protect shareholders against an operator colluding with a bettor; explicitly selecting `honest-operator` enables that trust model, not independent randomness. Existing usable shares can be redeemed and accrued fees collected without enabling new admission. There is no unilateral shareholder Bitcoin exit if the Arkade operator disappears. See [docs/BANKROLL.md](docs/BANKROLL.md) for accounting, cash release, recovery and the remaining trust limits.
+**Trust boundary.** The casino coordinator cannot change a protocol-valid payout. The Arkade operator still controls the signing key and clock, and must enforce the VM. Public randomness does not give a unilateral Bitcoin exit or guarantee availability. Executor watches require an online operator and a compatible fee policy. Use regtest while evaluating these assumptions.
 
-## Game flow
+- [Start a funded local table](docs/REGTEST_BEACON.md)
+- [Compare all six games, odds and exposure limits](docs/ARCADE.md)
+- [Verify a draw, inspect the contracts and recover an order](docs/BEACON.md)
+- [Understand shares, fees, and liquidity recovery](docs/TOKEN_VAULT.md)
+
+## Run the table
+
+With Docker Compose and Node 22.13 through 26, run the following from the repository root.
+
+```sh
+npm ci --include=dev
+npm run build:server
+node scripts/beacon-local.mjs
+```
+
+Open [the local table](http://127.0.0.1:49113/). Guests start in practice mode. Choose **Live** to play on regtest. The preview creates or reuses an isolated regtest installation and contacts public drand relays for signed rounds. Use `--games 1` to reopen the coin-only Beacon table on port 49013. Keep the private admin and Executor admin listeners on a trusted network.
+
+Run `npm run test:arcade` with the preview open to [test all six games in headless Chrome](docs/REGTEST_BEACON.md#automated-browser-walkthrough), including wallet setup, funded wagers, receipts and LP redemption.
+
+## Classic games and recovery
+
+The original coin, dice, slot, roulette and rocket games are still available at `/classic`. They use a separate two-party commit–reveal protocol. Existing vaults keep their original scripts, addresses and recovery paths. A fresh Beacon deployment has its own database and asset IDs. Never replace a live vault’s data directory to upgrade its rules.
+
+**Classic play** uses the casino's normal house bankroll. **Legacy pool** at `/bankroll` supports shared capital, issued shares, pool-backed wagers, loss carryforward, operator fees and redemptions through a separate compiled vault. Exact previews cover share issuance/burns and any additional transaction needed to return spendable wallet change. The wallet keeps pool equity separate from spendable Bitcoin. Practice and read-only capital-vault inspection remain separate tabs.
+
+New legacy pool contributions and wagers are closed by default while fairness assumptions are unresolved. Commit–reveal does not protect shareholders against an operator colluding with a bettor; explicitly selecting `honest-operator` enables that trust model, not independent randomness. Existing usable shares can be redeemed and accrued fees collected without enabling new admission. There is no unilateral shareholder Bitcoin exit if the Arkade operator disappears. See [docs/BANKROLL.md](docs/BANKROLL.md) for accounting, cash release, recovery and the remaining trust limits.
+
+### Classic game flow
 
 1. The player and house commit to `SHA256(digit || salt)` before revealing either secret. The odds, stakes and payout scripts are fixed in the contract.
 2. Both parties sign one cofund transaction that puts their stakes into a single pot. Each signs its own inputs and checkpoints.
@@ -21,25 +48,28 @@ See [the protocol](docs/PROTOCOL.md) for exact paths and [the demo](DEMO.md) for
 
 | Path | Responsibility |
 | --- | --- |
-| `contracts/` | Normal pot/contest, community pool and capital-only contracts in `.ark` |
+| `contracts/` | CoinFlip Beacon vaults, legacy pot and capital vaults |
+| `vendor/` | Pinned Spellbook package with reusable Arkade sources and TypeScript helpers |
 | `packages/lib/` | Generated artifacts, SDK program adapters, transaction builders, shared game types and pool accounting |
 | `packages/server/` | House wallet, public game API, admin UI, SQLite state and denomination planning |
 | `src/` | Vue client, SDK wallet, swaps, LNURL, funded community pool, practice and read-only vault observation |
 | `packages/e2e/` | Package unit tests and live game/payment integration tests |
 | `spec/tla/` | Bounded funding and community-bankroll coordination models and guard mutations |
 
-The app uses `@arkade-os/sdk` 0.5.4, `@arkade-os/swap` 0.1.4 and `@arkade-os/lnurl-client` 0.9.2. SDK VTXO holds protect game funding from concurrent wallet sends and renewal. The application retains its denomination planner and game-liability accounting, and reconstructs unresolved holds from durable games on startup. Before broadcast, an atomic database claim records the cofund transaction identity; an ambiguous response preserves its holds and expiry protection. The client can retry that same transaction. There is no automatic worker that resolves every ambiguous submission, so capacity can remain held pending client or operator recovery.
+The app uses `@arkade-os/sdk` 0.5.22, `@arkade-os/swap` 0.1.24 and `@arkade-os/lnurl-client` 0.9.4. SDK VTXO holds protect game funding from concurrent wallet sends and renewal. The application retains its denomination planner and game-liability accounting, and reconstructs unresolved holds from durable games on startup. Before broadcast, an atomic database claim records the cofund transaction identity; an ambiguous response preserves its holds and expiry protection. The client can retry that same transaction. There is no automatic worker that resolves every ambiguous submission, so capacity can remain held pending client or operator recovery.
 
-Community-pool inputs use an authenticated staging covenant and recovery margins derived from the operator's time-based CSV delay. Pool renewal requires the pool operator, Arkade operator and emulator together. Bounded event replay cannot recover every interrupted signing session; missing registration or aggregate data can retain funds and holds pending operator recovery. See [BANKROLL.md](docs/BANKROLL.md) for the renewal proofs and outage limits.
+Legacy community-pool inputs use an authenticated staging covenant and recovery margins derived from the operator's time-based CSV delay. Pool renewal requires the pool operator, Arkade operator and emulator together. Bounded event replay cannot recover every interrupted signing session; missing registration or aggregate data can retain funds and holds pending operator recovery. See [BANKROLL.md](docs/BANKROLL.md) for the renewal proofs and outage limits.
 
 ## Install and build
 
-Use Node 22.12 or newer. Install once from the repository root; npm workspaces and one root lockfile cover the client, library, server and tests.
+Use Node 22.13 through 26. Install from the repository root. npm workspaces and one root lockfile cover the client, library, server and tests.
 
 ```sh
 npm ci --include=dev
 npm run build
 ```
+
+The root lockfile pins the [local Spellbook package archive](vendor/arkade-os-spellbook-0.1.0-bfb310477820.tgz). This unpublished build comes from [Spellbook PR #1379](https://github.com/arkade-os/ts-sdk/pull/1379) at [6ee02db4](https://github.com/arkade-os/ts-sdk/commit/6ee02db460832dab57bc8d14a0d19b3f151a0508). The archive lets npm install it without a separate SDK checkout. The installed package's README at `node_modules/@arkade-os/spellbook/README.md` documents its imports and compiler compatibility.
 
 The frontend build first builds the library and server, including the server types used by the retained live fixtures. Use `npm run build:server` for a server-only build.
 
@@ -54,7 +84,7 @@ npm run serve
 
 The client runs at `http://localhost:8080`; Vite proxies `/api` to `http://localhost:3001`. The house and player wallets need funds before normal play.
 
-## Local regtest
+## Classic regtest
 
 Docker is required. The wrapper checks out a pinned `ArkLabsHQ/arkade-regtest` revision under ignored `.research/regtest`; it does not use or change the older `arkade-regtest/` submodule.
 
@@ -81,14 +111,14 @@ Stop containers while preserving data with `npm run regtest -- stop`. `npm run r
 
 ## Contract artifacts
 
-The checked-in JSON files are compiler output, loaded with the SDK's `programFromArtifact`. The generation script pins compiler commit `5ff97f8f04a77163e21426db59259a80e3ae400a`. Rust and Git are needed only to regenerate or check the artifacts:
+The checked-in JSON files are compiler output, loaded with the SDK's `programFromArtifact`. The generation script pins compiler `e8a463b13e907c86359873f19dd9a1ebb0b1df5e` for Beacon and `5ff97f8f04a77163e21426db59259a80e3ae400a` for legacy addresses. The Beacon compiler resolves imported Spellbook sources from `node_modules`. Install the dependencies before regenerating or checking the artifacts with Rust and Git.
 
 ```sh
 npm run contracts:build
 npm run contracts:check
 ```
 
-Change `.ark` sources, regenerate their artifacts, and review the resulting programs together. Hand editing artifact JSON is not supported. The source bundle in each artifact preserves its imported `.ark` files.
+Change `.ark` sources, regenerate their artifacts, and review the resulting programs together. The source bundle in each artifact preserves its imported `.ark` files. The check compares normalized artifacts, and the compiler script requires the existing Beacon program hashes to stay stable. A new spend program needs a new contract version that preserves recovery for the existing one. See the [contract layout](contracts/README.md#beacon).
 
 ## Validation
 
@@ -123,7 +153,8 @@ Only the cooperative-exit job uses a 180-block tree and five-block operator exit
 | `ARK_SERVER_PUBLIC_URL` | Operator URL advertised to the browser when the server uses an internal hostname |
 | `ESPLORA_URL` | Optional onchain provider override |
 | `ESPLORA_PUBLIC_URL` | Browser-reachable onchain provider URL when the backend URL is internal |
-| `EMULATOR_URL` | Emulator reached by the server; required to create games |
+| `BEACON_EXECUTOR_URL` / `BEACON_EXECUTOR_ADMIN_URL` | Matched public and private Executor listeners for Beacon renewal |
+| `EMULATOR_URL` | Legacy emulator reached by the server for classic games |
 | `EMULATOR_PUBLIC_URL` | Emulator URL reached by the browser; defaults to `EMULATOR_URL` |
 | `PUBLIC_PORT` | Public API port, default 3001 |
 | `ADMIN_PORT` / `ADMIN_HOST` | Admin listener, default `127.0.0.1:3002` |
@@ -140,7 +171,7 @@ The bundled image serves the client and API on port 3000:
 docker compose -f docker-compose.bundle.yml up --build
 ```
 
-The image includes both modes. Pool setup and its explicit fairness policy remain separate admin actions; deployment alone does not open community admission.
+The image includes both protocols. A fresh Beacon vault requires explicit admin bootstrap. Legacy pool admission retains its separate fairness policy.
 
 ## License
 

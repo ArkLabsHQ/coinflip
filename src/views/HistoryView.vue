@@ -4,7 +4,7 @@
     <div class="casino-card-glow history-card">
       <GameHistoryList :games="games" />
     </div>
-    <router-link to="/" class="btn-outline">Back to Play</router-link>
+    <router-link to="/classic" class="btn-outline">Back to classic play</router-link>
   </div>
 </template>
 

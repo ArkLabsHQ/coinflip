@@ -10,6 +10,7 @@ import type { PoolOperationRow, SQLitePoolRepository } from './repository.js'
 
 export const POOL_MIN_TTL_SECONDS = 6000
 export const POOL_GAME_FINAL_SECONDS = 3600
+export type PoolRenewalGate = (head: PoolGameSnapshot) => Promise<boolean>
 function requiredCapitalLifetimeSeconds(snapshot: PoolGameSnapshot): number {
   const minimum = snapshot.requiredLifetimeSeconds, margin = snapshot.recoveryMarginSeconds
   return Number.isSafeInteger(minimum) && Number.isSafeInteger(margin) && margin >= 2400 &&
@@ -44,7 +45,7 @@ export class PoolRenewalSupervisor {
     this.adapter.restoreRenewalHolds(JSON.parse(row.renewal_journal_json) as PoolRenewalJournal)
   }
 
-  async tick(): Promise<void> {
+  async tick(canStart?: PoolRenewalGate): Promise<void> {
     if (this.running) return
     this.running = true
     let claimed: PoolOperationRow | undefined
@@ -54,13 +55,14 @@ export class PoolRenewalSupervisor {
       const descriptor = JSON.parse(bootstrap.descriptor_json) as PoolGameDescriptor
       claimed = await this.repo.activeRenewal()
       if (!claimed) {
-        if (!await this.adapter.available()) return
+        if (!descriptor.beacon && !await this.adapter.available()) return
         const head = await this.adapter.read(descriptor)
         const required = head ? requiredGameLifetimeSeconds(head) + 300 : Infinity
         const configured = Number(await this.deps.repos.config.get('pool_renewal_lead_seconds') ?? required)
         const lead = Number.isSafeInteger(configured) && configured >= required ? configured : required
         if (!head || head.expiresAtHeight !== null || head.expiresAt === null || !Number.isFinite(lead) ||
             head.expiresAt > Date.now() + lead * 1000) return
+        if (canStart && !await canStart(head)) return
         const operationId = `renew:${randomUUID()}`
         if (!await this.repo.claimRenewal(operationId, head.outpoint)) return
         claimed = (await this.repo.operation(operationId))!

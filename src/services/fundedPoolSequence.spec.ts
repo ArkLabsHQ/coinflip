@@ -44,7 +44,7 @@ it('prebuilds real-artifact sequential redemptions from a future locally approve
     sources.set(funding.id, funding)
     return { txid: funding.id, vout: 0, value: 330, script: hex.encode(locking.pkScript), assets: [{ assetId: shares.toString(), amount: 50000000n }],
       isUnrolled: false, isSpent: false, isSwept: false, expiresAt: new Date(Date.now() + 604_800_000), createdAt: new Date(), status: { confirmed: false },
-      tapTree: locking.encode(), forfeitTapLeafScript: locking.forfeit(), intentTapLeafScript: locking.forfeit() } as NormalizedExtendedVirtualCoin
+      tapTree: locking.encode(), forfeitTapLeafScript: locking.forfeit(), proofTapLeafScript: locking.forfeit() } as NormalizedExtendedVirtualCoin
   })
   const owner = SingleKey.fromHex(hex.encode(key(1))), authorization = { validUntil: Math.floor(Date.now() / 1000) + 60, minTTL: poolInputPolicy(client).minTTL }
   const stagedFirst = buildPoolFreshStage(client, descriptor, members[0], await owner.xOnlyPublicKey(), locking.pkScript, authorization)

@@ -1,5 +1,5 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto'
-import { computeHouseStake, determineWinnerV3, quotePoolEconomics, randomUniformInt } from 'arkade-coinflip'
+import { computeHouseStake, determineWinnerV3, quotePoolEconomics, randomUniformInt, validateBeaconVaultPolicy } from 'arkade-coinflip'
 import type { PoolBootstrapRequest, PoolGameDescriptor, PoolGameSummary, PoolOperationResponse, PoolPrepareRequest,
   PoolPreparedGame, PoolPublicResponse, PoolRevealResponse, PoolSubmitRequest, PoolOperatorActionRequest, PoolOperatorPosition, PoolGameSnapshot } from 'arkade-coinflip'
 import type { AppDeps } from '../deps.js'
@@ -7,7 +7,7 @@ import { KeyedMutex } from '../vtxo-pool.js'
 import type { PoolAdapter, PoolInputReservation, PoolOperatorStage } from './adapter.js'
 import type { PoolBootstrapJournal } from 'arkade-coinflip/dist/pool-game-vault.js'
 import { SQLitePoolRepository, type PoolGameRow, type PoolOperationRow, type PoolRelay } from './repository.js'
-import { capitalReady, POOL_GAME_FINAL_SECONDS, PoolRenewalSupervisor, requiredGameLifetimeSeconds } from './renewal.js'
+import { capitalReady, POOL_GAME_FINAL_SECONDS, PoolRenewalSupervisor, requiredGameLifetimeSeconds, type PoolRenewalGate } from './renewal.js'
 import { PoolInputMaintenance } from './input-maintenance.js'
 
 export class PoolError extends Error {
@@ -53,6 +53,7 @@ const lossBreakerBps = Number(process.env.POOL_LOSS_BREAKER_BPS ?? 2000)
 
 export class PoolService {
   private readonly locks = new KeyedMutex()
+  private readonly bootstrapLock = new KeyedMutex()
   private readonly operationHolds = new Map<string, PoolInputReservation>()
   private readonly renewal: PoolRenewalSupervisor
   private readonly inputMaintenance: PoolInputMaintenance
@@ -91,7 +92,14 @@ export class PoolService {
     }
   }
 
-  async maintain(): Promise<void> {
+  async maintain(mode: 'legacy' | 'beacon' = 'legacy', canStart?: PoolRenewalGate): Promise<void> {
+    const saved = (await this.repo.bootstrap())?.descriptor_json
+    const beacon = !!(saved && (JSON.parse(saved) as PoolGameDescriptor).beacon)
+    if (beacon) {
+      if (mode === 'beacon') await this.renewal.tick(canStart)
+      return
+    }
+    if (mode === 'beacon') return
     const results = await Promise.allSettled([this.renewal.tick(), this.inputMaintenance.tick()])
     const failed = results.flatMap((result, index) => result.status === 'rejected' ? [`${index ? 'inputs' : 'head'}: ${text(result.reason)}`] : [])
     if (failed.length) throw new Error(failed.join('; '))
@@ -102,7 +110,7 @@ export class PoolService {
     const empty: PoolOperatorPosition = { head: state.head, coins: [], totalShares: '0', totalEquitySats: '0',
       feeSweepSats: state.head?.accruedFeesSats ?? '0', inputRenewal: await this.inputMaintenance.state(), capabilities: { redeem: false, sweepFees: false,
         reason: state.error || state.capabilities.reason } }
-    if (!state.descriptor || !state.head) return empty
+    if (!state.descriptor || !state.head || state.descriptor.beacon) return empty
     const coins = await this.adapter.operatorCoins(state.descriptor, state.head)
     const available = await this.adapter.available()
     const active = (await this.repo.activeClaims()).some(operation => sameHead(state.head!.outpoint, { txid: operation.head_txid, vout: operation.head_vout }))
@@ -128,6 +136,7 @@ export class PoolService {
     } else if (request.command?.kind !== 'sweepFees') fail('Unsupported operator action')
     return this.locks.runExclusive(request.operationId, async () => {
       const descriptor = await this.descriptor()
+      if (descriptor.beacon) fail('Manage Beacon shares through the wallet', 409)
       const existing = await this.repo.operation(request.operationId)
       if (existing) {
         if (!existing.operator_request_json || hash(JSON.parse(existing.operator_request_json)) !== hash(request)) fail('Operation id is already bound to another operator action', 409)
@@ -194,6 +203,8 @@ export class PoolService {
     try {
       const snapshot = await this.adapter.read(descriptor)
       if (!snapshot) return { ...base, status: 'unavailable', error: 'The current control coin is not indexed; this does not establish retirement' }
+      if (descriptor.beacon) return { ...base, head: snapshot, status: snapshot.phase === 'idle' ? 'ready' : 'busy',
+        capabilities: { ...base.capabilities, reason: 'Manage Beacon games and shares through the Beacon table' } }
       const active = await this.repo.activeClaims()
       const pending = active.some(operation => sameHead(snapshot.outpoint, { txid: operation.head_txid, vout: operation.head_vout }))
       const available = await this.adapter.available()
@@ -212,18 +223,37 @@ export class PoolService {
     } catch (error) { return { ...base, status: 'error', error: text(error) } }
   }
 
-  async bootstrap(request: PoolBootstrapRequest): Promise<PoolPublicResponse> {
+  async bootstrap(request: PoolBootstrapRequest, mode: 'legacy' | 'beacon' = request?.beacon === undefined ? 'legacy' : 'beacon'): Promise<PoolPublicResponse> {
+    return this.bootstrapLock.runExclusive('pool', () => this.bootstrapLocked(request, mode))
+  }
+
+  private async bootstrapLocked(request: PoolBootstrapRequest, mode: 'legacy' | 'beacon'): Promise<PoolPublicResponse> {
     if (!request || typeof request.name !== 'string' || !request.name.trim() || request.name.length > 80) fail('Pool name must contain 1 to 80 characters')
     amount(request.initialNavSats, 330n, 1_000_000n, 'Initial pool equity')
-    const operatorFeeBps = request.operatorFeeBps ?? 2000
+    let beacon: PoolBootstrapRequest['beacon']
+    if (mode === 'beacon') {
+      if (!request.beacon) fail('Beacon vault fee policy is required')
+      try { beacon = validateBeaconVaultPolicy(request.beacon) }
+      catch (error) { fail(text(error)) }
+    } else if (request.beacon !== undefined) fail('Use the Beacon setup route for Beacon vaults')
+    const operatorFeeBps = request.operatorFeeBps ?? (beacon ? 0 : 2000)
     const minHouseEdgeBps = request.minHouseEdgeBps ?? 100
-    const maxStakeBps = request.maxStakeBps ?? 1000
+    const maxStakeBps = request.maxStakeBps ?? (beacon ? 2000 : 1000)
+    if (beacon && (operatorFeeBps !== 0 || minHouseEdgeBps !== 100 || maxStakeBps !== 2000)) {
+      fail('Beacon setup requires zero operator fees, a 1% house edge, and a 20% exposure limit')
+    }
     for (const [name, value, minimum, maximum] of [['Operator fee', operatorFeeBps, 0, 3000], ['Minimum house edge', minHouseEdgeBps, 1, 1000], ['Maximum stake', maxStakeBps, 1, 2000]] as const) {
       if (!Number.isSafeInteger(value) || value < minimum || value > maximum) fail(`${name} must be whole basis points in [${minimum}, ${maximum}]`)
     }
-    const normalized = { ...request, name: request.name.trim(), operatorFeeBps, minHouseEdgeBps, maxStakeBps }
+    const normalized = { ...request, name: request.name.trim(), operatorFeeBps, minHouseEdgeBps, maxStakeBps, ...(beacon ? { beacon } : {}) }
     const existing = await this.repo.bootstrap()
-    if (existing?.status === 'ready') return this.publicState()
+    if (existing?.status === 'ready') {
+      const saved = JSON.parse(existing.request_json) as PoolBootstrapRequest
+      if (!!saved.beacon !== !!beacon || beacon && hash(saved) !== hash(normalized)) {
+        fail('A pool is already configured for this instance', 409)
+      }
+      return this.publicState()
+    }
     if (existing) {
       if (hash(JSON.parse(existing.request_json)) !== hash(normalized) || !existing.journal_json || !await this.repo.resumeBootstrap()) {
         fail('Pool setup is already in progress or needs reconciliation with the same saved plan', 409)
@@ -237,6 +267,7 @@ export class PoolService {
         },
         save: journal => this.repo.saveBootstrapJournal(journal),
       })
+      if (hash(result.descriptor.beacon ?? null) !== hash(beacon ?? null)) throw new Error('Pool bootstrap Beacon policy changed')
       const verified = await this.adapter.read(result.descriptor)
       if (!verified || !sameHead(verified.outpoint, result.snapshot.outpoint)) throw new Error('Pool setup receipt has not been verified')
       await this.repo.finishBootstrap(result.descriptor)
@@ -264,6 +295,7 @@ export class PoolService {
       return JSON.parse(prior.prepared_json) as PoolPreparedGame
     }
     const descriptor = await this.descriptor()
+    if (descriptor.beacon) fail('This vault uses Beacon game orders', 409)
     if (await this.deps.repos.config.get('pool_fairness_assumption') !== 'honest-operator') fail('Pool fairness assumptions have not been enabled', 503)
     if (!await this.adapter.available()) fail('The pool covenant service is unavailable', 503)
     const snapshot = await this.adapter.read(descriptor)
@@ -321,6 +353,7 @@ export class PoolService {
 
   private async submitLocked(request: PoolSubmitRequest): Promise<PoolOperationResponse> {
     const descriptor = await this.descriptor(), requestHash = hash(request)
+    if (descriptor.beacon) fail('Manage Beacon games and shares through the Beacon table', 409)
     let stored = await this.repo.operation(request.operationId)
     if (stored && stored.request_hash !== requestHash) fail('Operation id is already bound to another transaction', 409)
     if (stored && ['confirmed', 'conflict', 'rejected'].includes(stored.status)) return this.response(stored)
@@ -540,6 +573,7 @@ export class PoolService {
       const bootstrap = await this.repo.bootstrap()
       if (bootstrap?.status !== 'ready') return
       const descriptor = await this.descriptor()
+      if (descriptor.beacon) return
       await this.repo.expireQuotes(Date.now())
       for (const operation of await this.repo.activeOperations()) {
         try { await this.resumeOperation(operation, descriptor) } catch { /* Retain the exact intent until chain evidence is available. */ }

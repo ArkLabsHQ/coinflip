@@ -1,20 +1,28 @@
 import {
   arkade, asset, EmulatorPacket, Extension, Transaction, UnknownPacket, VtxoScript,
-  buildOffchainTx, isVtxoSpent, resolveEmulatorPubkey, toXOnly,
+  buildOffchainTx, isVtxoSpent, toXOnly,
   type ArkTxInput, type Identity, type IndexerProvider, type NormalizedExtendedVirtualCoin,
 } from '@arkade-os/sdk'
 import { RawWitness } from '@scure/btc-signer'
 import { base64, hex } from '@scure/base'
 import { schnorr } from '@noble/curves/secp256k1.js'
 import artifact from './artifact/fresh_pool_input.json'
+import memberArtifact from './artifact/beacon_member.json'
+
+const beaconMember = arkade.programFromArtifact(memberArtifact, { singleOperatorKey: true })
+export function assetFields(id: string) {
+  const { txid, groupIndex } = asset.AssetId.fromString(id)
+  return { txid: Uint8Array.from(txid).reverse(), gidx: BigInt(groupIndex) }
+}
 import { freshPoolOwnerMessage } from './arkade-sighash'
+import { legacyEmulatorKey } from './legacy-compiler-artifact'
 import type { PoolGameDescriptor } from './pool-game-vault'
 
 export interface PoolFreshAuthorization { validUntil: number; minTTL: number; ownerSig?: Uint8Array }
 export type PoolFreshInput = NormalizedExtendedVirtualCoin & { sourceTx: Uint8Array; freshOwner: Uint8Array; freshPayout: Uint8Array }
 export type PoolFreshBuilt = { arkTx: Transaction; checkpoints: Transaction[] }
 export interface PoolFreshStageBuild extends PoolFreshBuilt { inputs: ArkTxInput[]; outputs: Array<ReturnType<Transaction['getOutput']>>; stagedInput: PoolFreshInput }
-export const freshPoolInputProgram = arkade.programFromArtifact(artifact)
+export const freshPoolInputProgram = arkade.programFromArtifact(artifact, { singleOperatorKey: false })
 export const POOL_FRESH_MIN_TTL = 6000
 export const POOL_FRESH_MAX_TTL = 33557520
 
@@ -32,13 +40,18 @@ function payout(script: Uint8Array): Uint8Array {
   return new Uint8Array([1, ...script.slice(2)])
 }
 
-export function createPoolFreshInput(client: arkade.Arkade, descriptor: Pick<PoolGameDescriptor, 'controlAssetId' | 'shareAssetId'>): arkade.ArkadeContract {
+export function createPoolFreshInput(client: arkade.Arkade, descriptor: Pick<PoolGameDescriptor, 'controlAssetId' | 'shareAssetId' | 'beacon'>): arkade.ArkadeContract {
+  if (descriptor.beacon) return new arkade.ArkadeContract(client, beaconMember, {
+    operatorKey: client.operatorKey,
+    controlId: assetFields(descriptor.controlAssetId), shareId: assetFields(descriptor.shareAssetId),
+    recoveryMargin: BigInt(poolInputPolicy(client).recoveryMarginSeconds),
+  })
   const control = asset.AssetId.fromString(descriptor.controlAssetId), shares = asset.AssetId.fromString(descriptor.shareAssetId)
   return new arkade.ArkadeContract(client, freshPoolInputProgram, {
     controlTxid: Uint8Array.from(control.txid).reverse(), controlGidx: BigInt(control.groupIndex),
     shareTxid: Uint8Array.from(shares.txid).reverse(), shareGidx: BigInt(shares.groupIndex), server: client.serverKey,
     recoveryMargin: BigInt(poolInputPolicy(client).recoveryMarginSeconds),
-  }, { serverKey: client.serverKey, emulatorKey: client.emulatorKey ?? hex.decode(resolveEmulatorPubkey(client.network)) })
+  }, { serverKey: client.serverKey, emulatorKey: legacyEmulatorKey(client) })
 }
 
 function sourceFields(gate: arkade.ArkadeContract, descriptor: Pick<PoolGameDescriptor, 'shareAssetId'>,
@@ -64,7 +77,7 @@ export function poolFreshInputContext(client: arkade.Arkade, descriptor: PoolGam
   const auth = authorization ?? { validUntil: Math.floor(Date.now() / 1000) + 60, minTTL: policy.minTTL }
   if (!Number.isSafeInteger(auth.validUntil) || auth.validUntil <= Math.floor(Date.now() / 1000) || auth.validUntil > 0xffffffff ||
       !Number.isSafeInteger(auth.minTTL) || auth.minTTL < policy.minTTL || auth.minTTL > POOL_FRESH_MAX_TTL) throw new Error('Invalid fresh pool authorization window')
-  const unlocker = gate.unlock.authorize(fields.owner, auth.ownerSig ?? new Uint8Array(64), auth.validUntil, auth.minTTL)
+  const unlocker = gate.unlock.authorize({ arkadeScript: [fields.owner, auth.ownerSig ?? new Uint8Array(64), auth.validUntil, auth.minTTL] })
   return { gate, ...fields, authorization: auth, unlocker }
 }
 
@@ -85,9 +98,9 @@ export function buildPoolFreshStage(client: arkade.Arkade, descriptor: PoolGameD
     [asset.AssetInput.create(0, held.amount)], [asset.AssetOutput.create(0, held.amount)], [])])] : []), ...packets])
   const outputs = [{ script: gate.pkScript, amount: BigInt(member.value) }, extension.txOut()]
   const built = buildOffchainTx(inputs, outputs, client.checkpoint), sourceTx = built.arkTx.toBytes()
-  const leaf = gate.unlock.authorize(owner, new Uint8Array(64), authorization.validUntil, authorization.minTTL).fn.tapLeafScript
+  const leaf = gate.unlock.authorize({ arkadeScript: [owner, new Uint8Array(64), authorization.validUntil, authorization.minTTL] }).fn.tapLeafScript
   const stagedInput: PoolFreshInput = { ...member, txid: built.arkTx.id, vout: 0, script: hex.encode(gate.pkScript), sourceTx,
-    tapTree: gate.tapTree, forfeitTapLeafScript: leaf, intentTapLeafScript: leaf, freshOwner: owner, freshPayout: payoutScript,
+    tapTree: gate.tapTree, forfeitTapLeafScript: leaf, proofTapLeafScript: leaf, freshOwner: owner, freshPayout: payoutScript,
     isSpent: false, spentBy: '', settledBy: '', arkTxId: '', isUnrolled: false, isSwept: false, isPreconfirmed: true }
   return { ...built, inputs, outputs, stagedInput }
 }
@@ -99,14 +112,15 @@ export async function readPoolFreshInput(gate: arkade.ArkadeContract, descriptor
   const sources = (await indexer.getVirtualTxs([outpoint.txid])).txs.map(value => Transaction.fromPSBT(base64.decode(value))).filter(tx => tx.id === outpoint.txid)
   if (sources.length !== 1) throw new Error('Fresh pool input source is not indexed')
   const coin = { ...coins[0], sourceTx: sources[0].toBytes() } as PoolFreshInput
-  const fields = sourceFields(gate, descriptor, coin), leaf = gate.unlock.authorize(fields.owner, new Uint8Array(64), 0xffffffff, POOL_FRESH_MIN_TTL).fn.tapLeafScript
-  return { ...coin, tapTree: gate.tapTree, forfeitTapLeafScript: leaf, intentTapLeafScript: leaf, freshOwner: fields.owner, freshPayout: fields.script }
+  const fields = sourceFields(gate, descriptor, coin)
+  const leaf = gate.unlock.authorize({ arkadeScript: [fields.owner, new Uint8Array(64), 0xffffffff, POOL_FRESH_MIN_TTL] }).fn.tapLeafScript
+  return { ...coin, tapTree: gate.tapTree, forfeitTapLeafScript: leaf, proofTapLeafScript: leaf, freshOwner: fields.owner, freshPayout: fields.script }
 }
 
 export function buildPoolFreshRefund(gate: arkade.ArkadeContract, descriptor: PoolGameDescriptor, input: PoolFreshInput,
   authorization: PoolFreshAuthorization): arkade.ArkadeTransactionBuilder {
   const fields = sourceFields(gate, descriptor, input)
-  const builder = gate.functions.refund(fields.owner, authorization.ownerSig ?? new Uint8Array(64), authorization.validUntil)
+  const builder = gate.functions.refund({ arkadeScript: [fields.owner, authorization.ownerSig ?? new Uint8Array(64), authorization.validUntil] })
     .from(input).to(fields.script, BigInt(input.value))
   const held = input.assets?.[0]
   if (held) builder.withPacket(asset.Packet.create([asset.AssetGroup.create(asset.AssetId.fromString(held.assetId), null,

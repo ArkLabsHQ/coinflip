@@ -154,7 +154,7 @@ describe('selectableHouseVtxos: VTXO expiry filter', () => {
       vout: 0,
       value,
       script: '00'.repeat(34),
-      intentTapLeafScript: [new Uint8Array(33), new Uint8Array(34)],
+      proofTapLeafScript: [new Uint8Array(33), new Uint8Array(34)],
       tapTree: new Uint8Array(0),
       expiresAt: new Date(batchExpiryMs),
       createdAt: new Date(),

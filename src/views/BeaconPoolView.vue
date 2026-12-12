@@ -1,0 +1,317 @@
+<template>
+  <main class="casino-content">
+    <header class="casino-page-heading">
+      <div>
+        <h1>Liquidity pool</h1>
+        <p>Provide Bitcoin for live wagers and own a share of the pool.</p>
+      </div>
+      <span class="casino-tag">
+        <span class="casino-dot" :class="{ 'is-live': status?.available && !statusError }"></span>
+        {{ status?.available && !statusError ? 'Pool active' : status || statusError ? 'Pool unavailable' : 'Checking pool' }}
+      </span>
+    </header>
+
+    <div class="casino-layout">
+      <div class="casino-pool-overview">
+        <div class="casino-pool-hero">
+          <h2>Pool equity</h2>
+          <p>{{ status ? formatAmount(status.navSats) : '—' }} <small>sats</small></p>
+          <dl class="casino-board-meta">
+            <div><dt>Shares issued</dt><dd>{{ status ? formatShares(status.supply) : '—' }}</dd></div>
+            <div><dt>House edge</dt><dd>{{ status ? percentage(status.edgeBps) : '—' }}</dd></div>
+            <div><dt>Stake ceiling</dt><dd>{{ status ? `${formatAmount(status.maxStakeSats)} sats` : '—' }}</dd></div>
+          </dl>
+        </div>
+
+        <section class="casino-pool-position">
+          <h2>Your position</h2>
+          <p v-if="!wallet">Open your wallet to see the shares available to redeem.</p>
+          <p v-else-if="!status">Reading spendable shares…</p>
+          <p v-else-if="!status.shareAssetId">Share position unavailable.</p>
+          <template v-else>
+            <dl class="casino-position-stats">
+              <div><dt>Shares held</dt><dd>{{ formatShares(totalShares) }} <small>shares</small></dd></div>
+              <div><dt>Estimated value</dt><dd>{{ formatAmount(positionSats) }} <small>sats before fees</small></dd></div>
+            </dl>
+            <p v-if="readyLots.length">{{ readyLots.length }} redeemable {{ readyLots.length === 1 ? 'lot' : 'lots' }}. Withdraw one lot per transaction.</p>
+            <p v-if="agingLots.length">Renewal needed for {{ formatShares(agingShares) }} shares in {{ agingLots.length }} {{ agingLots.length === 1 ? 'lot' : 'lots' }}. Select Withdraw to review renewal.</p>
+          </template>
+          <details v-if="status?.shareAssetId" class="casino-asset">
+            <summary>Share token</summary>
+            <div>
+              <code>{{ status.shareAssetId }}</code>
+              <button type="button" class="casino-text-button" aria-label="Copy share asset ID" @click="copy(status.shareAssetId, 'Share asset ID')">Copy</button>
+            </div>
+          </details>
+        </section>
+      </div>
+
+      <section class="casino-panel casino-controls" aria-labelledby="pool-action-heading">
+        <div class="casino-panel-heading">
+          <h2 id="pool-action-heading">Manage shares</h2>
+          <div class="casino-toggle" role="group" aria-label="Pool action">
+            <button type="button" :aria-pressed="!withdrawing" :disabled="pending || renewing" @click="setAction(false)">Deposit</button>
+            <button type="button" :aria-pressed="withdrawing" :disabled="pending || renewing" @click="setAction(true)">Withdraw</button>
+          </div>
+        </div>
+
+        <div v-if="status?.liquidityPending" class="casino-recovery">
+          <p>A pool transfer still needs to finish.</p>
+          <button type="button" class="casino-secondary" :disabled="pending || !wallet" @click="recover">Resume pool transfer</button>
+        </div>
+
+        <form class="casino-form" @submit.prevent="submit">
+          <div v-if="withdrawing && readyLots.length" class="casino-stack">
+            <label for="pool-share-lot">Share lot</label>
+            <select id="pool-share-lot" v-model="selectedLotKey" class="casino-share-lot" :disabled="pending || renewing">
+              <option v-for="lot in readyLots" :key="lotKey(lot)" :value="lotKey(lot)">
+                {{ formatShares(lot.shares) }} shares · {{ lot.txid.slice(0, 8) }}:{{ lot.vout }}
+              </option>
+            </select>
+          </div>
+          <div class="casino-stack">
+            <label for="pool-amount">{{ withdrawing ? 'Shares to redeem' : 'Amount to deposit' }}</label>
+            <div class="casino-amount">
+              <input id="pool-amount" v-model="amount" :inputmode="withdrawing ? 'decimal' : 'numeric'" autocomplete="off" :disabled="pending || renewing" placeholder="0" />
+              <span>{{ withdrawing ? 'shares' : 'sats' }}</span>
+            </div>
+            <div v-if="withdrawing && selectedLot" class="casino-amount-actions">
+              <button type="button" :disabled="pending || renewing" @click="amount = formatShares(selectedLot.shares, false)">Max this lot</button>
+            </div>
+          </div>
+
+          <dl class="casino-quote">
+            <div><dt>Fee kept by the pool</dt><dd>{{ feePreview }}</dd></div>
+            <div><dt>{{ withdrawing ? 'Estimated payout' : 'Estimated shares' }}</dt><dd>{{ outcomePreview }}</dd></div>
+          </dl>
+          <p v-if="withdrawing && quote?.outcome === 0n" class="casino-muted">Increase the share amount to reach a whole-sat payout.</p>
+          <p v-if="quoteChanged" class="casino-message" role="status">The pool quote changed. Review it before signing.</p>
+          <button type="submit" class="casino-primary" :disabled="button.disabled">{{ button.label }}</button>
+          <button v-if="review" type="button" class="casino-secondary" :disabled="pending" @click="review = undefined">Cancel review</button>
+        </form>
+
+        <WalletRenewal v-if="wallet" :wallet="wallet" :minimum-sats="withdrawing ? 330 : (depositAmount ?? 0) + 330"
+          :share-asset-id="status?.shareAssetId || undefined" :renew-shares="renewShares" :needed="needsRenewal || !!renewShares"
+          :disabled="pending || !!status?.pending || !!status?.liquidityPending" @busy="renewing = $event" @renewed="afterRenewal" />
+        <p v-if="actionError" class="casino-message is-error" role="alert">{{ actionError }}</p>
+        <p v-else-if="statusError" class="casino-message is-error" role="status">
+          {{ statusError }}
+          <button type="button" class="casino-text-button" @click="refresh">Retry</button>
+        </p>
+        <p v-else-if="status?.reason" class="casino-message" role="status">{{ status.reason }}</p>
+        <p v-else-if="status?.busy" class="casino-message" role="status">A batch is settling. Transfers reopen once the pool is ready.</p>
+        <p class="casino-muted casino-form-note">{{ withdrawing ? 'Share value changes with the pool’s results.' : 'Shares gain value when the pool wins and can lose value when players win.' }}</p>
+        <div v-if="txid" class="casino-transaction" role="status">
+          <strong>{{ completion }}</strong>
+          <code>{{ txid }}</code>
+          <button type="button" class="casino-text-button" @click="copy(txid, 'Transaction ID')">Copy transaction ID</button>
+        </div>
+        <p v-if="copied" class="casino-muted" aria-live="polite">{{ copied }}</p>
+      </section>
+    </div>
+
+    <section class="casino-ledger" aria-labelledby="pool-rules-heading">
+      <div class="casino-section-heading">
+        <div>
+          <h2 id="pool-rules-heading">How shares work</h2>
+          <p>Each share is a claim on a fraction of the pool’s Bitcoin.</p>
+        </div>
+        <RouterLink class="casino-link" to="/how-it-works">View pool rules</RouterLink>
+      </div>
+      <div class="casino-pool-rules">
+        <p>The pool keeps the fees shown in each quote. Higher multipliers lower the maximum stake to limit what the pool can lose.</p>
+        <p>Pool capital is at risk. Redeem shares at their current value when the pool is ready.</p>
+        <p>Shares in the previous community bankroll are managed from the <RouterLink to="/bankroll" class="casino-link">legacy pool</RouterLink>.</p>
+      </div>
+    </section>
+  </main>
+</template>
+
+<script setup lang="ts">
+import { computed, ref, watch } from 'vue'
+import { useRouter } from 'vue-router'
+import type { Wallet } from '@arkade-os/sdk'
+import WalletRenewal from '@/components/arcade/WalletRenewal.vue'
+import { formatAmount, needsCoinRenewal, parseSats, percentage, useBeaconTable } from '@/composables/useBeaconTable'
+import { depositTable, resumeLiquidity, withdrawTable } from '@/services/beaconTable'
+import type { ShareLotOutpoint } from '@/services/beaconLiquidity'
+import { quoteVaultDeposit, quoteVaultWithdrawal } from 'arkade-coinflip/token-vault'
+import { BANKROLL_SHARE_UNITS_PER_SAT } from 'arkade-coinflip'
+
+const emit = defineEmits<{ 'open-wallet': [] }>()
+const router = useRouter()
+const {
+  status, statusError, actionError, pending, progress, initialized, wallet, balance, owner,
+  refresh, afterRenewal, perform, copied, copy, connect,
+} = useBeaconTable()
+const renewing = ref(false)
+const withdrawing = ref(false)
+const amount = ref('')
+const review = ref<string>()
+const quoteChanged = ref(false)
+const txid = ref('')
+const completion = ref('')
+const lotKey = (lot: ShareLotOutpoint) => `${lot.txid}:${lot.vout}`
+const readyLots = computed(() => status.value?.shareLots.filter(lot => lot.ready) ?? [])
+const agingLots = computed(() => status.value?.shareLots.filter(lot => !lot.ready) ?? [])
+const totalShares = computed(() => status.value?.shareLots.reduce((total, lot) => total + lot.shares, 0n) ?? 0n)
+const agingShares = computed(() => agingLots.value.reduce((total, lot) => total + lot.shares, 0n))
+const chosenLotKey = ref('')
+const selectedLot = computed(() => readyLots.value.find(lot => lotKey(lot) === chosenLotKey.value) ?? readyLots.value[0])
+const selectedLotKey = computed({
+  get: () => selectedLot.value ? lotKey(selectedLot.value) : '',
+  set: (key: string) => {
+    chosenLotKey.value = key
+    amount.value = ''
+    review.value = undefined
+    quoteChanged.value = false
+    actionError.value = ''
+  },
+})
+const positionSats = computed(() => {
+  const market = status.value
+  return market && market.supply > 0n ? totalShares.value * BigInt(market.navSats) / market.supply : 0n
+})
+const depositAmount = computed(() => parseSats(amount.value))
+const renewShares = computed(() => withdrawing.value ? agingLots.value[0]?.shares : undefined)
+const needsRenewal = computed(() => !withdrawing.value && needsCoinRenewal(status.value?.funding, depositAmount.value))
+const decimal = new Intl.NumberFormat().formatToParts(0.5).find(part => part.type === 'decimal')?.value ?? '.'
+const withdrawalAmount = computed(() => {
+  const parsed = /^(\d{0,7})(?:\.(\d{0,6}))?$/.exec(amount.value.trim().replace(decimal, '.'))
+  if (!parsed) return 0n
+  const [, whole, fraction = ''] = parsed
+  return BigInt(whole || '0') * BANKROLL_SHARE_UNITS_PER_SAT + BigInt(fraction.padEnd(6, '0'))
+})
+const quote = computed(() => {
+  const market = status.value
+  if (!market || market.supply === 0n || market.navSats <= 0) return undefined
+
+  if (withdrawing.value) {
+    const shares = withdrawalAmount.value
+    if (!selectedLot.value || shares <= 0n || shares > selectedLot.value.shares || shares > market.supply) return undefined
+    const { feeSats, payoutSats } = quoteVaultWithdrawal(BigInt(market.navSats), market.supply, shares, market.withdrawalFeeBps)
+    return { fee: feeSats, outcome: payoutSats }
+  }
+  if (depositAmount.value === undefined) return undefined
+  const { feeSats, mintedShares } = quoteVaultDeposit(BigInt(market.navSats), market.supply, BigInt(depositAmount.value), market.depositFeeBps)
+  return { fee: feeSats, outcome: mintedShares }
+})
+const feePreview = computed(() => {
+  if (quote.value) return `${formatAmount(quote.value.fee)} sats`
+  if (!status.value) return '—'
+  return percentage(withdrawing.value ? status.value.withdrawalFeeBps : status.value.depositFeeBps)
+})
+const outcomePreview = computed(() => {
+  if (!quote.value) return '—'
+  return withdrawing.value ? `${formatAmount(quote.value.outcome)} sats` : `${formatShares(quote.value.outcome)} shares`
+})
+const quoteKey = computed(() => quote.value && JSON.stringify({
+  action: withdrawing.value ? 'withdraw' : 'deposit',
+  input: withdrawing.value ? String(withdrawalAmount.value) : depositAmount.value,
+  fee: String(quote.value.fee),
+  outcome: String(quote.value.outcome),
+  asset: status.value?.shareAssetId,
+  lot: withdrawing.value ? selectedLotKey.value : undefined,
+}))
+watch(quoteKey, (key) => {
+  if (review.value && review.value !== key) {
+    review.value = undefined
+    quoteChanged.value = true
+  }
+})
+watch(amount, () => { quoteChanged.value = false; actionError.value = '' })
+watch(owner, () => {
+  setAction(false)
+  txid.value = ''
+})
+
+const button = computed(() => {
+  if (renewing.value) return { disabled: true, label: 'Renewing wallet coins…' }
+  if (pending.value) return { disabled: true, label: progress.value || 'Waiting for wallet…' }
+  if (status.value?.liquidityPending) return { disabled: true, label: 'Transfer in progress' }
+  if (!status.value?.available || statusError.value) return { disabled: true, label: status.value || statusError.value ? 'Pool unavailable' : 'Checking pool…' }
+  if (status.value.busy) return { disabled: true, label: 'Settling a batch…' }
+  if (!initialized.value) return { disabled: false, label: 'Set up wallet' }
+  if (!wallet.value) return { disabled: false, label: 'Connect wallet' }
+  if (!withdrawing.value && balance.value === null) return { disabled: true, label: 'Syncing balance…' }
+  if (!withdrawing.value && balance.value !== null && (balance.value === 0 || (depositAmount.value ?? 0) > balance.value)) {
+    return { disabled: false, label: 'Fund wallet' }
+  }
+  if (renewShares.value && !selectedLot.value) {
+    return { disabled: true, label: 'Renew share lot first' }
+  }
+  if (needsRenewal.value) return { disabled: true, label: 'Renew wallet coins first' }
+  if (!quote.value || quote.value.outcome <= 0n) return { disabled: true, label: withdrawing.value ? 'Enter a valid share amount' : 'Enter a valid deposit' }
+  return { disabled: false, label: review.value ? (withdrawing.value ? 'Confirm withdrawal' : 'Confirm deposit') : (withdrawing.value ? 'Review withdrawal' : 'Review deposit') }
+})
+
+function setAction(value: boolean) {
+  withdrawing.value = value
+  chosenLotKey.value = ''
+  amount.value = ''
+  review.value = undefined
+  quoteChanged.value = false
+  actionError.value = ''
+}
+
+function formatShares(units: bigint, grouped = true) {
+  const whole = units / BANKROLL_SHARE_UNITS_PER_SAT
+  const fraction = String(units % BANKROLL_SHARE_UNITS_PER_SAT).padStart(6, '0').replace(/0+$/, '')
+  const wholeText = grouped ? formatAmount(whole) : String(whole)
+  return fraction ? `${wholeText}${grouped ? decimal : '.'}${fraction}` : wholeText
+}
+
+async function recover() {
+  const result = await perform(resumeLiquidity, 'Recovering pool transfer…', true)
+  if (result) {
+    txid.value = result.txid
+    completion.value = result.refunded ? 'Pool transfer refunded' : 'Pool transfer complete'
+  }
+}
+
+async function submit() {
+  if (button.value.disabled) return
+  if (!initialized.value) {
+    await router.push({ path: '/setup', query: { returnTo: '/pool' } })
+    return
+  }
+  if (!wallet.value) {
+    await connect().catch(() => undefined)
+    if (!wallet.value) emit('open-wallet')
+    return
+  }
+  if (!withdrawing.value && balance.value !== null && (balance.value === 0 || (depositAmount.value ?? 0) > balance.value)) {
+    emit('open-wallet')
+    return
+  }
+  const key = quoteKey.value
+  const minimum = quote.value?.outcome
+  if (!key || minimum === undefined) return
+  if (review.value !== key) {
+    review.value = key
+    quoteChanged.value = false
+    return
+  }
+  const isWithdrawal = withdrawing.value
+  const lot = selectedLot.value
+  const shares = withdrawalAmount.value
+  const sats = depositAmount.value ?? 0
+  let action: (connected: Wallet) => Promise<string>
+  if (isWithdrawal) {
+    if (!lot) return
+    action = connected => withdrawTable(connected, shares, minimum, lot)
+  } else {
+    if (sats === 0) return
+    action = connected => depositTable(connected, sats, minimum)
+  }
+  const previousOwner = owner.value
+  review.value = undefined
+  txid.value = ''
+  const result = await perform(action, isWithdrawal ? 'Withdrawing…' : 'Depositing…', true)
+  if (result && previousOwner === owner.value) {
+    txid.value = result
+    completion.value = isWithdrawal ? 'Withdrawal complete' : 'Deposit complete'
+    amount.value = ''
+  }
+}
+</script>

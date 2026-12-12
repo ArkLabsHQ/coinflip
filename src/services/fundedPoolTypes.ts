@@ -1,3 +1,5 @@
+import type { TokenVaultFees } from 'arkade-coinflip'
+
 export type FundedPoolPhase = 'idle' | 'funded' | 'contest'
 export type FundedPoolOperationKind = 'subscribe' | 'redeem' | 'openGame'
 
@@ -15,6 +17,7 @@ export interface FundedPoolDescriptor {
   operatorFeeBps: number
   minHouseEdgeBps: number
   maxStakeBps: number
+  beacon?: TokenVaultFees
   bootstrapTxid: string
   checkpointPsbts: [string, string]
 }

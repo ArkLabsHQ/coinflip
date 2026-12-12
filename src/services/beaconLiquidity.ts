@@ -1,0 +1,369 @@
+import { Extension, Transaction, arkade, assertAllowedSighashTypes, isArkError, isVtxoSpent, matchServerCheckpoints, type Wallet } from '@arkade-os/sdk'
+import { base64, hex } from '@scure/base'
+import { followBeaconRenewals } from 'arkade-coinflip/beacon-vault'
+import {
+  authorizePoolFreshSpend, buildPoolFreshRefund, buildPoolFreshStage, buildPoolRedemption, buildPoolShareCashRelease,
+  buildPoolSubscription, createPoolFreshInput, createPoolGameVault, poolGameSnapshot, poolInputPolicy,
+  readPoolFreshInput, readPoolGamePosition, signPoolWalletStage, submitPoolWalletStage, verifyPoolBootstrap, verifyPoolWalletStage,
+  type PoolBootstrapStage, type PoolFreshBuilt, type PoolFreshInput, type PoolGameDescriptor,
+} from 'arkade-coinflip/dist/pool-game-vault.js'
+import { releaseFundedPoolInput, reserveFundedPoolInput, type FundedPoolContext } from './fundedPoolJournal'
+
+interface CovenantDraft {
+  arkTxid: string
+  arkTx: string
+  checkpointTxs: string[]
+  finalizeCheckpointTxs?: string[]
+}
+
+interface LiquidityJournal {
+  version: 1
+  stage: PoolBootstrapStage
+  spend: CovenantDraft
+  validUntil: number
+  refund?: CovenantDraft & { validUntil: number }
+  cashRelease?: PoolBootstrapStage
+}
+
+type LiquidityOutcome = { txid: string; refunded: boolean }
+type Context = { wallet: Wallet; client: arkade.Arkade; descriptor: PoolGameDescriptor; key: string }
+export type ShareLotOutpoint = { txid: string; vout: number }
+
+const decode = (value: string) => Transaction.fromPSBT(base64.decode(value))
+const encode = (value: Transaction) => base64.encode(value.toPSBT())
+const samePoint = (a: { txid: string; vout: number }, b: { txid: string; vout: number }) => a.txid === b.txid && a.vout === b.vout
+const seconds = () => Math.floor(Date.now() / 1000)
+const JOURNAL_PREFIX = 'coinflip:beacon-liquidity:v1:'
+const active = new Set<string>()
+
+function checkpointPoint(checkpoint: Transaction) {
+  const { txid, index } = checkpoint.getInput(0)
+  if (checkpoint.inputsLength !== 1 || txid?.length !== 32 || index === undefined) throw new Error('Invalid saved liquidity checkpoint')
+  return { txid: hex.encode(txid), vout: index }
+}
+
+function covenantDraft({ arkTx, checkpoints }: PoolFreshBuilt): CovenantDraft {
+  return { arkTxid: arkTx.id, arkTx: encode(arkTx), checkpointTxs: checkpoints.map(encode) }
+}
+
+async function indexedCoin(wallet: Wallet, point: { txid: string; vout: number }) {
+  const { vtxos } = await wallet.indexerProvider.getVtxos({ outpoints: [point], spendableOnly: false })
+  return vtxos.find(value => samePoint(value, point))
+}
+
+async function operationKey(wallet: Wallet, descriptor: PoolGameDescriptor) {
+  return `${JOURNAL_PREFIX}${descriptor.network}:${descriptor.controlAssetId}:${hex.encode(await wallet.identity.xOnlyPublicKey())}`
+}
+
+async function exclusive<T>(key: string, operation: () => Promise<T>): Promise<T> {
+  const guarded = async () => {
+    if (active.has(key)) throw new Error('A liquidity operation is already in progress')
+    active.add(key)
+    try { return await operation() }
+    finally { active.delete(key) }
+  }
+  return globalThis.navigator?.locks ? navigator.locks.request(key, { ifAvailable: true }, lock => {
+    if (!lock) throw new Error('A liquidity operation is already in progress in this browser')
+    return guarded()
+  }) : guarded()
+}
+
+function load(key: string): LiquidityJournal | undefined {
+  const saved = localStorage.getItem(key)
+  if (!saved) return undefined
+  const journal = JSON.parse(saved) as LiquidityJournal
+  if (journal.version !== 1 || !journal.stage || !journal.spend) throw new Error('The saved liquidity operation needs manual recovery')
+  return journal
+}
+
+function save(key: string, journal: LiquidityJournal): void {
+  localStorage.setItem(key, JSON.stringify(journal))
+}
+
+function holdInput(wallet: Wallet, key: string, stage: PoolBootstrapStage): string {
+  if (stage.inputOutpoints.length !== 1) throw new Error('Liquidity wallet stages require exactly one input')
+  const id = `${key}:${stage.arkTxid}`
+  reserveFundedPoolInput(wallet, id, stage.inputOutpoints[0])
+  return id
+}
+
+export function restoreBeaconLiquidityHolds(wallet: Wallet, context: FundedPoolContext): void {
+  const prefix = `${JOURNAL_PREFIX}${context.network}:`
+  for (let i = 0; i < localStorage.length; i++) {
+    const key = localStorage.key(i)
+    if (!key?.startsWith(prefix) || !key.endsWith(`:${context.publicKey}`)) continue
+    const journal = load(key)
+    if (!journal) continue
+    if (!journal.stage.confirmed) holdInput(wallet, key, journal.stage)
+    if (journal.cashRelease && !journal.cashRelease.confirmed) holdInput(wallet, key, journal.cashRelease)
+  }
+}
+
+export async function pendingVaultLiquidity(wallet: Wallet, descriptor: PoolGameDescriptor): Promise<boolean> {
+  return localStorage.getItem(await operationKey(wallet, descriptor)) !== null
+}
+
+export async function vaultLiquidityCoins(wallet: Wallet, client: arkade.Arkade, descriptor: PoolGameDescriptor) {
+  const available = await wallet.getSpendableVtxos({ withRecoverable: false, requireSynced: true, genericallySpendableOnly: true })
+  const now = Date.now()
+  const horizon = now + (poolInputPolicy(client).minTTL + 120) * 1000
+  const timed = available.filter(coin => !isVtxoSpent(coin) && !coin.isSwept && !coin.isUnrolled &&
+    coin.expiresAtHeight === undefined && coin.expiresAt && coin.expiresAt.getTime() > now)
+  const fresh = timed.filter(coin => coin.expiresAt!.getTime() >= horizon)
+  const renewable = timed.filter(coin => !coin.assets?.length && coin.expiresAt!.getTime() < horizon)
+  const plainCoins = fresh.filter(coin => !coin.assets?.length).sort((a, b) => a.value - b.value)
+  const shareLots = timed.filter(coin => coin.assets?.length === 1 && coin.assets[0].assetId === descriptor.shareAssetId)
+    .sort((a, b) => {
+      const difference = b.assets![0].amount - a.assets![0].amount
+      return difference === 0n ? a.txid.localeCompare(b.txid) || a.vout - b.vout : difference > 0n ? 1 : -1
+    })
+  const shareCoins = shareLots.filter(coin => coin.expiresAt!.getTime() >= horizon)
+  const agingShareCoins = shareLots.filter(coin => coin.expiresAt!.getTime() < horizon)
+  return { plainCoins, renewable, shareCoins, agingShareCoins, largestShareLot: shareCoins[0]?.assets?.[0].amount ?? 0n }
+}
+
+async function activeHead({ wallet, client, descriptor }: Context) {
+  if (!descriptor.beacon || descriptor.operatorFeeBps !== 0) throw new Error('This descriptor is not a Beacon vault')
+  const contract = createPoolGameVault(client, descriptor)
+  await verifyPoolBootstrap(contract, descriptor, wallet.indexerProvider)
+  const position = await readPoolGamePosition(contract, descriptor, wallet.indexerProvider)
+  if (!position || position.state.phase !== 'idle' || !poolGameSnapshot(position).readyForOperations) {
+    throw new Error('Liquidity changes require an idle vault with enough batch lifetime')
+  }
+  return { contract, position }
+}
+
+async function indexedCovenantSpend(wallet: Wallet, draft: CovenantDraft): Promise<boolean> {
+  const expected = decode(draft.arkTx)
+  if (expected.id !== draft.arkTxid || draft.checkpointTxs.length !== expected.inputsLength) throw new Error('Liquidity journal transaction changed')
+  const checkpoints = draft.checkpointTxs.map(decode)
+  const points = checkpoints.map(checkpointPoint)
+  const firstOutput = { txid: expected.id, vout: 0 }
+  const indexed = (await wallet.indexerProvider.getVtxos({ outpoints: [...points, firstOutput], spendableOnly: false })).vtxos
+  const output = indexed.find(coin => samePoint(coin, firstOutput)), planned = expected.getOutput(0)
+  if (!output || !planned.script || output.value !== Number(planned.amount) || output.script !== hex.encode(planned.script)) return false
+  const consumed = points.every((point, index) => {
+    const coin = indexed.find(item => samePoint(item, point))
+    const cp = checkpoints[index]
+    const input = expected.getInput(index), previous = cp.getInput(0).witnessUtxo
+    return input.txid && hex.encode(input.txid) === cp.id && input.index === 0 && coin && isVtxoSpent(coin) &&
+      coin.spentBy === cp.id && coin.arkTxId === expected.id && previous &&
+      coin.value === Number(previous.amount) && coin.script === hex.encode(previous.script)
+  })
+  if (!consumed) return false
+  const { txs } = await wallet.indexerProvider.getVirtualTxs([expected.id])
+  return txs.some(item => decode(item).id === expected.id)
+}
+
+async function postCovenant<T extends CovenantDraft>(wallet: Wallet, draft: T, persist: (draft: T) => void): Promise<void> {
+  if (await indexedCovenantSpend(wallet, draft)) return
+  const original = decode(draft.arkTx), checkpoints = draft.checkpointTxs.map(decode)
+  if (!draft.finalizeCheckpointTxs) {
+    const response = await wallet.arkProvider.submitTx(draft.arkTx, draft.checkpointTxs)
+    if (response.arkTxid !== original.id || !response.finalArkTx || decode(response.finalArkTx).id !== original.id) {
+      throw new Error('Liquidity submission returned an unexpected transaction')
+    }
+    draft = { ...draft, finalizeCheckpointTxs: response.signedCheckpointTxs }
+    persist(draft)
+  }
+  const signed = draft.finalizeCheckpointTxs!
+  for (const { server } of matchServerCheckpoints(signed, checkpoints, 'Beacon liquidity')) assertAllowedSighashTypes(server)
+  if (!await indexedCovenantSpend(wallet, draft)) await wallet.arkProvider.finalizeTx(draft.arkTxid, signed)
+  for (let attempt = 0; attempt < 20; attempt++) {
+    if (await indexedCovenantSpend(wallet, draft)) return
+    await new Promise(resolve => setTimeout(resolve, 250))
+  }
+  throw new Error('Liquidity confirmation is awaiting the operator indexer')
+}
+
+async function releaseShareCash(ctx: Context, journal: LiquidityJournal): Promise<void> {
+  const { wallet, descriptor, client, key } = ctx
+  if (!journal.cashRelease) {
+    const payout = decode(journal.spend.arkTx).getOutput(1)
+    if (payout.amount === undefined || payout.amount < 660n) return
+    const point = { txid: journal.spend.arkTxid, vout: 1 }
+    const indexed = await indexedCoin(wallet, point)
+    if (!indexed) throw new Error('Liquidity confirmed. Waiting for the wallet change output to be indexed')
+    if (indexed?.assets?.length !== 1 || indexed.assets[0].assetId !== descriptor.shareAssetId || isVtxoSpent(indexed)) return
+    let coin
+    for (let attempt = 0; attempt < 8 && !coin; attempt++) {
+      coin = (await wallet.getVtxos({ withRecoverable: false })).find(item => samePoint(item, point))
+      if (!coin) await new Promise(resolve => setTimeout(resolve, 250))
+    }
+    if (!coin) throw new Error('Liquidity was applied. Share change is waiting for wallet sync')
+    const built = buildPoolShareCashRelease(coin, descriptor.shareAssetId, client.checkpoint)
+    journal.cashRelease = await signPoolWalletStage(wallet, built)
+    save(key, journal)
+  }
+  const stage = journal.cashRelease
+  const hold = holdInput(wallet, key, stage)
+  await submitPoolWalletStage(wallet, stage, async next => {
+    journal.cashRelease = next
+    save(key, journal)
+  })
+  releaseFundedPoolInput(wallet, hold)
+}
+
+async function verifyStagedRefund(wallet: Wallet, stage: PoolBootstrapStage, staged: PoolFreshInput): Promise<void> {
+  const original = decode(stage.arkTx)
+  const origin = original.getOutput(0)
+  const checkpoint = decode(stage.checkpointTxs[0])
+  const originalInput = checkpoint.getInput(0).witnessUtxo
+  const metadata = Extension.fromTx(original)
+  const owner = metadata.getPacketByType(42)?.serialize()
+  const payout = metadata.getPacketByType(43)?.serialize()
+  const same = (left: Uint8Array | undefined, right: Uint8Array) => left !== undefined && hex.encode(left) === hex.encode(right)
+  const originalShares = metadata.getAssetPacket()?.groups.flatMap(group => group.outputs.filter(output => output.vout === 0)
+    .map(output => ({ assetId: group.assetId?.toString(), amount: output.amount }))) ?? []
+  const held = staged.assets ?? []
+  if (original.id !== stage.arkTxid || !origin.script || hex.encode(origin.script) !== staged.script ||
+      origin.amount !== BigInt(staged.value) || originalInput?.amount !== origin.amount ||
+      !same(owner, staged.freshOwner) || !same(owner, await wallet.identity.xOnlyPublicKey()) ||
+      !same(payout, new Uint8Array([1, ...staged.freshPayout.slice(2)])) || !same(originalInput?.script, staged.freshPayout) ||
+      originalShares.length !== held.length || held.some((entry, i) => entry.assetId !== originalShares[i].assetId || entry.amount !== originalShares[i].amount)) {
+    throw new Error('Liquidity refund would differ from the original owner, payout, value or shares')
+  }
+}
+
+async function attemptRefund(ctx: Context, journal: LiquidityJournal): Promise<LiquidityOutcome> {
+  const { wallet, descriptor, client, key } = ctx
+  const prior = journal.refund
+  if (prior && await indexedCovenantSpend(wallet, prior)) return { txid: prior.arkTxid, refunded: true }
+  const gate = createPoolFreshInput(client, descriptor)
+  const latest = await followBeaconRenewals(client, { txid: journal.stage.arkTxid, vout: 0 }, gate.pkScript, [42, 43])
+  const pending = prior && latest.arkTxId === prior.arkTxid
+  const canReplay = prior && samePoint(latest, checkpointPoint(decode(prior.checkpointTxs[0]))) &&
+    (pending || !isVtxoSpent(latest) && (prior.finalizeCheckpointTxs || seconds() < prior.validUntil))
+  if (!canReplay) {
+    if (isVtxoSpent(latest)) throw new Error('Liquidity refund input has another indexed spend')
+    const staged = await readPoolFreshInput(gate, descriptor, latest, wallet.indexerProvider)
+    await verifyStagedRefund(wallet, journal.stage, staged)
+    const authorization = { validUntil: seconds() + 82_800, minTTL: poolInputPolicy(client).minTTL }
+    const built = await buildPoolFreshRefund(gate, descriptor, staged, authorization).build()
+    journal.refund = { ...covenantDraft(await authorizePoolFreshSpend(wallet.identity, built, authorization, 'refund')), validUntil: authorization.validUntil }
+    save(key, journal)
+  }
+  const refund = journal.refund!
+  await postCovenant(wallet, refund, next => {
+    journal.refund = next
+    save(key, journal)
+  })
+  return { txid: refund.arkTxid, refunded: true }
+}
+
+async function resolveLiquidity(ctx: Context, journal: LiquidityJournal): Promise<LiquidityOutcome> {
+  const { wallet, key } = ctx
+  if (!journal.stage.confirmed || !await verifyPoolWalletStage(wallet, journal.stage)) {
+    const hold = holdInput(wallet, key, journal.stage)
+    try {
+      await submitPoolWalletStage(wallet, journal.stage, async next => {
+        journal.stage = next
+        save(key, journal)
+      })
+    } catch (error) {
+      const source = await indexedCoin(wallet, journal.stage.inputOutpoints[0])
+      if (source && isVtxoSpent(source) && source.arkTxId && source.arkTxId !== journal.stage.arkTxid) {
+        releaseFundedPoolInput(wallet, hold)
+        localStorage.removeItem(key)
+        throw new Error('The wallet input was used by another transaction before liquidity could be staged')
+      }
+      throw error
+    }
+    releaseFundedPoolInput(wallet, hold)
+  }
+  for (let attempt = 0; ; attempt++) {
+    try { return await resolveStagedLiquidity(ctx, journal) }
+    catch (error) {
+      if (attempt >= 5 || !isArkError(error) || !['VTXO_ALREADY_REGISTERED', 'VTXO_ALREADY_SPENT'].includes(error.name)) throw error
+      await new Promise(resolve => setTimeout(resolve, 750))
+    }
+  }
+}
+
+async function resolveStagedLiquidity(ctx: Context, journal: LiquidityJournal): Promise<LiquidityOutcome> {
+  const { wallet, key } = ctx
+  const spend = journal.spend
+  if (!await indexedCovenantSpend(wallet, spend)) {
+    if (journal.refund) return attemptRefund(ctx, journal)
+    const head = checkpointPoint(decode(spend.checkpointTxs[0]))
+    const [actual, staged] = await Promise.all([indexedCoin(wallet, head), indexedCoin(wallet, { txid: journal.stage.arkTxid, vout: 0 })])
+    if (!staged || !actual && !staged.settledBy && seconds() < journal.validUntil) {
+      throw new Error('Liquidity confirmation is awaiting the operator indexer')
+    }
+    const pending = staged.arkTxId === spend.arkTxid
+    const canSubmit = !isVtxoSpent(staged) && !staged.settledBy && actual && !isVtxoSpent(actual) && seconds() < journal.validUntil
+    if (pending || canSubmit) {
+      await postCovenant(wallet, spend, next => {
+        journal.spend = next
+        save(key, journal)
+      })
+    } else {
+      return attemptRefund(ctx, journal)
+    }
+  }
+  await releaseShareCash(ctx, journal)
+  return { txid: spend.arkTxid, refunded: false }
+}
+
+export async function recoverVaultLiquidity(wallet: Wallet, client: arkade.Arkade, descriptor: PoolGameDescriptor): Promise<LiquidityOutcome | undefined> {
+  const key = await operationKey(wallet, descriptor)
+  return exclusive(key, async () => {
+    const journal = load(key)
+    if (!journal) return undefined
+    if (!journal.stage.submitted && !journal.stage.confirmed && seconds() >= journal.validUntil) {
+      releaseFundedPoolInput(wallet, `${key}:${journal.stage.arkTxid}`)
+      localStorage.removeItem(key)
+      return undefined
+    }
+    const outcome = await resolveLiquidity({ wallet, client, descriptor, key }, journal)
+    localStorage.removeItem(key)
+    return outcome
+  })
+}
+
+async function changeLiquidity(wallet: Wallet, client: arkade.Arkade, descriptor: PoolGameDescriptor,
+  kind: 'deposit' | 'withdraw', amount: bigint, minimum?: bigint, shareLot?: ShareLotOutpoint): Promise<string> {
+  const key = await operationKey(wallet, descriptor)
+  return exclusive(key, async () => {
+    if (load(key)) throw new Error('Recover the pending liquidity operation before starting another')
+    const ctx = { wallet, client, descriptor, key }
+    const { contract, position } = await activeHead(ctx)
+    const { plainCoins, shareCoins } = await vaultLiquidityCoins(wallet, client, descriptor)
+    const coin = kind === 'deposit'
+      ? plainCoins.find(item => BigInt(item.value) >= amount + 330n)
+      : shareCoins.find(item => item.assets![0].amount >= amount && (!shareLot || samePoint(item, shareLot)))
+    if (!coin) throw new Error(kind === 'deposit' ? 'A fresh wallet coin must cover the deposit and 330 sats of change'
+      : shareLot ? 'The selected share lot is no longer available. Review your position and try again.'
+        : 'The withdrawal needs a fresh wallet share coin with enough shares')
+    const authorization = { validUntil: seconds() + 120, minTTL: poolInputPolicy(client).minTTL }
+    const staging = buildPoolFreshStage(client, descriptor, coin, await wallet.identity.xOnlyPublicKey(), hex.decode(coin.script), authorization)
+    const built = kind === 'deposit'
+      ? buildPoolSubscription(contract, descriptor, position, staging.stagedInput, amount, minimum, authorization)
+      : buildPoolRedemption(contract, descriptor, position, staging.stagedInput, amount, minimum, authorization)
+    const hold = `${key}:${staging.arkTx.id}`
+    reserveFundedPoolInput(wallet, hold, coin)
+    let journal: LiquidityJournal
+    try {
+      const spend = covenantDraft(await authorizePoolFreshSpend(wallet.identity, await built.builder.build(), authorization))
+      const stage = await signPoolWalletStage(wallet, staging)
+      journal = { version: 1, stage, spend, validUntil: authorization.validUntil }
+      save(key, journal)
+    } catch (error) {
+      releaseFundedPoolInput(wallet, hold)
+      throw error
+    }
+    const outcome = await resolveLiquidity(ctx, journal)
+    localStorage.removeItem(key)
+    if (outcome.refunded) throw new Error('The vault or staged funds changed during this operation. Your funds were returned. Review a new quote to try again.')
+    return outcome.txid
+  })
+}
+
+export function depositVaultLiquidity(wallet: Wallet, client: arkade.Arkade, descriptor: PoolGameDescriptor, sats: bigint, minimum?: bigint) {
+  return changeLiquidity(wallet, client, descriptor, 'deposit', sats, minimum)
+}
+
+export function withdrawVaultLiquidity(wallet: Wallet, client: arkade.Arkade, descriptor: PoolGameDescriptor, shares: bigint,
+  minimum?: bigint, shareLot?: ShareLotOutpoint) {
+  return changeLiquidity(wallet, client, descriptor, 'withdraw', shares, minimum, shareLot)
+}

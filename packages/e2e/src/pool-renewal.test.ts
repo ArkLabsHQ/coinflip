@@ -1,7 +1,7 @@
 import { createHash, randomBytes, randomUUID } from 'crypto'
 import { base64, hex } from '@scure/base'
 import {
-  RestEmulatorProvider, RestIndexerProvider, RestOperatorProvider, SingleKey, Transaction, SettlementEventType, arkade, networks,
+  REGTEST_EMULATOR_PUBKEY, RestEmulatorProvider, RestIndexerProvider, RestOperatorProvider, SingleKey, Transaction, SettlementEventType, arkade, networks,
   type NormalizedExtendedVirtualCoin, type Wallet,
 } from '@arkade-os/sdk'
 import { packets, quoteCommittedEconomics } from 'arkade-coinflip'
@@ -35,9 +35,9 @@ it('renews the actual pool batch in idle, funded and contest phases without chan
       load: async () => bootstrapJournal, save: async value => { bootstrapJournal = structuredClone(value) },
     })
     console.info('[pool-renewal-bootstrap]', descriptor.bootstrapTxid, descriptor.controlAssetId)
-    const houseClient = await arkade.Arkade.connect({ arkade: operator, indexer, emulator, identity: founder, network: networks.regtest })
-    const playerClient = await arkade.Arkade.connect({ arkade: operator, indexer, emulator, identity: player, network: networks.regtest })
-    const observer = await arkade.Arkade.connect({ arkade: operator, indexer, emulator, network: networks.regtest })
+    const houseClient = await arkade.Arkade.connect({ arkade: operator, indexer, emulator, emulatorPubkey: REGTEST_EMULATOR_PUBKEY, identity: founder, network: networks.regtest })
+    const playerClient = await arkade.Arkade.connect({ arkade: operator, indexer, emulator, emulatorPubkey: REGTEST_EMULATOR_PUBKEY, identity: player, network: networks.regtest })
+    const observer = await arkade.Arkade.connect({ arkade: operator, indexer, emulator, emulatorPubkey: REGTEST_EMULATOR_PUBKEY, network: networks.regtest })
     clients.push(houseClient, playerClient, observer)
     const contract = createPoolGameVault(houseClient, descriptor), watched = createPoolGameVault(observer, descriptor)
     let position = await waitHead(watched, descriptor, indexer)

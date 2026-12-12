@@ -1,6 +1,6 @@
 import { base64, hex } from '@scure/base'
 import {
-  ArkAddress, Extension, RestEmulatorProvider, RestIndexerProvider, RestOperatorProvider,
+  ArkAddress, Extension, REGTEST_EMULATOR_PUBKEY, RestEmulatorProvider, RestIndexerProvider, RestOperatorProvider,
   SingleKey, Transaction, arkade, asset, networks, buildOffchainTx,
   type ArkTxInput, type NormalizedExtendedVirtualCoin, type Wallet,
 } from '@arkade-os/sdk'
@@ -12,6 +12,7 @@ import {
 import { prepareSettleForEmulator } from 'arkade-coinflip'
 import { createTestWallet, fundWallet, sleep } from './helpers'
 import { signCheckpointsByOutpoint } from './test-helpers/checkpoint-signers'
+import { expectEmulatorScriptRefusal } from './test-helpers/emulator-refusal'
 
 const ARK = process.env.ARK_SERVER_URL || 'http://localhost:7070'
 const EMULATOR = process.env.EMULATOR_URL || 'http://localhost:7073'
@@ -35,11 +36,11 @@ it('enforces a real control-token vault from bootstrap through subscription, tra
     await fundWallet(founderWallet, 200_000)
     await fundWallet(memberWallet, 100_000)
     const founderClient = await arkade.Arkade.connect({
-      arkade: operator, indexer, emulator, identity: founder, network: networks.regtest,
+      arkade: operator, indexer, emulator, emulatorPubkey: REGTEST_EMULATOR_PUBKEY, identity: founder, network: networks.regtest,
       contractManager: await founderWallet.getContractManager(),
     })
     const memberClient = await arkade.Arkade.connect({
-      arkade: operator, indexer, emulator, identity: member, network: networks.regtest,
+      arkade: operator, indexer, emulator, emulatorPubkey: REGTEST_EMULATOR_PUBKEY, identity: member, network: networks.regtest,
       contractManager: await memberWallet.getContractManager(),
     })
     clients.push(founderClient, memberClient)
@@ -89,7 +90,7 @@ it('enforces a real control-token vault from bootstrap through subscription, tra
     }, indexer)).rejects.toThrow()
 
     await memberWallet.send({ recipients: [{ address: vault.address, amount: 5000 }] })
-    const restoredClient = await arkade.Arkade.connect({ arkade: operator, indexer, emulator, network: networks.regtest })
+    const restoredClient = await arkade.Arkade.connect({ arkade: operator, indexer, emulator, emulatorPubkey: REGTEST_EMULATOR_PUBKEY, network: networks.regtest })
     clients.push(restoredClient)
     const restored = createBankrollVault(restoredClient, assets)
     expect(hex.encode(restored.pkScript)).toBe(hex.encode(vault.pkScript))
@@ -139,9 +140,7 @@ it('enforces a real control-token vault from bootstrap through subscription, tra
         body: JSON.stringify(await prepareSettleForEmulator(built, indexer)),
         signal: AbortSignal.timeout(30_000),
       })
-      const refusal = await response.json()
-      expect(response.status).toBe(500)
-      expect(refusal).toMatchObject({ code: 13, message: 'internal error' })
+      await expectEmulatorScriptRefusal(response)
       expect((await readBankrollVaultPosition(restored, assets, indexer))?.coin.txid).toBe(activation.txid)
     }
     const stalePosition = position
@@ -173,8 +172,7 @@ it('enforces a real control-token vault from bootstrap through subscription, tra
         body: JSON.stringify(await prepareSettleForEmulator(bad, indexer)),
         signal: AbortSignal.timeout(30_000),
       })
-      expect(response.status).toBe(500)
-      expect(await response.json()).toMatchObject({ code: 13, message: 'internal error' })
+      await expectEmulatorScriptRefusal(response)
       expect((await readBankrollVaultPosition(restored, assets, indexer))?.coin.txid).toBe(subscribed.txid)
     }
     const redeemed = await redemption.builder.send()

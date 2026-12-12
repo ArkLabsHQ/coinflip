@@ -1,0 +1,400 @@
+import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
+import { stack, checkProject } from './beacon-regtest.mjs'
+import { fileURLToPath } from 'node:url'
+import { chromium } from 'playwright-core'
+
+const port = Number(process.env.COINFLIP_BEACON_PORT || 49113)
+assert(Number.isInteger(port) && port > 0 && port < 65536)
+const app = 'http://127.0.0.1:' + port
+const operator = stack.ark
+const legacyPort = process.env.COINFLIP_BEACON_LEGACY_PORT
+const liquidityOnly = process.env.COINFLIP_BEACON_LIQUIDITY_ONLY === '1'
+assert(!(legacyPort && liquidityOnly), 'Choose either the vault switch or the liquidity walkthrough')
+const games = [
+  ['Slots', 'Spin reels', 2], ['Dice', 'Roll dice', 65], ['Wheel', 'Spin wheel', 15],
+  ['Rocket', 'Launch rocket', 255], ['Lottery', 'Draw a ball', 191], ['Coinflip', 'Place wager', 0],
+]
+async function api(path, origin = app) {
+  const response = await fetch(origin + '/api/' + path, { redirect: 'error', signal: AbortSignal.timeout(10_000) })
+  assert(response.ok, 'Start the local Beacon Arcade with node scripts/beacon-local.mjs')
+  return response.json()
+}
+const network = await api('network')
+const vault = await api('beacon')
+assert.equal(network.network, 'regtest')
+assert.equal(network.operatorUrl, operator)
+assert.equal(vault.descriptor?.network, 'regtest')
+assert.equal(vault.descriptor?.operatorUrl, operator)
+assert.equal(vault.descriptor?.beacon?.games, 2)
+checkProject()
+const info = await fetch(operator + '/v1/info', { redirect: 'error', signal: AbortSignal.timeout(10_000) }).then(r => r.json())
+assert.equal(info.network, 'regtest')
+assert(info.version?.endsWith('-quicknet'))
+const browser = await chromium.launch(process.env.CHROME_PATH ? { executablePath: process.env.CHROME_PATH } : { channel: 'chrome' })
+const errors = []
+const button = (page, name) => page.getByRole('button', { name, exact: true })
+async function openTable(width, { heading = 'Triple Spin', installRoutes } = {}) {
+  const page = await browser.newPage({ viewport: { width, height: 900 }, locale: 'en-US', reducedMotion: 'reduce' })
+  page.on('pageerror', error => errors.push(error.message))
+  await page.route('**/plausible.io/**', route => route.abort())
+  await installRoutes?.(page)
+  await page.goto(app)
+  await page.getByRole('heading', { name: heading, exact: true }).waitFor()
+  return page
+}
+async function practice(width) {
+  const page = await openTable(width)
+  assert.equal(await button(page, 'Practice').getAttribute('aria-pressed'), 'true')
+  for (const [game, action] of games) {
+    await button(page, game).click()
+    if (game === 'Dice' || game === 'Rocket') {
+      const rate = button(page, '7.92×')
+      await rate.click()
+      assert.equal(await rate.getAttribute('aria-pressed'), 'true')
+      const clear = await page.locator('.target-picker').evaluate(el =>
+        el.querySelector('output').getBoundingClientRect().bottom <= el.querySelector('input').getBoundingClientRect().top)
+      assert(clear, 'Target overlaps slider')
+    }
+    await button(page, game === 'Coinflip' ? 'Flip practice coin' : action).click()
+    await page.locator('.casino-result strong + span').waitFor()
+    assert(await page.evaluate(() => document.documentElement.scrollWidth) <= width, game + ' overflows')
+  }
+  await page.getByRole('link', { name: 'How it works', exact: true }).click()
+  await page.getByRole('heading', { name: 'Why is my wager still queued?' }).waitFor()
+  await page.getByText(/45 seconds.*eligible for a refund/).waitFor()
+  assert(await page.evaluate(() => document.documentElement.scrollWidth) <= width, 'Queue rules overflow')
+  await page.close()
+  console.log('Practice and queue rules passed at', width, 'px')
+}
+async function fund(page, action = 'Spin reels · 1,000 sats', heading = 'Triple Spin') {
+  await button(page, 'Live').click()
+  await button(page, 'Set up wallet').click()
+  await button(page, 'Create wallet to play').click()
+  await button(page, 'Generate Wallet').click()
+  await page.getByRole('checkbox', { name: /safely stored/i }).check()
+  await button(page, 'Continue').click()
+  await button(page, 'Open wallet').click()
+  const receive = page.getByRole('link', { name: 'Open in wallet' })
+  const uri = new URL(await receive.getAttribute('href'))
+  assert.equal(uri.protocol, 'bitcoin:')
+  assert.match(uri.searchParams.get('ark'), /^tark1[a-z0-9]+$/)
+  assert.match(uri.pathname, /^bcrt1[a-z0-9]+$/)
+  // Use fresh boarding funds even after the operator CLI's own test coins have expired.
+  const cli = fileURLToPath(new URL('./regtest.mjs', import.meta.url))
+  const regtest = (...args) => execFileSync(process.execPath, [cli, '--quicknet', ...args, '--env', stack.envFile],
+    { env: { ...process.env, ...stack.env }, timeout: 60_000 })
+  const delayed = process.env.COINFLIP_TEST_UNCONFIRMED === '1'
+  if (delayed) {
+    regtest('faucet', uri.pathname, '0.001')
+    await page.getByText(/waiting for confirmation before they can be settled/).waitFor({ timeout: 60_000 })
+    assert.equal(await button(page, 'Settle Into Ark').count(), 0)
+    console.log('Unconfirmed deposit visible before mining')
+    regtest('mine', '1')
+  } else regtest('faucet', uri.pathname, '0.001', '--confirm')
+  const balance = page.locator('.wallet-drawer .balance-amount').filter({ hasText: /100,?000/ })
+  const settle = button(page, 'Settle Into Ark')
+  await settle.or(balance).first().waitFor({ timeout: delayed ? 25_000 : 60_000 })
+  if (!await balance.isVisible() && await settle.isVisible()) await settle.click()
+  await balance.waitFor({ timeout: 90_000 })
+  console.log('Boarded 100,000 regtest sats')
+  await button(page, 'Close').click()
+  await page.getByRole('dialog', { name: 'Wallet' }).waitFor({ state: 'hidden' })
+  await page.reload()
+  await page.getByRole('heading', { name: heading, exact: true }).waitFor()
+  await button(page, 'Live').click()
+  await prepareWager(page, action)
+}
+function wagerButton(page, action) {
+  return button(page, action).or(button(page, 'Queue for next batch'))
+}
+async function prepareWager(page, action) {
+  await page.locator('.draw-source').filter({ hasText: 'drand Quicknet' }).waitFor()
+  await page.getByLabel('Stake', { exact: true }).fill('1000')
+  await button(page, 'Renew wallet coins first').or(wagerButton(page, action)).waitFor()
+  if (await button(page, 'Renew wallet coins first').isVisible()) {
+    await button(page, 'Review wallet renewal').click()
+    await button(page, 'Sign wallet renewal').click()
+    await page.getByRole('dialog').waitFor({ state: 'hidden', timeout: 90_000 })
+  }
+}
+function receiptDetails(page, orderTxid) {
+  return page.locator('.casino-receipts details[open]').filter({
+    has: page.locator('code').filter({ hasText: new RegExp('^' + orderTxid + '$') }),
+  })
+}
+async function verifyDraw(details) {
+  await button(details, 'Verify the draw').click()
+  await details.getByText('Verified the signature, ticket, draw and settlement outputs.').waitFor()
+}
+async function settledWager(page, orderTxid) {
+  await page.locator('.casino-result strong + span, .game-wager [role=alert]').first().waitFor({ timeout: 90_000 })
+  const failure = page.locator('.game-wager [role=alert]')
+  if (await failure.isVisible()) throw new Error(await failure.innerText())
+  const details = orderTxid ? receiptDetails(page, orderTxid) : page.locator('.casino-receipts details[open]').first()
+  await verifyDraw(details)
+  const id = await details.locator('.casino-proof > div').filter({ hasText: 'Wager transaction' }).locator('code').innerText()
+  assert.match(id, /^[a-f0-9]{64}$/)
+  return id
+}
+async function practiceDuringLiveWager(page, place) {
+  // Stall one index read for the already funded order. Wallet submission and
+  // settlement run normally, and we release the actual response before checking it.
+  const path = operator + '/v1/indexer/vtxos?*'
+  const gate = Promise.withResolvers()
+  let heldOrder
+  const pauseReceipt = async route => {
+    const points = new URL(route.request().url()).searchParams.getAll('outpoints')
+    if (points.length === 1 && !heldOrder) {
+      const confirmed = await page.evaluate(() => {
+        const key = Object.keys(localStorage).find(key => /^coinflip:beacon-order:v1:regtest:[a-f0-9]{64}$/.test(key))
+        const stage = key && JSON.parse(localStorage.getItem(key)).stage
+        return stage?.confirmed && stage.arkTxid
+      })
+      if (confirmed && points[0] === confirmed + ':0') {
+        heldOrder = confirmed
+        await gate.promise
+      }
+    }
+    await route.continue()
+  }
+  await page.route(path, pauseReceipt)
+  await page.emulateMedia({ reducedMotion: 'no-preference' })
+  try {
+    await place.evaluate(el => el.addEventListener('click', () => {
+      const start = performance.now()
+      requestAnimationFrame(() => {
+        if (document.querySelector('.arcade-stage.is-drawing') && el.disabled) window.liveFeedback = performance.now() - start
+      })
+    }, { once: true, capture: true }))
+    await place.click()
+    await page.locator('.arcade-stage.is-waiting').waitFor({ timeout: 15_000 })
+    await page.locator('.casino-result').filter({ hasText: 'Joining a batch' }).waitFor()
+    const frame = await page.evaluate(() => window.liveFeedback)
+    assert(frame < 250, 'Slow first live animation frame ' + frame)
+    assert.equal(await page.locator('.casino-result strong + span').count(), 0)
+    assert(await page.locator('.game-wager .casino-primary').isDisabled())
+    if (process.env.ARCADE_CAPTURE) await page.screenshot({ path: process.env.ARCADE_CAPTURE + '-waiting.png' })
+    await button(page, 'Practice').click()
+    await button(page, 'Dice').click()
+    await page.setViewportSize({ width: 390, height: 844 })
+    await page.getByLabel('Stake', { exact: true }).fill('5')
+    await button(page, 'Roll dice').click()
+    await page.locator('.casino-result strong + span').waitFor()
+    assert.match(await page.locator('.live-ticket').innerText(), /Live Slots · 1,000 sats/)
+    assert.equal(await page.locator('.live-ticket .round-clock').count(), 1)
+    assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth))
+    assert.match(heldOrder, /^[a-f0-9]{64}$/)
+    await page.evaluate(() => window.scrollTo({ top: 0, behavior: 'instant' }))
+    const bottom = await button(page, 'Roll dice').evaluate(el => el.getBoundingClientRect().bottom)
+    assert(bottom <= 844, 'Practice action below mobile viewport at ' + bottom)
+    if (process.env.ARCADE_CAPTURE) await page.screenshot({ path: process.env.ARCADE_CAPTURE + '-practice.png' })
+    console.log('Live animation frame', Math.round(frame), 'ms. Played mobile Dice with Slots receipt read held.')
+  } finally {
+    gate.resolve()
+    await page.unroute(path, pauseReceipt)
+  }
+  const demo = await page.locator('.casino-result').innerText()
+  await button(page, 'View result').waitFor({ timeout: 90_000 })
+  assert.equal(await page.locator('.casino-result').innerText(), demo)
+  assert.equal(await page.getByLabel('Stake', { exact: true }).inputValue(), '5')
+  if (process.env.ARCADE_CAPTURE) await page.screenshot({ path: process.env.ARCADE_CAPTURE + '-result.png' })
+  await button(page, 'View result').click()
+  assert.equal(await page.getByLabel('Stake', { exact: true }).inputValue(), '1000')
+  await page.setViewportSize({ width: 1440, height: 900 })
+  await page.emulateMedia({ reducedMotion: 'reduce' })
+  return heldOrder
+}
+async function play(page) {
+  const orders = new Set()
+  for (const [game, action, code] of games) {
+    await button(page, game).click()
+    if (game === 'Dice') await page.getByRole('slider').press('Home')
+    if (game === 'Rocket') await page.getByRole('slider').press('End')
+    if (game === 'Wheel') await button(page, '8').click()
+    if (game === 'Lottery') await page.getByLabel('Your number').selectOption({ label: '64' })
+    const place = wagerButton(page, game === 'Coinflip' ? action : action + ' · 1,000 sats')
+    const held = game === 'Slots' ? await practiceDuringLiveWager(page, place) : await place.click()
+    const id = await settledWager(page, held)
+    if (held) assert.equal(id, held)
+    assert(!orders.has(id))
+    orders.add(id)
+    const { receipt } = await api('beacon/receipts/' + id)
+    assert.equal(receipt.code, code)
+    assert.equal(receipt.stakeSats, 1000)
+    console.log(game, id, 'payout', receipt.payoutSats, 'sats')
+  }
+  return [...orders][0]
+}
+async function liquidity(page) {
+  await page.getByRole('link', { name: 'Liquidity pool', exact: true }).click()
+  const amount = async locator => Number((await locator.innerText()).replace(/[^0-9]/g, ''))
+  const shareUnits = text => {
+    const match = /^(\d+)(?:\.(\d{1,6}))?/.exec(text.trim().replaceAll(',', ''))
+    assert(match, 'Expected a share amount in ' + text)
+    return BigInt(match[1]) * 1_000_000n + BigInt((match[2] ?? '').padEnd(6, '0'))
+  }
+  const nav = () => amount(page.locator('.casino-pool-hero > p'))
+  const quote = page.locator('.casino-quote dd').last()
+  const held = async () => shareUnits(await page.locator('.casino-position-stats dd').first().innerText())
+  const deposit = async sats => {
+    await page.getByLabel('Amount to deposit').fill(String(sats))
+    await button(page, 'Review deposit').click()
+    const before = await nav()
+    const shares = shareUnits(await quote.innerText())
+    await button(page, 'Confirm deposit').click()
+    await page.getByText('Deposit complete', { exact: true }).waitFor({ timeout: 90_000 })
+    assert.equal(await nav() - before, sats)
+    return shares
+  }
+  const larger = await deposit(20_000)
+  const smaller = await deposit(10_000)
+  assert(larger > smaller && smaller > 0n)
+  assert.equal(await held(), larger + smaller)
+  await page.getByText('2 redeemable lots', { exact: false }).waitFor()
+
+  await button(page, 'Withdraw').click()
+  const lots = page.getByLabel('Share lot', { exact: true })
+  const options = lots.locator('option')
+  assert.equal(await options.count(), 2)
+  const withdraw = async shares => {
+    await button(page, 'Max this lot').click()
+    assert.equal(shareUnits(await page.getByLabel('Shares to redeem').inputValue()), shares)
+    await button(page, 'Review withdrawal').click()
+    const before = await nav()
+    const payout = await amount(quote)
+    assert(payout > 0)
+    await button(page, 'Confirm withdrawal').click()
+    await page.getByText('Withdrawal complete', { exact: true }).waitFor({ timeout: 90_000 })
+    assert.equal(before - await nav(), payout)
+  }
+  const checkLayout = async width => {
+    await page.setViewportSize({ width, height: 900 })
+    assert(await lots.isVisible(), 'The share lot selector is missing at ' + width + ' px')
+    assert(await page.evaluate(() => document.documentElement.scrollWidth) <= width, 'Liquidity view overflows at ' + width + ' px')
+  }
+  await checkLayout(390)
+  await lots.selectOption({ index: 1 })
+  await withdraw(smaller)
+  assert.equal(await held(), larger)
+  assert.equal(await options.count(), 1)
+  await checkLayout(1440)
+  await withdraw(larger)
+  assert.equal(await held(), 0n)
+  console.log('Two LP deposits and individual redemptions verified at 390 and 1440 px')
+}
+async function lookup(page, orderTxid) {
+  const form = page.locator('.casino-lookup')
+  if (await form.getAttribute('open') === null) await form.locator('summary').click()
+  await page.getByLabel('Wager transaction ID').fill(orderTxid)
+  await button(page, 'Find receipt').click()
+  await form.getByText('Indexed settlement verified.', { exact: true }).waitFor()
+  return receiptDetails(page, orderTxid)
+}
+
+async function vaultSwitch() {
+  assert(/^\d+$/.test(legacyPort) && Number(legacyPort) > 0 && Number(legacyPort) < 65536 && Number(legacyPort) !== port)
+  const legacyApp = 'http://127.0.0.1:' + legacyPort
+  const legacy = await api('beacon', legacyApp)
+  assert.equal(legacy.descriptor?.network, 'regtest')
+  assert.equal(legacy.descriptor?.operatorUrl, operator)
+  assert(legacy.descriptor?.beacon && (legacy.descriptor.beacon.games === undefined || legacy.descriptor.beacon.games === 1))
+  assert.notEqual(legacy.descriptor.controlAssetId, vault.descriptor.controlAssetId)
+  assert(legacy.snapshot?.readyForOperations && vault.snapshot?.readyForOperations, 'Both local vaults must be ready')
+  const stateUrl = app + '/api/beacon'
+  const page = await openTable(390, {
+    heading: 'Coinflip',
+    installRoutes: page => page.route(stateUrl, async route => route.fulfill({ json: await api('beacon', legacyApp) })),
+  })
+  const coinAction = 'Place wager'
+  await fund(page, coinAction, 'Coinflip')
+  await wagerButton(page, coinAction).click()
+  const original = await settledWager(page)
+  const { receipt: oldReceipt } = await api('beacon/receipts/' + original, legacyApp)
+  assert.equal(oldReceipt.side, 'heads')
+  assert.equal(oldReceipt.stakeSats, 1000)
+
+  await prepareWager(page, coinAction)
+  await page.evaluate(() => {
+    const persist = Storage.prototype.setItem
+    Storage.prototype.setItem = function (key, value) {
+      if (/^coinflip:beacon-order:v1:regtest:[a-f0-9]{64}$/.test(key) && JSON.parse(value).stage.confirmed) {
+        Storage.prototype.setItem = persist
+        throw new Error('Simulated interruption after indexed funding')
+      }
+      persist.call(this, key, value)
+    }
+  })
+  await wagerButton(page, coinAction).click()
+  await page.locator('.game-wager [role=alert]').filter({ hasText: 'Simulated interruption after indexed funding' }).waitFor()
+  const journal = await page.evaluate(() => {
+    const key = Object.keys(localStorage).find(key => /^coinflip:beacon-order:v1:regtest:[a-f0-9]{64}$/.test(key))
+    if (!key) return null
+    const { descriptor, stage } = JSON.parse(localStorage.getItem(key))
+    return { controlAssetId: descriptor.controlAssetId, orderTxid: stage.arkTxid, signed: !!stage.finalizeCheckpointTxs,
+      confirmed: !!stage.confirmed }
+  })
+  const pendingOrder = journal?.orderTxid
+  assert.match(pendingOrder, /^[a-f0-9]{64}$/)
+  assert.notEqual(pendingOrder, original)
+  assert.deepEqual(journal, { controlAssetId: legacy.descriptor.controlAssetId, orderTxid: pendingOrder, signed: true, confirmed: false })
+  await page.evaluate(controlAssetId => {
+    const pointer = Object.keys(localStorage).find(key => /^coinflip:beacon-order:v1:regtest:[a-f0-9]{64}:vault$/.test(key))
+    if (!pointer || JSON.parse(localStorage.getItem(pointer)).controlAssetId !== controlAssetId) {
+      throw new Error('Legacy vault cache is missing')
+    }
+    localStorage.removeItem(`${pointer}:${controlAssetId}`)
+  }, journal.controlAssetId)
+  await page.unroute(stateUrl)
+  await page.reload()
+  await page.getByRole('heading', { name: 'Triple Spin', exact: true }).waitFor()
+  const resume = button(page, 'Resume pending wager')
+  await resume.waitFor()
+  const archived = await page.evaluate(controlAssetId => Object.keys(localStorage).some(key =>
+    key.endsWith(`:vault:${controlAssetId}`)), journal.controlAssetId)
+  assert(archived, 'The previous single-vault cache was not archived')
+  await resume.click()
+  assert.equal(await settledWager(page, pendingOrder), pendingOrder)
+  assert.equal((await api('beacon/receipts/' + pendingOrder, legacyApp)).receipt.stakeSats, 1000)
+  console.log('Resumed funded legacy wager with Arcade active', pendingOrder)
+
+  await page.reload()
+  await page.getByRole('heading', { name: 'Triple Spin' }).waitFor()
+  await prepareWager(page, 'Spin reels · 1,000 sats')
+  await verifyDraw(await lookup(page, original))
+  assert(await page.evaluate(() => document.documentElement.scrollWidth) <= 390, 'Legacy receipt overflows on mobile')
+  await page.setViewportSize({ width: 1440, height: 900 })
+  await verifyDraw(await lookup(page, pendingOrder))
+  console.log('Verified both legacy receipts after reloading Arcade', original, pendingOrder)
+  await page.reload()
+  await page.getByRole('heading', { name: 'Triple Spin', exact: true }).waitFor()
+  await prepareWager(page, 'Spin reels · 1,000 sats')
+  await wagerButton(page, 'Spin reels · 1,000 sats').click()
+  const arcadeOrder = await settledWager(page)
+  assert.equal((await api('beacon/receipts/' + arcadeOrder)).receipt.code, 2)
+  assert(await page.evaluate(() => document.documentElement.scrollWidth) <= 1440, 'Arcade receipt overflows on desktop')
+  console.log('New Arcade wager verified', arcadeOrder)
+}
+
+async function fullArcade() {
+  for (const width of [320, 390, 1440]) await practice(width)
+  const page = await openTable(1440)
+  await fund(page)
+  const order = await play(page)
+  await liquidity(page)
+  await page.goto(app)
+  await page.getByRole('heading', { name: 'Triple Spin' }).waitFor()
+  await page.getByRole('button', { name: /Spin reels ·|Renew wallet coins first/ }).waitFor()
+  await lookup(page, order)
+  console.log('Verified receipt after reload')
+}
+
+try {
+  if (legacyPort) await vaultSwitch()
+  else if (liquidityOnly) {
+    const page = await openTable(1440)
+    await fund(page)
+    await liquidity(page)
+  } else await fullArcade()
+  assert.deepEqual(errors, [])
+} finally { await browser.close() }

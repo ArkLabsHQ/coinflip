@@ -4,15 +4,23 @@ import {
   buildOffchainTx, getArkPsbtFields, VtxoTaprootTree,
   assertAllowedSighashTypes, matchServerCheckpoints, verifyTapscriptSignatures, toOffchainInputFeeParams, withPrevTxs,
   type ArkTxInput, type ExtensionPacket, type Identity, type IndexerProvider, type CSVMultisigTapscript,
-  type EmulatorProvider, type NormalizedExtendedVirtualCoin, type SignerSession, type VirtualCoin, type Wallet,
+  type EmulatorProvider, type NormalizedExtendedVirtualCoin, type SignerSession, type VirtualCoin, type VtxoReservation, type Wallet,
 } from '@arkade-os/sdk'
 import { base64, hex } from '@scure/base'
 import { sha256 } from '@scure/btc-signer/utils.js'
 import artifact from './artifact/pool_game_vault.json'
-import type { PoolBootstrapRequest, PoolOperationReceipt, PoolOperatorActionRequest, PoolPreparedGame, PoolSubmitRequest } from './pool-protocol'
+import beaconArtifact from './artifact/beacon_vault.json'
+import arcadeArtifact from './artifact/beacon_arcade.json'
+import orderArtifact from './artifact/beacon_order.json'
+import memberArtifact from './artifact/beacon_member.json'
+import { assetFields } from './fresh-pool-input'
+
+import { legacyEmulatorKey, legacyProgramWithContinuation } from './legacy-compiler-artifact'
+import { validateBeaconVaultPolicy, type BeaconVaultPolicy, type PoolBootstrapRequest, type PoolOperationReceipt, type PoolOperatorActionRequest, type PoolPreparedGame, type PoolSubmitRequest } from './pool-protocol'
 import { createDurablePoolRenewalSession, PoolRenewalAbandonedError, renewalAbandonable, withIndexedState, type PoolRenewalSessionPersistence } from './pool-renewal-session'
 import { createDurablePoolBatchReplay, createPoolTreeNonceReplayGuard, type PoolBatchReplayPersistence } from './pool-batch-replay'
 import { authorizePoolFreshSpend, createPoolFreshInput, POOL_FRESH_MIN_TTL, poolFreshInputContext, poolInputPolicy, verifyPoolFreshSpend, type PoolFreshAuthorization, type PoolFreshInput } from './fresh-pool-input'
+import { quoteVaultDeposit, quoteVaultWithdrawal } from './token-vault'
 export * from './fresh-pool-input'
 export { arkadeAllSighash, freshPoolOwnerMessage } from './arkade-sighash'
 
@@ -28,6 +36,7 @@ export interface PoolGameDescriptor {
   operatorFeeBps: number
   minHouseEdgeBps: number
   maxStakeBps: number
+  beacon?: BeaconVaultPolicy
   bootstrapTxid: string
   checkpointPsbts: [string, string]
 }
@@ -52,6 +61,7 @@ export interface PoolGameState {
   accruedFeesSats: bigint
   phase: 'idle' | 'funded' | 'contest'
   game?: PoolGameTerms
+  batch?: { round: number; ticketsHex: string }
   playerSecret?: Uint8Array
 }
 
@@ -74,6 +84,7 @@ export interface PoolGameSnapshot {
   game?: Omit<PoolGameTerms, 'playerHash' | 'houseHash' | 'playerPayoutPkScript' | 'playerStakeSats' | 'houseStakeSats'> & {
     playerHash: string; houseHash: string; playerPayoutPkScript: string; playerStakeSats: string; houseStakeSats: string
   }
+  batch?: PoolGameState['batch']
   playerSecretHex?: string
   expiresAt: number | null
   expiresAtHeight: number | null
@@ -85,7 +96,9 @@ export interface PoolGameSnapshot {
   recoveryMarginSeconds: number
 }
 
-export const poolGameProgram = arkade.programFromArtifact(artifact)
+export const poolGameProgram = legacyProgramWithContinuation(artifact, 'FreshPoolInput', [
+  'controlTxid', 'controlGidx', 'shareTxid', 'shareGidx', 'recoveryMargin',
+])
 export const POOL_RESERVE_SATS = 330n
 const MAX_NAV = 1_000_000n
 const MAX_SUPPLY = 1_000_000_000_000n
@@ -93,8 +106,8 @@ const MAX_MONEY = 2_100_000_000_000_000n
 const { AssetId, AssetRef, AssetRefType, AssetGroup, AssetInput, AssetOutput, Packet } = asset
 type Contract = arkade.ArkadeContract
 type Indexer = Pick<IndexerProvider, 'getVtxos' | 'getVirtualTxs'>
-export interface PoolSubscriptionBuild { builder: arkade.ArkadeTransactionBuilder; mintedShares: bigint; nextSupply: bigint }
-export interface PoolRedemptionBuild { builder: arkade.ArkadeTransactionBuilder; payoutSats: bigint; nextSupply: bigint }
+export interface PoolSubscriptionBuild { builder: arkade.ArkadeTransactionBuilder; mintedShares: bigint; nextSupply: bigint; feeSats: bigint }
+export interface PoolRedemptionBuild { builder: arkade.ArkadeTransactionBuilder; payoutSats: bigint; nextSupply: bigint; feeSats: bigint }
 export interface PoolResolutionBuild { builder: arkade.ArkadeTransactionBuilder; winner: 'player' | 'pool'; payoutSats: bigint }
 
 function bound(value: bigint, minimum: bigint, maximum: bigint, name: string): void {
@@ -141,11 +154,30 @@ function policy(descriptor: PoolGameDescriptor): Uint8Array {
   return script
 }
 
+const linkedBeaconContracts = { singleOperatorKey: true, contracts: [memberArtifact, orderArtifact] }
+const beaconProgram = arkade.programFromArtifact(beaconArtifact, linkedBeaconContracts)
+const arcadeProgram = arkade.programFromArtifact(arcadeArtifact, linkedBeaconContracts)
+
+export function beaconVaultArtifact(policy: BeaconVaultPolicy) {
+  return validateBeaconVaultPolicy(policy).games === 2 ? arcadeArtifact : beaconArtifact
+}
+
 export function createPoolGameVault(client: arkade.Arkade, descriptor: PoolGameDescriptor): Contract {
   const { control, shares } = ids(descriptor), payout = policy(descriptor)
+  if (descriptor.beacon !== undefined) {
+    const { depositFeeBps, withdrawalFeeBps, games } = validateBeaconVaultPolicy(descriptor.beacon)
+    if (descriptor.operatorFeeBps !== 0) throw new Error('Beacon vault requires zero operator fees')
+    return new arkade.ArkadeContract(client, games === 2 ? arcadeProgram : beaconProgram, {
+      operatorKey: client.operatorKey,
+      controlId: assetFields(descriptor.controlAssetId), shareId: assetFields(descriptor.shareAssetId),
+      reservePayout: { version: 1n, program: payout.slice(2) }, depositFeeBps, withdrawalFeeBps,
+      recoveryMargin: BigInt(poolInputPolicy(client).recoveryMarginSeconds), edgeBps: descriptor.minHouseEdgeBps,
+      maxStakeBps: descriptor.maxStakeBps,
+    })
+  }
   const delay = client.serverExitDelay
   if (!delay || delay <= 0n || (delay >= 512n && delay % 512n !== 0n)) throw new Error('Unsupported pool exit delay')
-  const emulatorKey = client.emulatorKey ?? hex.decode(resolveEmulatorPubkey(client.network))
+  const emulatorKey = legacyEmulatorKey(client)
   return new arkade.ArkadeContract(client, poolGameProgram, {
     controlTxid: Uint8Array.from(control.txid).reverse(), controlGidx: BigInt(control.groupIndex),
     shareTxid: Uint8Array.from(shares.txid).reverse(), shareGidx: BigInt(shares.groupIndex),
@@ -159,6 +191,10 @@ export function createPoolGameVault(client: arkade.Arkade, descriptor: PoolGameD
 }
 
 function assertContract(contract: Contract, descriptor: PoolGameDescriptor): void {
+  if (descriptor.beacon) {
+    if (!same(contract.pkScript, createPoolGameVault(contract.client, descriptor).pkScript)) throw new Error('Beacon policy differs from its address')
+    return
+  }
   if (contract.program !== poolGameProgram) throw new Error('Contract is not the bundled pool game program')
   const { control, shares } = ids(descriptor), payout = policy(descriptor)
   if (!same(contract.args.controlTxid as Uint8Array, Uint8Array.from(control.txid).reverse()) ||
@@ -201,7 +237,7 @@ export function poolGamePackets(game: PoolGameTerms): UnknownPacket[] {
     packet(40, concat(fixed(BigInt(game.cancelAt), 5), fixed(BigInt(game.finalAt), 5)))]
 }
 
-function readState(tx: Transaction, value: bigint): PoolGameState {
+function readState(tx: Transaction, value: bigint, descriptor: PoolGameDescriptor): PoolGameState {
   const ext = Extension.fromTx(tx)
   const read = (type: number) => {
     const result = ext.getPacketByType(type)?.serialize()
@@ -216,8 +252,19 @@ function readState(tx: Transaction, value: bigint): PoolGameState {
   if (phaseNumber > 2) throw new Error('Invalid pool phase')
   const phase = (['idle', 'funded', 'contest'] as const)[phaseNumber]
   let game: PoolGameTerms | undefined, playerSecret: Uint8Array | undefined
+  if (descriptor.beacon) {
+    if (carriedLossSats || accruedFeesSats || phase === 'contest') throw new Error('Invalid beacon vault accounting')
+    if (phase === 'funded') {
+      const tickets = read(36), round = Number(readFixed(read(37), 4))
+      if (round < 1 || !tickets.length || tickets.length > 348 || tickets.length % 58) throw new Error('Invalid funded orders')
+      let navSats = value - POOL_RESERVE_SATS
+      for (let i = 0; i < tickets.length; i += 58) navSats -= readFixed(tickets.slice(i + 32, i + 36), 4)
+      bound(navSats, 1n, MAX_NAV, 'NAV')
+      return { supply, navSats, carriedLossSats, accruedFeesSats, phase, batch: { round, ticketsHex: hex.encode(tickets) } }
+    }
+  }
   if (phase === 'idle') {
-    if ([36, 37, 38, 39, 40].some(type => ext.getPacketByType(type))) throw new Error('Idle pool retains game fields')
+    if ((descriptor.beacon ? [36, 37] : [36, 37, 38, 39, 40]).some(type => ext.getPacketByType(type))) throw new Error('Idle pool retains game fields')
   } else {
     const hashes = read(36), payout = read(37), stakes = read(38), odds = read(39), deadlines = read(40)
     if (hashes.length !== 64 || payout.length !== 33 || payout[0] !== 1 || stakes.length !== 8 || odds.length !== 6 || deadlines.length !== 10) {
@@ -259,13 +306,14 @@ function assertPosition(contract: Contract, descriptor: PoolGameDescriptor, posi
       assets.length !== 1 || assets[0].assetId !== descriptor.controlAssetId || assets[0].amount !== 1n) {
     throw new Error('Pool position is not the canonical control output')
   }
-  const canonical = readState(tx, output.amount)
+  const canonical = readState(tx, output.amount, descriptor)
   if (JSON.stringify(snapshotState(canonical)) !== JSON.stringify(snapshotState(position.state))) throw new Error('Pool state differs from its source transaction')
 }
 
 function snapshotState(state: PoolGameState) {
   return { navSats: state.navSats.toString(), supply: state.supply.toString(), carriedLossSats: state.carriedLossSats.toString(),
     accruedFeesSats: state.accruedFeesSats.toString(), phase: state.phase,
+    ...(state.batch ? { batch: state.batch } : {}),
     ...(state.game ? { game: { ...state.game, playerHash: hex.encode(state.game.playerHash), houseHash: hex.encode(state.game.houseHash),
       playerPayoutPkScript: hex.encode(state.game.playerPayoutPkScript), playerStakeSats: state.game.playerStakeSats.toString(), houseStakeSats: state.game.houseStakeSats.toString() } } : {}),
     ...(state.playerSecret ? { playerSecretHex: hex.encode(state.playerSecret) } : {}) }
@@ -290,7 +338,7 @@ export async function readPoolGamePositionAt(contract: Contract, descriptor: Poo
   const indexed = (await indexer.getVtxos({ outpoints: [outpoint], spendableOnly: false })).vtxos.find(coin => coin.txid === outpoint.txid && coin.vout === outpoint.vout)
   const sourceTx = tx.toBytes()
   const position: PoolGamePosition = { coin: { ...indexed, ...outpoint, value: Number(output.amount), script: hex.encode(contract.pkScript),
-    assets: [{ assetId: descriptor.controlAssetId, amount: 1n }], sourceTx }, sourceTx, state: readState(tx, output.amount),
+    assets: [{ assetId: descriptor.controlAssetId, amount: 1n }], sourceTx }, sourceTx, state: readState(tx, output.amount, descriptor),
     minimumInputLifetimeSeconds: poolInputPolicy(contract.client).minTTL, recoveryMarginSeconds: poolInputPolicy(contract.client).recoveryMarginSeconds }
   assertPosition(contract, descriptor, position)
   return position
@@ -301,9 +349,12 @@ export async function readPoolGamePosition(contract: Contract, descriptor: PoolG
   options: { includeExpired?: boolean } = {}): Promise<PoolGamePosition | undefined> {
   assertContract(contract, descriptor)
   const script = hex.encode(contract.pkScript)
-  const coins = (await getAllNormalizedVtxos(indexer, [script], { spendableOnly: false })).filter(coin =>
-    coin.script === script && !isVtxoSpent(coin) && coin.assets?.length === 1 &&
-    coin.assets[0].assetId === descriptor.controlAssetId && coin.assets[0].amount === 1n)
+  const controlOutputs = async (spendableOnly: boolean) =>
+    (await getAllNormalizedVtxos(indexer, [script], { spendableOnly })).filter(coin =>
+      coin.script === script && !isVtxoSpent(coin) && coin.assets?.length === 1 &&
+      coin.assets[0].assetId === descriptor.controlAssetId && coin.assets[0].amount === 1n)
+  const live = descriptor.beacon && await controlOutputs(true)
+  const coins = live?.length ? live : await controlOutputs(false)
   if (coins.length > 1) throw new Error('Multiple unspent pool control outputs')
   if (!coins.length) return undefined
   const coin = coins[0]
@@ -312,7 +363,7 @@ export async function readPoolGamePosition(contract: Contract, descriptor: PoolG
     throw new Error('Pool control output is unavailable offchain; recovery is required')
   }
   const tx = await source(coin.txid, indexer), sourceTx = tx.toBytes()
-  const position = { coin: { ...coin, sourceTx }, sourceTx, state: readState(tx, BigInt(coin.value)),
+  const position = { coin: { ...coin, sourceTx }, sourceTx, state: readState(tx, BigInt(coin.value), descriptor),
     minimumInputLifetimeSeconds: poolInputPolicy(contract.client).minTTL, recoveryMarginSeconds: poolInputPolicy(contract.client).recoveryMarginSeconds }
   assertPosition(contract, descriptor, position)
   return position
@@ -357,13 +408,14 @@ export function buildPoolSubscription(contract: Contract, descriptor: PoolGameDe
   const { state } = position, { script, coin, unlocker } = freshMemberInput(contract, descriptor, member, authorization)
   bound(deposit, 1n, MAX_NAV - state.navSats, 'deposit')
   if (member.assets?.length || BigInt(member.value) < deposit + 330n) throw new Error('Subscription requires a plain coin with 330 sats change')
-  const mintedShares = deposit * state.supply / state.navSats, minimum = minShares ?? mintedShares, nextSupply = state.supply + mintedShares
+  const { mintedShares, nextSupply, nextNavSats, feeSats } = quoteVaultDeposit(state.navSats, state.supply, deposit, descriptor.beacon?.depositFeeBps)
+  const minimum = minShares ?? mintedShares
   bound(mintedShares, 1n, MAX_SUPPLY - state.supply, 'minted shares'); bound(minimum, 1n, mintedShares, 'minimum shares')
-  const builder = contract.functions.subscribe(deposit, minimum).from({ ...position.coin, sourceTx: position.sourceTx }).from(coin, unlocker)
+  const builder = contract.functions.subscribe({ arkadeScript: [deposit, minimum] }).from({ ...position.coin, sourceTx: position.sourceTx }).from(coin, unlocker)
     .to([{ script: contract.pkScript, amount: BigInt(position.coin.value) + deposit }, { script, amount: BigInt(member.value) - deposit }])
     .withPacket(Packet.create([controlGroup(descriptor), AssetGroup.create(ids(descriptor).shares, null, [], [AssetOutput.create(1, mintedShares)], [])]))
-  addState(builder, { ...state, supply: nextSupply, navSats: state.navSats + deposit })
-  return { builder, mintedShares, nextSupply }
+  addState(builder, { ...state, supply: nextSupply, navSats: nextNavSats })
+  return { builder, mintedShares, nextSupply, feeSats }
 }
 
 export function buildPoolRedemption(contract: Contract, descriptor: PoolGameDescriptor, position: PoolGamePosition,
@@ -372,22 +424,23 @@ export function buildPoolRedemption(contract: Contract, descriptor: PoolGameDesc
   const { state } = position, { script, coin, unlocker } = freshMemberInput(contract, descriptor, member, authorization), held = member.assets?.[0]?.amount ?? 0n
   if (member.assets?.length !== 1 || member.assets[0].assetId !== descriptor.shareAssetId) throw new Error('Redemption requires a sole-share coin')
   bound(held, 1n, state.supply, 'member shares'); bound(burnShares, 1n, held, 'share burn')
-  const payoutSats = burnShares * state.navSats / state.supply, minimum = minSats ?? payoutSats
+  const { payoutSats, nextSupply, nextNavSats, feeSats } = quoteVaultWithdrawal(state.navSats, state.supply, burnShares, descriptor.beacon?.withdrawalFeeBps)
+  const minimum = minSats ?? payoutSats
   bound(minimum, 1n, payoutSats, 'minimum redemption')
-  const nextSupply = state.supply - burnShares, remaining = held - burnShares
-  const builder = contract.functions.redeem(burnShares, minimum).from({ ...position.coin, sourceTx: position.sourceTx }).from(coin, unlocker)
+  const remaining = held - burnShares
+  const builder = contract.functions.redeem({ arkadeScript: [burnShares, minimum] }).from({ ...position.coin, sourceTx: position.sourceTx }).from(coin, unlocker)
     .withPacket(Packet.create([controlGroup(descriptor, nextSupply === 0n),
       AssetGroup.create(ids(descriptor).shares, null, [AssetInput.create(1, held)], remaining ? [AssetOutput.create(1, remaining)] : [], [])]))
   if (nextSupply === 0n) {
     builder.to([{ script, amount: BigInt(member.value) + state.navSats }, { script: policy(descriptor), amount: POOL_RESERVE_SATS + state.accruedFeesSats }])
   } else {
-    const next = { ...state, supply: nextSupply, navSats: state.navSats - payoutSats,
+    const next = { ...state, supply: nextSupply, navSats: nextNavSats,
       carriedLossSats: (state.carriedLossSats * nextSupply + state.supply - 1n) / state.supply }
     bound(next.navSats, 1n, MAX_NAV, 'remaining NAV')
     builder.to([{ script: contract.pkScript, amount: BigInt(position.coin.value) - payoutSats }, { script, amount: BigInt(member.value) + payoutSats }])
     addState(builder, next)
   }
-  return { builder, payoutSats, nextSupply }
+  return { builder, payoutSats, nextSupply, feeSats }
 }
 
 export function poolPositionAfterRedemption(contract: Contract, descriptor: PoolGameDescriptor, position: PoolGamePosition,
@@ -397,8 +450,8 @@ export function poolPositionAfterRedemption(contract: Contract, descriptor: Pool
   if (burnShares === position.state.supply) return undefined
   const output = transaction.getOutput(0), sourceTx = transaction.toBytes()
   if (output.amount === undefined || output.amount > MAX_MONEY) throw new Error('Invalid next pool carrier')
-  const state = readState(transaction, output.amount), nextSupply = position.state.supply - burnShares
-  const payout = burnShares * position.state.navSats / position.state.supply
+  const state = readState(transaction, output.amount, descriptor), nextSupply = position.state.supply - burnShares
+  const { payoutSats: payout } = quoteVaultWithdrawal(position.state.navSats, position.state.supply, burnShares, descriptor.beacon?.withdrawalFeeBps)
   if (state.phase !== 'idle' || state.supply !== nextSupply || state.navSats !== position.state.navSats - payout ||
       state.accruedFeesSats !== position.state.accruedFeesSats || state.carriedLossSats !==
         (position.state.carriedLossSats * nextSupply + position.state.supply - 1n) / position.state.supply) throw new Error('Next pool accounting does not match the approved redemption')
@@ -425,6 +478,7 @@ export function buildPoolShareCashRelease(member: NormalizedExtendedVirtualCoin,
 
 export function buildPoolOpenGame(contract: Contract, descriptor: PoolGameDescriptor, position: PoolGamePosition,
   member: NormalizedExtendedVirtualCoin, terms: PoolPreparedGame, authorization?: PoolFreshAuthorization): { builder: arkade.ArkadeTransactionBuilder } {
+  if (descriptor.beacon) throw new Error('Beacon vaults require verifiable game orders')
   assertPosition(contract, descriptor, position); idle(position)
   const { script, coin, unlocker } = freshMemberInput(contract, descriptor, member, authorization), { state } = position
   if (terms.expectedHead.txid !== position.coin.txid || terms.expectedHead.vout !== position.coin.vout) throw new Error('Pool game quote refers to a different head')
@@ -441,8 +495,8 @@ export function buildPoolOpenGame(contract: Contract, descriptor: PoolGameDescri
   const margin = poolInputPolicy(contract.client).recoveryMarginSeconds
   if (game.finalAt > 0xffffffff - margin || [position.coin, member].some(input => !input.expiresAt || ('expiresAtHeight' in input && input.expiresAtHeight != null) ||
       input.expiresAt.getTime() < (game.finalAt + margin) * 1000)) throw new Error('Pool game inputs do not cover its recovery deadline')
-  const builder = contract.functions.openGame(game.playerHash, game.houseHash, game.playerStakeSats, game.houseStakeSats,
-    game.oddsN, game.oddsLo, game.oddsTarget, game.cancelAt, game.finalAt)
+  const builder = contract.functions.openGame({ arkadeScript: [game.playerHash, game.houseHash, game.playerStakeSats, game.houseStakeSats,
+    game.oddsN, game.oddsLo, game.oddsTarget, game.cancelAt, game.finalAt] })
     .from({ ...position.coin, sourceTx: position.sourceTx }).from(coin, unlocker)
     .to([{ script: contract.pkScript, amount: BigInt(position.coin.value) + game.playerStakeSats }, { script, amount: BigInt(member.value) - game.playerStakeSats }])
     .withPacket(Packet.create([controlGroup(descriptor)]))
@@ -504,6 +558,7 @@ export function buildPoolRefund(contract: Contract, descriptor: PoolGameDescript
 export function buildPoolTimeout(contract: Contract, descriptor: PoolGameDescriptor, position: PoolGamePosition): PoolResolutionBuild { return terminal(contract, descriptor, position, 'timeout') }
 
 export function buildPoolFeeSweep(contract: Contract, descriptor: PoolGameDescriptor, position: PoolGamePosition): arkade.ArkadeTransactionBuilder {
+  if (descriptor.beacon) throw new Error('Beacon vault fees belong to liquidity providers')
   assertPosition(contract, descriptor, position); idle(position)
   bound(position.state.accruedFeesSats, 330n, MAX_NAV, 'withdrawable fee')
   const builder = contract.functions.sweepFees().from({ ...position.coin, sourceTx: position.sourceTx })
@@ -535,7 +590,7 @@ export async function verifyPoolBootstrap(contract: Contract, descriptor: PoolGa
         checkpoint.getOutput(0).amount !== genesis.getOutput(output.vout).amount || checkpoint.getOutput(1).amount !== 0n || !same(checkpoint.getOutput(1).script, P2A.script)) throw new Error('Pool activation does not directly spend its genesis')
   }
   const transfer = Extension.fromTx(activation).getAssetPacket(), controlMoved = transfer?.groups.find(group => group.assetId?.toString() === control.toString()), sharesMoved = transfer?.groups.find(group => group.assetId?.toString() === shares.toString())
-  const output = activation.getOutput(0), state = readState(activation, output.amount!)
+  const output = activation.getOutput(0), state = readState(activation, output.amount!, descriptor)
   if (transfer?.groups.length !== 2 || transfer.groups.some(group => group.isIssuance() || group.isReissuance()) ||
       controlMoved?.inputs.length !== 1 || controlMoved.inputs[0].vin !== 0 || controlMoved.inputs[0].amount !== 1n ||
       controlMoved.outputs.length !== 1 || controlMoved.outputs[0].vout !== 0 || controlMoved.outputs[0].amount !== 1n ||
@@ -579,7 +634,7 @@ export interface PoolBootstrapPersistence {
   load(): Promise<PoolBootstrapJournal | undefined>
   save(journal: PoolBootstrapJournal): Promise<void>
 }
-const bootstrapHolds = new WeakMap<Wallet, Map<string, ReturnType<Wallet['reserveVtxos']>>>()
+const bootstrapHolds = new WeakMap<Wallet, Map<string, VtxoReservation>>()
 const bootstrapRunning = new WeakSet<Wallet>()
 
 function bootstrapHold(wallet: Wallet, key: string, points: PoolBootstrapStage['inputOutpoints']): void {
@@ -634,6 +689,10 @@ async function bootstrapAccepted(wallet: Wallet, stage: PoolBootstrapStage): Pro
     if (!isVtxoSpent(coin)) return false
     if (coin.spentBy !== checkpoint.id || coin.arkTxId !== stage.arkTxid) throw new PoolWalletStageConflict('Bootstrap input was consumed by a different transaction; retain its recovery journal')
   }
+  const first = built.arkTx.getOutput(0)
+  const indexed = (await wallet.indexerProvider.getVtxos({ outpoints: [{ txid: stage.arkTxid, vout: 0 }], spendableOnly: false })).vtxos
+  if (!indexed.some(c => c.txid === stage.arkTxid && c.vout === 0 && BigInt(c.value) === first.amount &&
+    first.script && c.script === hex.encode(first.script))) return false
   return (await source(stage.arkTxid, wallet.indexerProvider)).id === built.arkTx.id
 }
 async function signBootstrapStage(wallet: Wallet, built: ReturnType<typeof buildOffchainTx>): Promise<PoolBootstrapStage> {
@@ -708,11 +767,12 @@ export async function bootstrapPool(wallet: Wallet, options: PoolBootstrapReques
     const operatorPubkey = options.operatorPubkey ?? hex.encode(await wallet.identity.xOnlyPublicKey())
     const preview: PoolGameDescriptor = { version: 1, name: options.name.trim(), network: options.network, operatorUrl,
       controlAssetId: AssetId.create('11'.repeat(32), 0).toString(), shareAssetId: AssetId.create('11'.repeat(32), 1).toString(),
-      operatorPubkey, operatorPayoutPkScript: options.operatorPayoutPkScript ?? hex.encode(script), operatorFeeBps: options.operatorFeeBps ?? 2000,
-      minHouseEdgeBps: options.minHouseEdgeBps ?? 0, maxStakeBps: options.maxStakeBps ?? 2000, bootstrapTxid: '', checkpointPsbts: ['', ''] }
+      operatorPubkey, operatorPayoutPkScript: options.operatorPayoutPkScript ?? hex.encode(script), operatorFeeBps: options.operatorFeeBps ?? (options.beacon ? 0 : 2000),
+      minHouseEdgeBps: options.minHouseEdgeBps ?? 0, maxStakeBps: options.maxStakeBps ?? 2000, bootstrapTxid: '', checkpointPsbts: ['', ''],
+      ...(options.beacon !== undefined ? { beacon: validateBeaconVaultPolicy(options.beacon) } : {}) }
     const previewContract = createPoolGameVault(client, preview)
     optionsHash = hex.encode(sha256(new TextEncoder().encode(JSON.stringify({ initialNavSats: String(initialNavSats), descriptor: preview,
-      walletPubkey: hex.encode(await wallet.identity.xOnlyPublicKey()), memberScript: hex.encode(script), script: hex.encode(previewContract.pkScript), artifact }))))
+      walletPubkey: hex.encode(await wallet.identity.xOnlyPublicKey()), memberScript: hex.encode(script), script: hex.encode(previewContract.pkScript), artifact: preview.beacon ? beaconVaultArtifact(preview.beacon) : artifact }))))
     journal = await persistence.load()
     if (journal && (journal.version !== 1 || journal.optionsHash !== optionsHash)) throw new Error('Saved pool bootstrap belongs to different options, wallet or compiler artifact')
     if (journal?.descriptor && canonical({ ...journal.descriptor, controlAssetId: preview.controlAssetId, shareAssetId: preview.shareAssetId,
@@ -871,7 +931,7 @@ async function submissionMember(checkpoint: Transaction, indexer: Indexer): Prom
       !same(VtxoScript.decode(tapTree).pkScript, output.script!) || input.witnessUtxo?.amount !== output.amount || !same(input.witnessUtxo.script, output.script!)) {
     throw new Error('Pool member signing context does not match the indexed source')
   }
-  return { ...coin, tapTree, forfeitTapLeafScript: leaf, intentTapLeafScript: leaf, sourceTx: tx.toBytes() } as NormalizedExtendedVirtualCoin
+  return { ...coin, tapTree, forfeitTapLeafScript: leaf, proofTapLeafScript: leaf, sourceTx: tx.toBytes() } as NormalizedExtendedVirtualCoin
 }
 
 export interface PoolRelayBody { arkTx: string; checkpointTxs: string[] }
@@ -976,7 +1036,7 @@ export async function verifyPoolSubmission(wallet: Wallet, descriptor: PoolGameD
     if (!continuing) {
       const control = Extension.fromTx(actual).getAssetPacket()?.groups.find(group => group.assetId?.toString() === descriptor.controlAssetId)
       if (request.command.kind !== 'redeem' || !control || control.outputs.length !== 0 || total(control.inputs) !== 1n) throw new Error('Pool receipt does not prove continuation or retirement')
-    } else readState(actual, first.amount!)
+    } else readState(actual, first.amount!, descriptor)
     return { status: 'confirmed', receipt: { arkTxid: actual.id, consumedHead: request.expectedHead,
       nextHead: continuing ? { txid: actual.id, vout: 0 } : null, observedAt: Date.now() } }
   } finally { client.dispose() }
@@ -1007,7 +1067,7 @@ export async function buildPoolResolution(wallet: Wallet, descriptor: PoolGameDe
   } finally { client.dispose() }
 }
 
-export function reservePoolSubmissionInputs(wallet: Wallet, request: PoolSubmitRequest): ReturnType<Wallet['reserveVtxos']> {
+export function reservePoolSubmissionInputs(wallet: Wallet, request: PoolSubmitRequest): VtxoReservation {
   const { checkpoints } = requestTransactions(request)
   const points = checkpoints.map(checkpoint => ({ txid: hex.encode(checkpoint.getInput(0).txid!), vout: checkpoint.getInput(0).index! }))
   if (new Set(points.map(point => `${point.txid}:${point.vout}`)).size !== points.length) throw new Error('Duplicate pool submission input')
@@ -1018,13 +1078,13 @@ export async function buildPoolOperatorAction(wallet: Wallet, descriptor: PoolGa
   options?: { stagedInput: PoolFreshInput; authorization: PoolFreshAuthorization }): Promise<{
   request: PoolSubmitRequest
   relay: { arkTxid: string; body: PoolRelayBody }
-  reservation: ReturnType<Wallet['reserveVtxos']>
+  reservation: VtxoReservation
 }> {
   if (!action.operationId || action.operationId.length > 128) throw new Error('Invalid pool operator operation ID')
   const publicKey = await wallet.identity.xOnlyPublicKey()
   if (!same(publicKey, toXOnly(hex.decode(descriptor.operatorPubkey)))) throw new Error('Pool operator action requires its configured wallet identity')
   const client = await walletClient(wallet)
-  let reservation: ReturnType<Wallet['reserveVtxos']> | undefined
+  let reservation: VtxoReservation | undefined
   try {
     const contract = createPoolGameVault(client, descriptor), position = await readPoolGamePosition(contract, descriptor, wallet.indexerProvider)
     if (!position || position.coin.txid !== action.expectedHead.txid || position.coin.vout !== action.expectedHead.vout) throw new Error('Pool operator action refers to a stale head')
@@ -1105,6 +1165,7 @@ function samePoolPackets(first: Transaction, second: Transaction): boolean {
 }
 
 function renewalUnlocker(contract: Contract, sponsored: boolean, rescue: boolean) {
+  if (contract.program.name === 'BeaconVault') return contract.unlock.renew()
   return rescue ? (sponsored ? contract.unlock.rescueSponsored() : contract.unlock.rescue()) : sponsored ? contract.unlock.renewSponsored() : contract.unlock.renew()
 }
 
@@ -1112,13 +1173,14 @@ export async function buildPoolRenewalIntent(wallet: Wallet, contract: Contract,
   options: { sponsor?: NormalizedExtendedVirtualCoin; validSeconds?: number; session?: SignerSession; rescue?: boolean } = {}): Promise<PoolRenewalDraft> {
   assertPosition(contract, descriptor, position)
   const operatorKey = toXOnly(hex.decode(descriptor.operatorPubkey))
-  if (!options.rescue && !same(await wallet.identity.xOnlyPublicKey(), operatorKey)) throw new Error('Pool renewal requires the configured operator identity')
+  if (!descriptor.beacon && !options.rescue && !same(await wallet.identity.xOnlyPublicKey(), operatorKey)) throw new Error('Pool renewal requires the configured operator identity')
   const indexed = (await wallet.indexerProvider.getVtxos({ outpoints: [{ txid: position.coin.txid, vout: position.coin.vout }], spendableOnly: false })).vtxos
   if (indexed.length !== 1 || isVtxoSpent(indexed[0]) || indexed[0].isUnrolled || indexed[0].value !== position.coin.value || indexed[0].script !== hex.encode(contract.pkScript)) throw new Error('Pool renewal head is unavailable')
   const sponsor = options.sponsor, unlocker = renewalUnlocker(contract, !!sponsor, !!options.rescue)
   if (!unlocker.fn.arkadeScript) throw new Error('Pool renewal covenant is unavailable')
   const control: arkade.ArkadeExtendedVirtualCoin = { ...indexed[0], tapTree: contract.tapTree,
-    forfeitTapLeafScript: unlocker.fn.tapLeafScript, intentTapLeafScript: unlocker.fn.tapLeafScript, arkadeScriptBytes: unlocker.fn.arkadeScript }
+    forfeitTapLeafScript: unlocker.fn.tapLeafScript, proofTapLeafScript: unlocker.fn.tapLeafScript, arkadeScriptBytes: unlocker.fn.arkadeScript }
+  if (descriptor.beacon) control.operatorKeyTweaks = contract.vtxoScript.operatorKeyTweaks(unlocker.fn)
   const inputs: arkade.ArkadeBatchInput[] = [control]
   let sponsorScript: Uint8Array | undefined
   if (sponsor) {
@@ -1156,10 +1218,10 @@ export async function buildPoolRenewalIntent(wallet: Wallet, contract: Contract,
   if (proof.getInput(0).witnessUtxo?.amount !== 0n || !same(proof.getInput(0).witnessUtxo?.script, contract.pkScript) ||
       !same(proof.getInput(1).witnessUtxo?.script, contract.pkScript)) throw new Error('Pool renewal synthetic ownership input changed')
   // A rescuer holds no key on the vault leaves; it signs only its own sponsor and the emulator co-signs the rest.
-  const owned = options.rescue ? (sponsor ? [2] : []) : sponsor ? [0, 1, 2] : [0, 1]
+  const owned = descriptor.beacon || options.rescue ? (sponsor ? [2] : []) : sponsor ? [0, 1, 2] : [0, 1]
   const signed = owned.length ? await wallet.identity.sign(Transaction.fromPSBT(proof.toPSBT()), owned) : Transaction.fromPSBT(proof.toPSBT())
   approvedTransaction(proof, signed, [1])
-  if (!options.rescue) {
+  if (!descriptor.beacon && !options.rescue) {
     verifyTapscriptSignatures(signed, 0, [hex.encode(operatorKey)], undefined, [1])
     verifyTapscriptSignatures(signed, 1, [hex.encode(operatorKey)], undefined, [1])
   }
@@ -1190,7 +1252,7 @@ export async function readPoolRenewalPredecessor(contract: Contract, descriptor:
   return previous
 }
 
-const renewalHolds = new WeakMap<Wallet, Map<string, ReturnType<Wallet['reserveVtxos']>>>()
+const renewalHolds = new WeakMap<Wallet, Map<string, VtxoReservation>>()
 const renewalSessions = new WeakMap<Wallet, Map<string, PoolRenewalDraft>>()
 const renewalRunning = new WeakSet<Wallet>()
 
@@ -1230,7 +1292,7 @@ async function restoreRenewalDraft(wallet: Wallet, contract: Contract, descripto
   }
   const unlocker = renewalUnlocker(contract, proof.inputsLength === 3, !!journal.rescue)
   const inputs: arkade.ArkadeBatchInput[] = [{ ...coin, tapTree: contract.tapTree,
-    forfeitTapLeafScript: unlocker.fn.tapLeafScript, intentTapLeafScript: unlocker.fn.tapLeafScript, arkadeScriptBytes: unlocker.fn.arkadeScript! }]
+    forfeitTapLeafScript: unlocker.fn.tapLeafScript, proofTapLeafScript: unlocker.fn.tapLeafScript, arkadeScriptBytes: unlocker.fn.arkadeScript! }]
   if (proof.inputsLength === 3) {
     const point = proof.getInput(2), coins = await wallet.getVtxos({ withRecoverable: true })
     const stored = coins.find(coin => coin.txid === hex.encode(point.txid!) && coin.vout === point.index)
@@ -1242,16 +1304,19 @@ async function restoreRenewalDraft(wallet: Wallet, contract: Contract, descripto
   return { proof, message: journal.message, inputs, session, feeSats: BigInt(journal.feeSats), expectedHead: journal.expectedHead }
 }
 
-export async function renewPool(wallet: Wallet, descriptor: PoolGameDescriptor, emulator: EmulatorProvider, persistence: PoolRenewalPersistence,
+export async function renewPool(wallet: Wallet, descriptor: PoolGameDescriptor, emulator: EmulatorProvider | undefined, persistence: PoolRenewalPersistence,
   options: { sponsor?: NormalizedExtendedVirtualCoin; sponsorReservation?: PoolRenewalSponsorReservation; signal?: AbortSignal; validSeconds?: number; rescue?: boolean } = {}): Promise<PoolRenewalReceipt> {
   if (renewalRunning.has(wallet)) throw new Error('Pool renewal is already running for this wallet')
   renewalRunning.add(wallet)
   let client: arkade.Arkade | undefined
   try {
-    const operatorKey = toXOnly(hex.decode(descriptor.operatorPubkey)), rescue = !!options.rescue
+    const operatorKey = toXOnly(hex.decode(descriptor.operatorPubkey)), rescue = !!descriptor.beacon || !!options.rescue
     if (!rescue && !same(await wallet.identity.xOnlyPublicKey(), operatorKey)) throw new Error('Pool renewal requires the configured operator identity')
-    const info = await emulator.getInfo()
-    if (!same(toXOnly(hex.decode(info.signerPubkey)), toXOnly(hex.decode(resolveEmulatorPubkey(wallet.network))))) throw new Error('Pool renewal emulator does not match the trusted SDK key')
+    if (!descriptor.beacon) {
+      if (!emulator) throw new Error('Legacy pool renewal needs the emulator')
+      const info = await emulator.getInfo()
+      if (!same(toXOnly(hex.decode(info.signerPubkey)), toXOnly(hex.decode(resolveEmulatorPubkey(wallet.network))))) throw new Error('Pool renewal emulator does not match the trusted SDK key')
+    }
     client = await walletClient(wallet)
     const contract = createPoolGameVault(client, descriptor)
     let journal = await persistence.load(), draft: PoolRenewalDraft | undefined, durableSession: SignerSession | undefined
@@ -1322,7 +1387,7 @@ export async function renewPool(wallet: Wallet, descriptor: PoolGameDescriptor, 
     if (journal.message.expire_at <= Math.floor(Date.now() / 1000)) throw new Error('Pool renewal intent expired; reconcile its exact batch before starting another attempt')
     if (journal.status === 'prepared') {
       let cosigned: string
-      try { cosigned = await emulator.submitIntent({ proof: journal.proof, message: journal.message }) }
+      try { cosigned = descriptor.beacon ? journal.proof : await emulator!.submitIntent({ proof: journal.proof, message: journal.message }) }
       catch (error) { renewalHolds.get(wallet)?.get(proofId)?.release(); renewalHolds.get(wallet)?.delete(proofId); throw error }
       const signed = Transaction.fromPSBT(base64.decode(cosigned))
       const local = Transaction.fromPSBT(base64.decode(journal.proof)), approved = approvedTransaction(local, signed, [1])
@@ -1373,7 +1438,7 @@ export async function renewPool(wallet: Wallet, descriptor: PoolGameDescriptor, 
       const savedEvents = replay?.savedEvents() ?? []
       const nonceReplay = createPoolTreeNonceReplayGuard(draft.session, savedEvents)
       const baseHandler = arkade.createArkadeBatchHandler(journal.intentId!, draft.inputs, signer, journal.proof, journal.message,
-        nonceReplay.session, wallet.arkProvider, emulator, wallet.network)
+        nonceReplay.session, wallet.arkProvider, descriptor.beacon ? undefined : emulator, wallet.network)
       const handler = nonceReplay.handler(baseHandler)
       const commitmentTxid = await Batch.join(replay ? replay.stream(primedStream, abortController.signal) : primedStream, handler, { abortController })
       journal = { ...journal, commitmentTxid }

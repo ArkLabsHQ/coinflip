@@ -10,9 +10,9 @@ afterEach(() => {
   cleanups.clear()
 })
 
-function mount(schedule: VaultRenewalInfo['schedule'], funded = false) {
+function mount(schedule: VaultRenewalInfo['schedule'], funded = false, watch?: VaultRenewalInfo['watch']) {
   const host = document.createElement('div')
-  const app = createApp(VaultRenewal, { renewal: { txid, schedule, funded } })
+  const app = createApp(VaultRenewal, { renewal: { txid, schedule, funded, watch } })
   app.mount(host)
   cleanups.add(() => app.unmount())
   return host.querySelector<HTMLDetailsElement>('.vault-renewal')!
@@ -45,5 +45,40 @@ describe('VaultRenewal', () => {
     expect(details.textContent).toContain('Unknown')
     expect(details.querySelector('time')).toBeNull()
     expect(details.textContent).not.toContain('eligible')
+  })
+
+  it.each([
+    [undefined, 'Executor watch unconfirmed'],
+    ['keeper-only', 'Keeper renewal only'],
+    ['checking', 'Checking Executor watch'],
+    ['retrying', 'Retrying Executor registration'],
+    ['stale', 'Executor registration out of date'],
+  ] as const)('shows a funded vault’s %s status when collapsed', (status, label) => {
+    const details = mount({ kind: 'unknown' }, true, status && { status })
+    expect(details.open).toBe(false)
+    expect(details.querySelector('summary')?.textContent).toContain(label)
+    expect(details.querySelector('.watch-status')?.textContent).toContain(label)
+  })
+
+  it('distinguishes a checked watch registration from an indexed renewal', () => {
+    const expiresAt = 1797556616000, opensAt = expiresAt - 7_200_000
+    const fallbackAt = opensAt + 600_000
+    const details = mount({ kind: 'time', expiresAt, opensAt, fallbackAt }, true, { status: 'registered', checkedAt: opensAt })
+    expect(details.querySelector('summary')?.textContent).not.toContain('Executor')
+    const watch = details.querySelector('.watch-status')!.textContent
+    expect(watch).toContain('Watch status reported by the pool')
+    expect(watch).toContain('Executor watch registered')
+    expect(watch).toMatch(/Last successful registration check at .* UTC/)
+    expect(details.textContent).toContain('Confirmation requires an indexed replacement output')
+    expect(Array.from(details.querySelectorAll('time'), time => time.dateTime)).toEqual(
+      [expiresAt, opensAt, fallbackAt].map(ms => new Date(ms).toISOString()),
+    )
+  })
+
+  it('keeps watch details collapsed for an idle vault and ignores an invalid timestamp', () => {
+    const details = mount({ kind: 'unknown' }, false, { status: 'stale', checkedAt: Number.MAX_SAFE_INTEGER })
+    expect(details.querySelector('summary')?.textContent).not.toContain('Executor')
+    expect(details.querySelector('.watch-status')?.textContent).toContain('Executor registration out of date')
+    expect(details.textContent).not.toContain('Last successful registration check')
   })
 })

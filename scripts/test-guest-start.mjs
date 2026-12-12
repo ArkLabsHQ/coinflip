@@ -205,6 +205,10 @@ async function checkPoolHistory() {
     page.on('pageerror', error => errors.push(error.message))
     await page.goto(app + '/pool', { waitUntil: 'domcontentloaded', timeout })
     const panel = page.locator('.pool-index-check')
+    const watch = page.locator('.casino-pool-overview .vault-renewal[data-watch="registered"]')
+    await watch.waitFor({ timeout })
+    assert.equal(await watch.getAttribute('data-txid'), state.snapshot.outpoint.txid)
+    assert.match(await watch.locator('.watch-status').textContent(), /Last successful registration check at .* UTC/)
     async function verify(status, expectedWorkers) {
       reads = { info: 0, vtxos: 0, transactions: [] }
       await panel.getByRole('button', { name: /^(Check with Arkade|Check again)$/ }).click({ timeout })

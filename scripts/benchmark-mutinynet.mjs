@@ -84,7 +84,9 @@ async function checkRenewal(section, wager) {
   const times = await panel.locator('time').evaluateAll(nodes => nodes.map(node => node.dateTime))
   const { expiresAt, opensAt, fallbackAt } = wager.renewal
   assert.deepEqual(times, [expiresAt, opensAt, fallbackAt].map(ms => new Date(ms).toISOString()))
-  return true
+  const watch = await panel.getAttribute('data-watch')
+  assert(['keeper-only', 'checking', 'registered', 'retrying', 'stale'].includes(watch), 'Missing public renewal watch result')
+  return { renewalChecked: true, renewalWatch: watch }
 }
 
 async function readReceipt(page, wager, mobile) {
@@ -99,7 +101,7 @@ async function readReceipt(page, wager, mobile) {
   ])
   assert(reply.ok(), 'Public receipt API failed')
   const { status, admission, receipt, timeline } = await reply.json()
-  let browserProof, ticketCheck, ticketCheckMs, renewalChecked
+  let browserProof, ticketCheck, ticketCheckMs, renewal
   assert(['pending', 'refunded', 'settled'].includes(status), 'Invalid public receipt status')
   if (wager.status !== 'pending') assert.equal(status, wager.status, 'Receipt API disagrees with indexed status')
   const message = await page.locator(notice).innerText()
@@ -152,7 +154,7 @@ async function readReceipt(page, wager, mobile) {
         }
       } else browserProof = 'scheduled'
       if (timeline.headTxid === wager.headTxid && wager.renewal?.kind === 'time') {
-        renewalChecked = await checkRenewal(page.locator('.casino-lookup'), wager)
+        renewal = await checkRenewal(page.locator('.casino-lookup'), wager)
         const check = page.locator('.ticket-check')
         const result = await timedIndexCheck(check, 'Check wager with Arkade', 'Check wager again', mobile)
         ticketCheck = result.status
@@ -165,7 +167,7 @@ async function readReceipt(page, wager, mobile) {
   }
   assert(await noOverflow(page), 'Receipt lookup overflows')
   const proofReadyMs = await page.evaluate(() => window.proofReadyMs)
-  return { status, ...times, proofReadyMs, receiptApiMs: await resourceMs(page, url), message, browserProof, renewalChecked, ticketCheck, ticketCheckMs }
+  return { status, ...times, proofReadyMs, receiptApiMs: await resourceMs(page, url), message, browserProof, ...renewal, ticketCheck, ticketCheckMs }
 }
 
 async function readPool(page, mobile, wager) {
@@ -217,7 +219,7 @@ async function readPool(page, mobile, wager) {
       assert.equal(committedEquitySats, String(BigInt(snapshot.equity.replace(/\D/g, ''))), 'Commitment differs from pool equity')
       batch = { round: wager.round, browserProof, committedEquitySats, maxPayoutSats: String(payouts), maxLossSats: String(loss) }
     }
-    const renewalChecked = ledger?.head === wager.headTxid && wager.renewal?.kind === 'time'
+    const renewal = ledger?.head === wager.headTxid && wager.renewal?.kind === 'time'
       ? await checkRenewal(page.locator('.casino-pool-overview'), wager) : undefined
     let indexCheck, indexCheckMs
     if (ledger && snapshot.historyVisible) {
@@ -234,7 +236,7 @@ async function readPool(page, mobile, wager) {
       equity: snapshot.equity?.trim(),
       label: snapshot.label,
       activityReconciled: !!ledger && snapshot.historyVisible,
-      indexCheck, indexCheckMs, renewalChecked,
+      indexCheck, indexCheckMs, ...renewal,
       gamePnlSats: ledger?.gamePnlSats,
       lockedStakeSats: ledger?.lockedStakeSats,
       batch,

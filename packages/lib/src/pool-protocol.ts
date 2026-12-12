@@ -4,6 +4,17 @@ import { validateTokenVaultFees, type TokenVaultFees } from './token-vault'
 export const POOL_RESERVE_SATS = 330n
 export const POOL_SHARE_UNITS_PER_SAT = 1_000_000n
 
+export const WATCH_REFRESH_MS = 600_000
+
+export interface PoolRenewalWatch {
+  version: 1
+  txid: string
+  vout: number
+  phase: 'idle' | 'funded'
+  status: 'keeper-only' | 'checking' | 'registered' | 'retrying' | 'stale'
+  checkedAt?: number
+}
+
 export function poolRenewalLead(recoveryMarginSeconds: number) {
   if (!Number.isSafeInteger(recoveryMarginSeconds) || recoveryMarginSeconds < 2400 || recoveryMarginSeconds > 33553920) {
     throw new RangeError('Invalid pool recovery margin')

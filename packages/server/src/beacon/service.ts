@@ -1,7 +1,7 @@
 import { arkade, type Wallet } from '@arkade-os/sdk'
 import { QUICKNET, verifyStoredQuicknetProof, type QuicknetProofRecord } from '@arkade-os/spellbook/quicknet'
 import { readPoolActivity } from 'arkade-coinflip/dist/pool-activity.js'
-import { poolRenewalSchedule, type PoolGameDescriptor, type PoolGameSnapshot } from 'arkade-coinflip'
+import { poolRenewalSchedule, WATCH_REFRESH_MS, type PoolRenewalWatch, type PoolGameDescriptor, type PoolGameSnapshot } from 'arkade-coinflip'
 import { executeBeaconStep, recoverBeaconReceipt, settlementDelayed, type BeaconAdmission, type BeaconReceiptEvidence, type BeaconSettlementAttempt, type FlipReceipt } from 'arkade-coinflip/dist/beacon-vault.js'
 import { registerBeaconRenewals, type BeaconExecutorConfig } from 'arkade-coinflip/dist/beacon-executor.js'
 import type { PoolAdapter } from '../pool/adapter.js'
@@ -16,6 +16,7 @@ export interface BeaconPublicState {
   recent: FlipReceipt[]
   status: 'unconfigured' | 'ready' | 'busy' | 'delayed' | 'unavailable'
   drawProof?: QuicknetProofRecord
+  renewalWatch?: PoolRenewalWatch
   settlementIssue?: BeaconSettlementAttempt['issue']
   settlementIssueAt?: number
   error?: string
@@ -41,6 +42,7 @@ export class BeaconService {
   private nextRegistration = 0
   private registrationDelay = 5000
   private lastRegisteredAt: number | null = null
+  private registeredPolicy?: string
   private registeredCount = 0
   private renewalWatchIds: string[] = []
   private executorHead?: string
@@ -106,6 +108,7 @@ export class BeaconService {
         const drawProof = snapshot.phase === 'funded' && snapshot.batch && snapshot.outpoint.vout === 0
           ? this.drawProof(snapshot.outpoint.txid, snapshot.batch.round) : undefined
         return { status, descriptor, snapshot, recent, drawProof, settlementIssue,
+          renewalWatch: this.renewalWatch(descriptor, snapshot),
           settlementIssueAt: settlementIssue ? this.lastAttempt?.observedAt ?? saved?.lastAt : undefined }
       }
     } catch (error) {
@@ -234,6 +237,19 @@ export class BeaconService {
     } catch { return 'unavailable' }
   }
 
+  private renewalWatch(descriptor: PoolGameDescriptor, snapshot: PoolGameSnapshot): PoolRenewalWatch {
+    const { txid, vout } = snapshot.outpoint
+    const scope = { version: 1 as const, txid, vout, phase: snapshot.phase }
+    if (!this.executor) return { ...scope, status: 'keeper-only' }
+    const checkedAt = this.registeredPolicy === JSON.stringify(descriptor) ? this.lastRegisteredAt : null
+    if (!this.registeredCount && !this.registering && this.nextRegistration) {
+      return { ...scope, status: 'retrying', checkedAt: checkedAt ?? undefined }
+    }
+    if (!checkedAt) return { ...scope, status: 'checking' }
+    const age = Date.now() - checkedAt
+    return { ...scope, status: age >= 0 && age < WATCH_REFRESH_MS ? 'registered' : 'stale', checkedAt }
+  }
+
   executorStatus() {
     const status = !this.executor ? 'disabled' : this.registering ? 'registering' :
       !this.nextRegistration ? 'waiting' : this.registeredCount ? 'registered' : 'retrying'
@@ -256,14 +272,15 @@ export class BeaconService {
       this.registrationDelay = 5000
       this.registeredCount = Object.keys(registrations).length
       this.lastRegisteredAt = Date.now()
-      this.nextRegistration = this.lastRegisteredAt + 600_000
+      this.registeredPolicy = JSON.stringify(descriptor)
+      this.nextRegistration = this.lastRegisteredAt + WATCH_REFRESH_MS
     }).catch(error => {
       this.logError(error)
       // Keep the last known IDs for the fallback intent check while registration retries.
       this.registeredCount = 0
       this.nextRegistration = Date.now() + this.registrationDelay
       this.registrationDelay = Math.min(this.registrationDelay * 2, 60_000)
-    }).finally(() => { this.registering = false })
+    }).finally(() => { this.registering = false; this.view = undefined })
   }
 
   start(): void {

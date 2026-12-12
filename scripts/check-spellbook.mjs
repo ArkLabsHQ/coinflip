@@ -99,6 +99,13 @@ for (const [path, primitives] of Object.entries(entrypoints)) {
     if (path === 'renewal') {
       const result = api.renewalSchedule({ expiresAt: 1797556616000, beforeExpirySeconds: 7200, fallbackDelaySeconds: 600 })
       assert.deepEqual(result, { kind: 'time', expiresAt: 1797556616000, opensAt: 1797549416000, fallbackAt: 1797550016000 })
+      const stop = new AbortController()
+      const never = { getInfo: () => new Promise(() => {}) }
+      const attempt = api.registerExecutorRenewals({
+        network: 'regtest', operatorKey: new Uint8Array(32), registry: never, executor: never, signal: stop.signal,
+      }, {})
+      stop.abort(new Error('registration stopped'))
+      await assert.rejects(attempt, /registration stopped/)
       const pool = require('arkade-coinflip')
       assert.deepEqual(pool.poolRenewalSchedule({ expiresAt: result.expiresAt, expiresAtHeight: null, recoveryMarginSeconds: 2400 }), result)
     }

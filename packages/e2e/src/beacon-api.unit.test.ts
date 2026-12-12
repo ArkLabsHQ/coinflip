@@ -530,7 +530,16 @@ describe('Beacon server lifecycle', () => {
     confirmed({ funded: active, idle: active, orders: active, members: active })
   })
 
-  it('reports the Executor watch lifecycle on the admin API only', async () => {
+  it('reports keeper-only renewal on the current funded head when no Executor is configured', async () => {
+    await pool.beginBootstrap(setup)
+    await pool.finishBootstrap(descriptor)
+    adapter.read.mockResolvedValue({ ...snapshot, phase: 'funded', batch: { round: 34757129, ticketsHex: receipt.ticketHex } })
+    const { body } = await request(publicApi).get('/api/beacon').expect(200)
+    expect(body.renewalWatch).toEqual({ version: 1, ...snapshot.outpoint, phase: 'funded', status: 'keeper-only' })
+    expect(body).not.toHaveProperty('executor')
+  })
+
+  it('reports the watch result publicly and keeps registration details on the admin API', async () => {
     const now = jest.spyOn(Date, 'now').mockReturnValue(1_800_000_000_000)
     serve({ publicUrl: 'https://executor.invalid', adminUrl: 'http://127.0.0.1:7088' })
     const adminStatus = async () => (await request(app).get('/api/admin/beacon').expect(200)).body.executor
@@ -566,18 +575,26 @@ describe('Beacon server lifecycle', () => {
     const registered = await adminStatus()
     expect(registered).toMatchObject({ status: 'registered', watchCount: 4, lastRegisteredAt: registeredAt })
     expect(registered.nextAttemptAt).toBeGreaterThan(registeredAt)
-    expect((await request(publicApi).get('/api/beacon').expect(200)).body).not.toHaveProperty('executor')
+    const view = (await request(publicApi).get('/api/beacon').expect(200)).body
+    const scope = { version: 1, ...snapshot.outpoint, phase: 'idle' }
+    expect(view).not.toHaveProperty('executor')
+    expect(view.renewalWatch).toEqual({ ...scope, status: 'registered', checkedAt: registeredAt })
+    expect(JSON.stringify(view)).not.toContain('executor.invalid')
+    expect(JSON.stringify(view)).not.toContain(active.templateId)
 
     now.mockReturnValue(registered.nextAttemptAt)
+    expect((await beacon.state(true)).renewalWatch).toEqual({ ...scope, status: 'stale', checkedAt: registeredAt })
     await beacon.tick()
     const retry = await adminStatus()
     expect(retry).toMatchObject({ status: 'retrying', watchCount: 0, lastRegisteredAt: registeredAt })
     expect(retry.nextAttemptAt).toBeGreaterThan(Date.now())
+    expect((await beacon.state(true)).renewalWatch).toEqual({ ...scope, status: 'retrying', checkedAt: registeredAt })
     await beacon.tick()
     expect(registerBeaconRenewals).toHaveBeenCalledTimes(2)
     now.mockReturnValue(retry.nextAttemptAt)
     await beacon.tick()
     expect(await adminStatus()).toMatchObject({ status: 'registered', watchCount: 4, lastRegisteredAt: Date.now() })
+    expect((await beacon.state(true)).renewalWatch).toEqual({ ...scope, status: 'registered', checkedAt: Date.now() })
   })
 
   it('only starts local fallback after the handoff window and without a known Executor attempt for the head', async () => {

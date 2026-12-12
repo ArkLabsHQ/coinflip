@@ -20,7 +20,7 @@ export async function registerBeaconRenewals(client: arkade.Arkade, descriptor: 
   const beforeExpirySeconds = poolRenewalLead(poolInputPolicy(client).recoveryMarginSeconds)
   const vault = { artifact: beaconVaultArtifact(descriptor.beacon), contract: createPoolGameVault(client, descriptor), beforeExpirySeconds }
   const watches = await registerExecutorRenewals({
-    network: descriptor.network, operatorKey: client.operatorKey, executor, registry,
+    network: descriptor.network, operatorKey: client.operatorKey, executor, registry, signal: AbortSignal.timeout(45_000),
   }, {
     funded: { ...vault, packetTypes: [32, 33, 34, 35, 36, 37], packetGuard: { type: 35, value: Uint8Array.of(1) } },
     idle: { ...vault, packetTypes: [32, 33, 34, 35], packetGuard: { type: 35, value: Uint8Array.of(0) } },

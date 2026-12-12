@@ -93,6 +93,12 @@ Open `/#receipt/<order-txid>` or choose **Check draw proof** on a saved wager. T
 
 Use `recoverBeaconReceipt(client, descriptor, orderTxid, undefined, observe)` to read indexed evidence in the same pass as recovery. The observer retains the original admission across renewals. The public pending response exposes only the head transaction ID and available order and admission times alongside the admission. Spellbook's `quicknetOrderTiming` keeps missing timestamps unknown. Settlement requires a matching checked receipt.
 
+### Using the same proof across retries
+
+The keeper asks Spellbook's `readRound` for the committed round. On the first attempt it contacts the relays and verifies the signature. If the submission fails, the same process can retry with that proof even during a relay outage. Each retry reads the current funded output, checks the round and constructs the settlement again. A restart or eviction requires a fresh proof. A valid signature cannot make an operator accept an unsupported scheme.
+
+The receipt and pool views in one tab can share a verification worker for the same round. Closing one view leaves the worker running for any other listeners. The tab keeps the randomness of up to 32 successful rounds in memory. Failed checks can retry, and a different round needs its own proof. Wallet, ticket and settlement checks remain independent. Practice still fixes a future Quicknet round before showing a result.
+
 ### Measuring a live wager
 
 The public pool page shows the current funded round and its scheduled UTC time. It shows the indexed admission time only on the original funded output. A renewal carries the same tickets forward, so its timestamp cannot date their admission. The keeper reports proof availability and operator rejection separately. A verified Quicknet signature alone cannot establish that the vault paid anyone.
@@ -117,6 +123,8 @@ The wallet always fetches fresh state and checks the vault through the indexer b
 - `drawAt` is the scheduled time. A proof retrieved from a relay during inspection establishes availability at inspection time only.
 - `pendingSinceDrawSec` measures how long the scheduled time has passed at inspection. Missing or out-of-order observations leave the corresponding durations null. Repeated reads of one pending ticket are still a single sample.
 - The browser reports receipt lookup, page load and pool display times separately in milliseconds. These can be measured while settlement is blocked. `initialScripts` lists same-origin scripts observed before receipt lookup, with encoded and decoded sizes and request times relative to navigation. `initialScriptBytes` sums their decoded sizes. The first state request starts at `beaconStartMs`. These measurements describe the guest browser and cannot establish when a draw was published or settled.
+
+For a pending ticket with a verified draw, `receipt.proofReadyMs` and `pool.proofReadyMs` measure the interval from the click to the verified proof link appearing in that view. These include rendering and any relay wait. They remain null without a verified link. When both views verify the same round, `proofReads` counts matching relay GETs and proof workers during each step. The initial independent index and relay inspection uses fresh reads outside those counts. A zero on the second view can reflect reuse within that tab.
 
 Use `npm run benchmark:mutinynet -- --direct` for two additional pages per viewport in the same read-only browser session. `direct.receipt` and `direct.pool` report the first visible receipt message, equity and history relative to navigation. Each page records first contentful paint separately. The `state` and `target` arrays record the start and end of each request, including retries. The direct pages follow the same live order and vault as the manual lookup.
 

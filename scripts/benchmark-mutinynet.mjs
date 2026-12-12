@@ -16,8 +16,19 @@ const notice = '.casino-lookup > .casino-message[role=status]'
 const noOverflow = page => page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)
 
 function installMeasurements(direct) {
-  window.observeTargets = (selectors, start) => {
+  window.observeTargets = (selectors, start, proofSelector) => {
     const times = window.benchmarkTimes = {}
+    window.proofReadyMs = null
+    window.proofObserver?.disconnect()
+    if (proofSelector) {
+      window.proofObserver = new MutationObserver(() => {
+        if (document.querySelector(proofSelector)?.getClientRects().length) {
+          window.proofReadyMs = Math.round(performance.now() - start)
+          window.proofObserver.disconnect()
+        }
+      })
+      window.proofObserver.observe(document, { subtree: true, childList: true, attributes: true })
+    }
     const observer = new MutationObserver(() => {
       for (const [label, selector] of Object.entries(selectors)) {
         if (times[label] === undefined && document.querySelector(selector)?.getClientRects().length) {
@@ -31,9 +42,10 @@ function installMeasurements(direct) {
   if (direct) window.observeTargets(direct, 0)
 }
 
-async function clickUntil(page, action, targets, mobile) {
-  await action.evaluate((el, selectors) => el.addEventListener('click',
-    () => window.observeTargets(selectors, performance.now()), { capture: true, once: true }), targets)
+async function clickUntil(page, action, targets, mobile, proofSelector) {
+  await action.evaluate((el, args) => el.addEventListener('click',
+    () => window.observeTargets(args.targets, performance.now(), args.proofSelector),
+    { capture: true, once: true }), { targets, proofSelector })
   await (mobile ? action.tap() : action.click())
   await page.waitForFunction(count => Object.keys(window.benchmarkTimes ?? {}).length === count,
     Object.keys(targets).length, { timeout })
@@ -62,7 +74,8 @@ async function readReceipt(page, wager, mobile) {
   const url = stateUrl + '/receipts/' + orderTxid
   const [reply, times] = await Promise.all([
     page.waitForResponse(response => response.url() === url, { timeout }),
-    clickUntil(page, page.getByRole('button', { name: 'Find receipt', exact: true }), { receiptMs: notice }, mobile),
+    clickUntil(page, page.getByRole('button', { name: 'Find receipt', exact: true }), { receiptMs: notice }, mobile,
+      `.casino-lookup .timeline-proof a[href$="/public/${wager.round}"]`),
   ])
   assert(reply.ok(), 'Public receipt API failed')
   const { status, admission, receipt, timeline } = await reply.json()
@@ -132,7 +145,8 @@ async function readReceipt(page, wager, mobile) {
     assert.match(message, /No settled receipt is indexed/i)
   }
   assert(await noOverflow(page), 'Receipt lookup overflows')
-  return { status, ...times, receiptApiMs: await resourceMs(page, url), message, browserProof, renewalChecked, ticketCheck }
+  const proofReadyMs = await page.evaluate(() => window.proofReadyMs)
+  return { status, ...times, proofReadyMs, receiptApiMs: await resourceMs(page, url), message, browserProof, renewalChecked, ticketCheck }
 }
 
 async function readPool(page, mobile, wager) {
@@ -145,7 +159,8 @@ async function readPool(page, mobile, wager) {
   page.on('response', capture)
   try {
     const times = await clickUntil(page, page.getByRole('link', { name: 'Liquidity pool', exact: true }),
-      { poolReadyMs: equity, historyReadyMs: activity }, mobile)
+      { poolReadyMs: equity, historyReadyMs: activity }, mobile,
+      `.batch-proof[data-round="${wager.round}"] a[href$="/public/${wager.round}"]`)
     const snapshot = await page.evaluate(({ equity, activity }) => {
       const first = document.querySelector('.pool-performance details')
       return {
@@ -193,6 +208,7 @@ async function readPool(page, mobile, wager) {
     assert(await noOverflow(page), 'Liquidity pool overflows')
     return {
       ...times,
+      proofReadyMs: await page.evaluate(() => window.proofReadyMs),
       activityMs: await resourceMs(page, activityUrl),
       equity: snapshot.equity?.trim(),
       label: snapshot.label,
@@ -317,8 +333,23 @@ async function benchmark(browser, wager, mobile) {
       ...load, beaconMs: await resourceMs(page, stateUrl), poolState: state.status,
       settlementIssue: state.settlementIssue, settlementIssueAt: state.settlementIssueAt, guestLiveBlocked: liveBlocked,
     }
+    const relays = new Set(QUICKNET_RELAYS.map(base => `${base}/${QUICKNET.chainHash}/public/${wager.round}`))
+    let reads = 0, workers = 0
+    const countRelay = request => {
+      if (request.method() === 'GET' && relays.has(request.url())) reads++
+    }
+    context.on('request', countRelay)
+    page.on('worker', worker => {
+      if (new URL(worker.url()).pathname.includes('wagerProof.worker')) workers++
+    })
     const receipt = await readReceipt(page, wager, mobile)
+    const receiptReads = reads, receiptWorkers = workers
     const pool = await readPool(page, mobile, wager)
+    context.off('request', countRelay)
+    const proofReads = receipt.browserProof === 'Quicknet proof verified' &&
+      pool.batch?.round === wager.round && pool.batch.browserProof === receipt.browserProof
+      ? { round: wager.round, receiptReads, receiptWorkers, poolReads: reads - receiptReads, poolWorkers: workers - receiptWorkers }
+      : undefined
     await page.close()
     const direct = process.argv.includes('--direct') ? {
       receipt: await directVisit(context, mobile, errors, wager, false),
@@ -326,7 +357,7 @@ async function benchmark(browser, wager, mobile) {
     } : undefined
     assert.deepEqual(writes, [], 'Benchmark attempted a write')
     assert.deepEqual(errors, [], 'Application reported browser errors')
-    console.log(JSON.stringify({ viewport, cpuThrottle: mobile ? 4 : 1, navigation: pageTiming, receipt, pool, direct }))
+    console.log(JSON.stringify({ viewport, cpuThrottle: mobile ? 4 : 1, navigation: pageTiming, receipt, pool, proofReads, direct }))
   } finally { await context.close() }
 }
 

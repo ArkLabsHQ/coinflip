@@ -369,7 +369,13 @@ it('settles six mixed arcade games, enforces exposure and admits a live wager ah
     expect(await executeBeaconStep(keeper, descriptor, { expectedRound: queuedRound + 1, fetch: fetchWrongDraw }))
       .toEqual({ action: 'waiting' })
     expect(fetchWrongDraw).not.toHaveBeenCalled()
-    const queuedSettlement = await executeBeaconStep(keeper, descriptor, { expectedRound: queuedRound })
+    // The operator rejected the first submission. A relay outage must not block this exact proof on retry.
+    const unavailableRelay = jest.fn(async () => new Response(null, { status: 503 }))
+    const queuedSettlement = await executeBeaconStep(keeper, descriptor, {
+      expectedRound: queuedRound, fetch: unavailableRelay, onSettlement,
+    })
+    expect(unavailableRelay).not.toHaveBeenCalled()
+    expect(onSettlement).toHaveBeenLastCalledWith(attempted)
     expect(queuedSettlement.action).toBe('settled')
     expect(queuedSettlement.receipts).toHaveLength(1)
     const queuedReceipt = queuedSettlement.receipts![0]

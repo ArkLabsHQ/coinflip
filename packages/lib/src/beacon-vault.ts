@@ -16,7 +16,7 @@ import {
 import { betCode, maxBeaconStake, quoteBeaconBet, type Side } from './beacon-games'
 import {
   MAX_BATCH, MIN_STAKE, decodeArcadeTicket, drawFlip, encodeTicket,
-  fetchArcadeRound, verifyArcadeRound, type FlipReceipt,
+  readArcadeRound, verifyArcadeRound, type FlipReceipt,
 } from './beacon-receipt'
 export * from './beacon-market'
 export { drawFlip, encodeTicket, verifyFlipReceipt } from './beacon-receipt'
@@ -483,7 +483,7 @@ export async function executeBeaconStep(client: Client, descriptor: PoolGameDesc
     let submitting = false
     const attempt = { round: batch.round, txid: head.coin.txid, vout: head.coin.vout }
     try {
-      const { signature } = await fetchArcadeRound(batch.round, {
+      const { signature } = await readArcadeRound(batch.round, {
         retryNotFound: now - drawAtMs < 3000, ...relayOptions,
       })
       relayOptions?.signal?.throwIfAborted()

@@ -43,9 +43,9 @@ npm run test:unit
 npm run test:packages:unit
 ```
 
-The public table reads odds, funding limits and delay rules from `arkade-coinflip/beacon-market` and schedules from `@arkade-os/spellbook/quicknet-clock`. For receipt checks, import `verifyFlipReceipt` from `arkade-coinflip/beacon-receipt`. A guest can see the table before loading the BLS verifier, wallet recovery tools or Lightning invoice decoder. Outcomes still require verification. The connected wallet loads the signing path in parallel with the network check and restores reserved inputs before enabling transactions.
+The public table reads odds, funding limits and delay rules from `arkade-coinflip/beacon-market` and schedules from `@arkade-os/spellbook/quicknet-clock`. For receipt checks, import `verifyFlipReceipt` from `arkade-coinflip/beacon-receipt`. A guest can see the table before loading the BLS verifier, wallet recovery tools or Lightning invoice decoder. The receipt and pool share a verified Quicknet round within the same tab. Each ticket, quoted payout and settlement still needs its own checks. The connected wallet loads the signing path in parallel with the network check and restores reserved inputs before enabling transactions.
 
-The root lockfile pins the [local Spellbook package archive](vendor/arkade-os-spellbook-0.1.0-c912f65b2751.tgz). This unpublished build comes from [Spellbook PR #1379](https://github.com/arkade-os/ts-sdk/pull/1379) at [f630e149](https://github.com/arkade-os/ts-sdk/commit/f630e149b233aa01cd179e73a3cd16b81c0edcdd). npm installs the archive from this checkout. See the installed package's README at `node_modules/@arkade-os/spellbook/README.md` for its imports and compiler compatibility.
+The root lockfile pins the [local Spellbook package archive](vendor/arkade-os-spellbook-0.1.0-b3fd1a9d9dd1.tgz). This unpublished build comes from [Spellbook PR #1379](https://github.com/arkade-os/ts-sdk/pull/1379) at [2d4eba7e](https://github.com/arkade-os/ts-sdk/commit/2d4eba7eef5ad4841179af94c2d4c680ea87f0d7). npm installs the archive from this checkout. See the installed package's README at `node_modules/@arkade-os/spellbook/README.md` for its imports and compiler compatibility.
 
 | Path | Responsibility |
 | --- | --- |

@@ -123,7 +123,7 @@ const proofSignature = 'b4e8d7936bbd0a2b935855bc4bff29855c95ad2e4ec86d19474f959e
 const proofRandomness = 'b094366724aaa3f95d3d5ece2e7734615fed4a115bf3ba75510cdada9e30d6ce'
 const quicknetId = name + '/quicknet'
 for (const { createQuicknetVerifier, fetchRound: fetchOnce, waitForQuicknetRound, QuicknetProofUnavailableError, QUICKNET } of [await import(quicknetId), require(quicknetId)]) {
-  const { verify, fetchRound } = createQuicknetVerifier(2)
+  const { verify, fetchRound, readRound } = createQuicknetVerifier(2)
   const relay = 'https://fixture.invalid'
   const requests = []
   const remote = await fetchRound(proofRound, {
@@ -138,6 +138,13 @@ for (const { createQuicknetVerifier, fetchRound: fetchOnce, waitForQuicknetRound
   const roundUrl = `${relay}/${QUICKNET.chainHash}/public/${proofRound}`
   assert.deepEqual(requests, [roundUrl, roundUrl])
   assert.deepEqual(remote, { round: proofRound, signature: proofSignature, randomness: proofRandomness })
+  const disconnected = { relays: [relay], fetch: async () => { throw new Error('no relay') } }
+  const recovered = await readRound(proofRound, disconnected)
+  assert.deepEqual(recovered, remote)
+  recovered.signature = '00'.repeat(48)
+  assert.deepEqual(await readRound(proofRound, disconnected), remote)
+  await assert.rejects(readRound(proofRound + 1, disconnected), QuicknetProofUnavailableError)
+  await assert.rejects(readRound(proofRound, { signal: AbortSignal.abort(new Error('stopped')) }), /stopped/)
   assert.deepEqual(await waitForQuicknetRound(proofRound, {
     relays: [relay], maxWaitMs: 0,
     fetch: async url => {

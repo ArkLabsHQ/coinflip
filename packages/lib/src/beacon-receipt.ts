@@ -4,7 +4,9 @@ import { createQuicknetVerifier, deriveQuicknetDraw, quicknetRandomness } from '
 import { quoteBeaconBet, winsBeaconBet, type Side } from './beacon-games'
 
 export { MAX_BATCH, MIN_STAKE, decodeArcadeTicket, encodeTicket } from './beacon-ticket'
-export const { verify: verifyArcadeRound, fetchRound: fetchArcadeRound } = createQuicknetVerifier()
+export const {
+  verify: verifyArcadeRound, fetchRound: fetchArcadeRound, readRound: readArcadeRound,
+} = createQuicknetVerifier()
 const domain = new TextEncoder().encode('coinflip/quicknet/v1')
 
 export interface FlipReceipt {

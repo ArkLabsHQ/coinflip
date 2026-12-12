@@ -7,6 +7,7 @@ import {
   type NormalizedExtendedVirtualCoin, type SignerSession, type VirtualCoin, type VtxoReservation, type Wallet,
 } from '@arkade-os/sdk'
 import { base64, hex } from '@scure/base'
+import { createTxidBatchReader, type TxidBatchReader } from '@arkade-os/spellbook/txid-reader'
 import { sha256 } from '@scure/btc-signer/utils.js'
 import arcadeArtifact from './artifact/beacon_arcade.json'
 import orderArtifact from './artifact/beacon_order.json'
@@ -189,6 +190,13 @@ export function createPoolSourceInspector(contract: Contract, descriptor: PoolGa
   }
 }
 
+export function createPoolTransactionReader(indexer: Pick<IndexerProvider, 'getVirtualTxs'>): TxidBatchReader<Transaction> {
+  return createTxidBatchReader<Transaction>(async ids => {
+    const { txs } = await indexer.getVirtualTxs(ids)
+    return txs.map(encoded => Transaction.fromPSBT(base64.decode(encoded)))
+  }, tx => tx.id, 24)
+}
+
 async function source(txid: string, indexer: Pick<IndexerProvider, 'getVirtualTxs'>): Promise<Transaction> {
   const txs = (await indexer.getVirtualTxs([txid])).txs.map(encoded => Transaction.fromPSBT(base64.decode(encoded))).filter(tx => tx.id === txid)
   if (txs.length !== 1) throw new Error('Pool source transaction is unavailable or mismatched')
@@ -363,14 +371,22 @@ async function walletClient(wallet: Wallet): Promise<arkade.Arkade> {
 }
 
 export async function verifyPoolBootstrap(contract: Contract, descriptor: PoolGameDescriptor, indexer: Indexer): Promise<{ navSats: bigint; supply: bigint }> {
+  const { navSats, supply } = await readPoolBootstrapSources(contract, descriptor, indexer)
+  return { navSats, supply }
+}
+
+export async function readPoolBootstrapSources(contract: Contract, descriptor: PoolGameDescriptor, indexer: Indexer, headTxid?: string) {
   assertContract(contract, descriptor)
-  const { control, shares } = ids(descriptor), genesis = await source(hex.encode(control.txid), indexer)
+  const { control, shares } = ids(descriptor)
   if (!same(control.txid, shares.txid)) throw new Error('Pool bootstrap assets must share one genesis transaction')
+  const requested = [hex.encode(control.txid), descriptor.bootstrapTxid]
+  if (headTxid !== undefined && headTxid !== descriptor.bootstrapTxid) requested.push(headTxid)
+  const [genesis, activation, headSource] = await createPoolTransactionReader(indexer).requireAll(requested)
   const groups = Extension.fromTx(genesis).getAssetPacket()?.groups
   const cg = groups?.[control.groupIndex], sg = groups?.[shares.groupIndex]
   if (!cg?.isIssuance() || cg.controlAsset || cg.outputs.length !== 1 || cg.outputs[0].amount !== 1n ||
       !sg?.isIssuance() || sg.outputs.length !== 1 || sg.controlAsset?.ref.type !== AssetRefType.ByGroup || sg.controlAsset.ref.groupIndex !== control.groupIndex) throw new Error('Invalid pool genesis authority')
-  const supply = total(sg.outputs), activation = await source(descriptor.bootstrapTxid, indexer)
+  const supply = total(sg.outputs)
   const checkpoints = descriptor.checkpointPsbts.map(encoded => Transaction.fromPSBT(base64.decode(encoded)))
   if (activation.inputsLength !== 2 || activation.outputsLength !== 4 || checkpoints.length !== 2 || new Set(checkpoints.map(tx => tx.id)).size !== 2) throw new Error('Invalid pool activation shape')
   for (const [vin, output] of [cg.outputs[0], sg.outputs[0]].entries()) {
@@ -390,7 +406,7 @@ export async function verifyPoolBootstrap(contract: Contract, descriptor: PoolGa
       !same(activation.getOutput(1).script, genesis.getOutput(sg.outputs[0].vout).script!) ||
       output.amount! + activation.getOutput(1).amount! !== genesis.getOutput(cg.outputs[0].vout).amount! + genesis.getOutput(sg.outputs[0].vout).amount! ||
       activation.getOutput(2).amount !== 0n || !Extension.isExtension(activation.getOutput(2).script!) || activation.getOutput(3).amount !== 0n || !same(activation.getOutput(3).script, P2A.script)) throw new Error('Pool activation changes genesis supply or destinations')
-  return { navSats: state.navSats, supply }
+  return { navSats: state.navSats, supply, activation, headSource: headSource as Transaction | undefined }
 }
 
 async function waitFor<T>(read: () => Promise<T | undefined>, label: string): Promise<T> {

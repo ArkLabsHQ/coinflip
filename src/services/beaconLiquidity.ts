@@ -125,8 +125,10 @@ export async function vaultLiquidityCoins(wallet: Wallet, client: arkade.Arkade,
 async function activeHead({ wallet, client, descriptor }: Context) {
   if (!descriptor.beacon || descriptor.operatorFeeBps !== 0) throw new Error('This descriptor is not a Beacon vault')
   const contract = createPoolGameVault(client, descriptor)
-  await verifyPoolBootstrap(contract, descriptor, wallet.indexerProvider)
-  const position = await readPoolGamePosition(contract, descriptor, wallet.indexerProvider)
+  const [, position] = await Promise.all([
+    verifyPoolBootstrap(contract, descriptor, wallet.indexerProvider),
+    readPoolGamePosition(contract, descriptor, wallet.indexerProvider),
+  ])
   if (!position || position.state.phase !== 'idle' || !poolGameSnapshot(position).readyForOperations) {
     throw new Error('Liquidity changes require an idle vault with enough batch lifetime')
   }

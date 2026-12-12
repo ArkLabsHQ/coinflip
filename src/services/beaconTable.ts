@@ -106,12 +106,11 @@ export async function readTable(wallet?: Wallet): Promise<TableStatus> {
     if (descriptor.network !== wallet.network.name) throw new Error('Select the vault’s network to play.')
     const contract = createPoolGameVault(client, descriptor)
     const prior = table.get(wallet)
-    if (!prior || JSON.stringify(prior) !== JSON.stringify(descriptor)) {
-      await verifyPoolBootstrap(contract, descriptor, wallet.indexerProvider)
-    }
+    const knownPolicy = prior && JSON.stringify(prior) === JSON.stringify(descriptor)
     const [indexed, coins] = await Promise.all([
       readPoolSnapshot(contract, descriptor, wallet.indexerProvider),
       vaultLiquidityCoins(wallet, client, descriptor),
+      knownPolicy ? undefined : verifyPoolBootstrap(contract, descriptor, wallet.indexerProvider),
     ])
     snapshot = indexed ?? null
     for (const [lots, ready] of [[coins.shareCoins, true], [coins.agingShareCoins, false]] as const) {

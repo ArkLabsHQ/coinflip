@@ -82,6 +82,10 @@ for (const [path, primitives] of Object.entries(entrypoints)) {
       assert.deepEqual(await Promise.all([...ids, ids[8]].map(read)), [...ids, ids[8]])
       assert.equal(peak, 3)
       assert.equal(batches, 6)
+      assert.deepEqual(await read.requireAll(ids), ids)
+      assert.equal(batches, 12)
+      await assert.rejects(read.requireAll([ids[0], ids[0]]), /Duplicate transaction/)
+      assert.equal(batches, 12)
     }
     if (path === 'quicknet') {
       const observed = api.quicknetOrderTiming(34757129, {

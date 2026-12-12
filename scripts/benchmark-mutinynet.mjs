@@ -364,17 +364,25 @@ async function benchmark(browser, wager, mobile) {
     }
     const relays = new Set(QUICKNET_RELAYS.map(base => `${base}/${QUICKNET.chainHash}/public/${wager.round}`))
     let reads = 0, workers = 0
-    const countRelay = request => {
-      if (request.method() === 'GET' && relays.has(request.url())) reads++
+    const batches = []
+    const countReads = request => {
+      if (request.method() !== 'GET') return
+      if (relays.has(request.url())) reads++
+      const url = new URL(request.url())
+      if (url.origin === 'https://mutinynet.arkade.sh' && url.pathname === '/v1/indexer/virtualTxs') {
+        batches.push(url.searchParams.getAll('txids').length)
+      }
     }
-    context.on('request', countRelay)
+    context.on('request', countReads)
     page.on('worker', worker => {
       if (new URL(worker.url()).pathname.includes('wagerProof.worker')) workers++
     })
     const receipt = await readReceipt(page, wager, mobile)
     const receiptReads = reads, receiptWorkers = workers
+    receipt.indexBatchSizes = batches.splice(0)
     const pool = await readPool(page, mobile, wager)
-    context.off('request', countRelay)
+    context.off('request', countReads)
+    pool.indexBatchSizes = batches
     const proofReads = receipt.browserProof === 'Quicknet proof verified' &&
       pool.batch?.round === wager.round && pool.batch.browserProof === receipt.browserProof
       ? { round: wager.round, receiptReads, receiptWorkers, poolReads: reads - receiptReads, poolWorkers: workers - receiptWorkers }

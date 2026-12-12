@@ -1,10 +1,9 @@
-import { asset, Extension, getAllNormalizedVtxos, isVtxoSpent, Transaction, type arkade } from '@arkade-os/sdk'
+import { asset, Extension, getAllNormalizedVtxos, isVtxoSpent, type arkade } from '@arkade-os/sdk'
 import { poolInputPolicy } from './fresh-pool-input'
-import { createTxidBatchReader } from '@arkade-os/spellbook/txid-reader'
 import { summarizeVaultActivity, traceVaultLineage } from '@arkade-os/spellbook/token-vault'
-import { base64, hex } from '@scure/base'
+import { hex } from '@scure/base'
 import {
-  createPoolGameVault, POOL_RESERVE_SATS, createPoolSourceInspector, verifyPoolBootstrap,
+  createPoolGameVault, POOL_RESERVE_SATS, createPoolSourceInspector, createPoolTransactionReader, readPoolBootstrapSources,
   type PoolGameDescriptor, type PoolGameSnapshot, type PoolGameState,
 } from './pool-game-vault'
 
@@ -28,11 +27,13 @@ async function poolHistory(client: arkade.Arkade, descriptor: PoolGameDescriptor
   if (!indexer || snapshot.outpoint.vout !== 0) throw new Error('Missing pool index')
   const vault = createPoolGameVault(client, descriptor)
   const script = hex.encode(vault.pkScript)
+  const head = snapshot.outpoint.txid
+  const cached = verified.get(client), policy = JSON.stringify(descriptor)
+  const knownHead = cached?.policy === policy && cached.points[cached.points.length - 1]?.txid === head
   const [bootstrap, coins] = await Promise.all([
-    verifyPoolBootstrap(vault, descriptor, indexer),
+    readPoolBootstrapSources(vault, descriptor, indexer, knownHead ? undefined : head),
     getAllNormalizedVtxos(indexer, [script], { spendableOnly: false }),
   ])
-  const head = snapshot.outpoint.txid
   const outputs = coins.filter(c => c.vout === 0 && c.script === script && c.assets?.length === 1 &&
     c.assets[0].assetId === descriptor.controlAssetId && c.assets[0].amount === 1n)
   if (options.requireCurrent) {
@@ -48,29 +49,15 @@ async function poolHistory(client: arkade.Arkade, descriptor: PoolGameDescriptor
   }
   const chain = traceVaultLineage(outputs, descriptor.bootstrapTxid, head)
 
-  // Bound both provider concurrency and queued work after a failed history read.
-  const batchSize = 24, parallel = 4, window = batchSize * parallel
-  const read = createTxidBatchReader<Transaction>(async ids => {
-    const { txs } = await indexer.getVirtualTxs(ids)
-    return txs.map(encoded => Transaction.fromPSBT(base64.decode(encoded)))
-  }, tx => tx.id, batchSize, parallel)
-  async function load(ids: string[]) {
-    if (new Set(ids).size !== ids.length) throw new Error('Duplicate pool history transaction')
-    const result: Transaction[] = []
-    for (let i = 0; i < ids.length; i += window) {
-      const group = await Promise.all(ids.slice(i, i + window).map(read))
-      for (const tx of group) {
-        if (!tx) throw new Error('Missing pool history transaction')
-        result.push(tx)
-      }
-    }
-    return result
-  }
-  const cached = verified.get(client), policy = JSON.stringify(descriptor)
+  const read = createPoolTransactionReader(indexer)
   const prefix = cached?.policy === policy && cached.points.every((p, i) =>
     chain[i]?.txid === p.txid && BigInt(chain[i].value) === POOL_RESERVE_SATS + p.navSats + p.lockedStakeSats)
     ? cached.points : []
-  const sources = await load(chain.slice(prefix.length).map(c => c.txid))
+  const start = Math.max(1, prefix.length)
+  const end = chain.length - (bootstrap.headSource ? 1 : 0)
+  const sources = await read.requireAll(chain.slice(start, end).map(c => c.txid))
+  if (!prefix.length) sources.unshift(bootstrap.activation)
+  if (bootstrap.headSource) sources.push(bootstrap.headSource)
   const points = prefix.slice()
   const inspect = sources.length ? createPoolSourceInspector(vault, descriptor) : undefined
   const assets = inspect ? sources.map((tx, i) => {
@@ -113,7 +100,7 @@ async function poolHistory(client: arkade.Arkade, descriptor: PoolGameDescriptor
       checks.push({ id: hex.encode(input.txid), previous })
     }
   }
-  const checkpoints = await load(checks.map(c => c.id))
+  const checkpoints = await read.requireAll(checks.map(c => c.id))
   checkpoints.forEach((tx, i) => {
     const input = tx.getInput(0), { previous } = checks[i]
     if (tx.inputsLength !== 1 || !input.txid || hex.encode(input.txid) !== previous.txid || input.index !== previous.vout ||
@@ -144,10 +131,7 @@ export async function readPoolLotCosts(client: arkade.Arkade, descriptor: PoolGa
   lots: readonly PoolShareLot[]) {
   const { points } = await poolHistory(client, descriptor, snapshot, { requireCurrent: true })
   const deposits = new Map(points.map(point => [point.txid, point.deposit]))
-  const read = createTxidBatchReader<Transaction>(async ids => {
-    const { txs } = await client.indexer!.getVirtualTxs(ids)
-    return txs.map(b => Transaction.fromPSBT(base64.decode(b)))
-  }, tx => tx.id, 24)
+  const read = createPoolTransactionReader(client.indexer!)
 
   async function origin(lot: PoolShareLot) {
     if (lot.vout === 1) return deposits.get(lot.txid)

@@ -9,7 +9,7 @@ import { selectWagerBatch, selectWagerBatchFromPages, type WagerCandidate } from
 import { beaconBatchLimits, quoteBeaconBatch, selectBeaconFunding, settlementDelayed, sameFlipReceipt } from './beacon-market'
 import { futureRound, quicknetOrderTiming, quicknetRandomness, QuicknetProofUnavailableError, timeOfRound, type QuicknetReadOptions } from './beacon'
 import {
-  assetFields, createPoolGameVault, poolGamePositionFromSource, poolGameSnapshot, poolInputPolicy, poolStatePackets, readPoolGamePosition, readPoolGamePositionAt,
+  assetFields, createPoolGameVault, createPoolTransactionReader, poolGamePositionFromSource, poolGameSnapshot, poolInputPolicy, poolStatePackets, readPoolGamePosition, readPoolGamePositionAt,
   signPoolWalletStage, submitPoolWalletStage, verifyPoolBootstrap, type PoolBootstrapStage,
   type PoolGameDescriptor, type PoolGamePosition,
 } from './pool-game-vault'
@@ -282,10 +282,7 @@ async function traverseRenewals(client: Client, descriptor: PoolGameDescriptor, 
 }
 
 function transactionReader(client: Client) {
-  return createTxidBatchReader<Transaction>(async ids => {
-    const { txs } = await index(client).getVirtualTxs(ids)
-    return txs.map(b => Transaction.fromPSBT(base64.decode(b)))
-  }, tx => tx.id, 24)
+  return createPoolTransactionReader(index(client))
 }
 
 function readCheckpoints(admission: Transaction, count: number, readTx: ReturnType<typeof transactionReader>) {
@@ -335,9 +332,11 @@ export async function verifyIndexedBeaconReceipt(client: Client, descriptor: Poo
   Promise<BeaconReceiptEvidence | 'unavailable' | 'mismatch'> {
   if (claim.edgeBps !== descriptor.minHouseEdgeBps || !/^[a-f0-9]{64}$/.test(claim.orderTxid)) return 'mismatch'
   const vault = createPoolGameVault(client, descriptor)
-  await verifyPoolBootstrap(vault, descriptor, index(client))
   let observed: BeaconReceiptEvidence | undefined
-  const receipt = await recoverBeaconReceipt(client, descriptor, claim.orderTxid, undefined, e => { observed = e })
+  const [, receipt] = await Promise.all([
+    verifyPoolBootstrap(vault, descriptor, index(client)),
+    recoverBeaconReceipt(client, descriptor, claim.orderTxid, undefined, e => { observed = e }),
+  ])
   if (!receipt) return 'unavailable'
   if (receipt === 'refunded' || !sameFlipReceipt(receipt, claim)) return 'mismatch'
   if (!observed || observed.orderTxid !== receipt.orderTxid || observed.settlementTxid !== receipt.txid) return 'unavailable'

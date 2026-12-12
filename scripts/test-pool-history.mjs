@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { arkade, networks, RestIndexerProvider, RestOperatorProvider, Transaction } from '@arkade-os/sdk'
+import { arkade, asset, networks, RestIndexerProvider, RestOperatorProvider, Transaction } from '@arkade-os/sdk'
 import { base64, hex } from '@scure/base'
 import { matchesPoolActivity, readPoolActivity } from 'arkade-coinflip/dist/pool-activity.js'
 import { checkProject, stack } from './beacon-regtest.mjs'
@@ -29,38 +29,73 @@ try {
   const tx = decode((await fetchGroup([admission.txid])).txs[0])
   assert.equal(tx.id, admission.txid)
   const checkpoint = hex.encode(tx.getInput(0).txid)
-  let omit = true, active = 0, peak = 0, sourceReads = 0, checkpointReads = 0
+  const unexpected = (await fetchGroup([checkpoint])).txs.find(row => decode(row).id === checkpoint)
+  assert(unexpected, 'Expected the admission checkpoint in the local index')
+  const genesis = hex.encode(asset.AssetId.fromString(descriptor.controlAssetId).txid)
+  const activation = descriptor.bootstrapTxid
+  const tip = snapshot.outpoint.txid
+  const bootstrap = [genesis, activation]
+  const coldBootstrap = [...new Set([...bootstrap, tip])]
+  let fault, active = 0, peak = 0
+  const groups = []
   client.indexer.getVirtualTxs = async (ids, ...args) => {
     assert(ids.length > 0 && ids.length <= 24)
     assert.equal(new Set(ids).size, ids.length)
-    if (ids.includes(admission.txid)) sourceReads++
-    if (ids.includes(checkpoint)) checkpointReads++
+    groups.push(ids.slice())
     peak = Math.max(peak, ++active)
     try {
       const result = await fetchGroup(ids, ...args)
       const rows = result.txs.toReversed()
-      if (omit && ids.includes(checkpoint)) {
-        return { ...result, txs: rows.filter(row => decode(row).id !== checkpoint) }
+      const missing = fault === 'genesis' ? genesis : fault === 'checkpoint' ? checkpoint : undefined
+      if (missing && ids.includes(missing)) {
+        return { ...result, txs: rows.filter(row => decode(row).id !== missing) }
+      }
+      if (ids.includes(activation)) {
+        if (fault === 'duplicate') {
+          const row = rows.find(row => decode(row).id === activation)
+          assert(row, 'Expected the activation transaction in the local index')
+          rows.push(row)
+        }
+        if (fault === 'unrequested') rows.push(unexpected)
       }
       return { ...result, txs: rows }
     } finally { active-- }
   }
   const replay = () => readPoolActivity(client, descriptor, snapshot, { requireCurrent: true })
-  await assert.rejects(replay(), /Missing pool history transaction/)
-  assert.equal(active, 0)
-  assert.equal(sourceReads, 1)
-  assert.equal(checkpointReads, 1)
+  function checkCold(calls) {
+    assert.deepEqual(calls[0]?.toSorted(), coldBootstrap.toSorted())
+    for (const id of coldBootstrap) assert.equal(calls.filter(ids => ids.includes(id)).length, 1)
+  }
+  for (const [mode, error] of [
+    ['genesis', /missing transaction/i],
+    ['duplicate', /duplicate transaction/i],
+    ['unrequested', /unrequested transaction/i],
+  ]) {
+    fault = mode
+    await assert.rejects(replay(), error)
+    assert.equal(active, 0)
+    assert.equal(groups.length, 1)
+    checkCold(groups.splice(0))
+  }
 
-  // A failed replay must leave no verified prefix. Unordered rows still have to match by ID.
-  omit = false
+  function checkReplay() {
+    assert.equal(active, 0)
+    checkCold(groups)
+    for (const id of [admission.txid, checkpoint]) {
+      assert.equal(groups.filter(ids => ids.includes(id)).length, 1)
+    }
+    groups.length = 0
+  }
+  fault = 'checkpoint'
+  await assert.rejects(replay(), /missing transaction/i)
+  checkReplay()
+  fault = undefined
   const recovered = await replay()
   assert(matchesPoolActivity(recovered, report))
-  assert.equal(sourceReads, 2)
-  assert.equal(checkpointReads, 2)
+  checkReplay()
   assert.deepEqual(await replay(), recovered)
-  assert.equal(sourceReads, 2)
-  assert.equal(checkpointReads, 2)
+  assert.deepEqual(groups.map(ids => ids.toSorted()), [bootstrap.toSorted()])
   assert(peak <= 4)
   if (report.events.length > 24) assert.equal(peak >= 2, true)
-  console.log('Verified ordered pool history, missing checkpoint recovery and prefix reuse', { head: report.head, peak })
+  console.log('Verified batched bootstrap, history error recovery and prefix reuse', { head: report.head, peak })
 } finally { await client.dispose() }

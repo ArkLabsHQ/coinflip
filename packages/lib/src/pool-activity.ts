@@ -1,10 +1,10 @@
 import { asset, Extension, getAllNormalizedVtxos, isVtxoSpent, Transaction, type arkade } from '@arkade-os/sdk'
 import { poolInputPolicy } from './fresh-pool-input'
-import { createTxidBatchReader } from '@arkade-os/spellbook/beacon-order'
+import { createTxidBatchReader } from '@arkade-os/spellbook/txid-reader'
 import { summarizeVaultActivity, traceVaultLineage } from '@arkade-os/spellbook/token-vault'
 import { base64, hex } from '@scure/base'
 import {
-  createPoolGameVault, POOL_RESERVE_SATS, poolGamePositionFromSource, verifyPoolBootstrap,
+  createPoolGameVault, POOL_RESERVE_SATS, createPoolSourceInspector, verifyPoolBootstrap,
   type PoolGameDescriptor, type PoolGameSnapshot, type PoolGameState,
 } from './pool-game-vault'
 
@@ -48,34 +48,37 @@ async function poolHistory(client: arkade.Arkade, descriptor: PoolGameDescriptor
   }
   const chain = traceVaultLineage(outputs, descriptor.bootstrapTxid, head)
 
+  // Bound both provider concurrency and queued work after a failed history read.
+  const batchSize = 24, parallel = 4, window = batchSize * parallel
+  const read = createTxidBatchReader<Transaction>(async ids => {
+    const { txs } = await indexer.getVirtualTxs(ids)
+    return txs.map(encoded => Transaction.fromPSBT(base64.decode(encoded)))
+  }, tx => tx.id, batchSize, parallel)
   async function load(ids: string[]) {
-    const found = new Map<string, Transaction>()
-    for (let i = 0; i < ids.length; i += 24) {
-      const group = ids.slice(i, i + 24)
-      const { txs } = await indexer!.getVirtualTxs(group)
-      for (const encoded of txs) {
-        const tx = Transaction.fromPSBT(base64.decode(encoded))
-        if (found.has(tx.id) || !group.includes(tx.id)) throw new Error('Unexpected pool history transaction')
-        found.set(tx.id, tx)
+    if (new Set(ids).size !== ids.length) throw new Error('Duplicate pool history transaction')
+    const result: Transaction[] = []
+    for (let i = 0; i < ids.length; i += window) {
+      const group = await Promise.all(ids.slice(i, i + window).map(read))
+      for (const tx of group) {
+        if (!tx) throw new Error('Missing pool history transaction')
+        result.push(tx)
       }
     }
-    return ids.map(id => {
-      const tx = found.get(id)
-      if (!tx) throw new Error('Missing pool history transaction')
-      return tx
-    })
+    return result
   }
   const cached = verified.get(client), policy = JSON.stringify(descriptor)
   const prefix = cached?.policy === policy && cached.points.every((p, i) =>
     chain[i]?.txid === p.txid && BigInt(chain[i].value) === POOL_RESERVE_SATS + p.navSats + p.lockedStakeSats)
     ? cached.points : []
   const sources = await load(chain.slice(prefix.length).map(c => c.txid))
-  const points = prefix.concat(sources.map((tx, i) => {
+  const points = prefix.slice()
+  const inspect = sources.length ? createPoolSourceInspector(vault, descriptor) : undefined
+  const assets = inspect ? sources.map((tx, i) => {
     const coin = chain[prefix.length + i]
-    const { state } = poolGamePositionFromSource(vault, descriptor, coin, tx, coin)
-    if (BigInt(coin.value) !== tx.getOutput(0).amount) throw new Error('Pool history amount mismatch')
-    return { ...state, txid: tx.id, lockedStakeSats: BigInt(coin.value) - POOL_RESERVE_SATS - state.navSats }
-  }))
+    const { state, groups } = inspect(tx, coin)
+    points.push({ ...state, txid: coin.txid, lockedStakeSats: BigInt(coin.value) - POOL_RESERVE_SATS - state.navSats })
+    return groups
+  }) : []
   const tip = points[points.length - 1]
   if (points[0].navSats !== bootstrap.navSats || points[0].supply !== bootstrap.supply ||
       tip.navSats.toString() !== snapshot.navSats || tip.supply.toString() !== snapshot.supply ||
@@ -88,7 +91,7 @@ async function poolHistory(client: arkade.Arkade, descriptor: PoolGameDescriptor
   const checks: { id: string; previous: typeof chain[number] }[] = []
   for (const { index, kind } of summary.events.slice(Math.max(1, prefix.length))) {
     const previous = chain[index - 1], tx = sources[index - prefix.length]
-    const groups = Extension.fromTx(tx).getAssetPacket()?.groups
+    const groups = assets[index - prefix.length]
     if (kind === 'deposit') {
       const issued = groups?.find(g => g.assetId?.toString() === descriptor.shareAssetId)
       const point = points[index], before = points[index - 1], change = tx.getOutput(1)
@@ -106,7 +109,7 @@ async function poolHistory(client: arkade.Arkade, descriptor: PoolGameDescriptor
         points[index].batch?.ticketsHex !== points[index - 1].batch?.ticketsHex) throw new Error('Invalid pool renewal')
     } else {
       const input = tx.getInput(0)
-      if (proof || previous.arkTxId !== tx.id || !input.txid || input.index !== 0) throw new Error('Invalid vault continuation')
+      if (proof || previous.arkTxId !== points[index].txid || !input.txid || input.index !== 0) throw new Error('Invalid vault continuation')
       checks.push({ id: hex.encode(input.txid), previous })
     }
   }

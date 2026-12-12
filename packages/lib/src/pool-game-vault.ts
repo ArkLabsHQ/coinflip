@@ -140,8 +140,7 @@ export function poolStatePackets(state: Pick<PoolGameState, 'supply' | 'phase'>)
     packet(34, new Uint8Array(4)), packet(35, Uint8Array.of(phase))]
 }
 
-function readState(tx: Transaction, value: bigint): PoolGameState {
-  const ext = Extension.fromTx(tx)
+function readState(tx: Transaction, value: bigint, ext = Extension.fromTx(tx)): PoolGameState {
   const read = (type: number) => {
     const result = ext.getPacketByType(type)?.serialize()
     if (!result) throw new Error('Missing pool state packet ' + type)
@@ -165,9 +164,29 @@ function readState(tx: Transaction, value: bigint): PoolGameState {
   return { supply, navSats, phase: 'idle' }
 }
 
-function outputAssets(tx: Transaction, vout: number) {
-  return Extension.fromTx(tx).getAssetPacket()?.groups.flatMap((group, index) => group.outputs.filter(output => output.vout === vout)
-    .map(output => ({ assetId: (group.assetId ?? AssetId.create(tx.id, index)).toString(), amount: output.amount }))) ?? []
+type PoolSourceEvidence = {
+  state: PoolGameState
+  groups: NonNullable<ReturnType<Extension['getAssetPacket']>>['groups'] | undefined
+}
+
+/** Bind one canonical script and control asset to a replay. Check each decoded source against its indexed output. */
+export function createPoolSourceInspector(contract: Contract, descriptor: PoolGameDescriptor) {
+  assertContract(contract, descriptor)
+  const script = Uint8Array.from(contract.pkScript), control = descriptor.controlAssetId
+  return (tx: Transaction, coin: { txid: string; vout: number; value: number }): PoolSourceEvidence => {
+    const id = tx.id, output = tx.getOutput(0)
+    if (coin.vout !== 0 || coin.txid !== id || !Number.isSafeInteger(coin.value) ||
+        output.amount !== BigInt(coin.value) || output.amount < 0n || output.amount > MAX_MONEY || !same(output.script, script)) {
+      throw new Error('Pool position is not the canonical control output')
+    }
+    const ext = Extension.fromTx(tx), groups = ext.getAssetPacket()?.groups
+    const assets = groups?.flatMap((group, index) => group.outputs.filter(item => item.vout === 0)
+      .map(item => ({ assetId: (group.assetId ?? AssetId.create(id, index)).toString(), amount: item.amount }))) ?? []
+    if (assets.length !== 1 || assets[0].assetId !== control || assets[0].amount !== 1n) {
+      throw new Error('Pool position is not the canonical control output')
+    }
+    return { state: readState(tx, output.amount, ext), groups }
+  }
 }
 
 async function source(txid: string, indexer: Pick<IndexerProvider, 'getVirtualTxs'>): Promise<Transaction> {
@@ -177,15 +196,8 @@ async function source(txid: string, indexer: Pick<IndexerProvider, 'getVirtualTx
 }
 
 function assertPosition(contract: Contract, descriptor: PoolGameDescriptor, position: PoolGamePosition): void {
-  assertContract(contract, descriptor)
-  const tx = Transaction.fromRaw(position.sourceTx), output = tx.getOutput(position.coin.vout)
-  const assets = outputAssets(tx, position.coin.vout)
-  if (position.coin.vout !== 0 || tx.id !== position.coin.txid || !Number.isSafeInteger(position.coin.value) ||
-      output.amount !== BigInt(position.coin.value) || !same(output.script, contract.pkScript) ||
-      assets.length !== 1 || assets[0].assetId !== descriptor.controlAssetId || assets[0].amount !== 1n) {
-    throw new Error('Pool position is not the canonical control output')
-  }
-  const canonical = readState(tx, output.amount)
+  const inspect = createPoolSourceInspector(contract, descriptor)
+  const { state: canonical } = inspect(Transaction.fromRaw(position.sourceTx), position.coin)
   if (JSON.stringify(snapshotState(canonical)) !== JSON.stringify(snapshotState(position.state))) throw new Error('Pool state differs from its source transaction')
 }
 

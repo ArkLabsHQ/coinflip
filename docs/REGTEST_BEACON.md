@@ -22,6 +22,10 @@ The seed uses a 1% edge, 20% aggregate exposure limit, 0.5% entry fee and 0.75% 
 
 Keep the process running while you use the preview. Ctrl+C stops its API and Vite processes. The regtest containers and database persist. You can stop the shared containers, when nothing else is using them, with `npm run regtest -- stop`. If you change server or SDK code, rebuild with `npm run build:server` before restarting the preview.
 
+## Check an existing pool history
+
+With the isolated preview running and a recent admission in the main pool, run `npm run test:pool-history` with the same `REGTEST_ENV` and `COINFLIP_BEACON_PORT`. Keep the vault stable during this read-only check. The test reorders real indexed rows and withholds one checkpoint from its own reader. It checks that the incomplete history fails, the next replay matches the server report and a third read can reuse the verified entries. It creates no wallet or transaction.
+
 ## Try a funded game and a liquidity operation
 
 Guests can try [all six games](ARCADE.md) in Practice. Select **Live** to enter a funded wager.

@@ -57,6 +57,26 @@ const resourceMs = (page, url) => page.evaluate(resource => {
   return entry ? Math.round(entry.duration) : null
 }, url)
 
+async function timedIndexCheck(panel, first, again, mobile) {
+  const button = panel.getByRole('button', { name: first, exact: true })
+  await panel.evaluate(el => el.addEventListener('click', () => {
+    const start = performance.now()
+    const observer = new MutationObserver(() => {
+      const status = el.dataset.indexStatus
+      if (status === 'ready' || status === 'checking') return
+      el.indexMeasurement = { status, elapsed: Math.round(performance.now() - start) }
+      observer.disconnect()
+    })
+    observer.observe(el, { attributes: true, attributeFilter: ['data-index-status'] })
+  }, { capture: true, once: true }))
+  await (mobile ? button.tap({ timeout }) : button.click({ timeout }))
+  await panel.getByRole('button', { name: again, exact: true }).waitFor({ timeout: 35000 })
+  const result = await panel.evaluate(el => el.indexMeasurement)
+  assert(result && result.status === await panel.getAttribute('data-index-status'), 'Index check changed while measuring')
+  assert(['verified', 'changed', 'unavailable'].includes(result.status), 'Claim differs from Arkade')
+  return result
+}
+
 async function checkRenewal(section, wager) {
   const panel = section.locator('.vault-renewal')
   await panel.locator('summary').click({ timeout })
@@ -79,7 +99,7 @@ async function readReceipt(page, wager, mobile) {
   ])
   assert(reply.ok(), 'Public receipt API failed')
   const { status, admission, receipt, timeline } = await reply.json()
-  let browserProof, ticketCheck, renewalChecked
+  let browserProof, ticketCheck, ticketCheckMs, renewalChecked
   assert(['pending', 'refunded', 'settled'].includes(status), 'Invalid public receipt status')
   if (wager.status !== 'pending') assert.equal(status, wager.status, 'Receipt API disagrees with indexed status')
   const message = await page.locator(notice).innerText()
@@ -134,10 +154,9 @@ async function readReceipt(page, wager, mobile) {
       if (timeline.headTxid === wager.headTxid && wager.renewal?.kind === 'time') {
         renewalChecked = await checkRenewal(page.locator('.casino-lookup'), wager)
         const check = page.locator('.ticket-check')
-        await check.getByRole('button', { name: 'Check wager with Arkade' }).click({ timeout })
-        await check.getByRole('button', { name: 'Check wager again' }).waitFor({ timeout: 35000 })
-        ticketCheck = await check.getAttribute('data-index-status')
-        assert(['verified', 'changed', 'unavailable'].includes(ticketCheck), 'Wager differs from Arkade')
+        const result = await timedIndexCheck(check, 'Check wager with Arkade', 'Check wager again', mobile)
+        ticketCheck = result.status
+        ticketCheckMs = result.elapsed
       }
     }
   } else {
@@ -146,7 +165,7 @@ async function readReceipt(page, wager, mobile) {
   }
   assert(await noOverflow(page), 'Receipt lookup overflows')
   const proofReadyMs = await page.evaluate(() => window.proofReadyMs)
-  return { status, ...times, proofReadyMs, receiptApiMs: await resourceMs(page, url), message, browserProof, renewalChecked, ticketCheck }
+  return { status, ...times, proofReadyMs, receiptApiMs: await resourceMs(page, url), message, browserProof, renewalChecked, ticketCheck, ticketCheckMs }
 }
 
 async function readPool(page, mobile, wager) {
@@ -200,13 +219,12 @@ async function readPool(page, mobile, wager) {
     }
     const renewalChecked = ledger?.head === wager.headTxid && wager.renewal?.kind === 'time'
       ? await checkRenewal(page.locator('.casino-pool-overview'), wager) : undefined
-    let indexCheck
+    let indexCheck, indexCheckMs
     if (ledger && snapshot.historyVisible) {
       const check = page.locator('.pool-index-check')
-      await check.getByRole('button', { name: 'Check with Arkade', exact: true }).click({ timeout })
-      await check.getByRole('button', { name: 'Check again', exact: true }).waitFor({ timeout: 35000 })
-      indexCheck = await check.getAttribute('data-index-status')
-      assert(['verified', 'changed', 'unavailable'].includes(indexCheck), 'Pool activity differs from Arkade')
+      const result = await timedIndexCheck(check, 'Check with Arkade', 'Check again', mobile)
+      indexCheck = result.status
+      indexCheckMs = result.elapsed
     }
     assert(await noOverflow(page), 'Liquidity pool overflows')
     return {
@@ -216,7 +234,7 @@ async function readPool(page, mobile, wager) {
       equity: snapshot.equity?.trim(),
       label: snapshot.label,
       activityReconciled: !!ledger && snapshot.historyVisible,
-      indexCheck, renewalChecked,
+      indexCheck, indexCheckMs, renewalChecked,
       gamePnlSats: ledger?.gamePnlSats,
       lockedStakeSats: ledger?.lockedStakeSats,
       batch,

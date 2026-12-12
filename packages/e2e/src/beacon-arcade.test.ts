@@ -13,7 +13,7 @@ import {
 import { matchesPoolActivity, PoolHeadChanged, PoolReportMismatch, readPoolActivity } from 'arkade-coinflip/dist/pool-activity'
 import { futureRound, timeOfRound } from 'arkade-coinflip/dist/beacon'
 import {
-  bootstrapPool, createPoolGameVault, poolGameSnapshot, poolStatePackets, readPoolGamePosition, renewPool,
+  bootstrapPool, createPoolGameVault, createPoolSourceInspector, poolGameSnapshot, poolStatePackets, readPoolGamePosition, renewPool,
   type PoolBootstrapJournal, type PoolRenewalJournal,
 } from 'arkade-coinflip/dist/pool-game-vault'
 import { waitForIndexedResult, waitForVaultHead } from './test-helpers/await-beacon-index'
@@ -179,6 +179,15 @@ it('settles six arcade games, isolates a stalled batch and recovers its original
     })
     expect(funded.state.navSats).toBe(idle.state.navSats)
     expect(funded.state.batch).toEqual({ round: acceptedRound, ticketsHex: Buffer.concat(selected.map(candidate => candidate.ticket)).toString('hex') })
+    const fundedTx = Transaction.fromRaw(funded.sourceTx)
+    const fundedCoin = { txid: funded.coin.txid, vout: funded.coin.vout, value: funded.coin.value }
+    const inspectPoolSource = createPoolSourceInspector(vault, descriptor)
+    expect(inspectPoolSource(fundedTx, fundedCoin).state).toEqual(funded.state)
+    const differentTxid = (fundedCoin.txid.startsWith('0') ? '1' : '0') + fundedCoin.txid.slice(1)
+    for (const mismatch of [{ txid: differentTxid }, { value: fundedCoin.value + 1 }, { vout: fundedCoin.vout + 1 }]) {
+      expect(() => inspectPoolSource(fundedTx, { ...fundedCoin, ...mismatch })).toThrow()
+    }
+    expect(() => createPoolSourceInspector(vault, { ...descriptor, minHouseEdgeBps: edgeBps + 1 })(fundedTx, fundedCoin)).toThrow()
     for (const [client, slot] of [[bettorA, 0], [bettorB, plays.length - 1]] as const) {
       const orderTxid = ids[slot], { code, stake: stakeSats } = plays[slot]
       const calls = await waitForIndexedResult(`admission progress for ${orderTxid}`, async () => {

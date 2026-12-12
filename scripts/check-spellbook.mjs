@@ -57,6 +57,7 @@ assert.equal(require('arkade-coinflip/beacon-vault').verifyFlipReceipt, receiptA
 const name = '@arkade-os/spellbook'
 const entrypoints = {
   quicknet: ['verifyQuicknet', 'verifyStoredQuicknetProof', 'createQuicknetVerifier', 'deriveQuicknetDraw', 'fetchRound', 'QuicknetProofUnavailableError', 'quicknetOrderTiming', 'waitForQuicknetRound'],
+  'txid-reader': ['createTxidBatchReader'],
   'token-vault': ['quoteVaultDeposit', 'quoteVaultWithdrawal', 'summarizeVaultActivity', 'assertVaultActivityTotals', 'vaultSharePerformance', 'traceVaultLineage', 'quoteVaultPosition'],
   'beacon-order': ['encodeBeaconTicket', 'decodeBeaconTicket', 'encodeBeaconBatch', 'decodeBeaconBatch', 'identifyBeaconAdmission', 'planBeaconSettlement', 'assertBeaconSettlement', 'createTxidBatchReader'],
   renewal: ['renewalSchedule', 'registerExecutorRenewals', 'buildExecutorRenewalTemplate', 'traceRenewalChain', 'traceRenewalOrigin'],
@@ -67,6 +68,21 @@ for (const [path, primitives] of Object.entries(entrypoints)) {
   const id = name + '/' + path
   for (const api of [await import(id), require(id)]) {
     for (const key of primitives) assert.equal(typeof api[key], 'function', id + '.' + key)
+    if (path === 'txid-reader') {
+      const ids = Array.from({ length: 11 }, (_, i) => i.toString(16).repeat(64))
+      let active = 0, peak = 0, batches = 0
+      const read = api.createTxidBatchReader(async group => {
+        assert(group.length <= 2)
+        peak = Math.max(peak, ++active)
+        batches++
+        await Promise.resolve()
+        active--
+        return group.toReversed()
+      }, id => id, 2, 3)
+      assert.deepEqual(await Promise.all([...ids, ids[8]].map(read)), [...ids, ids[8]])
+      assert.equal(peak, 3)
+      assert.equal(batches, 6)
+    }
     if (path === 'quicknet') {
       const observed = api.quicknetOrderTiming(34757129, {
         order: new Date('2026-12-12T11:25:42Z'), admission: new Date('2026-12-12T11:25:46Z'),

@@ -97,11 +97,17 @@ Use `recoverBeaconReceipt(client, descriptor, orderTxid, undefined, observe)` to
 
 The public pool page shows the current funded round and its scheduled UTC time. It shows the indexed admission time only on the original funded output. A renewal carries the same tickets forward, so its timestamp cannot date their admission. The keeper reports proof availability and operator rejection separately. A verified Quicknet signature alone cannot establish that the vault paid anyone.
 
-### Checking a pending wager
+### Checking the ticket and vault with Arkade
 
 Open the receipt link and choose **Check wager with Arkade**. A browser worker checks the vault bootstrap and history, finds the original order in the admission inputs, follows renewals, then compares the batch slot, stake, game selection and timestamps with the report. It also checks the unspent vault output, expiry and recovery policy. An indexer outage or a moving vault can leave the result unconfirmed. The independent Quicknet check verifies the round signature. Neither check reports winnings before a verified settlement.
 
 **Vault output and renewal** shows the current outpoint and UTC dates. The contract permits renewal starting `max(7200, recoveryMarginSeconds + 4800)` seconds before expiry. The keeper can take over ten minutes later if the same output remains and its renewal checks allow it. The Executor and the keeper use the same policy as the browser. Eligibility does not establish that a watch is active or that the output has been renewed. A renewal preserves the committed tickets, stakes and round. A block-based expiry is displayed as a height without estimating a date.
+
+### Opening the table or a shared link
+
+The document starts reading public state while the Arcade downloads. A direct pool visit also requests activity. A receipt link can request that one public order early for a guest with no saved wallet. Other routes skip these requests. Each response is available once, only for the matching URL and only if claimed within three seconds. Failed early reads can retry. A delayed or blocked startup script leaves the ordinary request path available.
+
+The wallet always fetches fresh state and checks the vault through the indexer before funding. The history panel matches the vault output, equity and supply before showing activity. A receipt still goes through signature and ticket verification.
 
 ### Browser measurements
 
@@ -111,6 +117,10 @@ Open the receipt link and choose **Check wager with Arkade**. A browser worker c
 - `drawAt` is the scheduled time. A proof retrieved from a relay during inspection establishes availability at inspection time only.
 - `pendingSinceDrawSec` measures how long the scheduled time has passed at inspection. Missing or out-of-order observations leave the corresponding durations null. Repeated reads of one pending ticket are still a single sample.
 - The browser reports receipt lookup, page load and pool display times separately in milliseconds. These can be measured while settlement is blocked. `initialScripts` lists same-origin scripts observed before receipt lookup, with encoded and decoded sizes and request times relative to navigation. `initialScriptBytes` sums their decoded sizes. The first state request starts at `beaconStartMs`. These measurements describe the guest browser and cannot establish when a draw was published or settled.
+
+Use `npm run benchmark:mutinynet -- --direct` for two additional pages per viewport in the same read-only browser session. `direct.receipt` and `direct.pool` report the first visible receipt message, equity and history relative to navigation. Each page records first contentful paint separately. The `state` and `target` arrays record the start and end of each request, including retries. The direct pages follow the same live order and vault as the manual lookup.
+
+### Replaying completed receipts
 
 Guests can open **View receipt** and select **Verify settlement**. A worker checks the vault bootstrap and replays the original ticket and payout from the Arkade indexer. The check needs the original vault descriptor and the receipt. It still works when the current snapshot is unavailable or the vault has moved on to another batch. A verified receipt shows the indexed order, admission and settlement times alongside the scheduled draw in UTC. Missing timestamps display as unavailable.
 

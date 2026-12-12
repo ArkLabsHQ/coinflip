@@ -1,3 +1,4 @@
+import { guestRequest } from './guestRequest'
 import type { Wallet } from '@arkade-os/sdk'
 import type { BeaconAdmission, BeaconReceiptEvidence } from 'arkade-coinflip/beacon-vault'
 import { timeOfRound } from '@arkade-os/spellbook/quicknet-clock'
@@ -48,7 +49,7 @@ export async function lookupBeaconReceipt(input: string, wallet?: Wallet | null)
     return { status: 'settled', receipt: indexed, evidence: evidence?.settlementTxid === indexed.txid ? evidence : undefined }
   }
   const base = process.env.VUE_APP_API_URL || ''
-  const response = await fetch(`${base}/api/beacon/receipts/${orderTxid}`, { cache: 'no-store', signal: AbortSignal.timeout(8000) })
+  const response = await guestRequest(`${base}/api/beacon/receipts/${orderTxid}`)
   if (!response.ok || !response.headers.get('content-type')?.includes('json')) {
     throw new Error('Receipt lookup is unavailable. Try again shortly.')
   }

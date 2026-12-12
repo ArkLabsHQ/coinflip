@@ -1,5 +1,6 @@
 import { defineConfig, loadEnv } from 'vite'
 import vue from '@vitejs/plugin-vue'
+import { readFileSync } from 'node:fs'
 import { fileURLToPath, URL } from 'node:url'
 
 export default defineConfig(({ mode }) => {
@@ -10,6 +11,19 @@ export default defineConfig(({ mode }) => {
     cacheDir: /^\d+$/.test(process.env.COINFLIP_BEACON_PORT || '')
       ? `node_modules/.vite-beacon-${process.env.COINFLIP_BEACON_PORT}` : undefined,
     plugins: [vue(), {
+      name: 'public-reads',
+      transformIndexHtml: {
+        order: 'pre',
+        handler() {
+          return [{
+            tag: 'script',
+            attrs: { 'data-base': encodeURIComponent(base), 'data-api': encodeURIComponent(env.VUE_APP_API_URL || '') },
+            children: readFileSync(new URL('./src/guest-start.js', import.meta.url), 'utf8'),
+            injectTo: 'head',
+          }]
+        },
+      },
+    }, {
       name: 'guest-startup',
       apply: 'build',
       generateBundle(_, bundle) {

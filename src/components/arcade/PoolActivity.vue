@@ -74,6 +74,7 @@
 </template>
 
 <script setup lang="ts">
+import { guestRequest } from '@/services/guestRequest'
 import { computed, onScopeDispose, ref, shallowRef, watch } from 'vue'
 import { POOL_SHARE_UNITS_PER_SAT } from 'arkade-coinflip'
 import { assertVaultActivityTotals, vaultSharePerformance, type TokenVaultActivityTotals } from '@arkade-os/spellbook/token-vault'
@@ -146,9 +147,7 @@ function isActivity(value: unknown, head: string): value is Activity {
 }
 
 async function readHistory(signal: AbortSignal): Promise<unknown> {
-  const response = await fetch((process.env.VUE_APP_API_URL || '') + '/api/beacon/activity', {
-    cache: 'no-store', signal: AbortSignal.any([signal, AbortSignal.timeout(8000)]),
-  })
+  const response = await guestRequest((process.env.VUE_APP_API_URL || '') + '/api/beacon/activity', signal)
   if (!response.ok) throw new Error('Pool history unavailable')
   return response.json()
 }

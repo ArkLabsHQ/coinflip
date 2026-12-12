@@ -11,6 +11,7 @@
     "lint": "eslint --ext .ts,.vue src",
     "test:unit": "vitest run",
     "test:unit:watch": "vitest",
+    "test:guest-start": "node scripts/test-guest-start.mjs",
     "test:recent-plays": "node scripts/test-recent-plays.mjs",
     "test:pool-setup": "node scripts/test-pool-setup.mjs",
     "test:duel": "node scripts/test-duel.mjs",

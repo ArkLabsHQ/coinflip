@@ -15,9 +15,8 @@ const activity = '.pool-performance .performance-result'
 const notice = '.casino-lookup > .casino-message[role=status]'
 const noOverflow = page => page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)
 
-async function clickUntil(page, action, targets, mobile) {
-  await action.evaluate((el, selectors) => el.addEventListener('click', () => {
-    const start = performance.now()
+function installMeasurements(direct) {
+  window.observeTargets = (selectors, start) => {
     const times = window.benchmarkTimes = {}
     const observer = new MutationObserver(() => {
       for (const [label, selector] of Object.entries(selectors)) {
@@ -28,7 +27,13 @@ async function clickUntil(page, action, targets, mobile) {
       if (Object.keys(times).length === Object.keys(selectors).length) observer.disconnect()
     })
     observer.observe(document, { subtree: true, childList: true, characterData: true })
-  }, { capture: true, once: true }), targets)
+  }
+  if (direct) window.observeTargets(direct, 0)
+}
+
+async function clickUntil(page, action, targets, mobile) {
+  await action.evaluate((el, selectors) => el.addEventListener('click',
+    () => window.observeTargets(selectors, performance.now()), { capture: true, once: true }), targets)
   await (mobile ? action.tap() : action.click())
   await page.waitForFunction(count => Object.keys(window.benchmarkTimes ?? {}).length === count,
     Object.keys(targets).length, { timeout })
@@ -201,6 +206,60 @@ async function readPool(page, mobile, wager) {
   } finally { page.off('response', capture) }
 }
 
+async function directVisit(context, mobile, errors, wager, pool) {
+  const targets = pool ? { equityMs: equity, historyMs: activity } : { receiptMs: notice }
+  const page = await guestPage(context, mobile, errors, targets)
+  const path = pool ? '/pool' : '/#receipt/' + wager.orderTxid
+  const target = pool ? activityUrl : stateUrl + '/receipts/' + wager.orderTxid
+  try {
+    const [reply] = await Promise.all([
+      page.waitForResponse(response => response.url() === target, { timeout }),
+      page.goto(app + path, { waitUntil: 'domcontentloaded', timeout }),
+    ])
+    assert(reply.ok(), 'Direct link failed')
+    const data = await reply.json()
+    await page.waitForFunction(count => Object.keys(window.benchmarkTimes).length === count &&
+      performance.getEntriesByName('first-contentful-paint').length > 0, pool ? 2 : 1, { timeout })
+    if (pool) {
+      const head = await page.locator('.pool-performance details code').first().textContent()
+      assert.equal(head, data.head)
+      assertVaultActivityTotals(Object.fromEntries(Object.entries(data).filter(([key]) => key.endsWith('Sats'))
+        .map(([key, value]) => [key, BigInt(value)])), BigInt((await page.locator(equity).innerText()).replace(/\D/g, '')))
+    } else {
+      assert.equal(await page.locator('#wager-lookup').inputValue(), wager.orderTxid)
+      const message = await page.locator(notice).innerText()
+      if (data.admission) {
+        assert.equal(data.admission.orderTxid, wager.orderTxid)
+        assert(message.includes('Round ' + data.admission.round.toLocaleString('en-US')))
+      } else if (data.receipt) {
+        assert.equal(data.receipt.orderTxid, wager.orderTxid)
+        assert.match(message, /Draw verified/i)
+      } else assert.match(message, /refund was reported|No settled receipt is indexed/i)
+    }
+    assert(await noOverflow(page))
+    return await page.evaluate(({ stateUrl, target }) => {
+      const reads = url => performance.getEntriesByName(url, 'resource').map(e => ({
+        startMs: Math.round(e.startTime), endMs: Math.round(e.responseEnd),
+      }))
+      return {
+        ...window.benchmarkTimes, fcpMs: Math.round(performance.getEntriesByName('first-contentful-paint')[0].startTime),
+        state: reads(stateUrl), target: reads(target),
+      }
+    }, { stateUrl, target })
+  } finally { await page.close() }
+}
+
+async function guestPage(context, mobile, errors, targets) {
+  const page = await context.newPage()
+  await page.addInitScript(installMeasurements, targets)
+  page.on('pageerror', error => errors.push(error.message))
+  if (mobile) {
+    const session = await context.newCDPSession(page)
+    await session.send('Emulation.setCPUThrottlingRate', { rate: 4 })
+  }
+  return page
+}
+
 async function benchmark(browser, wager, mobile) {
   const viewport = mobile ? { width: 390, height: 844 } : { width: 1440, height: 900 }
   const context = await browser.newContext({
@@ -216,12 +275,7 @@ async function benchmark(browser, wager, mobile) {
       if (url.hostname !== 'plausible.io') writes.push(request.method() + ' ' + url.origin + url.pathname)
       return route.abort()
     })
-    const page = await context.newPage()
-    page.on('pageerror', error => errors.push(error.message))
-    if (mobile) {
-      const session = await context.newCDPSession(page)
-      await session.send('Emulation.setCPUThrottlingRate', { rate: 4 })
-    }
+    const page = await guestPage(context, mobile, errors)
     const [stateResponse] = await Promise.all([
       page.waitForResponse(response => response.url() === stateUrl, { timeout }),
       page.goto(app, { waitUntil: 'domcontentloaded', timeout }),
@@ -265,9 +319,14 @@ async function benchmark(browser, wager, mobile) {
     }
     const receipt = await readReceipt(page, wager, mobile)
     const pool = await readPool(page, mobile, wager)
+    await page.close()
+    const direct = process.argv.includes('--direct') ? {
+      receipt: await directVisit(context, mobile, errors, wager, false),
+      pool: await directVisit(context, mobile, errors, wager, true),
+    } : undefined
     assert.deepEqual(writes, [], 'Benchmark attempted a write')
     assert.deepEqual(errors, [], 'Application reported browser errors')
-    console.log(JSON.stringify({ viewport, cpuThrottle: mobile ? 4 : 1, navigation: pageTiming, receipt, pool }))
+    console.log(JSON.stringify({ viewport, cpuThrottle: mobile ? 4 : 1, navigation: pageTiming, receipt, pool, direct }))
   } finally { await context.close() }
 }
 

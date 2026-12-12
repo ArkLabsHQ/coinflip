@@ -1,3 +1,4 @@
+import { guestRequest } from './guestRequest'
 import { poolRenewalSchedule } from 'arkade-coinflip'
 import { fundedBeaconExposure, gameForBet, maxBeaconStake, MIN_STAKE, settlementDelayed, type FlipReceipt } from 'arkade-coinflip/beacon-market'
 import type { BeaconSettlementIssue } from 'arkade-coinflip/beacon-vault'
@@ -74,14 +75,21 @@ function readableReceipt(receipt: FlipReceipt) {
   try { gameForBet(receipt.code); return true } catch { return false }
 }
 
-export async function publicState(): Promise<PublicState> {
-  const response = await fetch((process.env.VUE_APP_API_URL || '') + '/api/beacon', { signal: AbortSignal.timeout(8000), cache: 'no-store' })
+function stateUrl() {
+  return (process.env.VUE_APP_API_URL || '') + '/api/beacon'
+}
+
+async function parseState(response: Response): Promise<PublicState> {
   if (!response.ok || !response.headers.get('content-type')?.includes('json')) throw new Error('The beacon table is offline.')
   return response.json()
 }
 
+export async function publicState(): Promise<PublicState> {
+  return parseState(await fetch(stateUrl(), { signal: AbortSignal.timeout(8000), cache: 'no-store' }))
+}
+
 export async function readGuestTable() {
-  return projectTable(await publicState())
+  return projectTable(await parseState(await guestRequest(stateUrl())))
 }
 
 // Only the connected reader may supply an independently indexed head and wallet fields.

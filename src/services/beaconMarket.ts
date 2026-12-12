@@ -1,11 +1,13 @@
 import { fundedBeaconExposure, gameForBet, maxBeaconStake, MIN_STAKE, settlementDelayed, type FlipReceipt } from 'arkade-coinflip/beacon-market'
 import type { BeaconSettlementIssue } from 'arkade-coinflip/beacon-vault'
 import type { PoolGameDescriptor, PoolGameSnapshot } from 'arkade-coinflip/dist/pool-game-vault.js'
+import type { PoolEvidence } from './poolCheck'
 import type { ShareLotOutpoint } from './beaconLiquidity'
 
 type ShareLot = ShareLotOutpoint & { shares: bigint; ready: boolean }
 export interface TableStatus {
   poolHead?: string
+  poolEvidence?: PoolEvidence
   available: boolean
   settlementDelayed?: boolean
   draw?: {
@@ -104,7 +106,9 @@ export function projectTable(state: PublicState, snapshot = state.snapshot, acco
     : issue === 'proof-unavailable' ? 'Waiting for a verified draw from Quicknet. The original round stays locked.'
       : 'Settlement is delayed. New wagers and pool transfers are paused. Saved tickets can still be checked.'
   return {
-    poolHead: snapshot.outpoint?.txid, available: snapshot.readyForOperations && !delayed && !inconsistent, settlementDelayed: delayed,
+    poolHead: snapshot.outpoint?.txid,
+    poolEvidence: snapshot.outpoint && !inconsistent ? { descriptor, snapshot } : undefined,
+    available: snapshot.readyForOperations && !delayed && !inconsistent, settlementDelayed: delayed,
     draw: round ? { round, admittedAt: snapshot.admittedAt, issue, issueAt, delayed, exposure } : undefined,
     reason: inconsistent ? 'The pending stakes could not be reconciled. Saved wagers can still be checked.'
       : delayed ? reason : snapshot.recoveryReason ??

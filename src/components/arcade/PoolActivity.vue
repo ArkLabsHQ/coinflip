@@ -41,6 +41,7 @@
           <div><dt>Fees kept by pool</dt><dd>{{ sats(activity.feesSats) }}</dd></div>
         </dl>
       </div>
+      <PoolIndexCheck v-if="evidence" :evidence="evidence" :activity="activity" />
       <h3>Recent pool activity</h3>
       <p v-if="!activity.events.length" class="casino-empty">No pool activity yet.</p>
       <div v-else class="activity-entries">
@@ -76,8 +77,11 @@
 import { computed, onScopeDispose, ref, shallowRef, watch } from 'vue'
 import { POOL_SHARE_UNITS_PER_SAT } from 'arkade-coinflip'
 import { assertVaultActivityTotals, vaultSharePerformance, type TokenVaultActivityTotals } from '@arkade-os/spellbook/token-vault'
+import type { PoolActivityReport as Activity } from 'arkade-coinflip/dist/pool-activity.js'
+import type { PoolEvidence } from '@/services/poolCheck'
+import PoolIndexCheck from './PoolIndexCheck.vue'
 
-const props = defineProps<{ head?: string; navSats?: number; supply?: bigint }>()
+const props = defineProps<{ head?: string; navSats?: number; supply?: bigint; evidence?: PoolEvidence }>()
 const amount = new Intl.NumberFormat()
 const pageSize = 6
 const labels = {
@@ -89,16 +93,7 @@ const labels = {
   renewal: 'Pool renewed',
 } as const
 const totals = ['initialSats', 'depositsSats', 'withdrawalsSats', 'feesSats', 'stakedSats', 'paidSats', 'gamePnlSats', 'lockedStakeSats'] as const
-type ActivityEvent = {
-  txid: string
-  kind: keyof typeof labels
-  amountSats: string
-  feeSats: string
-  stakeSats: string
-  payoutSats: string
-  round?: number
-}
-type Activity = { head: string; initialSupply: string; supply: string; events: ActivityEvent[] } & Record<typeof totals[number], string>
+type ActivityEvent = Activity['events'][number]
 const activity = shallowRef<Activity>()
 const price = computed(() => {
   const snapshot = activity.value

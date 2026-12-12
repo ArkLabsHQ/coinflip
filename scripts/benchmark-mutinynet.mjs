@@ -137,6 +137,14 @@ async function readPool(page, mobile, wager) {
       }
       batch = { round: wager.round, browserProof, maxPayoutSats: String(payouts), maxLossSats: String(loss) }
     }
+    let indexCheck
+    if (ledger && snapshot.historyVisible) {
+      const check = page.locator('.pool-index-check')
+      await check.getByRole('button', { name: 'Check with Arkade', exact: true }).click({ timeout })
+      await check.getByRole('button', { name: 'Check again', exact: true }).waitFor({ timeout: 35000 })
+      indexCheck = await check.getAttribute('data-index-status')
+      assert(['verified', 'changed', 'unavailable'].includes(indexCheck), 'Pool activity differs from Arkade')
+    }
     assert(await noOverflow(page), 'Liquidity pool overflows')
     return {
       ...times,
@@ -144,6 +152,7 @@ async function readPool(page, mobile, wager) {
       equity: snapshot.equity?.trim(),
       label: snapshot.label,
       activityReconciled: !!ledger && snapshot.historyVisible,
+      indexCheck,
       gamePnlSats: ledger?.gamePnlSats,
       lockedStakeSats: ledger?.lockedStakeSats,
       batch,

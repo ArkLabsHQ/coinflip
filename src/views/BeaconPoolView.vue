@@ -116,7 +116,7 @@
     </div>
 
     <LiveDrawStatus v-if="status?.draw && !poolNotice" :draw="status.draw" />
-    <PoolActivity v-if="!status || status.poolHead" :head="status?.poolHead" :nav-sats="status?.navSats" :supply="status?.supply" />
+    <PoolActivity v-if="!status || status.poolHead" :head="status?.poolHead" :evidence="status?.poolEvidence" :nav-sats="status?.navSats" :supply="status?.supply" />
 
     <section class="casino-ledger" aria-labelledby="pool-rules-heading">
       <div class="casino-section-heading">

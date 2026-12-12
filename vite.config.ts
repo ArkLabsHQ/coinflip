@@ -23,7 +23,7 @@ export default defineConfig(({ mode }) => {
         'arkade-coinflip/beacon-vault',
         'arkade-coinflip/beacon-receipt',
         'arkade-coinflip/token-vault',
-        ...['pool-game-vault', 'pool-input-renewal']
+        ...['pool-game-vault', 'pool-input-renewal', 'pool-activity']
           .map(name => `arkade-coinflip/dist/${name}.js`),
       ],
     },

@@ -40,7 +40,7 @@ assert.equal(require('arkade-coinflip/beacon-vault').verifyFlipReceipt, receiptA
 const name = '@arkade-os/spellbook'
 const entrypoints = {
   quicknet: ['verifyQuicknet', 'createQuicknetVerifier', 'deriveQuicknetDraw', 'fetchRound', 'QuicknetProofUnavailableError', 'quicknetOrderTiming', 'waitForQuicknetRound'],
-  'token-vault': ['quoteVaultDeposit', 'quoteVaultWithdrawal', 'summarizeVaultActivity', 'assertVaultActivityTotals', 'vaultSharePerformance'],
+  'token-vault': ['quoteVaultDeposit', 'quoteVaultWithdrawal', 'summarizeVaultActivity', 'assertVaultActivityTotals', 'vaultSharePerformance', 'traceVaultLineage'],
   'beacon-order': ['encodeBeaconTicket', 'decodeBeaconTicket', 'encodeBeaconBatch', 'decodeBeaconBatch', 'identifyBeaconAdmission', 'planBeaconSettlement', 'assertBeaconSettlement', 'createTxidBatchReader'],
   renewal: ['registerExecutorRenewals', 'buildExecutorRenewalTemplate', 'traceRenewalChain', 'traceRenewalOrigin'],
   funding: ['selectFunding', 'maxFundingAmount'],
@@ -68,6 +68,14 @@ for (const [path, primitives] of Object.entries(entrypoints)) {
       assert.throws(() => api.summarizeWagerBatch([ticket], { ...limits, exposureSats: 499 }), /exposure/i)
     }
     if (path === 'token-vault') {
+      const [seed, commitment, renewed, tip] = ['11', '22', '33', '44'].map(s => s.repeat(32))
+      const chain = [
+        { txid: tip, value: 1100, isPreconfirmed: true },
+        { txid: seed, value: 1000, settledBy: commitment },
+        { txid: renewed, value: 1000, commitmentTxIds: [commitment], arkTxId: tip },
+      ]
+      assert.deepEqual(api.traceVaultLineage(chain, seed, tip).map(c => c.txid), [seed, renewed, tip])
+      assert.throws(() => api.traceVaultLineage(chain.slice(0, 2), seed, tip))
       const totals = api.summarizeVaultActivity([
         { navSats: 100000n, supply: 100000n, lockedStakeSats: 0n },
         { navSats: 100000n, supply: 100000n, lockedStakeSats: 500n },

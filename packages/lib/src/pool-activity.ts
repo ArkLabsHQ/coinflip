@@ -1,5 +1,5 @@
-import { asset, Extension, getAllNormalizedVtxos, Transaction, type arkade, type VirtualCoin } from '@arkade-os/sdk'
-import { summarizeVaultActivity } from '@arkade-os/spellbook/token-vault'
+import { asset, Extension, getAllNormalizedVtxos, isVtxoSpent, Transaction, type arkade } from '@arkade-os/sdk'
+import { summarizeVaultActivity, traceVaultLineage } from '@arkade-os/spellbook/token-vault'
 import { base64, hex } from '@scure/base'
 import {
   createPoolGameVault, POOL_RESERVE_SATS, poolGamePositionFromSource, verifyPoolBootstrap,
@@ -11,28 +11,11 @@ import {
 type Point = PoolGameState & { txid: string; lockedStakeSats: bigint }
 const verified = new WeakMap<arkade.Arkade, { policy: string; points: Point[] }>()
 
-function lineage(coins: VirtualCoin[], seed: string, head: string) {
-  const byId = new Map(coins.map(coin => [coin.txid, coin]))
-  const seen = new Set<string>()
-  const chain: VirtualCoin[] = []
-  let current = byId.get(seed)
-  while (current && !seen.has(current.txid)) {
-    chain.push(current)
-    seen.add(current.txid)
-    if (current.txid === head) return chain
-    if (current.arkTxId) current = byId.get(current.arkTxId)
-    else {
-      const prior = current
-      const next = coins.filter(c => !c.isPreconfirmed && prior.settledBy &&
-        c.commitmentTxIds?.includes(prior.settledBy) && c.value === prior.value && !seen.has(c.txid))
-      if (next.length !== 1) break
-      current = next[0]
-    }
-  }
-  throw new Error('Pool history is incomplete or ambiguous')
-}
+export class PoolHeadChanged extends Error {}
+export class PoolReportMismatch extends Error {}
 
-export async function readPoolActivity(client: arkade.Arkade, descriptor: PoolGameDescriptor, snapshot: PoolGameSnapshot) {
+export async function readPoolActivity(client: arkade.Arkade, descriptor: PoolGameDescriptor, snapshot: PoolGameSnapshot,
+  options: { requireCurrent?: boolean } = {}) {
   const indexer = client.indexer
   if (!indexer || snapshot.outpoint.vout !== 0) throw new Error('Missing pool index')
   const vault = createPoolGameVault(client, descriptor)
@@ -42,8 +25,14 @@ export async function readPoolActivity(client: arkade.Arkade, descriptor: PoolGa
     getAllNormalizedVtxos(indexer, [script], { spendableOnly: false }),
   ])
   const head = snapshot.outpoint.txid
-  const chain = lineage(coins.filter(c => c.vout === 0 && c.script === script && c.assets?.length === 1 &&
-    c.assets[0].assetId === descriptor.controlAssetId && c.assets[0].amount === 1n), descriptor.bootstrapTxid, head)
+  const outputs = coins.filter(c => c.vout === 0 && c.script === script && c.assets?.length === 1 &&
+    c.assets[0].assetId === descriptor.controlAssetId && c.assets[0].amount === 1n)
+  if (options.requireCurrent) {
+    const current = outputs.filter(c => !isVtxoSpent(c))
+    if (current.length !== 1) throw new Error('No unique unspent vault output')
+    if (current[0].txid !== head) throw new PoolHeadChanged('The indexed vault has moved')
+  }
+  const chain = traceVaultLineage(outputs, descriptor.bootstrapTxid, head)
 
   async function load(ids: string[]) {
     const found = new Map<string, Transaction>()
@@ -78,11 +67,11 @@ export async function readPoolActivity(client: arkade.Arkade, descriptor: PoolGa
       tip.navSats.toString() !== snapshot.navSats || tip.supply.toString() !== snapshot.supply ||
       tip.phase !== snapshot.phase || tip.batch?.round !== snapshot.batch?.round ||
       tip.batch?.ticketsHex !== snapshot.batch?.ticketsHex || String(chain[chain.length - 1].value) !== snapshot.valueSats) {
-    throw new Error('Pool history does not reconcile to the current snapshot')
+    throw new PoolReportMismatch('Pool history does not reconcile to the current snapshot')
   }
 
   const summary = summarizeVaultActivity(points, descriptor.beacon)
-  const checks: { id: string; previous: VirtualCoin }[] = []
+  const checks: { id: string; previous: typeof chain[number] }[] = []
   for (const { index, kind } of summary.events.slice(Math.max(1, prefix.length))) {
     const previous = chain[index - 1], tx = sources[index - prefix.length]
     const proof = Extension.fromTx(tx).getAssetPacket()?.groups.find(g =>
@@ -117,4 +106,16 @@ export async function readPoolActivity(client: arkade.Arkade, descriptor: PoolGa
       round: (points[index].batch ?? points[index - 1]?.batch)?.round,
     })),
   }
+}
+
+export type PoolActivityReport = Awaited<ReturnType<typeof readPoolActivity>>
+
+/** Compare the complete public report, including event order. JSON key order is irrelevant. */
+export function matchesPoolActivity(indexed: PoolActivityReport, reported: PoolActivityReport) {
+  function sameFields<T extends object>(actual: T, claim: T) {
+    return Object.keys(actual).every(key => actual[key as keyof T] === claim[key as keyof T])
+  }
+  const { events, ...totals } = indexed
+  return sameFields(totals, reported) && events.length === reported.events.length &&
+    events.every((row, i) => !!reported.events[i] && sameFields(row, reported.events[i]))
 }

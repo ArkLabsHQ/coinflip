@@ -366,6 +366,8 @@ async function liquidity(page) {
     await region.getByRole('heading', { name: 'Recent pool activity', exact: true }).waitFor()
     await region.locator('summary').filter({ hasText: latest.activity.head.slice(0, 8) }).waitFor()
     assert.equal(await amount(guest.locator('.casino-pool-hero > p')), await nav())
+    await region.getByRole('button', { name: 'Check with Arkade', exact: true }).click()
+    await region.getByText('Matches the Arkade index', { exact: true }).waitFor({ timeout: 35000 })
     assert(await guest.evaluate(() => document.documentElement.scrollWidth <= innerWidth), 'Guest pool view overflows')
   } finally { await guest.close() }
   console.log('Two LP deposits and individual redemptions verified in public pool activity at 390 and 1440 px')

@@ -5,7 +5,7 @@ import {
   beaconOrderContract, buildBeaconAdmission, createBeaconReceiptReader, discoverBeaconOrders, executeBeaconStep, fundedBeaconExposure, maxBeaconStake, quoteBeaconBet,
   recoverBeaconReceipt, stageBeaconOrder, verifyFlipReceipt,
 } from 'arkade-coinflip/dist/beacon-vault'
-import { readPoolActivity } from 'arkade-coinflip/dist/pool-activity'
+import { matchesPoolActivity, PoolHeadChanged, PoolReportMismatch, readPoolActivity } from 'arkade-coinflip/dist/pool-activity'
 import { futureRound, timeOfRound } from 'arkade-coinflip/dist/beacon'
 import {
   bootstrapPool, createPoolGameVault, poolGameSnapshot, poolStatePackets, readPoolGamePosition, renewPool,
@@ -139,6 +139,16 @@ it('settles six mixed arcade games, enforces exposure and admits a live wager ah
     expect(poolGameSnapshot(idle).admittedAt).toBeUndefined()
     expect(poolGameSnapshot(funded).admittedAt).toBeGreaterThan(0)
     expect(funded.coin.value).toBe(idle.coin.value + stakes)
+    const pendingSnapshot = poolGameSnapshot(funded)
+    const pendingHistory = await readPoolActivity(keeper, descriptor, pendingSnapshot, { requireCurrent: true })
+    expect(pendingHistory.lockedStakeSats).toBe(String(stakes))
+    expect(matchesPoolActivity(pendingHistory, JSON.parse(JSON.stringify(pendingHistory)))).toBe(true)
+    expect(matchesPoolActivity(pendingHistory, { ...pendingHistory, feesSats: '1' })).toBe(false)
+    expect(matchesPoolActivity(pendingHistory, { ...pendingHistory, events: pendingHistory.events.slice().reverse() })).toBe(false)
+    await expect(readPoolActivity(keeper, descriptor, {
+      ...pendingSnapshot, batch: { ...pendingSnapshot.batch!, ticketsHex: '00'.repeat(58 * 6) },
+    }, { requireCurrent: true })).rejects.toBeInstanceOf(PoolReportMismatch)
+    await expect(readPoolActivity(keeper, descriptor, poolGameSnapshot(idle), { requireCurrent: true })).rejects.toBeInstanceOf(PoolHeadChanged)
     const pendingBatch = fundedBeaconExposure(descriptor, poolGameSnapshot(funded))
     const maxPayoutSats = plays.reduce((sum, play) => sum + grossPayout(play.stake, play.wins), 0)
     expect(pendingBatch).toEqual({
@@ -369,7 +379,7 @@ it('settles six mixed arcade games, enforces exposure and admits a live wager ah
     const afterRefund = await head(settledHead.coin)
     expect(afterRefund.coin.txid).toBe(settledHead.coin.txid)
     expect(afterRefund.state).toEqual(settledHead.state)
-    const activity = await readPoolActivity(keeper, descriptor, poolGameSnapshot(afterRefund))
+    const activity = await readPoolActivity(keeper, descriptor, poolGameSnapshot(afterRefund), { requireCurrent: true })
     expect(activity).toMatchObject({
       head: afterRefund.coin.txid, initialSupply: snapshot.supply, supply: snapshot.supply,
       initialSats: String(initialNav), lockedStakeSats: '0',

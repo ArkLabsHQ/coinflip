@@ -96,6 +96,8 @@ Both construction and replay use `@arkade-os/spellbook/beacon-order`. After veri
 
 The keeper shortens its next scan to wake at the scheduled draw. During the first three seconds after publication, it enables Spellbook's `retryNotFound` option. A relay returning HTTP 404 gets up to three more attempts for the same round within the original timeout. The first verified proof cancels the other reads. Signing failures still use the keeper's three-second backoff.
 
+The public and admin state can include `settlementIssue` for the current funded outpoint and round. The keeper reports `proof-unavailable` when Spellbook raises `QuicknetProofUnavailableError`. It reports `unsupported-proof` when a locally verified settlement receives an unsupported signature scheme rejection from the operator. This pauses new table activity immediately. Neither code establishes a wager outcome or identifies the operator's software version. Raw provider errors stay in server logs.
+
 When the vault is ready for a new batch, the keeper admits eligible tickets before processing expired orders. It processes refunds while waiting for the draw, when no relay supplies the proof, or when no eligible batch can be admitted.
 
 After admission, the browser checks the index independently of settlement assistance. It passes `expectedRound` to `executeBeaconStep` so this helper can only settle that draw. The helper exits if the keeper has already advanced the vault. On the ordinary path without renewals, receipt verification reads the order, then reads admission data and its indexed output together, then reads the settlement output alongside the settlement transaction and admission checkpoints. A missing proof leaves the ticket pending.

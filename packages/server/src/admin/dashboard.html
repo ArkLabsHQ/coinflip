@@ -47,6 +47,8 @@
     #notice { overflow-wrap: anywhere }
     #executor-detail:empty { display: none }
     #executor-detail { display: block; margin-top: .2rem; overflow-wrap: anywhere }
+    #settlement-issue:empty { margin: 0 }
+    #settlement-issue { color: #ffb6a4 }
     #notice:not(:empty) { border-left: 2px solid var(--green); padding: .45rem .7rem; margin-top: 1rem; background: var(--panel) }
     #notice[data-error="true"] { border-color: #ffb6a4 }
     @media (max-width: 670px) { .panels { grid-template-columns: minmax(0, 1fr) } }
@@ -73,6 +75,7 @@
         <div><dt>Beacon round</dt><dd id="round">—</dd></div>
       </dl>
       <p class="muted" id="vault-detail"></p>
+      <p id="settlement-issue" role="status"></p>
     </section>
     <section aria-labelledby="wallet-title">
       <div class="section-head"><h2 id="wallet-title">Operator wallet</h2><span class="badge" id="network">Loading</span></div>
@@ -124,6 +127,10 @@
     unconfigured: 'Unconfigured', initializing: 'Setup in progress', ready: 'Idle',
     busy: 'Settling a round', delayed: 'Settlement delayed', unavailable: 'Unavailable',
   }
+  const settlementMessages = new Map([
+    ['unsupported-proof', 'The operator rejected the Quicknet signature scheme.'],
+    ['proof-unavailable', 'No relay supplied a verified Quicknet proof yet.'],
+  ])
   const executorNames = {
     disabled: 'Disabled', waiting: 'Waiting for vault setup', registering: 'Registering watches',
     registered: 'Watches registered', retrying: 'Retrying registration',
@@ -219,6 +226,10 @@
       : snapshot?.expiresAtHeight ? 'Block ' + snapshot.expiresAtHeight : null)
     set('round', snapshot?.batch?.round)
     set('vault-detail', snapshot?.recoveryReason ?? state?.error ?? '')
+    const round = snapshot?.batch?.round
+    const issue = settlementMessages.get(state?.settlementIssue)
+    set('settlement-issue', snapshot?.phase === 'funded' && Number.isSafeInteger(round) && round > 0 && issue
+      ? 'Round ' + round.toLocaleString() + ' is pending. ' + issue : '')
     const resuming = state?.status === 'initializing'
     byId('setup').hidden = !state || !['unconfigured', 'initializing'].includes(state.status)
     byId('setup-title').textContent = resuming ? 'Resume vault setup' : 'Create Arcade vault'

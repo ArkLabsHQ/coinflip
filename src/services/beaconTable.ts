@@ -3,7 +3,7 @@ import { hex } from '@scure/base'
 import { timeOfRound } from '@arkade-os/spellbook/quicknet'
 import {
   beaconOrderContract, createBeaconReceiptReader, executeBeaconStep, gameForBet, MAX_BEACON_FUNDING_INPUTS, maxBeaconStake, MIN_STAKE, recoverBeaconReceipt, refundExpiredBeaconOrder, settlementDelayed, stageBeaconOrder, verifyFlipReceipt,
-  type FlipReceipt, type Side,
+  type BeaconSettlementIssue, type FlipReceipt, type Side,
 } from 'arkade-coinflip/beacon-vault'
 import {
   createPoolGameVault, readPoolSnapshot, submitPoolWalletStage, verifyPoolBootstrap,
@@ -42,6 +42,7 @@ export interface TableStatus {
   liquidityPending?: boolean
 }
 interface PublicState {
+  settlementIssue?: BeaconSettlementIssue
   status?: 'unconfigured' | 'ready' | 'busy' | 'delayed' | 'unavailable'
   descriptor: PoolGameDescriptor | null
   snapshot: PoolGameSnapshot | null
@@ -173,11 +174,16 @@ export async function readTable(wallet?: Wallet): Promise<TableStatus> {
   if (!snapshot) return { ...unavailable, pending, liquidityPending, shareAssetId: descriptor.shareAssetId,
     edgeBps: descriptor.minHouseEdgeBps, missingSnapshot: 'indexing', reason: 'Waiting for the indexed vault.' }
   const navSats = Number(snapshot.navSats), maxStakeSats = maxBeaconStake(navSats, descriptor.maxStakeBps)
-  const delayed = !!snapshot.batch && (settlementDelayed(snapshot.batch.round) ||
-    (state.status === 'delayed' && state.snapshot?.batch?.round === snapshot.batch.round))
+  const sameBatch = snapshot.phase === 'funded' && snapshot.batch && state.snapshot?.batch?.round === snapshot.batch.round &&
+    state.snapshot.outpoint?.txid === snapshot.outpoint?.txid && state.snapshot.outpoint?.vout === snapshot.outpoint?.vout
+  const issue = sameBatch && snapshot.outpoint ? state.settlementIssue : undefined
+  const delayed = !!snapshot.batch && (settlementDelayed(snapshot.batch.round) || (state.status === 'delayed' && !!sameBatch))
+  const reason = issue === 'unsupported-proof' ? 'The operator could not verify the draw signature. The original round stays locked while settlement retries.'
+    : issue === 'proof-unavailable' ? 'Waiting for a verified draw from Quicknet. The original round stays locked.'
+      : 'Settlement is delayed. New wagers and pool transfers are paused. Saved tickets can still be checked.'
   return {
     available: snapshot.readyForOperations && !delayed, settlementDelayed: delayed,
-    reason: delayed ? 'Settlement is delayed. New wagers and pool transfers are paused. Saved tickets can still be checked.' : snapshot.recoveryReason ??
+    reason: delayed ? reason : snapshot.recoveryReason ??
       (direct ? 'Using your saved vault. Your wallet connects directly to Arkade.' : undefined),
     navSats, maxStakeSats, minStakeSats: MIN_STAKE, maxStakeBps: descriptor.maxStakeBps,
     shareLots, supply: BigInt(snapshot.supply), busy: snapshot.phase !== 'idle', shareAssetId: descriptor.shareAssetId,

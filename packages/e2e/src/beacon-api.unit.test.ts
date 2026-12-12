@@ -92,6 +92,63 @@ describe('Beacon server lifecycle', () => {
     })
   })
 
+  it('reports a rejected proof for the matching funded output without exposing the operator error', async () => {
+    const now = jest.spyOn(Date, 'now').mockReturnValue(Date.parse('2026-12-12T11:25:51Z'))
+    await pool.beginBootstrap(setup)
+    await pool.finishBootstrap(descriptor)
+    const funded = { ...snapshot, phase: 'funded', batch: { round: 34757129, ticketsHex: receipt.ticketHex } }
+    adapter.read.mockResolvedValue(funded)
+    await request(publicApi).get('/api/beacon').expect(200).expect(({ body }) => {
+      expect(body.status).toBe('busy')
+    })
+
+    const rejection = new Error('OP_CHECKSIGFROMSTACK: unsupported pubkey scheme at private operator')
+    jest.mocked(executeBeaconStep).mockImplementationOnce(async (_client, _descriptor, options) => {
+      options?.onSettlement?.({ ...funded.outpoint, round: funded.batch.round, issue: 'unsupported-proof' })
+      throw rejection
+    })
+    await expect(beacon.tick()).rejects.toBe(rejection)
+    for (const [server, path] of [[publicApi, '/api/beacon'], [app, '/api/admin/beacon']] as const) {
+      await request(server).get(path).expect(200).expect(({ body, text }) => {
+        expect(body).toMatchObject({ status: 'delayed', snapshot: funded, settlementIssue: 'unsupported-proof' })
+        expect(text).not.toContain(rejection.message)
+      })
+    }
+
+    adapter.read.mockResolvedValue({ ...funded, outpoint: { ...funded.outpoint, vout: 1 } })
+    now.mockReturnValue(Date.now() + 301)
+    await request(publicApi).get('/api/beacon').expect(200).expect(({ body }) => {
+      expect(body.status).toBe('busy')
+      expect(body).not.toHaveProperty('settlementIssue')
+    })
+    adapter.read.mockResolvedValue(snapshot)
+    now.mockReturnValue(Date.now() + 301)
+    await request(publicApi).get('/api/beacon').expect(200).expect(({ body }) => {
+      expect(body.status).toBe('ready')
+      expect(body).not.toHaveProperty('settlementIssue')
+    })
+  })
+
+  it('reports an unavailable proof while letting the funded draw wait until its normal delay threshold', async () => {
+    const now = jest.spyOn(Date, 'now').mockReturnValue(Date.parse('2026-12-12T11:25:51Z'))
+    await pool.beginBootstrap(setup)
+    await pool.finishBootstrap(descriptor)
+    const funded = { ...snapshot, phase: 'funded', batch: { round: 34757129, ticketsHex: receipt.ticketHex } }
+    adapter.read.mockResolvedValue(funded)
+    jest.mocked(executeBeaconStep).mockImplementationOnce(async (_client, _descriptor, options) => {
+      options?.onSettlement?.({ ...funded.outpoint, round: funded.batch.round, issue: 'proof-unavailable' })
+      return { action: 'waiting' }
+    })
+    expect(await beacon.tick()).toBe(false)
+    await request(publicApi).get('/api/beacon').expect(200).expect(({ body }) => {
+      expect(body).toMatchObject({ status: 'busy', settlementIssue: 'proof-unavailable' })
+    })
+    now.mockReturnValue(Date.parse('2026-12-12T11:26:03Z'))
+    await request(publicApi).get('/api/beacon').expect(200).expect(({ body }) => {
+      expect(body).toMatchObject({ status: 'delayed', settlementIssue: 'proof-unavailable' })
+    })
+  })
+
   it('reports an unconfigured Arcade without bootstrapping a vault or starting a keeper', async () => {
     await request(app).get('/api/beacon').expect(200, {
       status: 'unconfigured', descriptor: null, snapshot: null, recent: [],

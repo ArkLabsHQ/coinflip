@@ -66,6 +66,30 @@ async function practice(width) {
   await page.close()
   console.log('Practice and queue rules passed at', width, 'px')
 }
+
+async function settlementNotice() {
+  const width = 390
+  const page = await openTable(width)
+  const snapshot = vault.snapshot
+  assert(snapshot?.outpoint, 'Expected a funded local vault')
+  const issue = { status: 'delayed', settlementIssue: 'unsupported-proof' }
+  const funded = { ...snapshot, phase: 'funded', batch: { round: 34757129 } }
+  let state = { ...vault, ...issue, snapshot: funded }
+  await page.route(app + '/api/beacon', route => route.fulfill({ json: state }))
+  try {
+    await page.reload({ waitUntil: 'domcontentloaded' })
+    const notice = page.getByText('The operator could not verify the draw signature.', { exact: false })
+    await notice.waitFor()
+    assert(await button(page, 'Live').isDisabled())
+    assert(await page.evaluate(() => document.documentElement.scrollWidth) <= width, 'Settlement notice overflows')
+    state = { ...vault, ...issue, snapshot: { ...snapshot, phase: 'idle', batch: null, readyForOperations: true } }
+    await page.reload({ waitUntil: 'domcontentloaded' })
+    await page.waitForFunction(() => [...document.querySelectorAll('button')]
+      .some(el => el.textContent.trim() === 'Live' && !el.disabled))
+    assert.equal(await notice.count(), 0)
+    console.log('Settlement notice is visible on mobile and clears when the funded batch is gone')
+  } finally { await page.close() }
+}
 async function fund(page) {
   await button(page, 'Live').click()
   await button(page, 'Set up wallet').click()
@@ -405,6 +429,12 @@ async function watchWagerAfterReload(page) {
     reloading = true
     const reloadedRead = page.waitForRequest(isOrderRead, { timeout: 15_000 })
     await Promise.all([reloadedRead, page.reload({ waitUntil: 'domcontentloaded' })])
+    const savedCard = page.locator('[aria-label="Saved wager"]')
+    await savedCard.waitFor()
+    assert.equal(await savedCard.locator('code').innerText(), orderTxid)
+    assert(await button(savedCard, 'Copy wager ID').isEnabled())
+    assert(await page.evaluate(() => document.documentElement.scrollWidth) <= 390, 'Saved wager overflows at 390 px')
+    if (process.env.ARCADE_CAPTURE) await savedCard.screenshot({ path: process.env.ARCADE_CAPTURE + '-saved.png' })
     await button(page, 'Practice').click()
     await button(page, 'Dice').click()
     await button(page, 'Roll dice').click()
@@ -413,6 +443,7 @@ async function watchWagerAfterReload(page) {
     assert.equal(await button(page, 'View result').count(), 0)
     gate.resolve()
     await button(page, 'View result').waitFor({ timeout: 90_000 })
+    await savedCard.waitFor({ state: 'hidden' })
     assert.equal(await page.locator('.casino-result').innerText(), practiceResult)
     await button(page, 'View result').click()
     assert.equal(await settledWager(page, orderTxid), orderTxid)
@@ -466,6 +497,7 @@ async function watchWagerAfterReload(page) {
 
 async function fullArcade() {
   for (const width of [320, 390, 1440]) await practice(width)
+  await settlementNotice()
   const page = await openTable(1440)
   await fund(page)
   const order = await play(page)

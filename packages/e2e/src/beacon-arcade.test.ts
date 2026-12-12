@@ -262,8 +262,15 @@ it('settles six mixed arcade games, enforces exposure and admits a live wager ah
     expect(saveBlocked).not.toHaveBeenCalled()
 
     // A signer unable to verify the draw can still release the separate, unadmitted order.
-    const rejectSettlement = jest.spyOn(founder.arkProvider, 'submitTx').mockRejectedValueOnce(new Error('Settlement refused'))
-    const refunded = await executeBeaconStep(keeper, descriptor).finally(() => rejectSettlement.mockRestore())
+    const onSettlement = jest.fn()
+    const missing = { expectedRound: queuedRound, onSettlement, fetch: async () => new Response(null, { status: 503 }) }
+    await expect(executeBeaconStep(keeper, descriptor, missing)).rejects.toThrow('No verified Quicknet proof')
+    const attempted = { txid: queuedHead.coin.txid, vout: queuedHead.coin.vout, round: queuedRound }
+    expect(onSettlement).toHaveBeenLastCalledWith({ ...attempted, issue: 'proof-unavailable' })
+    const rejection = 'INVALID_ARK_PSBT (1): input 0: failed to execute arkade script: script=1 opcode=OP_CHECKSIGFROMSTACK position=425: unsupported pubkey scheme'
+    const rejectSettlement = jest.spyOn(founder.arkProvider, 'submitTx').mockRejectedValueOnce(new Error(rejection))
+    const refunded = await executeBeaconStep(keeper, descriptor, { onSettlement }).finally(() => rejectSettlement.mockRestore())
+    expect(onSettlement).toHaveBeenLastCalledWith({ ...attempted, issue: 'unsupported-proof' })
     expect(refunded.action).toBe('refunded')
     expect((await head(queuedHead.coin)).state).toEqual(queuedHead.state)
     const txReads = jest.spyOn(b.indexerProvider, 'getVirtualTxs')

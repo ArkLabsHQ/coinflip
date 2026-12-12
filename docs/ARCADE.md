@@ -4,6 +4,10 @@ Arcade vaults accept six games through one Quicknet batch. The ticket fixes the 
 
 If a draw has passed and the batch is still funded, the table shows **Waiting for settlement**. After 12 seconds it pauses new wagers and reports **Settlement delayed**. Your browser keeps checking for the verified payment even while it helps settle the draw. You can leave the game with the ticket saved. The Games page checks confirmed tickets automatically while it is visible. You can play in Practice meanwhile. Only unaccepted orders can be refunded after 45 seconds. An accepted ticket keeps its original round through retries and renewal.
 
+If the operator rejects the draw signature scheme, the table pauses new wagers as soon as it receives that report. The keeper keeps trying the same round. A temporary delay getting a verified proof from Quicknet uses the usual 12-second threshold.
+
+After reopening the game, use **Copy wager ID** on the saved wager to keep a reference for receipt lookup. Keep this browser’s wallet and site data until settlement. The ID alone cannot resume an interrupted funding transaction.
+
 Before funding a ticket, the table checks the pool’s exposure limit and remaining vault capacity. At 1% edge and 20% exposure, a 500-sat Lottery ticket pays 31,680 sats on a win. The pool must cover 31,180 sats of net exposure, so it needs at least 155,900 sats of equity. For Dice and Rocket the player can choose to adjust the win chance to fit the stake. The table never changes the odds automatically.
 
 ## Playing during a live draw

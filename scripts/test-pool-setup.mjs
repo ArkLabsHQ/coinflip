@@ -64,8 +64,31 @@ try {
   await refresh()
   assert.equal(await faucet.isVisible(), false)
   assert.equal(await review.isEnabled(), true, 'An interrupted setup may already have spent its initial input')
+  const refreshStatus = async () => {
+    const received = page.waitForResponse(origin + '/api/admin/beacon')
+    await page.locator('#refresh').click()
+    await received
+    await page.getByRole('button', { name: 'Refresh status', exact: true }).waitFor()
+  }
+  state.status = 'delayed'
+  state.snapshot = {
+    phase: 'funded', navSats: '200000', supply: '200000000000',
+    batch: { round: 34757129 }, recoveryReason: 'The vault head is still indexed.',
+  }
+  state.settlementIssue = 'unsupported-proof'
+  await refreshStatus()
+  const issue = page.locator('#settlement-issue')
+  assert.equal(await issue.innerText(), 'Round 34,757,129 is pending. The operator rejected the Quicknet signature scheme.')
+  assert.equal(await page.locator('#vault-status').innerText(), 'Settlement delayed')
+  assert.equal(await page.locator('#vault-detail').innerText(), state.snapshot.recoveryReason)
+  state.settlementIssue = 'proof-unavailable'
+  await refreshStatus()
+  assert.equal(await issue.innerText(), 'Round 34,757,129 is pending. No relay supplied a verified Quicknet proof yet.')
+  state.snapshot.phase = 'idle'
+  await refreshStatus()
+  assert.equal(await issue.innerText(), '')
   assert.deepEqual(errors, [])
-  console.log('Verified operator funding, fee review and resume states with an intercepted faucet.')
+  console.log('Verified operator funding, fee review, resume and settlement notices with intercepted requests.')
 } finally {
   await browser.close()
 }

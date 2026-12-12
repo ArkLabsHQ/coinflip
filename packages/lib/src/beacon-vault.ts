@@ -7,7 +7,7 @@ import { assertBeaconSettlement, createTxidBatchReader, encodeBeaconBatch, decod
 import { traceRenewalChain, traceRenewalOrigin } from '@arkade-os/spellbook/renewal'
 import { selectWagerBatch, selectWagerBatchFromPages, type WagerCandidate } from '@arkade-os/spellbook/odds'
 import { selectFunding, maxFundingAmount } from '@arkade-os/spellbook/funding'
-import { futureRound, quicknetRandomness, timeOfRound, type QuicknetFetchOptions } from './beacon'
+import { futureRound, quicknetRandomness, QuicknetProofUnavailableError, timeOfRound, type QuicknetFetchOptions } from './beacon'
 import {
   assetFields, createPoolGameVault, poolGamePositionFromSource, poolGameSnapshot, poolInputPolicy, poolStatePackets, readPoolGamePosition, readPoolGamePositionAt,
   signPoolWalletStage, submitPoolWalletStage, verifyPoolBootstrap, type PoolBootstrapStage,
@@ -432,8 +432,16 @@ export async function refundExpiredBeaconOrder(client: Client, descriptor: PoolG
   return sendRefund(client, descriptor, { coin: { ...coin, sourceTx: tx.toBytes() }, ticket, expires })
 }
 
+export type BeaconSettlementIssue = 'proof-unavailable' | 'unsupported-proof'
+export interface BeaconSettlementAttempt {
+  round: number
+  txid: string
+  vout: number
+  issue?: BeaconSettlementIssue
+}
+
 export async function executeBeaconStep(client: Client, descriptor: PoolGameDescriptor,
-  relayOptions?: QuicknetFetchOptions & { expectedRound?: number }): Promise<Step> {
+  relayOptions?: QuicknetFetchOptions & { expectedRound?: number; onSettlement?: (attempt: BeaconSettlementAttempt) => void }): Promise<Step> {
   relayOptions?.signal?.throwIfAborted()
   const vault = createPoolGameVault(client, descriptor)
   const head = await readPoolGamePosition(vault, descriptor, index(client), { includeExpired: true })
@@ -445,21 +453,30 @@ export async function executeBeaconStep(client: Client, descriptor: PoolGameDesc
   const now = Date.now()
   if (head && batch && drawAtMs !== undefined && drawAtMs <= now) {
     let settled
+    let submitting = false
+    const attempt = { round: batch.round, txid: head.coin.txid, vout: head.coin.vout }
     try {
       const { signature } = await fetchArcadeRound(batch.round, {
         retryNotFound: now - drawAtMs < 3000, ...relayOptions,
       })
       relayOptions?.signal?.throwIfAborted()
       const { builder } = buildBeaconSettlement(client, descriptor, head, signature)
+      submitting = true
       settled = await builder.send()
     } catch (error) {
       relayOptions?.signal?.throwIfAborted()
+      const message = error instanceof Error ? error.message : ''
+      const issue = error instanceof QuicknetProofUnavailableError && error.round === batch.round ? 'proof-unavailable'
+        : submitting && /INVALID_ARK_PSBT.*opcode=OP_CHECKSIGFROMSTACK\b.*unsupported pubkey scheme/i.test(message)
+          ? 'unsupported-proof' : undefined
+      relayOptions?.onSettlement?.({ ...attempt, issue })
       if (expected !== undefined) throw error
       // An operator rejecting settlement must not strand unadmitted orders behind it.
       const expired = await firstRefund(client, descriptor)
       if (expired) return sendRefund(client, descriptor, expired)
       throw error
     }
+    relayOptions?.onSettlement?.(attempt)
     return { action: 'settled', txid: settled.txid, receipts: await receipts(client, descriptor, head, Transaction.fromPSBT(base64.decode(settled.signedArkTx))) }
   }
   if (expected !== undefined) return { action: 'waiting', drawAtMs }

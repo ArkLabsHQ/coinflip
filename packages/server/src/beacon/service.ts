@@ -1,6 +1,6 @@
 import { arkade, type Wallet } from '@arkade-os/sdk'
 import type { PoolGameDescriptor, PoolGameSnapshot } from 'arkade-coinflip'
-import { executeBeaconStep, recoverBeaconReceipt, settlementDelayed, type FlipReceipt } from 'arkade-coinflip/dist/beacon-vault.js'
+import { executeBeaconStep, recoverBeaconReceipt, settlementDelayed, type BeaconSettlementAttempt, type FlipReceipt } from 'arkade-coinflip/dist/beacon-vault.js'
 import { registerBeaconRenewals, type BeaconExecutorConfig } from 'arkade-coinflip/dist/beacon-executor.js'
 import type { PoolAdapter } from '../pool/adapter.js'
 import type { SQLitePoolRepository } from '../pool/repository.js'
@@ -13,6 +13,7 @@ export interface BeaconPublicState {
   snapshot: PoolGameSnapshot | null
   recent: FlipReceipt[]
   status: 'unconfigured' | 'ready' | 'busy' | 'delayed' | 'unavailable'
+  settlementIssue?: BeaconSettlementAttempt['issue']
   error?: string
 }
 
@@ -28,6 +29,7 @@ export class BeaconService {
   private priorError?: string
   private nextMaintenance = 0
   private drawAtMs?: number
+  private lastAttempt?: BeaconSettlementAttempt
   private registering = false
   private nextRegistration = 0
   private registrationDelay = 5000
@@ -80,9 +82,12 @@ export class BeaconService {
     try {
       const snapshot = await this.reader.read(descriptor)
       if (snapshot) {
+        const attempt = this.lastAttempt
+        const settlementIssue = attempt && snapshot.phase === 'funded' && snapshot.batch?.round === attempt.round &&
+          snapshot.outpoint.txid === attempt.txid && snapshot.outpoint.vout === attempt.vout ? attempt.issue : undefined
         const status = snapshot.phase === 'idle' ? 'ready'
-          : snapshot.batch && settlementDelayed(snapshot.batch.round) ? 'delayed' : 'busy'
-        return { status, descriptor, snapshot, recent }
+          : settlementIssue === 'unsupported-proof' || (snapshot.batch && settlementDelayed(snapshot.batch.round)) ? 'delayed' : 'busy'
+        return { status, descriptor, snapshot, recent, settlementIssue }
       }
     } catch (error) {
       this.logError(error)
@@ -124,7 +129,12 @@ export class BeaconService {
       }
       if (await this.pool.activeRenewal()) return false
       if (this.executor) this.registerRenewals(descriptor, this.executor)
-      const result = await executeBeaconStep(await this.connect(), descriptor)
+      const result = await executeBeaconStep(await this.connect(), descriptor, {
+        onSettlement: attempt => {
+          this.lastAttempt = attempt
+          this.view = undefined
+        },
+      })
       this.drawAtMs = result.drawAtMs
       if (result.receipts?.length) await this.receipts.save(result.receipts)
       if (result.action !== 'waiting') this.view = undefined

@@ -342,6 +342,22 @@
 .casino-docs-section p { color: var(--muted); max-width: 69ch; margin-top: 8px; }
 .casino-docs-section ol { display: grid; gap: 11px; color: var(--muted); margin: 13px 0 14px 22px; }
 .casino-docs-section strong { color: var(--ink); }
+.saved-wager {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 6px 12px;
+  padding: 14px 18px;
+  margin-bottom: 14px;
+  background: #1c243c;
+  border: 1px solid #39425d;
+  border-radius: 14px;
+}
+.saved-wager code { grid-column: 1 / -1; overflow-wrap: anywhere; color: #b7c3dd; font-size: 12px; user-select: all; }
+.saved-wager p { margin: 0; color: #c9d2e8; font-size: 14px; }
+@media (max-width: 650px) {
+  .saved-wager p, .saved-wager .casino-secondary { grid-column: 1 / -1; }
+}
 .casino-recovery { display: grid; gap: 8px; margin-top: 12px; }
 .casino-panel-heading + .casino-recovery { margin: -12px 0 18px; }
 

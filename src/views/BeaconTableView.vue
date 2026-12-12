@@ -9,6 +9,16 @@
       </button>
     </nav>
 
+    <aside v-if="status?.pending && !ticket" class="saved-wager" aria-label="Saved wager">
+      <strong>Wager saved</strong>
+      <button type="button" class="casino-text-button" aria-label="Copy wager ID" @click="copy(status.pending, 'Wager ID')">
+        {{ copied === 'Wager ID copied.' ? 'Copied' : 'Copy wager ID' }}
+      </button>
+      <code>{{ status.pending }}</code>
+      <p>{{ observing ? 'Checking automatically. You can play in Practice.' : 'Resume to check this wager without placing another.' }}</p>
+      <button type="button" class="casino-secondary" :disabled="pending || !wallet || flipping" @click="recover">Resume pending wager</button>
+    </aside>
+
     <aside v-if="practice && ticket" class="live-ticket" aria-label="Live wager">
       <GameIcon v-if="ticketGame" :game="ticketGame" />
       <div>
@@ -144,10 +154,6 @@
           <button type="button" class="casino-text-button" @click="refresh">Retry</button>
         </p>
         <p v-else-if="practice && status && !status.available && status.reason" class="casino-muted">{{ status.reason }}</p>
-        <div v-if="status?.pending && !ticket" class="casino-recovery">
-          <p>{{ observing ? 'Checking your saved wager automatically. You can play in Practice.' : 'A wager is still pending.' }}</p>
-          <button type="button" class="casino-secondary" :disabled="pending || !wallet || flipping" @click="recover">Resume pending wager</button>
-        </div>
       </section>
     </div>
 

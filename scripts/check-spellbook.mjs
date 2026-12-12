@@ -34,7 +34,7 @@ const name = '@arkade-os/spellbook'
 const entrypoints = {
   quicknet: ['verifyQuicknet', 'createQuicknetVerifier', 'deriveQuicknetDraw', 'fetchRound'],
   'token-vault': ['quoteVaultDeposit', 'quoteVaultWithdrawal'],
-  'beacon-order': ['encodeBeaconTicket', 'decodeBeaconTicket', 'encodeBeaconBatch', 'decodeBeaconBatch'],
+  'beacon-order': ['encodeBeaconTicket', 'decodeBeaconTicket', 'encodeBeaconBatch', 'decodeBeaconBatch', 'planBeaconSettlement', 'assertBeaconSettlement'],
   renewal: ['registerExecutorRenewals', 'buildExecutorRenewalTemplate', 'traceRenewalChain', 'traceRenewalOrigin'],
   funding: ['selectFunding', 'maxFundingAmount'],
   odds: ['quoteFixedOdds', 'maxFixedOddsStake', 'fixedOddsEquityRange', 'minFixedOddsWins', 'selectWagerBatch', 'selectWagerBatchFromPages'],
@@ -74,10 +74,41 @@ for (const key of ['DIA', 'Quicknet', 'TokenVault', 'BeaconBatch', 'BeaconMember
   const source = readFileSync(new URL('../node_modules/' + path, import.meta.url), 'utf8').replaceAll('\r\n', '\n')
   assert.equal(files[path], source, key + ' source and compiler imports disagree')
 }
-const { encodeBeaconTicket } = await import('@arkade-os/spellbook/beacon-order')
+const beaconOrderId = name + '/beacon-order'
+const beaconOrderEsm = await import(beaconOrderId)
+const beaconOrderCjs = require(beaconOrderId)
+const { encodeBeaconTicket } = beaconOrderEsm
 const ticket = encodeBeaconTicket(Uint8Array.of(81, 32, ...new Uint8Array(32)), 900, 2, 1_800_000_000, new Uint8Array(16))
-const { decodeBeaconTicket } = require('@arkade-os/spellbook/beacon-order')
+const { decodeBeaconTicket } = beaconOrderCjs
 assert.equal(decodeBeaconTicket(ticket).stakeSats, 900)
+
+const taprootScript = byte => Uint8Array.of(81, 32, ...new Uint8Array(32).fill(byte))
+const funded = { script: taprootScript(0x11), amount: 30_000n }
+const [first, losing, last] = [0x22, 0x33, 0x44].map(taprootScript)
+const settlementSlots = [
+  { script: first, stake: 750, payoutSats: 3_975n },
+  { script: losing, stake: 900, payoutSats: 0n },
+  { script: last, stake: 500, payoutSats: 2_500n },
+].map(({ script, stake, payoutSats }, slot) => ({
+  ticket: encodeBeaconTicket(script, stake, slot, 1_800_000_000, new Uint8Array(16).fill(slot)),
+  payoutSats,
+}))
+const settlementOutputs = [
+  { script: funded.script, amount: 23_525n },
+  { script: first, amount: 3_975n },
+  { script: last, amount: 2_500n },
+]
+for (const { planBeaconSettlement, assertBeaconSettlement } of [beaconOrderEsm, beaconOrderCjs]) {
+  const [continuation, firstWinner, lastWinner] = settlementOutputs
+  assert.deepEqual(planBeaconSettlement(funded, settlementSlots, 6), settlementOutputs)
+  assertBeaconSettlement(funded, settlementSlots, 6, settlementOutputs)
+  assert.throws(() => assertBeaconSettlement(funded, settlementSlots, 6, [
+    continuation, { ...firstWinner, script: last }, { ...lastWinner, script: first },
+  ]))
+  assert.throws(() => assertBeaconSettlement(funded, settlementSlots, 6, [
+    { ...continuation, amount: 23_526n }, firstWinner, lastWinner,
+  ]))
+}
 
 // A staged subscription token keeps its subscriber commitment across renewal.
 const { traceRenewalChain } = await import('@arkade-os/spellbook/renewal')
@@ -161,4 +192,4 @@ for (const select of [selectPagesEsm, selectPagesCjs]) {
   assert.deepEqual(await select([pagedQueue.slice(0, 4)], pageLimits), [pagedQueue[0], ...pagedQueue.slice(2, 4)])
   assert.deepEqual(await select([pagedQueue.slice(0, 4), pagedQueue.slice(4)], pageLimits), preferred)
 }
-console.log('Verified standalone Arcade receipts, Spellbook ESM and CommonJS, Quicknet proofs, cross-format tickets, renewal history, fixed-odds capacity, paged batch selection and six compiler sources')
+console.log('Verified standalone Arcade receipts, Spellbook ESM and CommonJS, Quicknet proofs, tickets, settlement outputs, renewal history, fixed-odds capacity, paged batch selection and six compiler sources')

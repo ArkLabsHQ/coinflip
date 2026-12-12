@@ -2,7 +2,7 @@
 
 Arcade vaults accept six games through one Quicknet batch. The ticket fixes the game, selection, stake and payout destination before acceptance. A player can fund an order while the previous batch settles. The vault admits up to six orders, binds them to a future drand round and settles all six with the same verified signature.
 
-If a draw has passed and the batch is still funded, the table shows **Waiting for settlement**. After 12 seconds it pauses new wagers and reports **Settlement delayed**. The browser checks the index after attempting settlement, then lets you leave the game with the ticket saved. On the same browser and wallet, choose **Resume pending wager** to check it again. You can play in Practice meanwhile. Only unaccepted orders can be refunded after 45 seconds. An accepted ticket keeps its original round through retries and renewal.
+If a draw has passed and the batch is still funded, the table shows **Waiting for settlement**. After 12 seconds it pauses new wagers and reports **Settlement delayed**. The browser checks the index after attempting settlement, then lets you leave the game with the ticket saved. The Games page checks confirmed tickets automatically while it is visible. You can play in Practice meanwhile. Only unaccepted orders can be refunded after 45 seconds. An accepted ticket keeps its original round through retries and renewal.
 
 Before funding a ticket, the table checks the pool’s exposure limit and remaining vault capacity. At 1% edge and 20% exposure, a 500-sat Lottery ticket pays 31,680 sats on a win. The pool must cover 31,180 sats of net exposure, so it needs at least 155,900 sats of equity. For Dice and Rocket the player can choose to adjust the win chance to fit the stake. The table never changes the odds automatically.
 
@@ -10,7 +10,7 @@ Before funding a ticket, the table checks the pool’s exposure limit and remain
 
 Guests can start a local practice round before the vault responds. You can switch games mid-animation. That cancels the local animation and spends no sats.
 
-Once you place a live wager, the timer shows elapsed time from your tap. The table shows the draw number when the indexed admission contains your ticket. You can select **Practice** or another game while you wait. A separate live ticket follows the original stake. **View live** returns to the wager and **View result** restores its game, selection and stake after verification. A practice round can finish independently. You can only have one active live wager per wallet. After a reload, use **Resume pending wager** with the same wallet and browser profile.
+Once you place a live wager, the timer shows elapsed time from your tap. The table shows the draw number when the indexed admission contains your ticket. You can select **Practice** or another game while you wait. A separate live ticket follows the original stake. **View live** returns to the wager and **View result** restores its game, selection and stake after verification. A practice round can finish independently. You can only have one active live wager per wallet. After a reload, reconnect the same wallet in the original browser profile. The automatic check reads the Arkade index directly, even if the table API is offline. It cannot sign or submit a transaction. Choose **Resume pending wager** if funding was interrupted, or to help settle a batch or reclaim an expired unfilled order.
 
 ## Two-player Coinflip
 

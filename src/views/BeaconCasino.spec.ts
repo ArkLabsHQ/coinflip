@@ -10,6 +10,7 @@ import type { TableStatus } from '@/services/beaconTable'
 
 const api = vi.hoisted(() => ({
   readTable: vi.fn(),
+  checkSavedWager: vi.fn(),
   playTable: vi.fn(),
   resumeTable: vi.fn(),
   indexedTableReceipt: vi.fn(),
@@ -35,6 +36,7 @@ let cleanups: (() => void)[] = []
 beforeEach(() => {
   vi.resetAllMocks()
   api.readTable.mockResolvedValue(ready)
+  api.checkSavedWager.mockResolvedValue('none')
   connected.wallet.mockReturnValue(wallet)
   vi.stubGlobal('matchMedia', () => ({ matches: true }))
 })
@@ -396,6 +398,54 @@ describe('Beacon casino', () => {
     await table.submit('Resume pending wager')
     expect(api.resumeTable).toHaveBeenCalledExactlyOnceWith(wallet, expect.any(Function))
     await vi.waitFor(() => expect(table.text()).toContain('Stake returned to your wallet.'))
+  })
+
+  it('shows a verified saved ticket without interrupting practice or accepting a stale table response', async () => {
+    const held = Promise.withResolvers<TableStatus>()
+    const readyToReveal = Promise.withResolvers<void>()
+    const original = { round: 45, stakeSats: 1500, payoutSats: 11880, code: 15, roll: 7, txid: 'settlement',
+      orderTxid: 'order', signature: 'signature', randomness: 'randomness', slot: 1, ticketHex: 'ticket', edgeBps: 100 }
+    api.readTable.mockReturnValueOnce(held.promise)
+    api.checkSavedWager.mockImplementationOnce(async (_wallet, publish) => {
+      await readyToReveal.promise
+      return publish({ orderTxid: original.orderTxid, receipt: original }) ? 'done' : 'pending'
+    })
+    const visible = vi.spyOn(document, 'hidden', 'get').mockReturnValue(false)
+    try {
+      const table = await mount(BeaconTableView)
+      await table.submit('Dice')
+      await table.submit('Roll dice')
+      const practiceResult = table.view.querySelector('.casino-result')?.textContent
+      expect(table.button('View result')).toBeUndefined()
+      readyToReveal.resolve()
+      await vi.waitFor(() => expect(table.button('View result')).toBeDefined())
+      held.resolve({ ...arcade, pending: 'order' })
+      await nextTick()
+      expect(table.view.querySelector('.casino-result')?.textContent).toBe(practiceResult)
+      await table.submit('View result')
+      expect(table.view.querySelector('.casino-result')?.textContent).toContain('Pocket 8')
+      expect(table.button('Resume pending wager')).toBeUndefined()
+      expect(api.playTable).not.toHaveBeenCalled()
+      expect(api.resumeTable).not.toHaveBeenCalled()
+    } finally { visible.mockRestore() }
+  })
+
+  it('leaves a saved ticket untouched while hidden or after navigation away', async () => {
+    const hidden = vi.spyOn(document, 'hidden', 'get').mockReturnValue(true)
+    const check = Promise.withResolvers<string>()
+    api.checkSavedWager.mockReturnValue(check.promise)
+    try {
+      await mount(BeaconTableView)
+      expect(api.checkSavedWager).not.toHaveBeenCalled()
+      hidden.mockReturnValue(false)
+      document.dispatchEvent(new Event('visibilitychange'))
+      document.dispatchEvent(new Event('visibilitychange'))
+      expect(api.checkSavedWager).toHaveBeenCalledOnce()
+      const publish = api.checkSavedWager.mock.calls[0][1]
+      cleanups.pop()!()
+      expect(publish({ orderTxid: 'saved' })).toBe(false)
+      check.resolve('pending')
+    } finally { hidden.mockRestore() }
   })
 
   it('follows one live wager through practice without changing either result or signing twice', async () => {

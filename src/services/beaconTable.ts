@@ -56,8 +56,7 @@ const unavailable: TableStatus = { available: false, navSats: 0, supply: 0n, sha
 async function orderKey(wallet: Wallet) {
   return prefix + wallet.network.name + ':' + hex.encode(await wallet.identity.xOnlyPublicKey())
 }
-function saved(key: string): SavedOrder | undefined {
-  const raw = localStorage.getItem(key)
+function saved(key: string, raw = localStorage.getItem(key)): SavedOrder | undefined {
   if (!raw) return
   const order = JSON.parse(raw) as SavedOrder
   if (order?.descriptor?.beacon && order.descriptor.beacon.games !== 2) return
@@ -285,6 +284,33 @@ export async function resumeTable(wallet: Wallet, progress: (text: string) => vo
     const client = await connect(wallet)
     try { return await finish(wallet, client, key, progress) } finally { client.dispose() }
   })
+}
+export type SavedWagerOutcome = { orderTxid: string; receipt?: FlipReceipt }
+
+/** Poll a confirmed journal without submitting funding, refunds or settlement transactions. */
+export async function checkSavedWager(wallet: Wallet, publish: (result: SavedWagerOutcome) => boolean): Promise<'pending' | 'done' | 'none'> {
+  const key = await orderKey(wallet), raw = localStorage.getItem(key)
+  const order = saved(key, raw)
+  if (!order || order.stage.confirmed !== true) return 'none'
+  const { descriptor, stage: { arkTxid: orderTxid } } = order
+  if (descriptor.network !== wallet.network.name) throw new Error('Select the vault’s network to recover your wager.')
+  const client = await connect(wallet)
+  try {
+    const result = await recoverBeaconReceipt(client, descriptor, orderTxid)
+    if (!result) return 'pending'
+    if (result !== 'refunded' && (result.orderTxid !== orderTxid || !verifyFlipReceipt(result))) {
+      throw new Error('The saved wager could not be verified.')
+    }
+    await verifyPoolBootstrap(createPoolGameVault(client, descriptor), descriptor, wallet.indexerProvider)
+    // Slow reads must never lock out a manual resume. Only lock the final journal comparison.
+    return await exclusive(key, async () => {
+      if (localStorage.getItem(key) !== raw) return 'none' as const
+      if (!publish({ orderTxid, receipt: result === 'refunded' ? undefined : result })) return 'pending' as const
+      writeVaultCache(`${key}:vault:${descriptor.controlAssetId}`, JSON.stringify(descriptor))
+      localStorage.removeItem(key)
+      return 'done' as const
+    })
+  } finally { client.dispose() }
 }
 export async function indexedTableReceipt(wallet: Wallet, orderTxid: string) {
   const { vtxos } = await wallet.indexerProvider.getVtxos({ outpoints: [{ txid: orderTxid, vout: 0 }], spendableOnly: false })

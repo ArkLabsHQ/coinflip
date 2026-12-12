@@ -90,9 +90,13 @@ With a connected wallet, the table replays receipts from the Arkade indexer. A v
 
 A pending wager keeps its original descriptor and can be resumed from the same browser profile. Keep the original application data and a copy of the descriptor for independent recovery. A fresh profile that has never seen the original vault needs its descriptor to recover a historical receipt.
 
+On the Games page, a confirmed saved order triggers a read-only check when its wallet reconnects. The browser retries while the page is visible. It reuses the indexed admission transaction and control output to check the ticket, follows renewal history and verifies the settlement or refund. A missing transaction, a changed journal or an inactive wallet leaves the saved entry intact. The browser takes the wager lock only for the final journal comparison and removal, so a slow lookup cannot block manual recovery. Unconfirmed stages still require an explicit resume.
+
+Both construction and replay use `@arkade-os/spellbook/beacon-order`. After verifying the Quicknet proof, CoinFlip derives each slot’s gross payout. `planBeaconSettlement` builds the vault continuation and the winning tickets’ outputs in order. `assertBeaconSettlement` compares these amounts and scripts against the indexed transaction, excluding the two trailing Arkade outputs. CoinFlip separately checks the original orders, checkpoints and ticket bytes.
+
 The keeper settles a batch when its Quicknet proof becomes available. When the vault is ready for a new batch, it admits eligible tickets before processing expired orders. It processes refunds while waiting for the draw, when no relay supplies the proof, or when no eligible batch can be admitted.
 
-While waiting for a receipt, the browser can advance the queue directly through Arkade. Tabs on the same origin use a Web Lock for each vault and share a 3.5-second scan interval when browser storage is available. Each pending wager continues checking its own indexed outcome and can request its own refund. The original vault in the saved wager determines which queue to advance, including during a casino API outage. Separate browser profiles and the server keeper can still scan independently.
+During active play or a manual resume, the browser can advance the queue directly through Arkade. Tabs on the same origin use a Web Lock for each vault and share a 3.5-second scan interval when browser storage is available. Each pending wager continues checking its own indexed outcome and can request its own refund. The original vault in the saved wager determines which queue to advance, including during a casino API outage. Separate browser profiles and the server keeper can still scan independently.
 
 An unfilled ticket can also be returned directly with `refundExpiredBeaconOrder(client, descriptor, orderTxid)` after its deadline. This returns the full stake to the ticket's original payout script without spending the vault.
 

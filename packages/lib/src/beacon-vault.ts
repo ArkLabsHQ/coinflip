@@ -3,13 +3,13 @@ import {
   type VirtualCoin, type Wallet,
 } from '@arkade-os/sdk'
 import { base64, hex } from '@scure/base'
-import { encodeBeaconBatch, decodeBeaconBatch } from '@arkade-os/spellbook/beacon-order'
+import { assertBeaconSettlement, encodeBeaconBatch, decodeBeaconBatch, planBeaconSettlement } from '@arkade-os/spellbook/beacon-order'
 import { traceRenewalChain, traceRenewalOrigin } from '@arkade-os/spellbook/renewal'
 import { selectWagerBatch, selectWagerBatchFromPages, type WagerCandidate } from '@arkade-os/spellbook/odds'
 import { selectFunding, maxFundingAmount } from '@arkade-os/spellbook/funding'
 import { futureRound, quicknetRandomness, timeOfRound, type QuicknetFetchOptions } from './beacon'
 import {
-  assetFields, createPoolGameVault, poolGameSnapshot, poolInputPolicy, poolStatePackets, readPoolGamePosition, readPoolGamePositionAt,
+  assetFields, createPoolGameVault, poolGamePositionFromSource, poolGameSnapshot, poolInputPolicy, poolStatePackets, readPoolGamePosition, readPoolGamePositionAt,
   signPoolWalletStage, submitPoolWalletStage, verifyPoolBootstrap, type PoolBootstrapStage,
   type PoolGameDescriptor, type PoolGamePosition,
 } from './pool-game-vault'
@@ -238,12 +238,14 @@ function draws(position: PoolGamePosition, signature: string, edgeBps: number) {
     return { ...drawFlip(hex.decode(signature), ticket, slot, edgeBps), ticketHex: hex.encode(ticket), slot }
   })
 }
+function settlementSlots(results: ReturnType<typeof draws>) {
+  return results.map(r => ({ ticket: hex.decode(r.ticketHex), payoutSats: BigInt(r.payoutSats) }))
+}
 export function buildBeaconSettlement(client: Client, descriptor: PoolGameDescriptor, position: PoolGamePosition, signature: string): { builder: arkade.ArkadeTransactionBuilder; results: ReturnType<typeof draws> } {
   const vault = createPoolGameVault(client, descriptor), proof = hex.decode(signature)
   const results = draws(position, signature, descriptor.minHouseEdgeBps)
-  const payouts = results.filter(r => r.payoutSats).map(r => ({ script: r.script, amount: BigInt(r.payoutSats) }))
-  const remaining = BigInt(position.coin.value) - payouts.reduce((n, p) => n + p.amount, 0n)
-  const tx = vault.functions.settle({ arkadeScript: [proof] }).from(position.coin).to([{ script: vault.pkScript, amount: remaining }, ...payouts])
+  const outputs = planBeaconSettlement({ script: vault.pkScript, amount: BigInt(position.coin.value) }, settlementSlots(results), MAX_BATCH)
+  const tx = vault.functions.settle({ arkadeScript: [proof] }).from(position.coin).to(outputs)
     .withPacket(new UnknownPacket(45, proof))
   return { builder: continuation(tx, descriptor, position, false), results }
 }
@@ -317,23 +319,17 @@ async function receipts(client: Client, descriptor: PoolGameDescriptor, head: Po
   const { txs } = await index(client).getVirtualTxs(ids)
   const checkpoints = new Map(txs.map(b => { const tx = Transaction.fromPSBT(base64.decode(b)); return [tx.id, tx] }))
   const orderScript = hex.encode(beaconOrderContract(client, descriptor).pkScript)
-  let vout = 1, total = 0
-  const records = results.map(({ script, ...draw }) => {
+  if (!head.coin.script) throw new Error('Missing funded vault script')
+  assertBeaconSettlement({ script: hex.decode(head.coin.script), amount: BigInt(head.coin.value) },
+    settlementSlots(results), MAX_BATCH, Array.from({ length: settlement.outputsLength - 2 }, (_, i) => settlement.getOutput(i)))
+  return results.map(({ script: _script, ...draw }) => {
     const checkpoint = checkpoints.get(ids[draw.slot]), order = checkpoint?.getInput(0)
     if (checkpoint?.inputsLength !== 1 || !order?.txid || order.index !== 0 ||
         order.witnessUtxo?.amount !== BigInt(draw.stakeSats) || hex.encode(order.witnessUtxo.script) !== orderScript) {
       throw new Error('Admission checkpoint differs from the order')
     }
-    if (draw.payoutSats) {
-      const payment = settlement.getOutput(vout++)
-      if (payment.amount !== BigInt(draw.payoutSats) || hex.encode(payment.script!) !== hex.encode(script)) throw new Error('Settlement payout differs from the verified draw')
-      total += draw.payoutSats
-    }
     return { ...draw, orderTxid: hex.encode(order.txid), edgeBps, round: head.state.batch!.round, txid: settlement.id, signature, randomness: hex.encode(quicknetRandomness(signature)) }
   })
-  const output = settlement.getOutput(0)
-  if (output.amount !== BigInt(head.coin.value - total) || hex.encode(output.script!) !== head.coin.script || settlement.outputsLength !== vout + 2) throw new Error('Invalid settled vault balance')
-  return records
 }
 /** Read-only milestones for a ticket. Only the returned receipt proves an outcome. */
 export type BeaconReceiptProgress = { phase: 'admitted' | 'verifying'; round: number }
@@ -360,7 +356,9 @@ async function indexedReceipt(client: Client, descriptor: PoolGameDescriptor, or
   const script = beaconOrderContract(client, descriptor).pkScript
   if (first.script !== hex.encode(script)) throw new Error('Not a vault order')
   const order = first.settledBy && !first.arkTxId ? await followBeaconRenewals(client, { txid: orderTxid, vout: 0 }, script, [44]) : first
-  if (!order.arkTxId || !await load(order.arkTxId)) return undefined
+  if (!order.arkTxId) return undefined
+  const indexed = await load(order.arkTxId)
+  if (!indexed) return undefined
   // The index can return PSBTs in any order. Fetch both immutable transactions in one round trip.
   const { txs } = await index(client).getVirtualTxs([order.arkTxId, orderTxid])
   const sources = new Map(txs.map(raw => {
@@ -375,7 +373,7 @@ async function indexedReceipt(client: Client, descriptor: PoolGameDescriptor, or
     if (admission.getOutput(0).amount !== BigInt(order.value) || hex.encode(admission.getOutput(0).script!) !== hex.encode(decodeArcadeTicket(ticket).script)) throw new Error('Mismatched refund')
     return 'refunded'
   }
-  const initial = await readPoolGamePositionAt(vault, descriptor, { txid: admission.id, vout: 0 }, index(client))
+  const initial = poolGamePositionFromSource(vault, descriptor, { txid: admission.id, vout: 0 }, admission, indexed)
   const batch = initial.state.batch
   if (!batch || !decodeBeaconBatch(hex.decode(batch.ticketsHex), MAX_BATCH).some(item => hex.encode(item) === hex.encode(ticket))) {
     throw new Error('Ticket is missing from admission')

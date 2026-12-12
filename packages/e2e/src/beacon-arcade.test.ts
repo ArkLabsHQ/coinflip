@@ -215,7 +215,19 @@ it('settles six mixed arcade games, enforces exposure and admits a live wager ah
     const refunded = await executeBeaconStep(keeper, descriptor).finally(() => rejectSettlement.mockRestore())
     expect(refunded.action).toBe('refunded')
     expect((await head(queuedHead.coin)).state).toEqual(queuedHead.state)
-    expect(await recoverBeaconReceipt(bettorB, descriptor, queued)).toBeUndefined()
+    const txReads = jest.spyOn(b.indexerProvider, 'getVirtualTxs')
+    const coinReads = jest.spyOn(b.indexerProvider, 'getVtxos')
+    try {
+      const progress = jest.fn()
+      expect(await recoverBeaconReceipt(bettorB, descriptor, queued, progress)).toBeUndefined()
+      expect(progress).toHaveBeenCalledWith({ phase: 'admitted', round: queuedRound })
+      expect(txReads).toHaveBeenCalledTimes(1)
+      expect(txReads).toHaveBeenCalledWith([admission.txid, queued])
+      expect(coinReads).toHaveBeenCalledTimes(2)
+    } finally {
+      txReads.mockRestore()
+      coinReads.mockRestore()
+    }
     const queuedSettlement = await executeBeaconStep(keeper, descriptor)
     expect(queuedSettlement.action).toBe('settled')
     expect(queuedSettlement.receipts).toHaveLength(1)

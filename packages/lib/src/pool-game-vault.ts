@@ -210,9 +210,15 @@ export async function readPoolGamePositionAt(contract: Contract, descriptor: Poo
     source(outpoint.txid, indexer),
     indexer.getVtxos({ outpoints: [outpoint], spendableOnly: false }),
   ])
+  const indexed = coins.vtxos.find(coin => coin.txid === outpoint.txid && coin.vout === outpoint.vout)
+  return poolGamePositionFromSource(contract, descriptor, outpoint, tx, indexed)
+}
+
+export function poolGamePositionFromSource(contract: Contract, descriptor: PoolGameDescriptor,
+  outpoint: { txid: string; vout: number }, tx: Transaction, indexed?: VirtualCoin): PoolGamePosition {
+  if (indexed && (indexed.txid !== outpoint.txid || indexed.vout !== outpoint.vout)) throw new Error('Pool outpoint mismatch')
   const output = tx.getOutput(outpoint.vout)
   if (output.amount === undefined || output.amount > MAX_MONEY || output.amount < 0n) throw new Error('Invalid historical pool amount')
-  const indexed = coins.vtxos.find(coin => coin.txid === outpoint.txid && coin.vout === outpoint.vout)
   const sourceTx = tx.toBytes()
   const position: PoolGamePosition = { coin: { ...indexed, ...outpoint, value: Number(output.amount), script: hex.encode(contract.pkScript),
     assets: [{ assetId: descriptor.controlAssetId, amount: 1n }], sourceTx }, sourceTx, state: readState(tx, output.amount),

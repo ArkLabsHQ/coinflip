@@ -133,11 +133,17 @@ export function useBeaconTable() {
     receipt.value = { owner: receiptOwner, value }
   }
 
+  function clearSavedWager(orderTxid: string) {
+    published = ++requested
+    if (status.value?.pending === orderTxid) status.value = { ...status.value, pending: undefined }
+    void store.dispatch('ark/refreshBalance').catch(() => undefined)
+  }
+
   return {
     initialized, wallet, balance, owner, status, statusError, actionError, pending, progress,
     network: computed(() => ark.value.info?.network ?? ark.value.networkPreset),
     lastReceipt: computed(() => receipt.value?.owner === owner.value ? receipt.value?.value : undefined),
     connect: () => store.dispatch('ark/checkConnection'),
-    refresh: () => refresh(), afterRenewal, perform, copied, copy, storeReceipt,
+    refresh: () => refresh(true), afterRenewal, perform, copied, copy, storeReceipt, clearSavedWager,
   }
 }

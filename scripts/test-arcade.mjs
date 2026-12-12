@@ -302,6 +302,16 @@ async function lookup(page, orderTxid) {
   return receiptDetails(page, orderTxid)
 }
 
+async function savedWager(page) {
+  return page.evaluate(() => {
+    const key = Object.keys(localStorage).find(key => /^coinflip:beacon-order:v1:regtest:[a-f0-9]{64}$/.test(key))
+    if (!key) return null
+    const { descriptor, stage } = JSON.parse(localStorage.getItem(key))
+    return { controlAssetId: descriptor.controlAssetId, orderTxid: stage.arkTxid, signed: !!stage.finalizeCheckpointTxs,
+      confirmed: !!stage.confirmed }
+  })
+}
+
 async function recoverAfterReload(page, previousOrder) {
   const action = 'Spin reels · 1,000 sats'
   await page.goto(app)
@@ -323,13 +333,7 @@ async function recoverAfterReload(page, previousOrder) {
   })
   await wagerButton(page, action).click()
   await page.getByRole('alert').filter({ hasText: 'Simulated interruption after indexed funding' }).waitFor()
-  const journal = await page.evaluate(() => {
-    const key = Object.keys(localStorage).find(key => /^coinflip:beacon-order:v1:regtest:[a-f0-9]{64}$/.test(key))
-    if (!key) return null
-    const { descriptor, stage } = JSON.parse(localStorage.getItem(key))
-    return { controlAssetId: descriptor.controlAssetId, orderTxid: stage.arkTxid, signed: !!stage.finalizeCheckpointTxs,
-      confirmed: !!stage.confirmed }
-  })
+  const journal = await savedWager(page)
   const pendingOrder = journal?.orderTxid
   assert.match(pendingOrder, /^[a-f0-9]{64}$/)
   assert.notEqual(pendingOrder, previousOrder)
@@ -348,6 +352,89 @@ async function recoverAfterReload(page, previousOrder) {
   console.log('Resumed funded Arcade wager after reload with its public state API offline')
 }
 
+async function watchWagerAfterReload(page) {
+  const action = 'Spin reels · 1,000 sats'
+  await page.setViewportSize({ width: 390, height: 844 })
+  await page.goto(app, { waitUntil: 'domcontentloaded' })
+  await button(page, 'Live').click()
+  await prepareWager(page, action)
+  const balance = button(page, 'Open wallet').filter({ hasText: /[\d,]+ sats/ })
+  const startingBalance = Number((await balance.innerText()).replace(/\D/g, ''))
+  const indexReads = operator + '/v1/indexer/vtxos?*'
+  const publicState = app + '/api/beacon'
+  const gate = Promise.withResolvers()
+  const submits = []
+  let orderTxid
+  let reloading = false
+  function isOrderRead(request) {
+    const url = new URL(request.url())
+    const points = url.searchParams.getAll('outpoints')
+    return url.origin === operator && url.pathname === '/v1/indexer/vtxos' &&
+      points.length === 1 && points[0] === orderTxid + ':0'
+  }
+  const trackSubmit = request => {
+    const url = new URL(request.url())
+    if (url.origin === operator && request.method() === 'POST' && /^\/v1\/tx\/(submit|finalize)$/.test(url.pathname)) {
+      submits.push({ path: url.pathname, reloading })
+    }
+  }
+  const pauseReceipt = async route => {
+    const previousPage = !reloading
+    const points = new URL(route.request().url()).searchParams.getAll('outpoints')
+    if (!orderTxid && points.length === 1) {
+      const journal = await savedWager(page)
+      if (journal?.confirmed && points[0] === journal.orderTxid + ':0') orderTxid = journal.orderTxid
+    }
+    if (orderTxid && isOrderRead(route.request())) await gate.promise
+    await route.continue().catch(error => {
+      if (!previousPage || !reloading) throw error
+    })
+  }
+  const offline = route => route.abort()
+  page.on('request', trackSubmit)
+  await page.route(indexReads, pauseReceipt)
+  try {
+    await wagerButton(page, action).click()
+    await page.locator('.casino-result').filter({ hasText: 'Joining a batch' }).waitFor({ timeout: 15_000 })
+    const journal = await savedWager(page)
+    assert.equal(journal?.confirmed, true)
+    orderTxid = journal.orderTxid
+    assert.match(orderTxid, /^[a-f0-9]{64}$/)
+    await page.route(publicState, offline)
+    reloading = true
+    const reloadedRead = page.waitForRequest(isOrderRead, { timeout: 15_000 })
+    await Promise.all([reloadedRead, page.reload({ waitUntil: 'domcontentloaded' })])
+    await button(page, 'Practice').click()
+    await button(page, 'Dice').click()
+    await button(page, 'Roll dice').click()
+    await page.locator('.casino-result strong + span').waitFor()
+    const practiceResult = await page.locator('.casino-result').innerText()
+    assert.equal(await button(page, 'View result').count(), 0)
+    gate.resolve()
+    await button(page, 'View result').waitFor({ timeout: 90_000 })
+    assert.equal(await page.locator('.casino-result').innerText(), practiceResult)
+    await button(page, 'View result').click()
+    assert.equal(await settledWager(page, orderTxid), orderTxid)
+    assert.equal(await savedWager(page), null)
+    const { receipt } = await api('beacon/receipts/' + orderTxid)
+    assert.equal(receipt.code, 2)
+    assert.equal(receipt.stakeSats, 1000)
+    const expectedBalance = (startingBalance - receipt.stakeSats + receipt.payoutSats).toLocaleString('en-US') + ' sats'
+    await button(page, 'Open wallet').filter({ hasText: expectedBalance }).waitFor()
+    // A fully signed submission may already be indexed before the optional finalize call.
+    assert.deepEqual(submits.filter(request => request.reloading), [])
+    assert.equal(submits[0]?.path, '/v1/tx/submit')
+    assert.equal(submits.filter(request => request.path === '/v1/tx/submit').length, 1)
+    assert(submits.length <= 2)
+    console.log('Watched a confirmed Arcade wager after reload with the public state API offline. Verified the original receipt and one charge.')
+  } finally {
+    gate.resolve()
+    await page.unroute(indexReads, pauseReceipt)
+    await page.unroute(publicState, offline)
+    page.off('request', trackSubmit)
+  }
+}
+
 async function fullArcade() {
   for (const width of [320, 390, 1440]) await practice(width)
   const page = await openTable(1440)
@@ -355,6 +442,7 @@ async function fullArcade() {
   const order = await play(page)
   await liquidity(page)
   await recoverAfterReload(page, order)
+  await watchWagerAfterReload(page)
 }
 
 try {

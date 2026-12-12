@@ -39,7 +39,7 @@ npm run test:unit
 npm run test:packages:unit
 ```
 
-The root lockfile pins the [local Spellbook package archive](vendor/arkade-os-spellbook-0.1.0-67ae6640ca17.tgz). This unpublished build comes from [Spellbook PR #1379](https://github.com/arkade-os/ts-sdk/pull/1379) at [d381a68a](https://github.com/arkade-os/ts-sdk/commit/d381a68a4607f3b3d69610539952dea727b9b7cc). npm installs the archive from this checkout. See the installed package's README at `node_modules/@arkade-os/spellbook/README.md` for its imports and compiler compatibility.
+The root lockfile pins the [local Spellbook package archive](vendor/arkade-os-spellbook-0.1.0-0ece572dc9be.tgz). This unpublished build comes from [Spellbook PR #1379](https://github.com/arkade-os/ts-sdk/pull/1379) at [57388d2d](https://github.com/arkade-os/ts-sdk/commit/57388d2d0e109a20096f530fdc8666bc3779b112). npm installs the archive from this checkout. See the installed package's README at `node_modules/@arkade-os/spellbook/README.md` for its imports and compiler compatibility.
 
 | Path | Responsibility |
 | --- | --- |

@@ -145,7 +145,7 @@
         </p>
         <p v-else-if="practice && status && !status.available && status.reason" class="casino-muted">{{ status.reason }}</p>
         <div v-if="status?.pending && !ticket" class="casino-recovery">
-          <p>A wager is still pending.</p>
+          <p>{{ observing ? 'Checking your saved wager automatically. You can play in Practice.' : 'A wager is still pending.' }}</p>
           <button type="button" class="casino-secondary" :disabled="pending || !wallet || flipping" @click="recover">Resume pending wager</button>
         </div>
       </section>
@@ -237,7 +237,7 @@ const {
   status, statusError, actionError, pending, progress, initialized, wallet, balance, lastReceipt,
   refresh, afterRenewal, copied, copy, connect,
 } = table
-const { ticket, running, waiting, run, dismiss } = useArcadeTicket(table)
+const { ticket, running, waiting, observing, run, dismiss } = useArcadeTicket(table)
 const ticketGame = computed(() => {
   const active = ticket.value
   if (active?.result?.receipt) return iconOf(active.result.receipt)

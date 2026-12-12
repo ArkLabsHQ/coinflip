@@ -1,5 +1,5 @@
 import { computed, ref, shallowRef, watch } from 'vue'
-import { playTable, resumeTable, type FlipReceipt } from '@/services/beaconTable'
+import { checkSavedWager, playTable, resumeTable, type FlipReceipt } from '@/services/beaconTable'
 import type { useBeaconTable } from './useBeaconTable'
 
 type Selection = { code: number; stake: number }
@@ -19,6 +19,55 @@ export function useArcadeTicket(table: ReturnType<typeof useBeaconTable>) {
   const ticket = computed(() => current.value?.owner === owner.value ? current.value : undefined)
   const running = computed(() => !!ticket.value && !ticket.value.result)
   const waiting = ref(false)
+  const observing = ref(false)
+
+  watch([wallet, owner, pending], ([connected, player, busy], _, cleanup) => {
+    observing.value = false
+    if (!connected || !player || busy) return
+    let active = true, reading = false, changed = false, attempts = 0
+    let timer: ReturnType<typeof setTimeout>
+    const visible = () => active && !document.hidden && connected === wallet.value && player === owner.value && !pending.value
+    async function check() {
+      if (!connected || !visible() || reading) return
+      clearTimeout(timer)
+      reading = true
+      try {
+        const state = await checkSavedWager(connected, ({ orderTxid, receipt }) => {
+          if (!visible() || running.value) return false
+          if (receipt) storeReceipt(receipt, player)
+          table.clearSavedWager(orderTxid)
+          current.value = { owner: player, started: performance.now(), result: { receipt, error: '' } }
+          return true
+        })
+        if (!active) return
+        observing.value = state === 'pending'
+        if (state === 'done') void table.refresh()
+        if (state !== 'pending') return
+      } catch { /* Leave the journal available for manual recovery and retry the index later. */ }
+      finally {
+        reading = false
+        if (changed && visible()) {
+          changed = false
+          queueMicrotask(check)
+        }
+      }
+      if (visible()) timer = setTimeout(check, ++attempts < 5 ? 1500 : 6000)
+    }
+    const onChanged = (event: StorageEvent) => {
+      if (!event.key?.startsWith('coinflip:beacon-order:v1:') || event.key.includes(':vault')) return
+      if (reading) changed = true
+      else void check()
+    }
+    document.addEventListener('visibilitychange', check)
+    window.addEventListener('storage', onChanged)
+    cleanup(() => {
+      active = false
+      clearTimeout(timer)
+      document.removeEventListener('visibilitychange', check)
+      window.removeEventListener('storage', onChanged)
+    })
+    void check()
+  }, { immediate: true })
 
   watch(() => running.value ? ticket.value?.started : undefined, (started, _, cleanup) => {
     waiting.value = false
@@ -47,5 +96,5 @@ export function useArcadeTicket(table: ReturnType<typeof useBeaconTable>) {
     if (ticket.value?.result) current.value = undefined
   }
 
-  return { ticket, running, waiting, run, dismiss }
+  return { ticket, running, waiting, observing, run, dismiss }
 }

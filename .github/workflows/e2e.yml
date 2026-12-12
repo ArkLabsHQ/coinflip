@@ -14,10 +14,6 @@ permissions:
   contents: read
 
 env:
-  ARK_SERVER_URL: http://127.0.0.1:46870
-  ESPLORA_URL: http://127.0.0.1:46800/api
-  EXECUTOR_URL: http://127.0.0.1:46882
-  EXECUTOR_ADMIN_URL: http://127.0.0.1:46883
   REGTEST_ENV: ${{ github.workspace }}/.env.regtest.quicknet
   REGTEST_PROJECT: coinflip-beacon-regtest
   REGTEST_CONTAINER_PREFIX: cfbeacon-
@@ -98,6 +94,8 @@ jobs:
           if [[ "$BEACON_TEST_LP_RENEWAL" == 1 ]]; then
             export ARKD_VTXO_TREE_EXPIRY=7168
           fi
+          # Keep published ports below the Linux runner's ephemeral port range.
+          sed -i 's/_PORT=468/_PORT=268/' "$REGTEST_ENV"
           npm run regtest -- start
       - name: Run the complete frontend live file
         run: npm run test:live -- --run "$TEST_FILE" --dangerouslyIgnoreUnhandledErrors=false
@@ -136,6 +134,8 @@ jobs:
           if [[ "$TEST_FILE" == 'src/beacon-executor.test.ts' || "$BEACON_TEST_RENEWAL" == 1 ]]; then
             export ARKD_VTXO_TREE_EXPIRY=7168
           fi
+          # The test clients and Compose both read these remapped ports.
+          sed -i 's/_PORT=468/_PORT=268/' "$REGTEST_ENV"
           npm run regtest -- start
       - name: Run the complete file
         working-directory: packages/e2e

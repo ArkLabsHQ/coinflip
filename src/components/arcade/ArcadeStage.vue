@@ -305,7 +305,7 @@
             <g v-for="(ball, i) in lotteryBalls" :key="i" :transform="`translate(${ball.x} ${ball.y})`">
               <circle r="16" :fill="ball.color" stroke="#302442" stroke-width="2" />
               <circle cy="-1" r="11" :fill="paint('ivory')" />
-              <text v-if="!spinning" y="-1" dy=".35em" class="arcade-drum-value" fill="#563d59">{{ ball.value }}</text>
+              <text y="-1" dy=".35em" class="arcade-drum-value" fill="#563d59">{{ ball.value }}</text>
             </g>
           </g>
           <path d="M206 135q11-41 53-54M214 155q1 23 14 43" fill="none" stroke="#f1c9df" stroke-opacity=".39" stroke-width="4" stroke-linecap="round" />
@@ -478,7 +478,9 @@ const rocketTrail = computed(() => {
 .is-spinning .arcade-wheel { animation: arcade-wheel-spin .53s linear infinite; }
 .is-spinning .arcade-rocket { animation: arcade-rocket-ignition .22s ease-out 3 alternate; }
 .is-spinning .arcade-rocket-flame { animation: arcade-rocket-flame .14s ease-in-out infinite alternate; }
-.is-spinning .arcade-lottery-drum { transform-origin: 280px 150px; animation: arcade-lottery-spin .58s cubic-bezier(.27, .61, .45, 1) infinite; }
+.arcade-lottery-drum { transform-origin: 280px 150px; will-change: transform; }
+.is-spinning .arcade-drum-value { visibility: hidden; }
+.is-spinning .arcade-lottery-drum { animation: arcade-lottery-spin .58s cubic-bezier(.27, .61, .45, 1) infinite; }
 
 .is-drawing .arcade-wheel-pointer { visibility: hidden; }
 .is-waiting .arcade-coin { transform: translateY(-12px) scaleX(.24) rotate(-5deg); }

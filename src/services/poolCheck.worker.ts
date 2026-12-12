@@ -1,6 +1,6 @@
 import { arkade, RestIndexerProvider, RestOperatorProvider } from '@arkade-os/sdk'
 import { matchesPoolActivity, PoolHeadChanged, PoolReportMismatch, readPoolActivity, readPoolLotCosts } from 'arkade-coinflip/dist/pool-activity.js'
-import { recoverBeaconReceipt, verifyIndexedBeaconReceipt, type BeaconReceiptEvidence } from 'arkade-coinflip/beacon-vault'
+import { readIndexedPendingTicket, verifyIndexedBeaconReceipt } from 'arkade-coinflip/beacon-vault'
 import { matchesPendingTicket } from './pendingTicket'
 import { fundedBeaconExposure } from 'arkade-coinflip/beacon-market'
 import type { PoolCheckRequest, PoolCheckResult, PositionCosts, SettlementCheck } from './poolCheck'
@@ -24,16 +24,11 @@ async function verify(request: PoolCheckRequest): Promise<PoolCheckResult | Posi
     const { snapshot } = request
     if ('lots' in request) return await readPoolLotCosts(client, descriptor, snapshot, request.lots)
     if ('ticket' in request) {
-      let observed: BeaconReceiptEvidence | undefined
       const { ticket } = request
       if (snapshot.phase !== 'funded' || snapshot.batch?.round !== ticket.admission.round ||
           snapshot.outpoint.txid !== ticket.timeline.headTxid) return 'mismatch'
-      fundedBeaconExposure(descriptor, snapshot)
-      const [, receipt] = await Promise.all([
-        readPoolActivity(client, descriptor, snapshot, { requireCurrent: true }),
-        recoverBeaconReceipt(client, descriptor, ticket.admission.orderTxid, undefined, evidence => { observed = evidence }),
-      ])
-      if (receipt) return 'changed'
+      const observed = await readIndexedPendingTicket(client, descriptor, snapshot, ticket.admission.orderTxid)
+      if (observed === 'changed') return 'changed'
       if (!observed) return 'unavailable'
       return matchesPendingTicket(ticket, observed) ? 'verified' : 'mismatch'
     }

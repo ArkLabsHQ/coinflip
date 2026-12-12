@@ -10,6 +10,7 @@ import { base64, hex } from '@scure/base'
 import { createTxidBatchReader, type TxidBatchReader } from '@arkade-os/spellbook/txid-reader'
 import { sha256 } from '@scure/btc-signer/utils.js'
 import arcadeArtifact from './artifact/beacon_arcade.json'
+import checkedArtifact from './artifact/beacon_arcade_checked.json'
 import orderArtifact from './artifact/beacon_order.json'
 import memberArtifact from './artifact/beacon_member.json'
 import { POOL_RESERVE_SATS, POOL_SHARE_UNITS_PER_SAT, validateBeaconVaultPolicy, type BeaconVaultPolicy, type PoolBootstrapRequest } from './pool-protocol'
@@ -109,18 +110,21 @@ function policy(descriptor: PoolGameDescriptor): Uint8Array {
   return script
 }
 
-const arcadeProgram = arkade.programFromArtifact(arcadeArtifact, { singleOperatorKey: true, contracts: [memberArtifact, orderArtifact] })
+const programOptions = { singleOperatorKey: true, contracts: [memberArtifact, orderArtifact] }
+const arcadeProgram = arkade.programFromArtifact(arcadeArtifact, programOptions)
+const checkedProgram = arkade.programFromArtifact(checkedArtifact, programOptions)
 
 export function beaconVaultArtifact(policy: BeaconVaultPolicy) {
   validateBeaconVaultPolicy(policy)
-  return arcadeArtifact
+  return policy.admissionProof === 1 ? checkedArtifact : arcadeArtifact
 }
 
 export function createPoolGameVault(client: arkade.Arkade, descriptor: PoolGameDescriptor): Contract {
   const payout = policy(descriptor)
   const { depositFeeBps, withdrawalFeeBps } = validateBeaconVaultPolicy(descriptor.beacon)
   if (descriptor.operatorFeeBps !== 0) throw new Error('Beacon vault requires zero operator fees')
-  return new arkade.ArkadeContract(client, arcadeProgram, {
+  const program = descriptor.beacon.admissionProof === 1 ? checkedProgram : arcadeProgram
+  return new arkade.ArkadeContract(client, program, {
     operatorKey: client.operatorKey,
     controlId: assetFields(descriptor.controlAssetId), shareId: assetFields(descriptor.shareAssetId),
     reservePayout: { version: 1n, program: payout.slice(2) }, depositFeeBps, withdrawalFeeBps,
@@ -371,17 +375,17 @@ async function walletClient(wallet: Wallet): Promise<arkade.Arkade> {
 }
 
 export async function verifyPoolBootstrap(contract: Contract, descriptor: PoolGameDescriptor, indexer: Indexer): Promise<{ navSats: bigint; supply: bigint }> {
-  const { navSats, supply } = await readPoolBootstrapSources(contract, descriptor, indexer)
+  const { navSats, supply } = await readPoolBootstrapSources(contract, descriptor, createPoolTransactionReader(indexer))
   return { navSats, supply }
 }
 
-export async function readPoolBootstrapSources(contract: Contract, descriptor: PoolGameDescriptor, indexer: Indexer, headTxid?: string) {
+export async function readPoolBootstrapSources(contract: Contract, descriptor: PoolGameDescriptor, read: TxidBatchReader<Transaction>, headTxid?: string) {
   assertContract(contract, descriptor)
   const { control, shares } = ids(descriptor)
   if (!same(control.txid, shares.txid)) throw new Error('Pool bootstrap assets must share one genesis transaction')
   const requested = [hex.encode(control.txid), descriptor.bootstrapTxid]
   if (headTxid !== undefined && headTxid !== descriptor.bootstrapTxid) requested.push(headTxid)
-  const [genesis, activation, headSource] = await createPoolTransactionReader(indexer).requireAll(requested)
+  const [genesis, activation, headSource] = await read.requireAll(requested)
   const groups = Extension.fromTx(genesis).getAssetPacket()?.groups
   const cg = groups?.[control.groupIndex], sg = groups?.[shares.groupIndex]
   if (!cg?.isIssuance() || cg.controlAsset || cg.outputs.length !== 1 || cg.outputs[0].amount !== 1n ||
@@ -579,7 +583,7 @@ export async function bootstrapPool(wallet: Wallet, options: PoolBootstrapReques
       beacon: validateBeaconVaultPolicy(options.beacon) }
     const previewContract = createPoolGameVault(client, preview)
     optionsHash = hex.encode(sha256(new TextEncoder().encode(JSON.stringify({ initialNavSats: String(initialNavSats), descriptor: preview,
-      walletPubkey: hex.encode(await wallet.identity.xOnlyPublicKey()), memberScript: hex.encode(script), script: hex.encode(previewContract.pkScript), artifact: arcadeArtifact }))))
+      walletPubkey: hex.encode(await wallet.identity.xOnlyPublicKey()), memberScript: hex.encode(script), script: hex.encode(previewContract.pkScript), artifact: beaconVaultArtifact(preview.beacon) }))))
     journal = await persistence.load()
     if (journal && (journal.version !== 1 || journal.optionsHash !== optionsHash)) throw new Error('Saved pool bootstrap belongs to different options, wallet or compiler artifact')
     if (journal?.descriptor && canonical({ ...journal.descriptor, controlAssetId: preview.controlAssetId, shareAssetId: preview.shareAssetId,

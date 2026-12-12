@@ -6,6 +6,10 @@ The [Arcade vault](ARCADE.md) supports mixed batches across six games.
 
 The component running the Arkade script VM must support BLS12-381 in `OP_CHECKSIGFROMSTACK`. For a separate arkd signer, check the signer's compiled `github.com/arkade-os/emulator/pkg/arkade` dependency. Version v0.2.2 supports the Quicknet key. Both v0.2.0 and v0.2.1 reject it. A healthy operator and successful admission alone do not prove settlement works. Verify an entire funded round on regtest.
 
+New server-created vaults pin `beacon.admissionProof = 1`. Every admission verifies the published signature for Quicknet round 34,757,129 using the settlement key and opcode. An operator that cannot verify this key rejects the spend while the vault is still idle. The player's separate order can be refunded after its deadline. This fixed test vector never determines a payout. The contract still commits to a future round and requires its own valid signature to settle.
+
+A successful check covers the operator that accepted that batch. A subsequent operator change or outage can still delay settlement. Keep independent pools funded separately. Existing descriptors without this field use the original compiled contract, including during recovery and renewal. Changing a descriptor or clearing storage cannot release a funded output.
+
 `GET /api/beacon` returns `busy` during a batch and `delayed` if it is still funded 12 seconds after the scheduled draw. The keeper continues to retry the same proof and process expired unaccepted orders. Keep the existing vault, order journals and Executor watches during recovery. Confirm the original round and ticket against the indexed settlement before reporting a payout.
 
 ## Keeping a draw through a restart
@@ -145,6 +149,8 @@ The receipt and pool views in one tab can share a verification worker for the sa
 The public pool page shows the current funded round and its scheduled UTC time. It shows the indexed admission time only on the original funded output. A renewal carries the same tickets forward, so its timestamp cannot date their admission. The keeper reports proof availability and operator rejection separately. A verified Quicknet signature alone cannot establish that the vault paid anyone.
 
 ### Checking the ticket and vault with Arkade
+
+The browser batches the pending order and current vault output with fresh index reads. It shares those rows only within one verification using Spellbook's `withTxidPrefetch`. The indexed order spend identifies the actual admission. If the vault renewed, the verifier follows that separate transaction and checks the replacement chain.
 
 Open the receipt link and choose **Check wager with Arkade**. A browser worker checks the vault bootstrap and history, finds the original order in the admission inputs, follows renewals, then compares the batch slot, stake, game selection and timestamps with the report. It also checks the unspent vault output, expiry and recovery policy. An indexer outage or a moving vault can leave the result unconfirmed. The independent Quicknet check verifies the round signature. Neither check reports winnings before a verified settlement.
 

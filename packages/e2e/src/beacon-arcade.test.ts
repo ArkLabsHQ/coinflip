@@ -8,7 +8,7 @@ import * as receiptModule from 'arkade-coinflip/dist/beacon-receipt.js'
 import type { FlipReceipt } from 'arkade-coinflip/dist/beacon-receipt.js'
 import {
   beaconOrderContract, buildBeaconAdmission, createBeaconReceiptReader, discoverBeaconOrders, executeBeaconStep, fundedBeaconExposure, maxBeaconStake, quoteBeaconBet,
-  recoverBeaconReceipt, stageBeaconOrder, verifyFlipReceipt, verifyIndexedBeaconReceipt,
+  readIndexedPendingTicket, recoverBeaconReceipt, stageBeaconOrder, verifyFlipReceipt, verifyIndexedBeaconReceipt,
 } from 'arkade-coinflip/dist/beacon-vault'
 import { matchesPoolActivity, PoolHeadChanged, PoolReportMismatch, readPoolActivity } from 'arkade-coinflip/dist/pool-activity'
 import { futureRound, timeOfRound } from 'arkade-coinflip/dist/beacon'
@@ -70,7 +70,7 @@ it('settles six arcade games, isolates a stalled batch and recovers its original
     const { descriptor, snapshot } = await bootstrapPool(founder, {
       name: 'Quicknet arcade regtest', network: 'regtest', operatorUrl: url, initialNavSats: String(initialNav),
       operatorFeeBps: 0, minHouseEdgeBps: edgeBps, maxStakeBps: exposureBps,
-      beacon: { games: 2, depositFeeBps: 50, withdrawalFeeBps: 75 },
+      beacon: { games: 2, depositFeeBps: 50, withdrawalFeeBps: 75, admissionProof: 1 },
     }, { load: async () => journal, save: async next => { journal = structuredClone(next) } })
     expect(descriptor.beacon?.games).toBe(2)
     const vault = createPoolGameVault(keeper, descriptor)
@@ -214,6 +214,11 @@ it('settles six arcade games, isolates a stalled batch and recovers its original
       expect(renewed.snapshot.admittedAt).toBeUndefined()
       expect(renewed.nextHead.txid).not.toBe(funded.coin.txid)
       activeHead = renewed.nextHead.txid
+      const preserved = await readIndexedPendingTicket(bettorB, descriptor, renewed.snapshot, ids[0])
+      expect(preserved).toMatchObject({
+        orderTxid: ids[0], admissionTxid: accepted.txid, headTxid: activeHead,
+        round: acceptedRound, slot: 0, admittedAt: pendingSnapshot.admittedAt, settlementTxid: null,
+      })
     }
 
     const drawAtMs = timeOfRound(acceptedRound) * 1000
@@ -436,6 +441,20 @@ it('settles six arcade games, isolates a stalled batch and recovers its original
       expect(txReads).toHaveBeenNthCalledWith(1, [admission.txid, queued])
       expect(txReads).toHaveBeenNthCalledWith(2, [checkpointTxid])
       expect(coinReads).toHaveBeenCalledTimes(2)
+
+      const verifyPending = () => readIndexedPendingTicket(bettorB, descriptor, poolGameSnapshot(queuedHead), queued)
+      txReads.mockClear()
+      coinReads.mockClear()
+      expect(await verifyPending()).toEqual(observed.mock.calls[0][0])
+      const requestGroups = txReads.mock.calls.map(([ids]) => ids)
+      expect(requestGroups[0]).toEqual(expect.arrayContaining([admission.txid, queued, descriptor.bootstrapTxid]))
+      expect(requestGroups.flat().filter(id => id === admission.txid)).toHaveLength(1)
+      expect(requestGroups.flat()).toContain(checkpointTxid)
+      const pointReads = coinReads.mock.calls.flatMap(([query]) => query?.outpoints ?? [])
+      expect(pointReads).toEqual([{ txid: queued, vout: 0 }, { txid: admission.txid, vout: 0 }])
+      txReads.mockResolvedValueOnce({ txs: [] })
+      await expect(verifyPending()).rejects.toThrow(/Missing transaction/)
+      expect(await verifyPending()).toEqual(observed.mock.calls[0][0])
     } finally {
       txReads.mockRestore()
       coinReads.mockRestore()
@@ -464,6 +483,8 @@ it('settles six arcade games, isolates a stalled batch and recovers its original
     expect(await executeBeaconStep(keeper, descriptor, { expectedRound: queuedRound })).toEqual({ action: 'waiting' })
     const settledHead = await head({ txid: queuedSettlement.txid!, vout: 0 })
     expect(settledHead.state.navSats).toBe(current.state.navSats + BigInt(queuedStake - queuedReceipt.payoutSats))
+    await expect(readIndexedPendingTicket(bettorB, descriptor, poolGameSnapshot(queuedHead), queued))
+      .rejects.toBeInstanceOf(PoolHeadChanged)
 
     const refundOutpoint = { txid: refunded.txid!, vout: 0 }
     const readRefund = () => indexer.getVtxos({ outpoints: [refundOutpoint], spendableOnly: false })

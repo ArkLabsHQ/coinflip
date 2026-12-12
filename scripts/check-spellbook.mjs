@@ -57,7 +57,7 @@ assert.equal(require('arkade-coinflip/beacon-vault').verifyFlipReceipt, receiptA
 const name = '@arkade-os/spellbook'
 const entrypoints = {
   quicknet: ['verifyQuicknet', 'verifyStoredQuicknetProof', 'createQuicknetVerifier', 'deriveQuicknetDraw', 'fetchRound', 'QuicknetProofUnavailableError', 'quicknetOrderTiming', 'waitForQuicknetRound'],
-  'txid-reader': ['createTxidBatchReader'],
+  'txid-reader': ['createTxidBatchReader', 'withTxidPrefetch'],
   'token-vault': ['quoteVaultDeposit', 'quoteVaultWithdrawal', 'summarizeVaultActivity', 'assertVaultActivityTotals', 'vaultSharePerformance', 'traceVaultLineage', 'pinVaultLineage', 'quoteVaultPosition'],
   'beacon-order': ['encodeBeaconTicket', 'decodeBeaconTicket', 'encodeBeaconBatch', 'decodeBeaconBatch', 'identifyBeaconAdmission', 'planBeaconSettlement', 'assertBeaconSettlement', 'createTxidBatchReader'],
   renewal: ['renewalSchedule', 'registerExecutorRenewals', 'buildExecutorRenewalTemplate', 'traceRenewalChain', 'traceRenewalOrigin'],
@@ -86,6 +86,15 @@ for (const [path, primitives] of Object.entries(entrypoints)) {
       assert.equal(batches, 12)
       await assert.rejects(read.requireAll([ids[0], ids[0]]), /Duplicate transaction/)
       assert.equal(batches, 12)
+      const scoped = await api.withTxidPrefetch(read, ids.slice(0, 2), async lookup => {
+        assert.equal(await lookup(ids[0]), ids[0])
+        assert.equal(await lookup(ids[1]), ids[1])
+        return lookup(ids[0])
+      })
+      assert.equal(scoped, ids[0])
+      assert.equal(batches, 13)
+      assert.equal(await read(ids[0]), ids[0])
+      assert.equal(batches, 14)
     }
     if (path === 'quicknet') {
       const observed = api.quicknetOrderTiming(34757129, {
@@ -155,6 +164,20 @@ const proofRound = 34_739_869
 const proofSignature = 'b4e8d7936bbd0a2b935855bc4bff29855c95ad2e4ec86d19474f959e518af12227cbf88be4cdd70c22d7752ed4e22438'
 const proofRandomness = 'b094366724aaa3f95d3d5ece2e7734615fed4a115bf3ba75510cdada9e30d6ce'
 const quicknetId = name + '/quicknet'
+const program = name => JSON.parse(readFileSync(new URL('../packages/lib/src/artifact/' + name + '.json', import.meta.url), 'utf8'))
+const checkedVault = program('beacon_arcade_checked')
+const fundedVault = program('beacon_arcade')
+const otherLeaves = artifact => artifact.functions.filter(fn => fn.name !== 'admit')
+assert.deepEqual(otherLeaves(checkedVault), otherLeaves(fundedVault))
+const admission = checkedVault.functions.find(fn => fn.name === 'admit').arkade.asm
+const settlement = checkedVault.functions.find(fn => fn.name === 'settle').arkade.asm
+const probe = admission.indexOf('34757129')
+assert(probe >= 0)
+assert.equal(admission.filter(op => op === 'OP_CHECKSIGFROMSTACK').length, 1)
+const key = settlement.find(op => /^0x13[0-9a-f]{192}$/.test(op))
+assert(key && admission.includes(key))
+assert.equal((await import(quicknetId)).verifyQuicknet(34757129, admission[probe + 1].slice(2)), true)
+
 for (const { createQuicknetVerifier, verifyStoredQuicknetProof, fetchRound: fetchOnce, waitForQuicknetRound, QuicknetProofUnavailableError, QUICKNET } of [await import(quicknetId), require(quicknetId)]) {
   const { verify, fetchRound, readRound } = createQuicknetVerifier(2)
   const relay = 'https://fixture.invalid'

@@ -10,6 +10,7 @@ const port = Number(process.env.COINFLIP_BEACON_PORT || 49113)
 assert(Number.isInteger(port) && port > 1023 && port < 65536, 'Set COINFLIP_BEACON_PORT to the local regtest app port')
 const app = 'http://127.0.0.1:' + port
 const statePath = '/api/beacon'
+const activityPath = statePath + '/activity'
 const entry = /^\/(?:src\/main\.ts|assets\/index-[\w-]+\.js)$/
 const timeout = 15_000
 
@@ -39,11 +40,14 @@ const browser = await chromium.launch(process.env.CHROME_PATH
   ? { executablePath: process.env.CHROME_PATH }
   : { channel: 'chrome' })
 
-async function check(path, expected, ready) {
+async function check(path, expected, ready, { holdActivity = false } = {}) {
   const context = await browser.newContext({
     viewport: { width: 390, height: 844 }, locale: 'en-US', reducedMotion: 'reduce', serviceWorkers: 'block',
   })
-  const release = Promise.withResolvers()
+  const releaseEntry = Promise.withResolvers()
+  const releaseActivity = Promise.withResolvers()
+  const publicReadsStarted = Promise.withResolvers()
+  if (!expected.length) publicReadsStarted.resolve()
   const requests = []
   const errors = []
   const writes = []
@@ -56,9 +60,13 @@ async function check(path, expected, ready) {
         writes.push(request.method() + ' ' + url.pathname)
         return route.abort()
       }
-      if (url.origin === app && url.pathname.startsWith(statePath)) requests.push(url.pathname)
-      if (url.origin === app && entry.test(url.pathname)) {
-        await release.promise
+      if (url.origin === app) {
+        if (url.pathname.startsWith(statePath)) {
+          requests.push(url.pathname)
+          if (expected.every(apiPath => requests.includes(apiPath))) publicReadsStarted.resolve()
+        }
+        if (entry.test(url.pathname)) await releaseEntry.promise
+        if (holdActivity && url.pathname === activityPath) await releaseActivity.promise
       }
       await route.continue()
     })
@@ -70,21 +78,30 @@ async function check(path, expected, ready) {
       return url.origin === app && entry.test(url.pathname)
     }, { timeout })
     const responses = expected.map(apiPath => page.waitForResponse(response => response.url() === app + apiPath, { timeout }))
-    const [,, ...completed] = await Promise.all([
-      page.goto(app + path, { waitUntil: 'commit', timeout }),
-      entryRequest,
-      ...responses,
-    ])
-    for (const response of completed) assert(response.ok(), 'Public GET failed before app startup for ' + path)
-    assert.deepEqual(requests.toSorted(), expected.toSorted(), 'Requests before app startup for ' + path)
-    release.resolve()
+    const startup = Promise.all([page.goto(app + path, { waitUntil: 'commit', timeout }), entryRequest, publicReadsStarted.promise])
+      .then(async () => {
+        assert.deepEqual(requests.toSorted(), expected.toSorted(), 'Requests before app startup for ' + path)
+        releaseEntry.resolve()
+        if (holdActivity) {
+          const equity = page.locator('.casino-pool-hero')
+          await equity.getByRole('heading', { name: 'Pool equity', exact: true }).waitFor({ timeout })
+          const nav = new Intl.NumberFormat('en-US').format(BigInt(state.snapshot.navSats))
+          assert.equal((await equity.locator('p').textContent()).trim(), nav + ' sats')
+          await page.getByText('Reading pool history…', { exact: true }).waitFor({ timeout })
+          assert.equal(await ready(page).count(), 0, 'Pool history appeared before its response was released')
+          releaseActivity.resolve()
+        }
+      })
+    const [, ...completed] = await Promise.all([startup, ...responses])
+    for (const response of completed) assert(response.ok(), 'Public GET failed for ' + path)
     await ready(page).waitFor({ timeout })
     assert.deepEqual(requests.toSorted(), expected.toSorted(), 'Initial requests after app startup for ' + path)
     assert.deepEqual(errors, [], 'Browser errors for ' + path)
     assert.deepEqual(writes, [], 'Unexpected writes for ' + path)
-    console.log('Verified guest startup requests for ' + path)
+    console.log('Verified guest startup requests for ' + path + (holdActivity ? ' with equity shown before pool history' : ''))
   } finally {
-    release.resolve()
+    releaseEntry.resolve()
+    releaseActivity.resolve()
     await context.close()
   }
 }
@@ -239,7 +256,7 @@ async function checkPoolHistory() {
 
 try {
   await check('/', [statePath], page => page.getByRole('heading', { name: 'Triple Spin', exact: true }))
-  await check('/pool', [statePath, statePath + '/activity'], page => page.locator('.pool-performance .performance-result'))
+  await check('/pool', [statePath, activityPath], page => page.locator('.pool-performance .performance-result'), { holdActivity: true })
   await check('/#receipt/' + order, [statePath, receiptPath],
     page => page.locator('.casino-lookup').getByRole('button', { name: 'View receipt', exact: true }))
   await check('/how-it-works', [], page => page.getByRole('heading', { name: 'How it works', exact: true }))

@@ -26,7 +26,7 @@ const descriptor: PoolGameDescriptor = {
   version: 1, name: setup.name, network: 'regtest', operatorUrl: 'http://operator.invalid',
   controlAssetId: `${'11'.repeat(32)}:0`, shareAssetId: `${'22'.repeat(32)}:1`,
   operatorPubkey: '33'.repeat(32), operatorPayoutPkScript: `5120${'44'.repeat(32)}`, bootstrapTxid: '55'.repeat(32),
-  operatorFeeBps: 0, minHouseEdgeBps: 100, maxStakeBps: 2000, checkpointPsbts: ['', ''], beacon: setup.beacon,
+  operatorFeeBps: 0, minHouseEdgeBps: 100, maxStakeBps: 2000, checkpointPsbts: ['', ''], beacon: { ...setup.beacon, admissionProof: 1 as const },
 }
 const snapshot = {
   outpoint: { txid: '66'.repeat(32), vout: 0 }, phase: 'idle', navSats: '100000',
@@ -308,7 +308,7 @@ describe('Beacon server lifecycle', () => {
     await request(app).post('/api/admin/beacon/bootstrap').send({ ...setup, minHouseEdgeBps: 101 }).expect(400)
     await request(app).post('/api/admin/beacon/bootstrap').send(setup).expect(200)
     expect(adapter.bootstrap).toHaveBeenCalledWith(
-      { ...setup, operatorFeeBps: 0, minHouseEdgeBps: 100, maxStakeBps: 2000 }, expect.anything(),
+      { ...setup, beacon: descriptor.beacon, operatorFeeBps: 0, minHouseEdgeBps: 100, maxStakeBps: 2000 }, expect.anything(),
     )
     await request(app).post('/api/admin/beacon/bootstrap').send(setup).expect(200)
     await request(app).post('/api/admin/beacon/bootstrap').send({ ...setup, beacon: { ...setup.beacon, depositFeeBps: 99 } }).expect(409)
@@ -320,7 +320,7 @@ describe('Beacon server lifecycle', () => {
   })
 
   it('persists the selected arcade policy and rejects unknown game versions before funding', async () => {
-    const beacon = { ...setup.beacon, games: 2 as const }
+    const beacon = { ...setup.beacon, games: 2 as const, admissionProof: 1 as const }
     const arcade = { ...descriptor, beacon }
     adapter.bootstrap.mockResolvedValue({ descriptor: arcade, snapshot })
     const init = (games: unknown) => request(app).post('/api/admin/beacon/bootstrap')

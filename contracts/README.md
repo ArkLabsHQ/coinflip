@@ -2,7 +2,7 @@
 
 ## Beacon
 
-`beacon_arcade.ark` implements [six games in one batch](../docs/ARCADE.md) with a shared exposure limit. The vault defines game selection, admission, payout and exposure checks. It uses these Arkade sources from `@arkade-os/spellbook`.
+New pools use `beacon_arcade_checked.ark`. Its admission path verifies a fixed, published Quicknet signature before accepting the batch. The settlement path separately verifies the selected future round. The original `beacon_arcade.ark` remains pinned for existing vaults. Each version implements [six games in one batch](../docs/ARCADE.md) with a shared exposure limit. The vault defines game selection, admission, payout and exposure checks. It uses these Arkade sources from `@arkade-os/spellbook`.
 
 | Package path | Purpose |
 | --- | --- |
@@ -18,7 +18,9 @@ All spendable programs use a single tweaked operator key. See the [packet layout
 flowchart LR
   Wallet --> Order[Stake and fixed payout]
   Order -->|Deadline before admission| Return[Full stake to owner]
-  Order -->|1 to 6 orders| Join[Admit future round]
+  Order -->|1 to 6 orders| Check{Quicknet support}
+  Check -->|Rejected| Order
+  Check -->|Verified| Join[Admit future round]
   Vault[Idle control head] --> Join
   Join --> Funded[Control head plus stakes]
   Funded -->|One Quicknet proof| Settle

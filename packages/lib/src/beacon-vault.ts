@@ -4,14 +4,16 @@ import {
 } from '@arkade-os/sdk'
 import { base64, hex } from '@scure/base'
 import { assertBeaconSettlement, createTxidBatchReader, encodeBeaconBatch, decodeBeaconBatch, identifyBeaconAdmission, planBeaconSettlement } from '@arkade-os/spellbook/beacon-order'
+import { withTxidPrefetch } from '@arkade-os/spellbook/txid-reader'
+import { withCurrentPoolHistory } from './pool-activity'
 import { traceRenewalChain, traceRenewalOrigin } from '@arkade-os/spellbook/renewal'
 import { selectWagerBatch, selectWagerBatchFromPages, type WagerCandidate } from '@arkade-os/spellbook/odds'
-import { beaconBatchLimits, quoteBeaconBatch, selectBeaconFunding, settlementDelayed, sameFlipReceipt } from './beacon-market'
+import { beaconBatchLimits, fundedBeaconExposure, quoteBeaconBatch, selectBeaconFunding, settlementDelayed, sameFlipReceipt } from './beacon-market'
 import { futureRound, quicknetOrderTiming, quicknetRandomness, QuicknetProofUnavailableError, timeOfRound, type QuicknetReadOptions } from './beacon'
 import {
   assetFields, createPoolGameVault, createPoolTransactionReader, poolGamePositionFromSource, poolGameSnapshot, poolInputPolicy, poolStatePackets, readPoolGamePosition, readPoolGamePositionAt,
   signPoolWalletStage, submitPoolWalletStage, verifyPoolBootstrap, type PoolBootstrapStage,
-  type PoolGameDescriptor, type PoolGamePosition,
+  type PoolGameDescriptor, type PoolGamePosition, type PoolGameSnapshot,
 } from './pool-game-vault'
 import { betCode, maxBeaconStake, quoteBeaconBet, type Side } from './beacon-games'
 import {
@@ -285,7 +287,9 @@ function transactionReader(client: Client) {
   return createPoolTransactionReader(index(client))
 }
 
-function readCheckpoints(admission: Transaction, count: number, readTx: ReturnType<typeof transactionReader>) {
+type ReadTransaction = (id: string) => Promise<Transaction | undefined>
+
+function readCheckpoints(admission: Transaction, count: number, readTx: ReadTransaction) {
   const ids = Array.from({ length: count }, (_, slot) => hex.encode(admission.getInput(1 + slot).txid!))
   return Promise.all(ids.map(readTx))
 }
@@ -345,13 +349,33 @@ export async function verifyIndexedBeaconReceipt(client: Client, descriptor: Poo
 
 type ReceiptVault = PoolGameDescriptor | ((orderScript: string) => Promise<PoolGameDescriptor>)
 
-/** Share one reader across concurrent lookups. Each ticket still needs an independent indexed proof. */
-export function createBeaconReceiptReader(client: Client, payoutScripts?: ReadonlySet<string>) {
-  const readTx = transactionReader(client)
-  const load = createTxidBatchReader<VirtualCoin>(async ids => {
+function orderOutputReader(client: Client) {
+  return createTxidBatchReader<VirtualCoin>(async ids => {
     const { vtxos } = await index(client).getVtxos({ outpoints: ids.map(txid => ({ txid, vout: 0 })), spendableOnly: false })
     return vtxos.filter(coin => coin.vout === 0)
   }, coin => coin.txid, 24)
+}
+
+/** Verify an outstanding order together with its current vault. A renewal can make the admission differ from the head. */
+export async function readIndexedPendingTicket(client: Client, descriptor: PoolGameDescriptor, snapshot: PoolGameSnapshot,
+  orderTxid: string): Promise<BeaconReceiptEvidence | 'changed' | undefined> {
+  if (snapshot.phase !== 'funded' || !snapshot.batch) return 'changed'
+  fundedBeaconExposure(descriptor, snapshot)
+  const ids = [orderTxid, snapshot.outpoint.txid]
+  return withCurrentPoolHistory(client, descriptor, snapshot, read =>
+    withTxidPrefetch(read, ids, readTx => withTxidPrefetch(orderOutputReader(client), ids, async load => {
+      let observed: BeaconReceiptEvidence | undefined
+      const receipt = await indexedReceipt(client, descriptor, orderTxid, load, readTx, undefined, undefined,
+        evidence => { observed = evidence })
+      if (receipt || (observed && observed.headTxid !== snapshot.outpoint.txid)) return 'changed' as const
+      return observed
+    })))
+}
+
+/** Share one reader across concurrent lookups. Each ticket still needs an independent indexed proof. */
+export function createBeaconReceiptReader(client: Client, payoutScripts?: ReadonlySet<string>) {
+  const readTx = transactionReader(client)
+  const load = orderOutputReader(client)
   return async (vault: ReceiptVault, orderTxid: string, report?: (progress: BeaconReceiptProgress) => void, observe?: ObserveReceipt) => {
     if (!/^[0-9a-f]{64}$/.test(orderTxid)) throw new Error('Invalid order ID')
     try {
@@ -365,7 +389,7 @@ export function createBeaconReceiptReader(client: Client, payoutScripts?: Readon
 }
 
 async function indexedReceipt(client: Client, resolve: ReceiptVault, orderTxid: string,
-  load: (txid: string) => Promise<VirtualCoin | undefined>, readTx: ReturnType<typeof transactionReader>,
+  load: (txid: string) => Promise<VirtualCoin | undefined>, readTx: ReadTransaction,
   payoutScripts?: ReadonlySet<string>, report?: (progress: BeaconReceiptProgress) => void,
   observe?: ObserveReceipt): Promise<FlipReceipt | 'refunded' | undefined> {
   const first = await load(orderTxid)

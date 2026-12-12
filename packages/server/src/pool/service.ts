@@ -65,8 +65,10 @@ export class PoolService {
 
   private async bootstrapLocked(request: PoolBootstrapRequest): Promise<void> {
     const existing = await this.repo.bootstrap()
+    const saved = existing && normalize(JSON.parse(existing.request_json))
+    if (!saved || saved.beacon.admissionProof === 1) request.beacon.admissionProof = 1
     if (existing) {
-      if (JSON.stringify(normalize(JSON.parse(existing.request_json))) !== JSON.stringify(request)) {
+      if (JSON.stringify(saved) !== JSON.stringify(request)) {
         throw new PoolError('Vault setup requires the original saved plan', 409)
       }
       if (existing.status === 'ready') return

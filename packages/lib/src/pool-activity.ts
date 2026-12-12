@@ -22,8 +22,21 @@ export async function readPoolActivity(client: arkade.Arkade, descriptor: PoolGa
   return (await poolHistory(client, descriptor, snapshot, options)).report
 }
 
+type SourceReader = ReturnType<typeof createPoolTransactionReader>
+
+export async function withCurrentPoolHistory<T>(client: arkade.Arkade, descriptor: PoolGameDescriptor,
+  snapshot: PoolGameSnapshot, inspect: (read: SourceReader) => Promise<T>) {
+  if (!client.indexer) throw new Error('Missing pool index')
+  const read = createPoolTransactionReader(client.indexer)
+  const [, result] = await Promise.all([
+    poolHistory(client, descriptor, snapshot, { requireCurrent: true }, read),
+    inspect(read),
+  ])
+  return result
+}
+
 async function poolHistory(client: arkade.Arkade, descriptor: PoolGameDescriptor, snapshot: PoolGameSnapshot,
-  options: { requireCurrent?: boolean }) {
+  options: { requireCurrent?: boolean }, shared?: SourceReader) {
   const indexer = client.indexer
   if (!indexer || snapshot.outpoint.vout !== 0) throw new Error('Missing pool index')
   const vault = createPoolGameVault(client, descriptor)
@@ -31,8 +44,9 @@ async function poolHistory(client: arkade.Arkade, descriptor: PoolGameDescriptor
   const head = snapshot.outpoint.txid
   const cached = verified.get(indexer), policy = JSON.stringify([descriptor, script])
   const knownHead = cached?.policy === policy && cached.pin.headTxid === head
+  const read = shared ?? createPoolTransactionReader(indexer)
   const [bootstrap, coins] = await Promise.all([
-    readPoolBootstrapSources(vault, descriptor, indexer, knownHead ? undefined : head),
+    readPoolBootstrapSources(vault, descriptor, read, knownHead ? undefined : head),
     getAllNormalizedVtxos(indexer, [script], { spendableOnly: false }),
   ])
   const outputs = coins.filter(c => c.vout === 0 && c.script === script && c.assets?.length === 1 &&
@@ -50,7 +64,6 @@ async function poolHistory(client: arkade.Arkade, descriptor: PoolGameDescriptor
   }
   const chain = traceVaultLineage(outputs, descriptor.bootstrapTxid, head)
 
-  const read = createPoolTransactionReader(indexer)
   const prefix = cached?.policy === policy && cached.pin.matchesPrefix(chain) ? cached.points : []
   const start = Math.max(1, prefix.length)
   const end = chain.length - (bootstrap.headSource ? 1 : 0)

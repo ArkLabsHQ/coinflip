@@ -33,11 +33,13 @@ export function poolRenewalSchedule(head: {
 
 export interface BeaconVaultPolicy extends TokenVaultFees {
   games: 2
+  admissionProof?: 1
 }
 
 export function validateBeaconVaultPolicy(policy: BeaconVaultPolicy): BeaconVaultPolicy {
   if (policy?.games !== 2) throw new Error('Unsupported Beacon games version')
-  return { ...validateTokenVaultFees(policy), games: 2 }
+  if (policy.admissionProof !== undefined && policy.admissionProof !== 1) throw new Error('Unsupported admission proof')
+  return { ...validateTokenVaultFees(policy), games: 2, ...(policy.admissionProof === 1 ? { admissionProof: 1 as const } : {}) }
 }
 
 export interface PoolBootstrapRequest {

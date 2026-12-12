@@ -219,6 +219,25 @@ For a new MutinyNet vault, enter the **funding** outpoint of the verified check 
 
 A proof accepted now cannot establish future availability or settle an existing wager. The separate **Verify and resume wagers** action on a paused checked vault uses the same verification and never spends funds.
 
+### Checking restart readiness
+
+After `npm run build:server`, run the read-only audit from the repository root.
+
+```sh
+npm run audit:mutinynet --silent
+npm run audit:mutinynet --silent -- --check TXID:VOUT
+```
+
+The optional outpoint is the funding output of an existing compatibility check. Both commands use GET requests only. Neither can fund a vault, submit a proof, clear a hold or move a ticket.
+
+The JSON report lists the indexed equity, pending exposure, settled game profit or loss, deposits, withdrawals, fees, expiry and default stake limits for each verified pool. The audit reconstructs the vault script and checks the public snapshot and activity against the indexed output and transaction history. The keeper reports renewal registration. The audit checks its age, outpoint and phase. Registration alone cannot prove a future renewal will succeed.
+
+A restart needs two separately funded idle vaults with checked admission and the agreed fee and exposure limits. Duplicate assets, scripts, bootstrap transactions or current heads disqualify both entries. Together the eligible vaults must cover the minimum stake for the default pick of every game. Check each pick's limit separately before wagering.
+
+For this MutinyNet recovery the audit also checks the original bootstrap, the 500-sat ticket for round 34,757,129, its proof, the original renewal watch and the recovery hold. An observed proof rejection or a missing, invalid or stale compatibility check blocks readiness. A verified relay signature can coexist with a pending ticket. Only an indexed settlement proves that the wager completed.
+
+Exit code 0 means the observed conditions passed at the time of the audit. Exit code 2 includes the outstanding blockers. A failed command without a report gives no readiness verdict. For the isolated regtest preview, set `REGTEST_ENV` and `COINFLIP_BEACON_PORT` and run `node scripts/audit-pools.mjs --regtest`. That mode skips the original MutinyNet ticket and the requirement for a separate compatibility check.
+
 ## Pending orders
 
 The receipt endpoint retains `status: "pending"` until it finds a settlement or refund. A pending response may also contain `admission` with `orderTxid`, `round`, zero-based `slot`, `stakeSats` and selection `code`. An unknown ID or lagging index can return pending without an admission. No pending record enters the settled receipt database.

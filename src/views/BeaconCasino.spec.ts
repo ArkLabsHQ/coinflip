@@ -37,6 +37,19 @@ const ready = {
   busy: false, shareAssetId: 'share-asset', recent: [],
 } satisfies TableStatus
 const arcade = { ...ready, maxStakeBps: 2000 } satisfies TableStatus
+function guestPool(id: string, navSats = 100_000, operatorUrl = 'http://operator.test') {
+  const shareAssetId = id + '-shares'
+  return {
+    ...arcade, navSats, shareAssetId, shareLots: [],
+    receiptVault: {
+      version: 1, name: id, network: 'regtest', operatorUrl,
+      controlAssetId: id + '-control', shareAssetId,
+      operatorPubkey: 'operator', operatorPayoutPkScript: 'script', operatorFeeBps: 0,
+      minHouseEdgeBps: 100, maxStakeBps: 2000, bootstrapTxid: 'bootstrap', checkpointPsbts: ['', ''],
+      beacon: { games: 2, admissionProof: 1, depositFeeBps: 50, withdrawalFeeBps: 75 },
+    },
+  } satisfies TableStatus
+}
 let ownerId = 0
 let cleanups: (() => void)[] = []
 
@@ -311,6 +324,88 @@ describe('Beacon casino', () => {
     await nextTick()
     expect(table.view.querySelector('h1')?.textContent).toBe('Triple Spin')
     expect(api.playTable).not.toHaveBeenCalled()
+  })
+
+  it('lets an offline Main guest review a checked pool that can cover the current pick', async () => {
+    api.readTable.mockRejectedValue(new Error('The beacon table is offline.'))
+    const east = guestPool('east')
+    const pools = shallowReactive<OtherPools>({
+      old: { ...east, receiptVault: { ...east.receiptVault, beacon: { games: 2, depositFeeBps: 50, withdrawalFeeBps: 75 } } },
+      busy: { ...east, busy: true },
+      paused: { ...east, admissionPause: 'unsupported-proof' },
+      east,
+    })
+    const table = await mount(BeaconTableView, false, '/?game=coin', pools)
+    const link = () => table.view.querySelector<HTMLAnchorElement>('.live-pause a')
+    await vi.waitFor(() => expect(link()?.getAttribute('href')).toBe('/lanes/east/?game=coin'))
+    expect(table.text()).toContain('Live table unavailable')
+    expect(table.text()).not.toContain('Same house edge')
+    expect(table.button('Live')?.disabled).toBe(true)
+    await table.submit('Lottery')
+    expect(link()).toBeNull()
+    pools.east = guestPool('east', 160_000)
+    await vi.waitFor(() => expect(link()?.getAttribute('href')).toBe('/lanes/east/?game=lottery'))
+    expect(table.router.currentRoute.value.fullPath).toBe('/?game=lottery')
+    expect(api.playTable).not.toHaveBeenCalled()
+    expect(api.resumeTable).not.toHaveBeenCalled()
+  })
+
+  it('keeps stale operator rejection out of new guest recommendations after Main goes offline', async () => {
+    const main = guestPool('primary')
+    api.readTable.mockResolvedValue({
+      ...main, available: false, admissionPause: 'recovery-only', settlementDelayed: true, busy: true,
+      draw: { round: 34_757_129, delayed: true, issue: 'unsupported-proof' },
+    })
+    const west = guestPool('west', 100_000, 'http://different.test')
+    const pools = shallowReactive<OtherPools>({
+      rejected: guestPool('rejected', 100_000, 'http://operator.test/shared'),
+      edge: { ...west, edgeBps: 200 },
+      'wrong-network': { ...west, receiptVault: { ...west.receiptVault, network: 'mutinynet' } },
+      'same-vault': { ...west, receiptVault: { ...west.receiptVault, controlAssetId: main.receiptVault.controlAssetId } },
+    })
+    const table = await mount(BeaconTableView, false, '/?game=coin', pools)
+    const link = () => table.view.querySelector('.live-pause a[href^="/lanes/"]')
+    await vi.waitFor(() => expect(table.text()).toContain('Live wagers paused'))
+    expect(link()).toBeNull()
+    api.readTable.mockRejectedValue(new Error('The beacon table is offline.'))
+    await table.submit('Check again')
+    await vi.waitFor(() => expect(table.text()).toContain('Live table unavailable'))
+    expect(link()).toBeNull()
+    pools.west = west
+    await vi.waitFor(() => expect(link()?.getAttribute('href')).toBe('/lanes/west/?game=coin'))
+  })
+
+  it.each(['offline', 'recovery-only'] as const)('links a guest to another pool’s share view when Main is %s', async state => {
+    if (state === 'offline') api.readTable.mockRejectedValue(new Error('The beacon table is offline.'))
+    else api.readTable.mockResolvedValue({
+      ...guestPool('primary'), admissionPause: 'recovery-only', settlementDelayed: true, busy: true,
+      draw: { round: 34_757_129, delayed: true, issue: 'unsupported-proof' },
+    })
+    const west = guestPool('west', 100_000, 'http://different.test')
+    const pool = await mount(BeaconPoolView, false, '/pool', { west })
+    const link = () => pool.view.querySelector<HTMLAnchorElement>('a[href="/lanes/west/pool"]')
+    await vi.waitFor(() => expect(link()?.textContent?.trim()).toBe('Review west pool →'))
+    expect(pool.router.currentRoute.value.fullPath).toBe('/pool')
+    expect(api.depositTable).not.toHaveBeenCalled()
+    expect(api.resumeLiquidity).not.toHaveBeenCalled()
+  })
+
+  it('keeps receipt links and a saved LP transfer on Main during recovery', async () => {
+    api.readTable.mockResolvedValue({
+      ...guestPool('primary'), admissionPause: 'recovery-only', liquidityPending: true,
+    })
+    const pools = { west: guestPool('west', 100_000, 'http://different.test') }
+    const pool = await mount(BeaconPoolView, true, '/pool', pools)
+    await vi.waitFor(() => expect(pool.button('Resume pool transfer')?.disabled).toBe(false))
+    expect(pool.view.querySelector('a[href^="/lanes/"]')).toBeNull()
+
+    api.readTable.mockRejectedValue(new Error('The beacon table is offline.'))
+    const order = 'c'.repeat(64)
+    vi.stubGlobal('fetch', vi.fn(async () => Response.json({ status: 'pending' })))
+    const table = await mount(BeaconTableView, false, '/#receipt/' + order, pools)
+    await vi.waitFor(() => expect(table.text()).toContain('Live table unavailable'))
+    expect(table.view.querySelector('a[href^="/lanes/"]')).toBeNull()
+    expect(table.router.currentRoute.value.hash).toBe('#receipt/' + order)
   })
 
   it('offers Live only when available and retains the game during wallet setup', async () => {

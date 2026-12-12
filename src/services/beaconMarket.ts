@@ -1,7 +1,7 @@
 import { arcadeApi } from './arcadeLane'
 import { drawProofFor } from './drawProof'
 import { guestRequest } from './guestRequest'
-import { poolRenewalSchedule, WATCH_REFRESH_MS, type PoolRenewalWatch } from 'arkade-coinflip'
+import { poolRenewalSchedule, reportedPoolWatch, type PoolRenewalWatch } from 'arkade-coinflip'
 import { fundedBeaconExposure, gameForBet, maxBeaconStake, MIN_STAKE, settlementDelayed, type FlipReceipt } from 'arkade-coinflip/beacon-market'
 import type { BeaconSettlementIssue } from 'arkade-coinflip/beacon-vault'
 import type { PoolGameDescriptor, PoolGameSnapshot } from 'arkade-coinflip/dist/pool-game-vault.js'
@@ -15,23 +15,10 @@ export interface VaultRenewalInfo {
   watch?: Pick<PoolRenewalWatch, 'status' | 'checkedAt'>
 }
 
-function reportedWatch(state: PublicState, snapshot: PoolGameSnapshot): VaultRenewalInfo['watch'] {
-  const watch = state.renewalWatch
-  if (watch?.version !== 1 || watch.txid !== snapshot.outpoint.txid || watch.vout !== 0 ||
-      watch.phase !== snapshot.phase || state.snapshot?.outpoint?.txid !== watch.txid ||
-      state.snapshot.outpoint.vout !== 0 || state.snapshot.phase !== watch.phase) return
-  const { status, checkedAt } = watch
-  if (status === 'keeper-only' || status === 'checking') return { status }
-  if (status === 'retrying' && checkedAt === undefined) return { status }
-  if (status !== 'registered' && status !== 'retrying' && status !== 'stale') return
-  if (!checkedAt || !Number.isSafeInteger(checkedAt) || checkedAt < 1 || checkedAt > Date.now() + 60_000) return
-  return { status: status === 'registered' && Date.now() - checkedAt >= WATCH_REFRESH_MS ? 'stale' : status, checkedAt }
-}
-
 function renewalInfo(snapshot: PoolGameSnapshot, state: PublicState): VaultRenewalInfo | undefined {
   const { outpoint } = snapshot
   if (outpoint?.vout !== 0 || !/^[a-f0-9]{64}$/.test(outpoint.txid)) return
-  const head = { txid: outpoint.txid, funded: snapshot.phase === 'funded', watch: reportedWatch(state, snapshot) }
+  const head = { txid: outpoint.txid, funded: snapshot.phase === 'funded', watch: reportedPoolWatch(state, snapshot) }
   try { return { ...head, schedule: poolRenewalSchedule(snapshot) } }
   catch { return { ...head, schedule: { kind: 'unknown' } } }
 }

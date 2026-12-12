@@ -15,6 +15,22 @@ export interface PoolRenewalWatch {
   checkedAt?: number
 }
 
+type WatchTarget = { outpoint: { txid: string; vout: number }; phase: PoolRenewalWatch['phase'] }
+
+export function reportedPoolWatch(state: { renewalWatch?: PoolRenewalWatch; snapshot: WatchTarget | null },
+  snapshot: WatchTarget, now = Date.now()): Pick<PoolRenewalWatch, 'status' | 'checkedAt'> | undefined {
+  const watch = state.renewalWatch
+  if (watch?.version !== 1 || watch.txid !== snapshot.outpoint.txid || watch.vout !== 0 || snapshot.outpoint.vout !== 0 ||
+      watch.phase !== snapshot.phase || state.snapshot?.outpoint?.txid !== watch.txid ||
+      state.snapshot.outpoint.vout !== 0 || state.snapshot.phase !== watch.phase) return
+  const { status, checkedAt } = watch
+  if (status === 'keeper-only' || status === 'checking') return { status }
+  if (status === 'retrying' && checkedAt === undefined) return { status }
+  if (status !== 'registered' && status !== 'retrying' && status !== 'stale') return
+  if (!checkedAt || !Number.isSafeInteger(checkedAt) || checkedAt < 1 || checkedAt > now + 60_000) return
+  return { status: status === 'registered' && now - checkedAt >= WATCH_REFRESH_MS ? 'stale' : status, checkedAt }
+}
+
 export function poolRenewalLead(recoveryMarginSeconds: number) {
   if (!Number.isSafeInteger(recoveryMarginSeconds) || recoveryMarginSeconds < 2400 || recoveryMarginSeconds > 33553920) {
     throw new RangeError('Invalid pool recovery margin')

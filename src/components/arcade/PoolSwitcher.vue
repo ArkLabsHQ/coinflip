@@ -4,7 +4,7 @@
     <a v-for="id in ids" :key="id" :aria-current="id === poolId ? 'true' : undefined"
       :href="id === poolId ? undefined : poolLink(id, route.path, route.query.game)" :data-pool="id">
       {{ id === 'primary' ? 'Main' : id }}
-      <small v-if="id !== poolId" :class="{ open: states[id] === 'Open' }">{{ states[id] || 'Checking…' }}</small>
+      <small v-if="id !== poolId">{{ label(id) }}</small>
     </a>
   </nav>
 </template>
@@ -14,74 +14,106 @@ import { inject, onMounted, onScopeDispose, reactive, ref } from 'vue'
 import { useRoute } from 'vue-router'
 import { apiRoot, poolId, poolLink, poolPrefix, validPool } from '@/services/arcadeLane'
 import { projectTable } from '@/services/beaconMarket'
-import { otherPoolsKey } from '@/services/otherPools'
+import { observePoolOperator, operatorRefused, otherPoolsKey } from '@/services/otherPools'
 
 const route = useRoute()
 const pools = inject(otherPoolsKey, {})
 const ids = ref([poolId])
 const states = reactive<Record<string, string>>({})
-const controller = new AbortController()
-let timer: ReturnType<typeof setTimeout>
-let revision = 0
+const checking = new Map<string, AbortController>()
+let discovery: AbortController | undefined
+let registryTimer: ReturnType<typeof setTimeout>
+let statusTimer: ReturnType<typeof setTimeout>
 
-async function get(path: string) {
+function label(id: string) {
+  if (states[id] === 'Ready' && operatorRefused(pools, pools[id])) return 'Review'
+  return states[id] || 'Checking…'
+}
+async function get(path: string, signal: AbortSignal) {
   const response = await fetch(apiRoot + path, { cache: 'no-store',
-    signal: AbortSignal.any([controller.signal, AbortSignal.timeout(6000)]) })
+    signal: AbortSignal.any([signal, AbortSignal.timeout(6000)]) })
   if (!response.ok) throw new Error('Pool unavailable')
   return response.json()
 }
-async function check(id: string, generation: number) {
+async function check(id: string) {
+  checking.get(id)?.abort()
+  const request = new AbortController()
+  checking.set(id, request)
   try {
-    const table = projectTable(await get(poolPrefix(id) + '/api/beacon'))
-    if (generation !== revision || controller.signal.aborted || document.hidden) return
+    const table = projectTable(await get(poolPrefix(id) + '/api/beacon', request.signal))
+    if (request.signal.aborted || document.hidden) return
+    observePoolOperator(pools, table)
     if (table.available && !table.busy && !table.settlementDelayed && !table.admissionPause) pools[id] = table
     else delete pools[id]
     states[id] = table.admissionPause === 'recovery-only' ? 'Recovery only'
       : table.settlementDelayed || table.admissionPause ? 'Paused' : table.missingSnapshot === 'unconfigured' ? 'Unfunded'
-      : !table.available ? 'Offline' : table.busy ? 'In play' : 'Open'
+      : !table.available ? 'Offline' : table.busy ? 'In play'
+      : table.receiptVault?.beacon.admissionProof === 1 ? 'Ready' : 'Review'
   } catch {
-    if (generation !== revision || controller.signal.aborted) return
+    if (request.signal.aborted || document.hidden) return
     delete pools[id]
     states[id] = 'Offline'
+  } finally {
+    if (checking.get(id) === request) checking.delete(id)
   }
-}
-function clearPools() {
-  for (const id of ids.value) delete pools[id]
 }
 function refresh() {
-  if (!document.hidden) {
-    revision++
-    for (const id of ids.value) if (id !== poolId) void check(id, revision)
-  }
-  timer = setTimeout(refresh, 12000)
+  if (document.hidden) return
+  for (const id of ids.value) if (id !== poolId) void check(id)
+  statusTimer = setTimeout(refresh, 12000)
 }
 async function discover() {
+  if (document.hidden) return
+  registryTimer = setTimeout(() => { void discover() }, 30000)
+  discovery?.abort()
+  const request = new AbortController()
+  discovery = request
   try {
-    const { lanes } = await get('/api/lanes')
+    const { lanes } = await get('/api/lanes', request.signal)
     if (!Array.isArray(lanes) || !lanes.every(validPool) || !lanes.includes('primary')) throw new Error('Missing pool list')
-    if (controller.signal.aborted) return
-    ids.value = [...new Set<string>([...lanes, poolId])]
-    if (ids.value.length > 1) refresh()
-  } catch {
-    if (!controller.signal.aborted) timer = setTimeout(discover, 15000)
-  }
+    if (request.signal.aborted || document.hidden) return
+    const next = new Set<string>([...lanes, poolId])
+    const added = [...next].filter(id => !ids.value.includes(id))
+    for (const id of ids.value) {
+      if (next.has(id)) continue
+      checking.get(id)?.abort()
+      checking.delete(id)
+      delete pools[id]
+      delete states[id]
+    }
+    ids.value = [...next]
+    for (const id of added) void check(id)
+  } catch { /* Keep known links while the registry is unreachable. */ }
+}
+function stopPolling() {
+  clearTimeout(registryTimer)
+  clearTimeout(statusTimer)
+  discovery?.abort()
+  for (const request of checking.values()) request.abort()
+  checking.clear()
 }
 function visibility() {
-  if (document.hidden) clearPools()
-  else if (ids.value.length > 1) {
-    clearTimeout(timer)
-    refresh()
+  stopPolling()
+  if (document.hidden) {
+    for (const id of ids.value) {
+      delete pools[id]
+      delete states[id]
+    }
+    return
   }
+  refresh()
+  void discover()
 }
 onMounted(() => {
   document.addEventListener('visibilitychange', visibility)
-  void discover()
+  window.addEventListener('online', visibility)
+  visibility()
 })
 onScopeDispose(() => {
-  controller.abort()
   document.removeEventListener('visibilitychange', visibility)
-  clearTimeout(timer)
-  clearPools()
+  window.removeEventListener('online', visibility)
+  stopPolling()
+  for (const id of ids.value) delete pools[id]
 })
 </script>
 
@@ -110,7 +142,6 @@ onScopeDispose(() => {
 .pool-switch a[aria-current] { border-color: var(--brass); color: var(--brass); pointer-events: none; }
 .pool-switch a:hover { background: var(--surface-hover); }
 .pool-switch small { margin-left: 6px; color: var(--muted); }
-.pool-switch .open { color: var(--green-lit); }
 @media (max-width: 580px) {
   .pool-switch { margin-top: 6px; flex-wrap: wrap; font-size: 13px; gap: 6px; }
   .pool-switch a { padding-inline: 10px; }

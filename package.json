@@ -18,6 +18,7 @@
     "test:duel": "node scripts/test-duel.mjs",
     "test:arcade": "node scripts/test-arcade.mjs",
     "test:arcade:draws": "node scripts/test-arcade-draws.mjs",
+    "audit:mutinynet": "node scripts/audit-pools.mjs",
     "benchmark:mutinynet": "node scripts/benchmark-mutinynet.mjs",
     "test:live": "vitest run --config vitest.live.config.ts",
     "build:server": "npm run build:deps && npm run build -w arkade-coinflip-server",

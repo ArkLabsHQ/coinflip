@@ -95,11 +95,14 @@ async function settlementNotice() {
     const { lanes } = await api('lanes')
     const spare = lanes.find(name => name !== 'primary')
     if (spare) {
-      await page.locator('[data-pool="' + spare + '"]').filter({ hasText: 'Open' }).waitFor()
+      await page.locator('[data-pool="' + spare + '"]').filter({ hasText: 'Review' }).waitFor()
       const alternative = page.locator('.pool-alternative a')
       assert.equal(await alternative.count(), 0, 'Same signer may reject proofs on both pools')
       state = { ...state, settlementIssue: 'proof-unavailable' }
       await button(page, 'Check again').click()
+      await page.getByText('Waiting for a verified draw from Quicknet.', { exact: false }).waitFor()
+      assert.equal(await alternative.count(), 0, 'A relay failure must not clear the known refusal')
+      await page.reload({ waitUntil: 'domcontentloaded' })
       await alternative.waitFor()
       assert.equal(await alternative.getAttribute('href'), '/lanes/' + spare + '/?game=slots')
       await button(page, 'Coinflip').click()
@@ -665,8 +668,14 @@ async function independentPool() {
     }
     await page.reload()
     const link = page.locator('[data-pool="' + id + '"]')
-    await link.filter({ hasText: 'Open' }).click()
-    await page.waitForURL(base + '/')
+    await link.filter({ hasText: other.descriptor.beacon.admissionProof === 1 ? 'Ready' : 'Review' }).waitFor()
+    if (other.descriptor.beacon.admissionProof === 1) {
+      const review = page.locator('.live-pause a[href^="/lanes/"]')
+      await review.waitFor()
+      assert.equal(await review.getAttribute('href'), '/lanes/' + id + '/?game=slots')
+      await review.click()
+    } else await link.click()
+    await page.waitForURL(base + (other.descriptor.beacon.admissionProof === 1 ? '/?game=slots' : '/'))
     const network = page.waitForResponse(base + '/api/network')
     await fund(page)
     assert.equal((await network).status(), 200)
@@ -709,7 +718,10 @@ async function fullArcade() {
 }
 
 try {
-  if (independentOnly) await independentPool()
+  if (independentOnly) {
+    await independentPool()
+    await settlementNotice()
+  }
   else if (liquidityOnly) {
     const page = await openTable(1440)
     await fund(page)

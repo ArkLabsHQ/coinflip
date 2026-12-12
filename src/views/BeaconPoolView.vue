@@ -19,6 +19,7 @@
         </div>
         <RouterLink v-if="status?.missingSnapshot === 'unconfigured' && !statusError" class="casino-link" to="/">Play practice games</RouterLink>
         <button v-else-if="poolNotice.retry" type="button" class="casino-secondary" @click="refresh">Retry</button>
+        <a v-if="recoveryReview" class="casino-link" :href="poolLink(recoveryReview.id, '/pool')">Review {{ recoveryReview.id }} pool →</a>
       </section>
       <div v-else-if="status" class="casino-pool-overview">
         <div class="casino-pool-hero">
@@ -102,6 +103,7 @@
           New wagers and deposits are paused. You can still withdraw shares when the pool is ready.
         </p>
         <p v-else-if="!poolNotice && status?.reason" class="casino-message" role="status">{{ status.reason }}</p>
+        <a v-if="!poolNotice && recoveryReview" class="casino-link" :href="poolLink(recoveryReview.id, '/pool')">Review {{ recoveryReview.id }} pool →</a>
         <p v-if="!poolNotice" class="casino-muted casino-form-note">{{ withdrawing ? 'Share value changes with the pool’s results.' : 'Shares gain value when the pool wins and can lose value when players win.' }}</p>
         <div v-if="txid" class="casino-transaction" role="status">
           <strong>{{ completion }}</strong>
@@ -132,7 +134,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, defineAsyncComponent, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, inject, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import VaultRenewal from '@/components/arcade/VaultRenewal.vue'
 import PoolPosition from '@/components/arcade/PoolPosition.vue'
@@ -140,6 +142,8 @@ import PoolActivity from '@/components/arcade/PoolActivity.vue'
 import LiveDrawStatus from '@/components/arcade/LiveDrawStatus.vue'
 import { formatAmount, needsCoinRenewal, parseSats, percentage, useBeaconTable, type TableAction } from '@/composables/useBeaconTable'
 import type { ShareLotOutpoint } from '@/services/beaconLiquidity'
+import { poolId, poolLink } from '@/services/arcadeLane'
+import { otherPoolsKey, usePoolReview } from '@/services/otherPools'
 import { quoteVaultDeposit, quoteVaultWithdrawal } from 'arkade-coinflip/token-vault'
 import { POOL_SHARE_UNITS_PER_SAT } from 'arkade-coinflip'
 
@@ -158,6 +162,14 @@ const review = ref<string>()
 const quoteChanged = ref(false)
 const txid = ref('')
 const completion = ref('')
+const reviewPool = usePoolReview(inject(otherPoolsKey, {}), status)
+const recoveryReview = computed(() => {
+  const market = status.value
+  if (poolId !== 'primary' || initialized.value || wallet.value || pending.value || renewing.value ||
+      market?.pending || market?.liquidityPending || review.value || txid.value || actionError.value) return
+  return statusError.value || market?.missingSnapshot === 'offline' || market?.admissionPause === 'recovery-only'
+    ? reviewPool() : undefined
+})
 const poolNotice = computed(() => {
   const market = status.value
   if (statusError.value || market?.missingSnapshot === 'offline') {

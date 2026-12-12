@@ -86,13 +86,23 @@
             <p v-if="status.admissionPause === 'recovery-only'">This pool stays open for recovery. Unadmitted orders can be refunded after their deadline.</p>
             <p v-else-if="status.admissionPause === 'unsupported-proof' && !status.settlementDelayed">The operator could not verify the Quicknet signature. Unadmitted orders can be refunded after their deadline.</p>
           </div>
-          <div v-if="alternative" class="pool-alternative">
+          <div v-if="recoveryReview" class="pool-alternative">
+            <a class="casino-link" :href="poolLink(recoveryReview.id, '/', game)">Review {{ recoveryReview.id }} pool →</a>
+          </div>
+          <div v-else-if="alternative" class="pool-alternative">
             <a class="casino-link" :href="poolLink(alternative.id, '/', game)">Review {{ alternative.id === 'primary' ? 'Main' : alternative.id }} pool →</a>
             <p>Same house edge · up to {{ formatAmount(alternative.limit) }} sats for this pick. Review your selection there. Existing wagers stay here.</p>
           </div>
           <div class="live-pause-actions">
             <RouterLink class="casino-link" to="/pool">View pool</RouterLink>
             <button type="button" class="casino-text-button" :disabled="checkingLive" @click="checkLive">{{ checkingLive ? 'Checking…' : 'Check again' }}</button>
+          </div>
+        </div>
+        <div v-else-if="recoveryReview" class="live-pause">
+          <strong role="status">Live table unavailable</strong>
+          <div class="live-pause-actions">
+            <a class="casino-link" :href="poolLink(recoveryReview.id, '/', game)">Review {{ recoveryReview.id }} pool →</a>
+            <button type="button" class="casino-text-button" :disabled="checkingLive" @click="checkLive">{{ checkingLive ? 'Checking…' : 'Retry' }}</button>
           </div>
         </div>
         <form class="casino-form" @submit.prevent="submit">
@@ -178,7 +188,7 @@
         <p v-else-if="!practice && !livePaused && status?.reason" class="casino-message" role="status">{{ status.reason }}</p>
         <p v-else-if="!practice && !livePaused && status?.busy" class="casino-message" role="status">A batch is settling. Unfilled stakes can be refunded after 45 seconds.</p>
         <p v-else-if="!capacityNotice" class="casino-muted casino-form-note">{{ practice ? 'Live Quicknet draws. Practice spends no sats.' : 'Gross payout includes your stake.' }}</p>
-        <p v-if="practice && statusError" class="casino-message" role="status">
+        <p v-if="practice && statusError && !recoveryReview" class="casino-message" role="status">
           Live table unavailable.
           <button type="button" class="casino-text-button" @click="refresh">Retry</button>
         </p>
@@ -272,8 +282,8 @@
 <script setup lang="ts">
 import { computed, defineAsyncComponent, inject, nextTick, onBeforeUnmount, watch, ref, shallowRef } from 'vue'
 import { useRouter } from 'vue-router'
-import { otherPoolsKey, openPoolFor } from '@/services/otherPools'
-import { poolLink } from '@/services/arcadeLane'
+import { otherPoolsKey, openPoolFor, usePoolReview } from '@/services/otherPools'
+import { poolId, poolLink } from '@/services/arcadeLane'
 import { formatAmount, needsCoinRenewal, parseSats, useBeaconTable } from '@/composables/useBeaconTable'
 import { useRecentPlays } from '@/composables/useRecentPlays'
 import { useWagerHistory } from '@/composables/useWagerHistory'
@@ -419,7 +429,17 @@ const renewalMinimum = computed(() => {
 })
 const locked = computed(() => flipping.value || (!practice.value && pending.value) || renewing.value)
 const pools = inject(otherPoolsKey, {})
-const alternative = computed(() => status.value && !locked.value && !pending.value && !statusError.value
+const reviewPool = usePoolReview(pools, status)
+const recoveryReview = computed(() => {
+  const market = status.value
+  if (poolId !== 'primary' || initialized.value || wallet.value || locked.value || pending.value ||
+      ticket.value || market?.pending || market?.liquidityPending || lookupBusy.value || lookupInput.value.trim() ||
+      lastReceipt.value || actionError.value || recovered.value || showDuel.value || router.currentRoute.value.hash) return
+  return statusError.value || market?.missingSnapshot === 'offline' || market?.admissionPause === 'recovery-only'
+    ? reviewPool({ code: code.value, stake: validStake.value }) : undefined
+})
+const alternative = computed(() => status.value && status.value.admissionPause !== 'recovery-only' &&
+  !locked.value && !pending.value && !statusError.value
   ? openPoolFor(pools, status.value, code.value, validStake.value) : undefined)
 const adjustmentDisabled = computed(() => locked.value || !validStake.value ||
   maximum.value === undefined || maximum.value < minimum.value)

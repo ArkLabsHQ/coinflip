@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createApp } from 'vue'
 import { poolFromPath, poolLink, poolPrefix } from '@/services/arcadeLane'
+import { otherPoolsKey, type OtherPools } from '@/services/otherPools'
 import PoolSwitcher from './PoolSwitcher.vue'
 
 vi.mock('vue-router', () => ({ useRoute: () => ({ path: '/', query: { game: 'dice' } }) }))
@@ -41,6 +42,34 @@ describe('Independent pool selection', () => {
       expect(container.querySelector('[data-pool="east"]')?.textContent).toContain('Checking')
       expect(container.querySelector('[data-pool="primary"]')?.getAttribute('href')).toBeNull()
       expect(fetch).toHaveBeenCalledTimes(3)
+    } finally { app.unmount() }
+  })
+
+  it('keeps paused pools reachable without offering them for new wagers', async () => {
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+      if (url === '/api/lanes') return Response.json({ lanes: ['primary', 'east', 'west'] })
+      if (!['/lanes/east/api/beacon', '/lanes/west/api/beacon'].includes(url)) throw new Error('Unexpected request')
+      return Response.json({
+        descriptor: { controlAssetId: 'test', beacon: { games: 2, admissionProof: 1 }, maxStakeBps: 2000, minHouseEdgeBps: 100 },
+        snapshot: { navSats: '500000', supply: '1000000', readyForOperations: true, phase: 'idle' },
+        admissionPause: url.includes('east') ? 'recovery-only' : 'unsupported-proof',
+        recent: [],
+      })
+    }))
+    const pools: OtherPools = {}
+    const container = document.createElement('div')
+    const app = createApp(PoolSwitcher).provide(otherPoolsKey, pools)
+    app.mount(container)
+    try {
+      const east = () => container.querySelector('[data-pool="east"]')
+      const west = () => container.querySelector('[data-pool="west"]')
+      await vi.waitFor(() => {
+        expect(east()?.textContent).toContain('Recovery only')
+        expect(west()?.textContent).toContain('Paused')
+      })
+      expect(east()?.getAttribute('href')).toBe('/lanes/east/?game=dice')
+      expect(west()?.getAttribute('href')).toBe('/lanes/west/?game=dice')
+      expect(pools).toEqual({})
     } finally { app.unmount() }
   })
 })

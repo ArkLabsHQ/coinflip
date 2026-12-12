@@ -8,6 +8,7 @@ const root = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const compilerCommit = 'e8a463b13e907c86359873f19dd9a1ebb0b1df5e'
 // Changes to a funded program require a new version and a recovery path.
 const fundedPrograms = {
+  quicknet_check: 'sha256:acbaadf4d98a5623842830ec4014e5f04296aea81ec228c1fe7275b832e6b4ce',
   beacon_arcade_checked: 'sha256:00fa17975cdb33da2ac42b10289cb84213bba845db44c5080fd8227ef5d1dfc6',
   beacon_member: 'sha256:ce7aece579755bbe59f4bcd491b70f89fc5ab2d3344cb00b1c444f819cd9a289',
   beacon_order: 'sha256:583aaa19d6834632d79ce1d4ccddd5cd0abc18cf7027daf60aa7d731903d28a5',

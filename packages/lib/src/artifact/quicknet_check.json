@@ -1,0 +1,246 @@
+{
+  "formatVersion": 1,
+  "contractName": "QuicknetCheck",
+  "constructorInputs": [
+    {
+      "name": "recipient",
+      "type": "ScriptPubKey"
+    }
+  ],
+  "functions": [
+    {
+      "name": "check",
+      "arkade": {
+        "inputs": [
+          {
+            "name": "proof",
+            "type": "bytes"
+          }
+        ],
+        "asm": [
+          "OP_INSPECTNUMINPUTS",
+          "1",
+          "OP_NUMEQUAL",
+          "OP_IF",
+          "OP_INSPECTNUMOUTPUTS",
+          "3",
+          "OP_NUMEQUAL",
+          "OP_ELSE",
+          "OP_0",
+          "OP_ENDIF",
+          "OP_IF",
+          "0",
+          "0",
+          "OP_INSPECTINPUTPACKET",
+          "OP_NIP",
+          "OP_NOT",
+          "OP_ELSE",
+          "OP_0",
+          "OP_ENDIF",
+          "OP_IF",
+          "0",
+          "OP_INSPECTPACKET",
+          "OP_NIP",
+          "OP_NOT",
+          "OP_ELSE",
+          "OP_0",
+          "OP_ENDIF",
+          "OP_VERIFY",
+          "0",
+          "OP_INSPECTOUTPUTSCRIPTPUBKEY",
+          "OP_SWAP",
+          "<recipient.version>",
+          "<recipient.program>",
+          "OP_ROT",
+          "OP_EQUAL",
+          "OP_ROT",
+          "OP_ROT",
+          "OP_NUMEQUAL",
+          "OP_BOOLAND",
+          "OP_IF",
+          "0",
+          "OP_INSPECTOUTPUTVALUE",
+          "0",
+          "OP_INSPECTINPUTVALUE",
+          "OP_NUMEQUAL",
+          "OP_ELSE",
+          "OP_0",
+          "OP_ENDIF",
+          "OP_VERIFY",
+          "1",
+          "OP_INSPECTOUTPUTVALUE",
+          "0",
+          "OP_NUMEQUAL",
+          "OP_IF",
+          "2",
+          "OP_INSPECTOUTPUTVALUE",
+          "0",
+          "OP_NUMEQUAL",
+          "OP_ELSE",
+          "OP_0",
+          "OP_ENDIF",
+          "OP_VERIFY",
+          "34757129",
+          "OP_DUP",
+          "0",
+          "OP_GREATERTHAN",
+          "OP_IF",
+          "OP_DUP",
+          "2147483647",
+          "OP_LESSTHANOREQUAL",
+          "OP_ELSE",
+          "OP_0",
+          "OP_ENDIF",
+          "OP_VERIFY",
+          "OP_OVER",
+          "OP_SIZE",
+          "OP_NIP",
+          "48",
+          "OP_NUMEQUALVERIFY",
+          "0x1383cf0f2896adee7eb8b5f01fcad3912212c437e0073e911fb90022d3e760183c8c4b450b6a0a6c3ac6a5776a2d1064510d1fec758c921cc22b0e17e63aaf4bcb5ed66304de9cf809bd274ca73bab4af5a6e9c76a4bc09e76eae8991ef5ece45a",
+          "OP_SWAP",
+          "8",
+          "OP_NUM2BIN",
+          "OP_REVERSEBYTES",
+          "OP_SHA256",
+          "OP_2",
+          "OP_PICK",
+          "OP_ROT",
+          "OP_ROT",
+          "OP_SWAP",
+          "OP_CHECKSIGFROMSTACK",
+          "OP_VERIFY",
+          "45",
+          "OP_INSPECTPACKET",
+          "OP_VERIFY",
+          "OP_SWAP",
+          "OP_EQUAL"
+        ]
+      },
+      "leaves": [
+        {
+          "name": "check",
+          "witness": [
+            {
+              "name": "operatorSig",
+              "type": "signature",
+              "encoding": "schnorr-64",
+              "injected": true
+            }
+          ],
+          "asm": [
+            "<OPERATOR_KEY:check>",
+            "OP_CHECKSIG"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "refund",
+      "arkade": {
+        "inputs": [],
+        "asm": [
+          "OP_INSPECTNUMINPUTS",
+          "1",
+          "OP_NUMEQUAL",
+          "OP_IF",
+          "OP_INSPECTNUMOUTPUTS",
+          "3",
+          "OP_NUMEQUAL",
+          "OP_ELSE",
+          "OP_0",
+          "OP_ENDIF",
+          "OP_IF",
+          "0",
+          "0",
+          "OP_INSPECTINPUTPACKET",
+          "OP_NIP",
+          "OP_NOT",
+          "OP_ELSE",
+          "OP_0",
+          "OP_ENDIF",
+          "OP_IF",
+          "0",
+          "OP_INSPECTPACKET",
+          "OP_NIP",
+          "OP_NOT",
+          "OP_ELSE",
+          "OP_0",
+          "OP_ENDIF",
+          "OP_VERIFY",
+          "0",
+          "OP_INSPECTOUTPUTSCRIPTPUBKEY",
+          "OP_SWAP",
+          "<recipient.version>",
+          "<recipient.program>",
+          "OP_ROT",
+          "OP_EQUAL",
+          "OP_ROT",
+          "OP_ROT",
+          "OP_NUMEQUAL",
+          "OP_BOOLAND",
+          "OP_IF",
+          "0",
+          "OP_INSPECTOUTPUTVALUE",
+          "0",
+          "OP_INSPECTINPUTVALUE",
+          "OP_NUMEQUAL",
+          "OP_ELSE",
+          "OP_0",
+          "OP_ENDIF",
+          "OP_VERIFY",
+          "1",
+          "OP_INSPECTOUTPUTVALUE",
+          "0",
+          "OP_NUMEQUAL",
+          "OP_IF",
+          "2",
+          "OP_INSPECTOUTPUTVALUE",
+          "0",
+          "OP_NUMEQUAL",
+          "OP_ELSE",
+          "OP_0",
+          "OP_ENDIF",
+          "OP_VERIFY",
+          "45",
+          "OP_INSPECTPACKET",
+          "OP_NIP",
+          "OP_NOT"
+        ]
+      },
+      "leaves": [
+        {
+          "name": "refund",
+          "witness": [
+            {
+              "name": "operatorSig",
+              "type": "signature",
+              "encoding": "schnorr-64",
+              "injected": true
+            }
+          ],
+          "asm": [
+            "<OPERATOR_KEY:refund>",
+            "OP_CHECKSIG"
+          ]
+        }
+      ]
+    }
+  ],
+  "codeHash": "sha256:acbaadf4d98a5623842830ec4014e5f04296aea81ec228c1fe7275b832e6b4ce",
+  "source": {
+    "entry": "quicknet_check.ark",
+    "files": {
+      "@arkade-os/spellbook/lib/quicknet.ark": "pragma arkade >=0.2.0 <0.4.0;\n\nlibrary Quicknet {\n  function timeOfRound(int round) int {\n    require(round > 0 && round <= 2147483647, \"Quicknet round range\");\n    return 1692803367 + (round - 1) * 3;\n  }\n\n  function requireFuture(int round) {\n    require(!checkTime(timeOfRound(round)), \"Quicknet round already due\");\n  }\n\n  function verify(int round, bytes proof) {\n    require(round > 0 && round <= 2147483647, \"Quicknet round range\");\n    require(size(proof) == 48, \"Quicknet proof length\");\n    bytes key = 0x1383cf0f2896adee7eb8b5f01fcad3912212c437e0073e911fb90022d3e760183c8c4b450b6a0a6c3ac6a5776a2d1064510d1fec758c921cc22b0e17e63aaf4bcb5ed66304de9cf809bd274ca73bab4af5a6e9c76a4bc09e76eae8991ef5ece45a;\n    bytes digest = sha256(reverseBytes(int2bytes(round, 8)));\n    require(checkSigFromStack(signature(proof), key, digest), \"invalid Quicknet proof\");\n  }\n}\n",
+      "quicknet_check.ark": "pragma arkade ^0.3.0;\nimport { Quicknet } from \"@arkade-os/spellbook/lib/quicknet.ark\";\n\ncontract QuicknetCheck(ScriptPubKey recipient) {\n  private function payBack() {\n    require(tx.numInputs == 1 && tx.numOutputs == 3 && !tx.inputs[0].packet.has(0) && !tx.packet.has(0), \"single plain input\");\n    require(tx.outputs[0].script == recipient && tx.outputs[0].value == tx.inputs[0].value, \"fixed recipient\");\n  }\n\n  @allow(output-script-unchecked, \"only the zero value extension and anchor\")\n  function check(bytes proof) {\n    payBack();\n    require(tx.outputs[1].value == 0 && tx.outputs[2].value == 0, \"tail\");\n    Quicknet.verify(34757129, proof);\n    require(tx.packet(45) == proof, \"publish proof\");\n  }\n\n  @allow(output-script-unchecked, \"only the zero value extension and anchor\")\n  function refund() {\n    payBack();\n    require(tx.outputs[1].value == 0 && tx.outputs[2].value == 0, \"tail\");\n    require(!tx.packet.has(45), \"no proof on refund\");\n  }\n}\n"
+    }
+  },
+  "compiler": {
+    "name": "arkadec",
+    "version": "0.3.0",
+    "options": {
+      "optimize": true
+    }
+  },
+  "fingerprint": "sha256:13ef7f54585bf0577b2b644203e4e85a7a6416dc6b0311b7290649986c54a33c"
+}

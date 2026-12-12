@@ -496,9 +496,15 @@ export interface BeaconSettlementAttempt {
   issue?: BeaconSettlementIssue
 }
 
+function unsupportedQuicknet(error: unknown) {
+  return error instanceof Error && /INVALID_ARK_PSBT.*opcode=OP_CHECKSIGFROMSTACK\b.*unsupported pubkey scheme/i.test(error.message)
+}
+
 export async function executeBeaconStep(client: Client, descriptor: PoolGameDescriptor,
   relayOptions?: QuicknetReadOptions & {
     expectedRound?: number
+    recoveryOnly?: boolean
+    onAdmissionProof?: (outcome: 'accepted' | 'rejected') => void
     onSettlement?: (attempt: BeaconSettlementAttempt) => void
     onDrawProof?: (head: { txid: string; vout: number; round: number; signature: string }) => void
   }): Promise<Step> {
@@ -527,9 +533,8 @@ export async function executeBeaconStep(client: Client, descriptor: PoolGameDesc
       settled = await builder.send()
     } catch (error) {
       relayOptions?.signal?.throwIfAborted()
-      const message = error instanceof Error ? error.message : ''
       const issue = failure === 'proof-failed' && error instanceof QuicknetProofUnavailableError && error.round === batch.round ? 'proof-unavailable'
-        : failure === 'submission-failed' && /INVALID_ARK_PSBT.*opcode=OP_CHECKSIGFROMSTACK\b.*unsupported pubkey scheme/i.test(message)
+        : failure === 'submission-failed' && unsupportedQuicknet(error)
           ? 'unsupported-proof' : undefined
       relayOptions?.onSettlement?.({ ...attempt, outcome: issue ?? failure, issue })
       if (expected !== undefined) throw error
@@ -543,14 +548,27 @@ export async function executeBeaconStep(client: Client, descriptor: PoolGameDesc
   }
   if (expected !== undefined) return { action: 'waiting', drawAtMs }
   let expired: BeaconOrder | undefined
-  if (head && !batch && poolGameSnapshot(head).readyForOperations) {
+  if (head && !batch && !relayOptions?.recoveryOnly && poolGameSnapshot(head).readyForOperations) {
     const plan = await chooseOrders(client, descriptor, Number(head.state.navSats))
     const { selected } = plan
     expired = plan.expired
     if (selected.length) {
       // The next round strictly after two seconds is 3–5 whole seconds ahead.
       // Admission still has to pass the contract's operator-time check.
-      const result = await buildBeaconAdmission(client, descriptor, head, selected, futureRound(clock(), 2)).send()
+      const admission = buildBeaconAdmission(client, descriptor, head, selected, futureRound(clock(), 2))
+      let result
+      try {
+        result = await admission.send()
+      } catch (error) {
+        relayOptions?.signal?.throwIfAborted()
+        if (descriptor.beacon.admissionProof !== 1 || !unsupportedQuicknet(error)) throw error
+        relayOptions?.onAdmissionProof?.('rejected')
+        // A full batch can end selection before the first expired order is visible.
+        const refundable = expired ?? await firstRefund(client, descriptor)
+        if (refundable) return sendRefund(client, descriptor, refundable)
+        throw error
+      }
+      if (descriptor.beacon.admissionProof === 1) relayOptions?.onAdmissionProof?.('accepted')
       return { action: 'admitted', txid: result.txid }
     }
   } else expired = await firstRefund(client, descriptor)

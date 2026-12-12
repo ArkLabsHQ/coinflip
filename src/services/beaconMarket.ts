@@ -43,6 +43,7 @@ export interface TableStatus {
   renewal?: VaultRenewalInfo
   poolEvidence?: PoolEvidence
   available: boolean
+  admissionPause?: 'unsupported-proof' | 'recovery-only'
   settlementDelayed?: boolean
   draw?: {
     round: number
@@ -74,11 +75,12 @@ export interface TableStatus {
   liquidityPending?: boolean
 }
 export interface PublicState {
+  admissionPause?: TableStatus['admissionPause']
   renewalWatch?: PoolRenewalWatch
   drawProof?: unknown
   settlementIssue?: BeaconSettlementIssue
   settlementIssueAt?: number
-  status?: 'unconfigured' | 'ready' | 'busy' | 'delayed' | 'unavailable'
+  status?: 'unconfigured' | 'ready' | 'busy' | 'delayed' | 'unavailable' | 'paused'
   descriptor: PoolGameDescriptor | null
   snapshot: PoolGameSnapshot | null
   recent: FlipReceipt[]
@@ -128,7 +130,9 @@ export function projectTable(state: PublicState, snapshot = state.snapshot, acco
     }
     return { ...unavailable, pending, reason: 'No Arcade vault is open on this network.' }
   }
-  if (!snapshot) return { ...unavailable, pending, liquidityPending, receiptVault: descriptor, shareAssetId: descriptor.shareAssetId,
+  const admissionPause = state.admissionPause === 'unsupported-proof' ? 'unsupported-proof'
+    : direct || state.admissionPause === 'recovery-only' || state.status === 'paused' ? 'recovery-only' : undefined
+  if (!snapshot) return { ...unavailable, pending, admissionPause, liquidityPending, receiptVault: descriptor, shareAssetId: descriptor.shareAssetId,
     edgeBps: descriptor.minHouseEdgeBps, missingSnapshot: 'indexing', reason: 'Waiting for the indexed vault.' }
   const navSats = Number(snapshot.navSats), maxStakeSats = maxBeaconStake(navSats, descriptor.maxStakeBps)
   const sameBatch = snapshot.phase === 'funded' && snapshot.batch && state.snapshot?.batch?.round === snapshot.batch.round &&
@@ -150,7 +154,7 @@ export function projectTable(state: PublicState, snapshot = state.snapshot, acco
     : issue === 'proof-unavailable' ? 'Waiting for a verified draw from Quicknet. The original round stays locked.'
       : 'Settlement is delayed. New wagers and pool transfers are paused. Saved tickets can still be checked.'
   return {
-    receiptVault: descriptor,
+    receiptVault: descriptor, admissionPause,
     poolHead: snapshot.outpoint?.txid,
     renewal: inconsistent ? undefined : renewalInfo(snapshot, state),
     poolEvidence: snapshot.outpoint && !inconsistent ? { descriptor, snapshot } : undefined,

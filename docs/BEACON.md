@@ -201,6 +201,20 @@ During active play or a manual resume, the browser can advance the queue directl
 
 An unfilled ticket can also be returned directly with `refundExpiredBeaconOrder(client, descriptor, orderTxid)` after its deadline. This returns the full stake to the ticket's original payout script without spending the vault.
 
+### When a pool cannot verify Quicknet
+
+A batch spends one shared vault output. Until that batch settles, its vault cannot accept another batch or change LP ownership. A renewal preserves the same obligation. Deleting the database or skipping the draw cannot release this output. Other vaults have independent control assets and can continue if their own operator accepts the proof.
+
+The keeper records `admissionPause` by control asset in SQLite across restarts. On an original vault without an admission check, an unsupported proof puts it in `recovery-only` even after settlement. Keep its descriptor, keys, receipts, data volume, executor and keeper available. The app stops new wagers and deposits. The keeper retries the original settlement and returns expired, unadmitted orders. LPs can withdraw once the vault is idle and eligible. The pause cannot rewrite a deployed contract.
+
+On a checked vault, an unsupported proof during admission leaves the tickets outside the vault. New funding pauses. The keeper can retry existing eligible tickets and process expired refunds even when a full batch fails. A successful checked admission or settlement clears this hold. If there are no eligible tickets left, time alone does not reopen the pool.
+
+### MutinyNet compatibility check
+
+After `npm run build:server`, run `node scripts/check-quicknet-operator.mjs` to validate the original deployment and print a separate test address. This default is read-only. The script pins the bootstrap and derives the return script from the verified pool descriptor. It never funds the check or creates a pool.
+
+With separate authorization, send exactly 1,000 plain faucet sats to that address. Use `inspect TXID:VOUT` to check the indexed funding, then `check TXID:VOUT` to submit the fixed proof. Recheck with `inspect` after indexing or an ambiguous response. Only `verified` shows that the indexed spend published the required signature for round 34,757,129. An address or submission ID alone says nothing about proof acceptance. After a definitive rejection and reconciliation of the unspent output, `refund TXID:VOUT` returns the same amount to the same address without a proof. A refund never counts as success. Both spends require a working operator. A successful check tests that operator path at that moment and does not settle the original wager or lift a hold.
+
 ## Pending orders
 
 The receipt endpoint retains `status: "pending"` until it finds a settlement or refund. A pending response may also contain `admission` with `orderTxid`, `round`, zero-based `slot`, `stakeSats` and selection `code`. An unknown ID or lagging index can return pending without an admission. No pending record enters the settled receipt database.

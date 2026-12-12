@@ -51,7 +51,7 @@
     #notice { overflow-wrap: anywhere }
     #executor-detail:empty { display: none }
     #executor-detail { display: block; margin-top: .2rem; overflow-wrap: anywhere }
-    #settlement-issue:empty, #proof-recovery:empty, #settlement-attempts:empty { margin: 0 }
+    #admission-issue:empty, #settlement-issue:empty, #proof-recovery:empty, #settlement-attempts:empty { margin: 0 }
     #settlement-issue { color: #ffb6a4 }
     #notice:not(:empty) { border-left: 2px solid var(--green); padding: .45rem .7rem; margin-top: 1rem; background: var(--panel) }
     #notice[data-error="true"] { border-color: #ffb6a4 }
@@ -82,6 +82,7 @@
       <p class="muted" id="vault-detail"></p>
       <p id="settlement-issue" role="status"></p>
       <p class="muted" id="proof-recovery" role="status"></p>
+      <p class="muted" id="admission-issue" role="status"></p>
       <p class="muted" id="settlement-attempts" role="status"></p>
     </section>
     <section aria-labelledby="wallet-title">
@@ -292,6 +293,11 @@
     set('settlement-issue', fundedRound && issue
       ? 'Round ' + round.toLocaleString() + ' is pending. ' + issue : '')
     set('proof-recovery', fundedRound ? proofRecoveryMessages.get(state?.proofRecovery) ?? '' : '')
+    set('admission-issue', state?.admissionPause === 'recovery-only'
+      ? 'Recovery only. This vault no longer accepts new wagers. Keep its data and keeper running for settlement, refunds and withdrawals.'
+      : state?.admissionPause === 'unsupported-proof'
+        ? 'Quicknet verification failed. New wagers are paused. The keeper can still refund expired orders and retry existing orders.'
+        : '')
     set('settlement-attempts', fundedRound ? settlementAttemptSummary(state.settlementAttempts, snapshot) : '')
     const resuming = state?.status === 'initializing'
     byId('setup').hidden = !state || !['unconfigured', 'initializing'].includes(state.status)

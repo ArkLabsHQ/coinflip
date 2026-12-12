@@ -34,9 +34,10 @@ async function check(id: string, generation: number) {
   try {
     const table = projectTable(await get(poolPrefix(id) + '/api/beacon'))
     if (generation !== revision || controller.signal.aborted || document.hidden) return
-    if (table.available && !table.busy && !table.settlementDelayed) pools[id] = table
+    if (table.available && !table.busy && !table.settlementDelayed && !table.admissionPause) pools[id] = table
     else delete pools[id]
-    states[id] = table.settlementDelayed ? 'Paused' : table.missingSnapshot === 'unconfigured' ? 'Unfunded'
+    states[id] = table.admissionPause === 'recovery-only' ? 'Recovery only'
+      : table.settlementDelayed || table.admissionPause ? 'Paused' : table.missingSnapshot === 'unconfigured' ? 'Unfunded'
       : !table.available ? 'Offline' : table.busy ? 'In play' : 'Open'
   } catch {
     if (generation !== revision || controller.signal.aborted) return

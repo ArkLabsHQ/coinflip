@@ -44,7 +44,7 @@
         <header class="theatre-top">
           <h1 id="game-title">{{ current.title }}</h1>
           <div class="table-actions">
-            <div class="draw-source"><span class="casino-dot" :class="{ 'is-live': practice ? !!practiceResult : liveReady }"></span>{{ practice || liveReady ? 'drand Quicknet' : status?.settlementDelayed ? 'Delayed' : !status && !statusError ? 'Connecting…' : 'Offline' }}</div>
+            <div class="draw-source"><span class="casino-dot" :class="{ 'is-live': practice ? !!practiceResult : liveReady }"></span>{{ practice || liveReady ? 'drand Quicknet' : status?.settlementDelayed ? 'Delayed' : livePaused ? 'Paused' : !status && !statusError ? 'Connecting…' : 'Offline' }}</div>
             <button v-if="game === 'coin'" type="button" class="casino-secondary duel-trigger" aria-haspopup="dialog"
               :aria-expanded="showDuel" @click="duelOpen = true">Challenge a friend</button>
           </div>
@@ -78,11 +78,13 @@
           <button type="button" :aria-pressed="!practice" :disabled="renewing || !canViewLive" @click="setPractice(false)">Live</button>
           <button type="button" :aria-pressed="practice" :disabled="renewing" @click="setPractice(true)">Practice</button>
         </div>
-        <div v-if="status?.settlementDelayed" class="live-pause">
+        <div v-if="status && livePaused" class="live-pause">
           <div role="status">
             <strong>Live wagers paused</strong>
-            <p v-if="status.draw">All six games in this pool share one vault. It must settle round {{ formatAmount(status.draw.round) }} before accepting new wagers.</p>
-            <p v-if="status.reason">{{ status.reason }}</p>
+            <p v-if="status.settlementDelayed && status.draw">All six games in this pool share one vault. Round {{ formatAmount(status.draw.round) }} still needs to settle.</p>
+            <p v-if="status.settlementDelayed && status.reason">{{ status.reason }}</p>
+            <p v-if="status.admissionPause === 'recovery-only'">This pool stays open for recovery. Unadmitted orders can be refunded after their deadline.</p>
+            <p v-else-if="status.admissionPause === 'unsupported-proof' && !status.settlementDelayed">The operator could not verify the Quicknet signature. Unadmitted orders can be refunded after their deadline.</p>
           </div>
           <div v-if="alternative" class="pool-alternative">
             <a class="casino-link" :href="poolLink(alternative.id, '/', game)">Review {{ alternative.id === 'primary' ? 'Main' : alternative.id }} pool →</a>
@@ -173,14 +175,14 @@
         </p>
 
         <p v-else-if="!practice && button.label === 'Adjust stake'" class="casino-message" role="status">Your wallet can’t fund this amount. Use Max or choose a different stake.</p>
-        <p v-else-if="!practice && !status?.settlementDelayed && status?.reason" class="casino-message" role="status">{{ status.reason }}</p>
-        <p v-else-if="!practice && !status?.settlementDelayed && status?.busy" class="casino-message" role="status">A batch is settling. Unfilled stakes can be refunded after 45 seconds.</p>
+        <p v-else-if="!practice && !livePaused && status?.reason" class="casino-message" role="status">{{ status.reason }}</p>
+        <p v-else-if="!practice && !livePaused && status?.busy" class="casino-message" role="status">A batch is settling. Unfilled stakes can be refunded after 45 seconds.</p>
         <p v-else-if="!capacityNotice" class="casino-muted casino-form-note">{{ practice ? 'Live Quicknet draws. Practice spends no sats.' : 'Gross payout includes your stake.' }}</p>
         <p v-if="practice && statusError" class="casino-message" role="status">
           Live table unavailable.
           <button type="button" class="casino-text-button" @click="refresh">Retry</button>
         </p>
-        <p v-else-if="practice && status && !status.settlementDelayed && !status.available && status.reason" class="casino-muted">{{ status.reason }}</p>
+        <p v-else-if="practice && status && !livePaused && !status.available && status.reason" class="casino-muted">{{ status.reason }}</p>
       </section>
     </div>
 
@@ -334,7 +336,8 @@ function gameFromQuery(value: unknown): ArcadeGame {
 const game = ref(gameFromQuery(router.currentRoute.value.query.game ?? (showDuel.value ? 'coin' : 'slots')))
 const current = computed(() => games[game.value])
 const preferredPractice = ref<boolean>()
-const liveReady = computed(() => !!status.value?.available && !status.value.settlementDelayed && !statusError.value)
+const livePaused = computed(() => !!(status.value?.settlementDelayed || status.value?.admissionPause))
+const liveReady = computed(() => !!status.value?.available && !livePaused.value && !statusError.value)
 const canViewLive = computed(() => liveReady.value || !!(status.value?.settlementDelayed || status.value?.pending || ticket.value || lastReceipt.value || recovered.value || actionError.value))
 const practice = computed({
   get: () => !canViewLive.value || (preferredPractice.value ?? !(status.value?.pending || ticket.value)),
@@ -408,7 +411,7 @@ const gross = computed(() => {
 })
 const flipping = computed(() => practice.value ? drawingPractice.value : running.value)
 const renewing = ref(false)
-const needsRenewal = computed(() => !practice.value && !!gross.value && !canFund.value &&
+const needsRenewal = computed(() => !practice.value && !livePaused.value && !!gross.value && !canFund.value &&
   needsCoinRenewal(status.value?.funding, validStake.value, true))
 const renewalMinimum = computed(() => {
   const wager = validStake.value ?? 0
@@ -546,7 +549,7 @@ const button = computed(() => {
   if (practice.value) return { disabled: gross.value === undefined, label: game.value === 'coin' ? 'Flip practice coin' : current.value.action }
   if (pending.value) return { disabled: true, label: 'Waiting for wallet…' }
   if (status.value?.pending) return { disabled: true, label: 'Wager in progress' }
-  if (status.value?.settlementDelayed) return { disabled: true, label: 'Wagers unavailable' }
+  if (livePaused.value) return { disabled: true, label: 'Wagers unavailable' }
   if (!liveReady.value) return { disabled: true, label: status.value || statusError.value ? 'Table unavailable' : 'Checking table…' }
   if (maximum.value !== undefined && (maximum.value < minimum.value || (validStake.value ?? 0) > maximum.value)) {
     return { disabled: true, label: 'Above pool limit' }

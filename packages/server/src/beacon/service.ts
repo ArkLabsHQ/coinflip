@@ -14,7 +14,8 @@ export interface BeaconPublicState {
   descriptor: PoolGameDescriptor | null
   snapshot: PoolGameSnapshot | null
   recent: FlipReceipt[]
-  status: 'unconfigured' | 'ready' | 'busy' | 'delayed' | 'unavailable'
+  status: 'unconfigured' | 'ready' | 'busy' | 'delayed' | 'unavailable' | 'paused'
+  admissionPause?: 'unsupported-proof' | 'recovery-only'
   drawProof?: QuicknetProofRecord
   renewalWatch?: PoolRenewalWatch
   settlementIssue?: BeaconSettlementAttempt['issue']
@@ -36,6 +37,7 @@ export class BeaconService {
   private nextMaintenance = 0
   private drawAtMs?: number
   private verifiedDraw?: { txid: string; record: QuicknetProofRecord }
+  private admissionHold?: { id: string; held: boolean; dirty: boolean }
   private lastAttempt?: BeaconSettlementAttempt & { observedAt: number }
   private ledger?: { head: string; result: ReturnType<typeof readPoolActivity> }
   private registering = false
@@ -53,7 +55,7 @@ export class BeaconService {
     private readonly wallet: Wallet,
     private readonly pool: Pick<SQLitePoolRepository, 'bootstrap' | 'activeRenewal'>,
     private readonly reader: Pick<PoolAdapter, 'read'>,
-    private readonly receipts: Pick<SQLiteBeaconReceipts, 'receipt' | 'recent' | 'save'> & Partial<Pick<SQLiteBeaconReceipts, 'proofStore' | 'recordSettlementAttempt' | 'settlementAttempts'>>,
+    private readonly receipts: Pick<SQLiteBeaconReceipts, 'receipt' | 'recent' | 'save'> & Partial<Pick<SQLiteBeaconReceipts, 'proofStore' | 'recordSettlementAttempt' | 'settlementAttempts' | 'admissionHeld' | 'setAdmissionHeld'>>,
     private readonly maintain: (canStart?: PoolRenewalGate) => Promise<void>,
     private readonly executor?: BeaconExecutorConfig & { fetch?: typeof globalThis.fetch },
   ) {}
@@ -90,6 +92,29 @@ export class BeaconService {
     return draw && draw.txid === txid && draw.record.round === round ? draw.record : undefined
   }
 
+  private async admissionPause(descriptor: PoolGameDescriptor): Promise<BeaconPublicState['admissionPause']> {
+    const id = descriptor.controlAssetId
+    if (this.admissionHold?.id !== id) {
+      let held
+      try { held = await this.receipts.admissionHeld?.(id) ?? false }
+      catch (error) {
+        this.logError(error)
+        return 'recovery-only'
+      }
+      if (this.admissionHold?.id !== id) this.admissionHold = { id, held, dirty: false }
+    }
+    if (this.admissionHold.held) return descriptor.beacon.admissionProof === 1 ? 'unsupported-proof' : 'recovery-only'
+  }
+
+  private holdAdmissions(descriptor: PoolGameDescriptor, held: boolean) {
+    const id = descriptor.controlAssetId
+    if (this.admissionHold?.id === id && this.admissionHold.held === held && !this.admissionHold.dirty) return
+    this.view = undefined
+    const hold = { id, held, dirty: true }
+    this.admissionHold = hold
+    void this.receipts.setAdmissionHeld?.(id, held).then(() => { hold.dirty = false }, error => this.logError(error))
+  }
+
   private async readState(): Promise<BeaconPublicState> {
     const descriptor = await this.descriptor()
     if (!descriptor) return { status: 'unconfigured', descriptor: null, snapshot: null, recent: [] }
@@ -103,11 +128,12 @@ export class BeaconService {
         const outcome = latest && snapshot.phase === 'funded' && snapshot.batch?.round === latest.round &&
           snapshot.outpoint.txid === latest.txid && snapshot.outpoint.vout === latest.vout ? latest.outcome : undefined
         const settlementIssue = outcome === 'unsupported-proof' || outcome === 'proof-unavailable' ? outcome : undefined
-        const status = snapshot.phase === 'idle' ? 'ready'
+        const admissionPause = await this.admissionPause(descriptor)
+        const status = snapshot.phase === 'idle' ? admissionPause ? 'paused' : 'ready'
           : settlementIssue === 'unsupported-proof' || (snapshot.batch && settlementDelayed(snapshot.batch.round)) ? 'delayed' : 'busy'
         const drawProof = snapshot.phase === 'funded' && snapshot.batch && snapshot.outpoint.vout === 0
           ? this.drawProof(snapshot.outpoint.txid, snapshot.batch.round) : undefined
-        return { status, descriptor, snapshot, recent, drawProof, settlementIssue,
+        return { status, descriptor, snapshot, recent, drawProof, settlementIssue, admissionPause,
           renewalWatch: this.renewalWatch(descriptor, snapshot),
           settlementIssueAt: settlementIssue ? this.lastAttempt?.observedAt ?? saved?.lastAt : undefined }
       }
@@ -176,7 +202,15 @@ export class BeaconService {
       }
       if (await this.pool.activeRenewal()) return false
       if (this.executor) this.registerRenewals(descriptor, this.executor)
+      const pause = await this.admissionPause(descriptor)
+      if (this.admissionHold?.dirty && this.admissionHold.id === descriptor.controlAssetId) {
+        this.holdAdmissions(descriptor, this.admissionHold.held)
+      }
       const result = await executeBeaconStep(await this.connect(), descriptor, {
+        recoveryOnly: pause === 'recovery-only',
+        onAdmissionProof: outcome => {
+          if (descriptor.beacon.admissionProof === 1) this.holdAdmissions(descriptor, outcome === 'rejected')
+        },
         proofStore: this.receipts.proofStore,
         onDrawProof: ({ txid, vout, round, signature }) => {
           if (vout !== 0 || this.drawProof(txid, round)) return
@@ -186,12 +220,14 @@ export class BeaconService {
         onSettlement: attempt => {
           const observedAt = Math.floor(Date.now() / 1000)
           this.lastAttempt = { ...attempt, observedAt }
+          if (attempt.outcome === 'unsupported-proof') this.holdAdmissions(descriptor, true)
           this.view = undefined
           // The local SQLite write runs synchronously. A failed diagnostic must never block a refund or payout.
           void this.receipts.recordSettlementAttempt?.(attempt, observedAt).catch(() => {})
         },
       })
       this.drawAtMs = result.drawAtMs
+      if (result.action === 'settled' && descriptor.beacon.admissionProof === 1) this.holdAdmissions(descriptor, false)
       if (result.receipts?.length) await this.receipts.save(result.receipts)
       if (result.action !== 'waiting') this.view = undefined
       this.priorError = undefined

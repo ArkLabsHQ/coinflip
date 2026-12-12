@@ -203,14 +203,27 @@ describe('Beacon casino', () => {
 
   it('keeps recovery and practice available while a delayed settlement blocks new live bets', async () => {
     api.readTable.mockResolvedValue({
-      ...ready, available: false, settlementDelayed: true, busy: true, pending: 'saved', reason: 'Settlement is delayed.',
+      ...ready, available: false, settlementDelayed: true, admissionPause: 'recovery-only', busy: true, pending: 'saved',
+      reason: 'Settlement is delayed.',
     })
     const table = await mount(BeaconTableView)
     await vi.waitFor(() => expect(table.view.querySelector('.draw-source')?.textContent).toContain('Delayed'))
+    expect(table.text()).toContain('Settlement is delayed.')
     expect(table.button('Practice')?.disabled).toBe(false)
     expect(table.button('Wager in progress')?.disabled).toBe(true)
     await table.submit('Resume pending wager')
     expect(api.resumeTable).toHaveBeenCalledOnce()
+    expect(api.playTable).not.toHaveBeenCalled()
+  })
+
+  it('pauses new wagers after a proof rejection while Practice stays open', async () => {
+    api.readTable.mockResolvedValue({ ...ready, admissionPause: 'unsupported-proof' })
+    const table = await mount(BeaconTableView)
+    await vi.waitFor(() => expect(table.text()).toContain('The operator could not verify the Quicknet signature.'))
+    expect(table.text()).toContain('Unadmitted orders can be refunded after their deadline.')
+    expect(table.button('Live')?.disabled).toBe(true)
+    await table.submit('Spin reels')
+    expect(requestProof).toHaveBeenCalledOnce()
     expect(api.playTable).not.toHaveBeenCalled()
   })
 
@@ -254,7 +267,8 @@ describe('Beacon casino', () => {
     const link = () => table.view.querySelector('.pool-alternative a')
     await vi.waitFor(() => expect(link()?.getAttribute('href')).toBe('/lanes/east/?game=coin'))
     expect(table.text()).toContain('Existing wagers stay here')
-    for (const bad of [{ busy: true }, { settlementDelayed: true }, { available: false }, { edgeBps: 200 },
+    for (const bad of [{ busy: true }, { settlementDelayed: true }, { admissionPause: 'recovery-only' },
+      { available: false }, { edgeBps: 200 },
       { receiptVault: vault }, { receiptVault: { ...other!, network: 'mutinynet' } }]) {
       pools.east = { ...open, ...bad } as TableStatus
       await nextTick()
@@ -274,6 +288,13 @@ describe('Beacon casino', () => {
     pools.east = { ...open, receiptVault: { ...other!, operatorUrl: 'http://different.test' } }
     await nextTick()
     expect(link()).not.toBeNull()
+    api.readTable.mockResolvedValue({ ...arcade, receiptVault: vault, admissionPause: 'unsupported-proof' })
+    await table.submit('Check again')
+    await vi.waitFor(() => expect(table.text()).toContain('The operator could not verify the Quicknet signature.'))
+    expect(link()).not.toBeNull()
+    pools.east = open
+    await nextTick()
+    expect(link()).toBeNull()
     expect(api.playTable).not.toHaveBeenCalled()
   })
 
@@ -863,6 +884,21 @@ describe('Beacon casino', () => {
     freshStatus.resolve({ ...ready, navSats: 510_000 })
     await vi.waitFor(() => expect(pool.text()).toContain('deposit-tx'))
     expect(pool.text()).toContain('510,000')
+  })
+
+  it.each(['unsupported-proof', 'recovery-only'] as const)('allows withdrawal from an idle %s pool', async admissionPause => {
+    api.readTable.mockResolvedValue({ ...ready, admissionPause })
+    api.withdrawTable.mockResolvedValue('withdraw-tx')
+    const pool = await mount(BeaconPoolView)
+    await vi.waitFor(() => expect(pool.text()).toContain('New wagers and deposits are paused.'))
+    expect(pool.button('Deposit')?.disabled).toBe(true)
+    expect(pool.button('Withdraw')?.getAttribute('aria-pressed')).toBe('true')
+    expect(pool.text()).toContain('Pool equity')
+    await pool.submit('Max this lot')
+    await pool.submit('Review withdrawal')
+    await pool.submit('Confirm withdrawal')
+    expect(api.withdrawTable).toHaveBeenCalledExactlyOnceWith(wallet, 25_000_000_000n, 24_812n, largestLot)
+    expect(api.depositTable).not.toHaveBeenCalled()
   })
 
   it('totals all share lots and submits the selected smaller lot with its reviewed payout', async () => {

@@ -11,7 +11,7 @@ import { registerBeaconRenewals } from 'arkade-coinflip/dist/beacon-executor.js'
 import { readPoolLotCosts } from 'arkade-coinflip/dist/pool-activity.js'
 import { bootstrapPool, poolGameSnapshot, createPoolFreshInput, createPoolGameVault, readPoolGamePosition, type PoolBootstrapJournal } from 'arkade-coinflip/dist/pool-game-vault.js'
 import { expect, it, vi } from 'vitest'
-import { readTable, resumeLiquidity, withdrawTable } from './beaconTable'
+import { depositTable, playTable, readTable, resumeLiquidity, withdrawTable } from './beaconTable'
 import { depositVaultLiquidity, pendingVaultLiquidity, recoverVaultLiquidity, vaultLiquidityCoins, withdrawVaultLiquidity } from './beaconLiquidity'
 
 it('preserves LP fee accounting and replays the approved native transaction after interrupted finalization', async () => {
@@ -67,11 +67,26 @@ it('preserves LP fee accounting and replays the approved native transaction afte
     const vault = createPoolGameVault(client, descriptor)
     const network = globalThis.fetch
     let serving = true
+    let admissionPause: 'unsupported-proof' | 'recovery-only' | undefined
     vi.stubGlobal('fetch', (input: RequestInfo | URL, init?: RequestInit) => {
       if (!String(input).endsWith('/api/beacon')) return network(input, init)
-      return Promise.resolve(serving ? Response.json({ descriptor, snapshot, recent: [] }) : new Response(null, { status: 503 }))
+      return Promise.resolve(serving ? Response.json({ descriptor, snapshot, recent: [], admissionPause }) : new Response(null, { status: 503 }))
     })
     expect((await readTable(member)).shareAssetId).toBe(descriptor.shareAssetId)
+    const progress = vi.fn()
+    const noFunding = vi.spyOn(member.arkProvider, 'submitTx')
+    try {
+      for (const reason of ['unsupported-proof', 'recovery-only'] as const) {
+        admissionPause = reason
+        await expect(playTable(member, 500, 'heads', progress)).rejects.toThrow('paused')
+        await expect(depositTable(member, 1000)).rejects.toThrow('paused')
+        expect(await readTable(member)).toMatchObject({ admissionPause: reason, available: true, busy: false })
+      }
+      expect(noFunding).not.toHaveBeenCalled()
+      expect(progress).not.toHaveBeenCalled()
+      expect(await pendingVaultLiquidity(member, descriptor)).toBe(false)
+    } finally { noFunding.mockRestore() }
+    admissionPause = undefined
     const initial = { nav: BigInt(snapshot.navSats), supply: BigInt(snapshot.supply) }
     const deposit = quoteVaultDeposit(initial.nav, initial.supply, 10_000n, 150)
     await expect(depositVaultLiquidity(member, client, descriptor, 10_000n, deposit.mintedShares + 1n)).rejects.toThrow('minimum shares')
@@ -94,6 +109,7 @@ it('preserves LP fee accounting and replays the approved native transaction afte
     serving = false
     const offline = await readTable(memberWallet)
     expect(offline.liquidityPending).toBe(true)
+    expect(offline.admissionPause).toBe('recovery-only')
     await expect(resumeLiquidity(memberWallet)).resolves.toEqual({ txid: interrupted, refunded: false })
     expect(await pendingVaultLiquidity(memberWallet, descriptor)).toBe(false)
     const afterDeposit = await readPoolGamePosition(vault, descriptor, memberWallet.indexerProvider)
@@ -127,6 +143,8 @@ it('preserves LP fee accounting and replays the approved native transaction afte
 
     const requested = deposit.mintedShares / 2n
     const withdrawal = quoteVaultWithdrawal(deposit.nextNavSats, deposit.nextSupply, requested, 123)
+    serving = true
+    admissionPause = 'recovery-only'
     const { shareLots } = await readTable(memberWallet)
     expect(shareLots).toEqual([expect.objectContaining({ shares: deposit.mintedShares, ready: true })])
     const submitTx = memberWallet.arkProvider.submitTx.bind(memberWallet.arkProvider)

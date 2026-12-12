@@ -10,7 +10,7 @@ import {
 import { createTestWallet, fundWallet, regtest, sleep } from './helpers'
 import { waitForIndexedResult, waitForVaultHead } from './test-helpers/await-beacon-index'
 
-it('fills six slots within exposure limits, admits a deferred lottery and skips unread orders when full', async () => {
+it('refunds an expired order after guarded admission fails, then settles the eligible batches', async () => {
   const url = regtest.ark
   expect(['localhost', '127.0.0.1', '[::1]']).toContain(new URL(url).hostname)
   const wallets: Wallet[] = []
@@ -30,12 +30,13 @@ it('fills six slots within exposure limits, admits a deferred lottery and skips 
     const { descriptor, snapshot } = await bootstrapPool(founder, {
       name: 'Arcade batch selection regtest', network: 'regtest', operatorUrl: url, initialNavSats: String(initialNav),
       operatorFeeBps: 0, minHouseEdgeBps: edgeBps, maxStakeBps: exposureBps,
-      beacon: { games: 2, depositFeeBps: 50, withdrawalFeeBps: 75 },
+      beacon: { games: 2, depositFeeBps: 50, withdrawalFeeBps: 75, admissionProof: 1 },
     }, { load: async () => journal, save: async next => { journal = structuredClone(next) } })
     const vault = createPoolGameVault(keeper, descriptor)
     const head = (txid: string) =>
       waitForVaultHead(() => readPoolGamePosition(vault, descriptor, founder.indexerProvider), { txid, vout: 0 })
-    expect((await head(snapshot.outpoint.txid)).state.navSats).toBe(BigInt(initialNav))
+    const originalHead = await head(snapshot.outpoint.txid)
+    expect(originalHead.state.navSats).toBe(BigInt(initialNav))
 
     const readQueue = () => discoverBeaconOrders(keeper, descriptor)
     const waitForOrder = (id: string) => waitForIndexedResult(
@@ -66,7 +67,34 @@ it('fills six slots within exposure limits, admits a deferred lottery and skips 
     expect(left).toBe(516)
     expect(laterCoins).toHaveLength(5)
 
-    const admit = await executeBeaconStep(keeper, descriptor)
+    const refundStake = 500
+    const expiring = await stageBeaconOrder(bettor, player, descriptor, refundStake, 0, async () => {}, 3)
+    const expired = await waitForOrder(expiring)
+    const remaining = expired.expires * 1000 + 1000 - Date.now()
+    if (remaining > 0) await sleep(remaining)
+
+    const onAdmissionProof = jest.fn()
+    const rejection = 'INVALID_ARK_PSBT (1): input 0: failed to execute arkade script: script=1 opcode=OP_CHECKSIGFROMSTACK position=425: unsupported pubkey scheme'
+    const rejectAdmission = jest.spyOn(founder.arkProvider, 'submitTx').mockRejectedValueOnce(new Error(rejection))
+    const refund = await executeBeaconStep(keeper, descriptor, { onAdmissionProof })
+      .finally(() => rejectAdmission.mockRestore())
+    expect(onAdmissionProof.mock.calls).toEqual([['rejected']])
+    expect(refund.action).toBe('refunded')
+    const refundOutput = await waitForIndexedResult('refund output', async () => {
+      const { vtxos } = await founder.indexerProvider.getVtxos({ outpoints: [{ txid: refund.txid!, vout: 0 }], spendableOnly: false })
+      return vtxos.find(({ txid, vout }) => txid === refund.txid && vout === 0)
+    })
+    expect(refundOutput).toMatchObject({ value: refundStake, script: '5120' + hex.encode(expired.ticket.subarray(0, 32)) })
+    expect(await waitForIndexedResult('expired order receipt', () => recoverBeaconReceipt(player, descriptor, expiring)))
+      .toBe('refunded')
+    const afterRefund = await head(snapshot.outpoint.txid)
+    expect(afterRefund.state).toEqual(originalHead.state)
+    expect(afterRefund.coin.value).toBe(originalHead.coin.value)
+    expect((await waitForQueue()).map(order => order.coin.txid)).toEqual(queue.map(order => order.coin.txid))
+
+    onAdmissionProof.mockClear()
+    const admit = await executeBeaconStep(keeper, descriptor, { onAdmissionProof })
+    expect(onAdmissionProof.mock.calls).toEqual([['accepted']])
     expect(admit.action).toBe('admitted')
     const admitted = await head(admit.txid!)
     expect(admitted.state.phase).toBe('funded')

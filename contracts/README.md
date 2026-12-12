@@ -12,6 +12,8 @@ New pools use `beacon_arcade_checked.ark`. Its admission path verifies a fixed, 
 | `contracts/beacon_member.ark` | Owner-authorized staged wallet inputs |
 | `contracts/beacon_order.ark` | Independent funded tickets and refunds after the deadline |
 
+`quicknet_check.ark` tests a published Quicknet signature on a separate, fixed-return output. Both paths pay the entire value to the same script. Only the checked path may publish packet 45. See the [MutinyNet compatibility check](../docs/BEACON.md#mutinynet-compatibility-check).
+
 All spendable programs use a single tweaked operator key. See the [packet layout and trust assumptions](../docs/BEACON.md).
 
 ```mermaid

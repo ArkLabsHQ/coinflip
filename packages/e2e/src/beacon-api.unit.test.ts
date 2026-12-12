@@ -208,7 +208,7 @@ describe('Beacon server lifecycle', () => {
       [{ ...funded, outpoint: { ...funded.outpoint, vout: 1 } }, 'busy'],
       [{ ...funded, outpoint: { ...funded.outpoint, txid: '77'.repeat(32) } }, 'busy'],
       [{ ...funded, batch: { ...funded.batch, round: funded.batch.round + 1 } }, 'busy'],
-      [snapshot, 'ready'],
+      [snapshot, 'paused'],
     ] as const) {
       adapter.read.mockResolvedValue(current)
       now.mockReturnValue(Date.now() + 301)
@@ -239,6 +239,62 @@ describe('Beacon server lifecycle', () => {
       expect(body.settlementAttempts).toMatchObject({ count: 3, outcome: 'submission-failed' })
       expect(text).not.toContain(unclassified.message)
     })
+  })
+
+  it('pauses only the rejecting guarded vault across restarts and clears it on a checked admission', async () => {
+    await pool.beginBootstrap(setup)
+    await pool.finishBootstrap(descriptor)
+    const observe = (proof: 'accepted' | 'rejected') => jest.mocked(executeBeaconStep)
+      .mockImplementationOnce(async (_client, _descriptor, options) => {
+        expect(options?.recoveryOnly).toBe(false)
+        options?.onAdmissionProof?.(proof)
+        return { action: proof === 'accepted' ? 'admitted' : 'refunded' }
+      })
+    expect((await beacon.state()).status).toBe('ready')
+    observe('rejected')
+    await beacon.tick()
+    const paused = { status: 'paused', admissionPause: 'unsupported-proof', snapshot: { phase: 'idle' } }
+    expect(await beacon.state()).toMatchObject(paused)
+    expect(await receipts.admissionHeld(descriptor.controlAssetId)).toBe(true)
+    expect(await receipts.admissionHeld(descriptor.shareAssetId)).toBe(false)
+    beacon.stop()
+    serve()
+    adapter.read.mockResolvedValue({ ...snapshot, outpoint: { txid: '22'.repeat(32), vout: 0 } })
+    for (const [server, path] of [[publicApi, '/api/beacon'], [app, '/api/admin/beacon']] as const) {
+      await request(server).get(path).expect(200).expect(({ body }) => {
+        expect(body).toMatchObject(paused)
+        expect(body).not.toHaveProperty('settlementIssue')
+      })
+    }
+    jest.mocked(executeBeaconStep).mockRejectedValueOnce(new Error('temporary timeout'))
+    await expect(beacon.tick()).rejects.toThrow('temporary timeout')
+    expect(await beacon.state()).toMatchObject(paused)
+    observe('accepted')
+    await beacon.tick()
+    expect(await receipts.admissionHeld(descriptor.controlAssetId)).toBe(false)
+    expect(await beacon.state()).not.toHaveProperty('admissionPause', expect.anything())
+  })
+
+  it('keeps a failed unguarded vault in recovery even after settlement and restart', async () => {
+    const original = { ...descriptor, beacon: setup.beacon }
+    await pool.beginBootstrap(setup)
+    await pool.finishBootstrap(original)
+    const step = jest.mocked(executeBeaconStep)
+    step.mockImplementationOnce(async (_client, _descriptor, options) => {
+      options?.onSettlement?.({ ...snapshot.outpoint, round: 45, outcome: 'unsupported-proof', issue: 'unsupported-proof' })
+      return { action: 'refunded' }
+    })
+    await beacon.tick()
+    beacon.stop()
+    serve()
+    step.mockImplementationOnce(async (_client, _descriptor, options) => {
+      expect(options?.recoveryOnly).toBe(true)
+      return { action: 'settled', receipts: [receipt] }
+    })
+    expect(await beacon.tick()).toBe(true)
+    expect(await beacon.receipt(receipt.orderTxid)).toEqual({ status: 'settled', receipt })
+    expect(await beacon.state()).toMatchObject({ status: 'paused', admissionPause: 'recovery-only', snapshot })
+    expect(maintain).toHaveBeenCalled()
   })
 
   it('keeps a submitted draw pending until indexed and tolerates missing diagnostics', async () => {

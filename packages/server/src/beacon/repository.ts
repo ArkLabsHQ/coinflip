@@ -12,6 +12,9 @@ CREATE TABLE IF NOT EXISTS beacon_receipts (
   UNIQUE (txid, slot)
 );
 CREATE INDEX IF NOT EXISTS beacon_receipts_recent ON beacon_receipts(round DESC, txid, slot);
+CREATE TABLE IF NOT EXISTS beacon_admission_holds (
+  control_asset TEXT PRIMARY KEY
+);
 CREATE TABLE IF NOT EXISTS beacon_proof (
   slot INTEGER PRIMARY KEY CHECK (slot = 1),
   version INTEGER NOT NULL,
@@ -73,6 +76,16 @@ export class SQLiteBeaconReceipts {
           excluded.signature IS NOT beacon_proof.signature))`,
       [proof.version, proof.chainHash, proof.round, proof.signature],
     ),
+  }
+
+  async admissionHeld(controlAssetId: string): Promise<boolean> {
+    return !!await this.db.get('SELECT 1 FROM beacon_admission_holds WHERE control_asset = ?', [controlAssetId])
+  }
+
+  async setAdmissionHeld(controlAssetId: string, held: boolean): Promise<void> {
+    await this.db.run(held
+      ? 'INSERT OR IGNORE INTO beacon_admission_holds (control_asset) VALUES (?)'
+      : 'DELETE FROM beacon_admission_holds WHERE control_asset = ?', [controlAssetId])
   }
 
   async recordSettlementAttempt(attempt: BeaconSettlementAttempt, at: number): Promise<void> {

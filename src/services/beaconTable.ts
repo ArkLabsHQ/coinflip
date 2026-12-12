@@ -149,6 +149,27 @@ function selected(wallet: Wallet) {
   if (!descriptor) throw new Error('Refresh the table before confirming.')
   return descriptor
 }
+async function fundingClient(wallet: Wallet, descriptor: PoolGameDescriptor) {
+  const [connected, market] = await Promise.allSettled([connect(wallet), publicState()])
+  if (connected.status === 'rejected') throw connected.reason
+  const client = connected.value
+  try {
+    if (market.status === 'rejected') throw market.reason
+    const state = market.value
+    if (!state.snapshot || state.descriptor?.controlAssetId !== descriptor.controlAssetId ||
+        state.descriptor.bootstrapTxid !== descriptor.bootstrapTxid || state.descriptor.operatorUrl !== descriptor.operatorUrl ||
+        state.descriptor.network !== descriptor.network || state.descriptor.beacon.admissionProof !== descriptor.beacon.admissionProof) {
+      throw new Error('Pool changed. Refresh before funding.')
+    }
+    if (state.admissionPause || state.status === 'paused' || state.status === 'delayed' || state.status === 'unavailable') {
+      throw new Error('New wagers and deposits are paused for this pool.')
+    }
+    return client
+  } catch (error) {
+    await client.dispose()
+    throw error
+  }
+}
 export function drawProgress(round: number, now: number) {
   if (settlementDelayed(round, now)) return 'Settlement delayed · ticket saved'
   if (now >= timeOfRound(round) * 1000) return 'Waiting for settlement…'
@@ -225,7 +246,12 @@ async function observeOrder(wallet: Wallet, client: arkade.Arkade, key: string, 
       } else {
         try {
           if ((await refundExpiredBeaconOrder(client, descriptor, stage.arkTxid)).action === 'waiting') {
-            await scanBeaconQueue(descriptor, () => executeBeaconStep(client, descriptor))
+            await scanBeaconQueue(descriptor, async () => {
+              const state = descriptor.beacon.admissionProof === 1 ? undefined : await publicState().catch(() => undefined)
+              const recoveryOnly = descriptor.beacon.admissionProof !== 1 &&
+                (!state || state.descriptor?.controlAssetId !== descriptor.controlAssetId || !!state.admissionPause || state.status === 'paused')
+              return executeBeaconStep(client, descriptor, { recoveryOnly })
+            })
           }
         } catch { /* Check the index again if another keeper spent the order first. */ }
       }
@@ -248,7 +274,7 @@ export async function playTable(wallet: Wallet, stake: number, side: Side | numb
         throw new Error('Resume the unconfirmed wager in ' + (other.split(':lane:')[1] || 'Main') + ' first.')
       }
     }
-    const descriptor = selected(wallet), client = await connect(wallet)
+    const descriptor = selected(wallet), client = await fundingClient(wallet, descriptor)
     try {
       const retired = localStorage.getItem(key)
       if (retired) {
@@ -411,8 +437,10 @@ async function liquidity<T>(wallet: Wallet, action: (client: arkade.Arkade, desc
   const client = await connect(wallet)
   try { return await action(client, selected(wallet)) } finally { client.dispose() }
 }
-export function depositTable(wallet: Wallet, sats: number, minimum?: bigint) {
-  return liquidity(wallet, (client, d) => depositVaultLiquidity(wallet, client, d, BigInt(sats), minimum))
+export async function depositTable(wallet: Wallet, sats: number, minimum?: bigint) {
+  const descriptor = selected(wallet), client = await fundingClient(wallet, descriptor)
+  try { return await depositVaultLiquidity(wallet, client, descriptor, BigInt(sats), minimum) }
+  finally { client.dispose() }
 }
 export function withdrawTable(wallet: Wallet, shares: bigint, minimum: bigint, shareLot: ShareLotOutpoint) {
   return liquidity(wallet, (client, d) => withdrawVaultLiquidity(wallet, client, d, shares, minimum, shareLot))

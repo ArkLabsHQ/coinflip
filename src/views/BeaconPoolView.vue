@@ -6,7 +6,7 @@
         <p>Provide Bitcoin for live wagers and own a share of the pool.</p>
       </div>
       <span class="casino-tag">
-        <span class="casino-dot" :class="{ 'is-live': !poolNotice && status?.available && !status.busy }"></span>
+        <span class="casino-dot" :class="{ 'is-live': !poolNotice && status?.available && !status.busy && !status.admissionPause }"></span>
         {{ poolLabel }}
       </span>
     </header>
@@ -50,7 +50,7 @@
         <div v-if="showActions" class="casino-panel-heading">
           <h2 id="pool-action-heading">{{ poolNotice ? 'Pool transfer' : 'Manage shares' }}</h2>
           <div v-if="!poolNotice" class="casino-toggle" role="group" aria-label="Pool action">
-            <button type="button" :aria-pressed="!withdrawing" :disabled="pending || renewing" @click="setAction(false)">Deposit</button>
+            <button type="button" :aria-pressed="!withdrawing" :disabled="pending || renewing || !!status?.admissionPause" @click="setAction(false)">Deposit</button>
             <button type="button" :aria-pressed="withdrawing" :disabled="pending || renewing" @click="setAction(true)">Withdraw</button>
           </div>
         </div>
@@ -98,6 +98,9 @@
         <p v-if="actionError" class="casino-message is-error" role="alert">{{ actionError }}</p>
         <p v-else-if="!poolNotice && status?.settlementDelayed" class="casino-message" role="status">{{ status.reason }}</p>
         <p v-else-if="!poolNotice && status?.busy" class="casino-message" role="status">A batch is settling. Transfers reopen once the pool is ready.</p>
+        <p v-else-if="!poolNotice && status?.admissionPause" class="casino-message" role="status">
+          New wagers and deposits are paused. You can still withdraw shares when the pool is ready.
+        </p>
         <p v-else-if="!poolNotice && status?.reason" class="casino-message" role="status">{{ status.reason }}</p>
         <p v-if="!poolNotice" class="casino-muted casino-form-note">{{ withdrawing ? 'Share value changes with the pool’s results.' : 'Shares gain value when the pool wins and can lose value when players win.' }}</p>
         <div v-if="txid" class="casino-transaction" role="status">
@@ -177,6 +180,8 @@ const poolNotice = computed(() => {
 const poolLabel = computed(() => {
   if (poolNotice.value) return poolNotice.value.label
   if (status.value?.settlementDelayed) return 'Settlement delayed'
+  if (status.value?.admissionPause === 'recovery-only') return 'Recovery only'
+  if (status.value?.admissionPause) return 'Wagers paused'
   if (status.value?.busy) return 'Settling a batch'
   return status.value?.available ? 'Pool active' : 'Transfers paused'
 })
@@ -244,8 +249,11 @@ watch(quoteKey, (key) => {
   }
 })
 watch(amount, () => { quoteChanged.value = false; actionError.value = '' })
+watch(() => status.value?.admissionPause, (pause) => {
+  if (pause && !withdrawing.value) setAction(true)
+})
 watch(owner, () => {
-  setAction(false)
+  setAction(!!status.value?.admissionPause)
   txid.value = ''
 })
 
@@ -255,6 +263,7 @@ const button = computed(() => {
   if (status.value?.liquidityPending) return { disabled: true, label: 'Transfer in progress' }
   if (status.value?.settlementDelayed) return { disabled: true, label: 'Transfers paused' }
   if (status.value?.busy) return { disabled: true, label: 'Settling a batch…' }
+  if (status.value?.admissionPause && !withdrawing.value) return { disabled: true, label: 'Deposits paused' }
   if (!status.value?.available || poolNotice.value) return { disabled: true, label: 'Transfers paused' }
   if (!initialized.value) return { disabled: false, label: 'Set up wallet' }
   if (!wallet.value) return { disabled: false, label: 'Connect wallet' }

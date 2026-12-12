@@ -433,7 +433,7 @@ describe('Beacon casino', () => {
     await vi.waitFor(() => expect(table.text()).toContain('Verified the signature, ticket, draw and settlement outputs.'))
     expect(table.view.querySelectorAll('.casino-receipts details')).toHaveLength(1)
     expect(table.text()).not.toContain('9,999 sats')
-    expect(api.indexedTableReceipt).toHaveBeenCalledWith(wallet, receipt.orderTxid)
+    expect(api.indexedTableReceipt).toHaveBeenCalledWith(wallet, receipt.orderTxid, expect.any(Function))
     await table.submit('Verify the draw')
     await vi.waitFor(() => expect(table.text()).toContain('does not match an indexed settlement'))
   })
@@ -446,6 +446,43 @@ describe('Beacon casino', () => {
     await table.submit('Resume pending wager')
     expect(api.resumeTable).toHaveBeenCalledExactlyOnceWith(wallet, expect.any(Function))
     await vi.waitFor(() => expect(table.text()).toContain('Stake returned to your wallet.'))
+  })
+
+  it('shows indexed admission on the saved wager without revealing an outcome', async () => {
+    const admission = { orderTxid: 'a'.repeat(64), round: 34_757_129, slot: 0, code: 1, stakeSats: 500 }
+    api.readTable.mockResolvedValue({ ...ready, pending: admission.orderTxid })
+    api.checkSavedWager.mockImplementationOnce(async (_wallet, _publish, report) => {
+      report(admission)
+      return 'pending'
+    })
+    const visible = vi.spyOn(document, 'hidden', 'get').mockReturnValue(false)
+    try {
+      const table = await mount(BeaconTableView)
+      const status = () => table.view.querySelector('.saved-wager [role="status"]')?.textContent
+      await vi.waitFor(() => expect(status()).toContain('Coinflip · Pick Tails · 500 sats · Round 34,757,129'))
+      expect(status()).toContain('Awaiting settlement')
+      expect(table.view.querySelector('.arcade-stage')?.classList.contains('is-drawing')).toBe(false)
+      expect(table.button('Resume pending wager')?.disabled).toBe(false)
+      expect(table.button('View result')).toBeUndefined()
+    } finally { visible.mockRestore() }
+  })
+
+  it('distinguishes reported pending admission from a settled receipt in guest lookup', async () => {
+    const admission = { orderTxid: 'a'.repeat(64), round: 34_757_129, slot: 0, code: 1, stakeSats: 500 }
+    vi.stubGlobal('fetch', vi.fn()
+      .mockResolvedValueOnce(Response.json({ status: 'pending', admission }))
+      .mockResolvedValueOnce(Response.json({ status: 'pending' })))
+    const table = await mount(BeaconTableView, false)
+    table.view.querySelector<HTMLDetailsElement>('.casino-lookup')!.open = true
+    table.amount('wager-lookup', admission.orderTxid.toUpperCase())
+    await table.submit('Find receipt')
+    const status = () => table.view.querySelector('.casino-lookup [role="status"]')?.textContent
+    await vi.waitFor(() => expect(status()).toBe(
+      'Awaiting settlement · Coinflip · Pick Tails · 500 sats · Round 34,757,129 (reported by the pool)',
+    ))
+    expect(table.view.querySelector('.casino-receipts details')).toBeNull()
+    await table.submit('Find receipt')
+    await vi.waitFor(() => expect(status()).toBe('No settled receipt is indexed for this ID yet.'))
   })
 
   it('shows a verified saved ticket without interrupting practice or accepting a stale table response', async () => {

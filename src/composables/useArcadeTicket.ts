@@ -1,5 +1,5 @@
 import { computed, ref, shallowRef, watch } from 'vue'
-import { checkSavedWager, playTable, resumeTable, type FlipReceipt } from '@/services/beaconTable'
+import { checkSavedWager, playTable, resumeTable, type BeaconAdmission, type FlipReceipt } from '@/services/beaconTable'
 import type { useBeaconTable } from './useBeaconTable'
 
 type Selection = { code: number; stake: number }
@@ -20,9 +20,11 @@ export function useArcadeTicket(table: ReturnType<typeof useBeaconTable>) {
   const running = computed(() => !!ticket.value && !ticket.value.result)
   const waiting = ref(false)
   const observing = ref(false)
+  const admission = shallowRef<BeaconAdmission>()
 
   watch([wallet, owner, pending], ([connected, player, busy], _, cleanup) => {
     observing.value = false
+    admission.value = undefined
     if (!connected || !player || busy) return
     let active = true, reading = false, changed = false, attempts = 0
     let timer: ReturnType<typeof setTimeout>
@@ -35,9 +37,12 @@ export function useArcadeTicket(table: ReturnType<typeof useBeaconTable>) {
         const state = await checkSavedWager(connected, ({ orderTxid, receipt }) => {
           if (!visible() || running.value) return false
           if (receipt) storeReceipt(receipt, player)
+          admission.value = undefined
           table.clearSavedWager(orderTxid)
           current.value = { owner: player, started: performance.now(), result: { receipt, error: '' } }
           return true
+        }, admission.value ? undefined : details => {
+          if (visible() && !running.value) admission.value = details
         })
         if (!active) return
         observing.value = state === 'pending'
@@ -55,6 +60,7 @@ export function useArcadeTicket(table: ReturnType<typeof useBeaconTable>) {
     }
     const onChanged = (event: StorageEvent) => {
       if (!event.key?.startsWith('coinflip:beacon-order:v1:') || event.key.includes(':vault')) return
+      admission.value = undefined
       if (reading) changed = true
       else void check()
     }
@@ -96,5 +102,5 @@ export function useArcadeTicket(table: ReturnType<typeof useBeaconTable>) {
     if (ticket.value?.result) current.value = undefined
   }
 
-  return { ticket, running, waiting, observing, run, dismiss }
+  return { ticket, running, waiting, observing, admission, run, dismiss }
 }

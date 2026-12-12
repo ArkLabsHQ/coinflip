@@ -76,7 +76,8 @@ it('fills six slots within exposure limits, admits a deferred lottery and skips 
     expect(await recoverBeaconReceipt(player, descriptor, lottery, event => milestones.push(event))).toBeUndefined()
     expect(milestones).toEqual([])
     expect(await recoverBeaconReceipt(player, descriptor, oldest, event => milestones.push(event))).toBeUndefined()
-    expect(milestones).toEqual([{ phase: 'admitted', round: admitted.state.batch!.round }])
+    expect(milestones).toEqual([{ phase: 'admitted', round: admitted.state.batch!.round, headTxid: admitted.coin.txid,
+      admission: { orderTxid: oldest, round: admitted.state.batch!.round, code: 0, stakeSats: 1000, slot: 0 } }])
     await sleep(Math.max(0, timeOfRound(admitted.state.batch!.round) * 1000 - Date.now() + 1400))
 
     const settle = await executeBeaconStep(keeper, descriptor)

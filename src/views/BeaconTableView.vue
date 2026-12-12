@@ -14,6 +14,9 @@
       <button type="button" class="casino-text-button" aria-label="Copy wager ID" @click="copy(status.pending, 'Wager ID')">
         {{ copied === 'Wager ID copied.' ? 'Copied' : 'Copy wager ID' }}
       </button>
+      <p v-if="savedAdmission" class="saved-wager-admission" role="status">
+        <strong>Awaiting settlement</strong><span>{{ admissionLabel(savedAdmission) }}</span>
+      </p>
       <code>{{ status.pending }}</code>
       <p>{{ observing ? 'Checking automatically. You can play in Practice.' : 'Resume to check this wager without placing another.' }}</p>
       <button type="button" class="casino-secondary" :disabled="pending || !wallet || flipping" @click="recover">Resume pending wager</button>
@@ -237,7 +240,7 @@ import { formatAmount, needsCoinRenewal, parseSats, useBeaconTable } from '@/com
 import { useRecentPlays } from '@/composables/useRecentPlays'
 import { useWagerHistory } from '@/composables/useWagerHistory'
 import { useArcadeTicket } from '@/composables/useArcadeTicket'
-import type { FlipReceipt } from '@/services/beaconTable'
+import type { BeaconAdmission, FlipReceipt } from '@/services/beaconTable'
 import RoundClock from '@/components/arcade/RoundClock.vue'
 import { lookupBeaconReceipt } from '@/services/beaconReceiptLookup'
 import { beaconStakeCapacity, gameForBet, maxBeaconFundingStake, maxBeaconStake, quoteBeaconBet, selectBeaconFunding, verifyFlipReceipt, winsBeaconBet, type ArcadeGame } from 'arkade-coinflip/beacon-vault'
@@ -264,7 +267,13 @@ const {
   status, statusError, actionError, pending, progress, initialized, wallet, balance, lastReceipt,
   refresh, afterRenewal, copied, copy, connect,
 } = table
-const { ticket, running, waiting, observing, run, dismiss } = useArcadeTicket(table)
+const { ticket, running, waiting, observing, admission, run, dismiss } = useArcadeTicket(table)
+const savedAdmission = computed(() => admission.value?.orderTxid === status.value?.pending ? admission.value : undefined)
+function admissionLabel(details: BeaconAdmission) {
+  const game = gameForBet(details.code)
+  const pick = game === 'coin' ? ' · Pick ' + wagerLabel(details.code) : ''
+  return games[game].label + pick + ' · ' + formatAmount(details.stakeSats) + ' sats · Round ' + formatAmount(details.round)
+}
 const ticketGame = computed(() => {
   const active = ticket.value
   if (active?.result?.receipt) return iconOf(active.result.receipt)
@@ -557,11 +566,15 @@ async function lookup() {
   lookedUp.value = undefined
   try {
     const connected = wallet.value
-    const result = await lookupBeaconReceipt(lookupInput.value, connected)
+    const orderTxid = lookupInput.value.trim().toLowerCase()
+    const result = await lookupBeaconReceipt(orderTxid, connected)
     if (revision !== lookupRevision) return
     if (result.status === 'settled') {
       lookedUp.value = result.receipt
       lookupMessage.value = connected ? 'Indexed settlement verified.' : 'Draw verified. Connect a wallet to check settlement.'
+    } else if (result.status === 'pending' && result.admission?.orderTxid === orderTxid) {
+      lookupMessage.value = 'Awaiting settlement · ' + admissionLabel(result.admission) +
+        (connected ? '' : ' (reported by the pool)')
     } else {
       lookupMessage.value = result.status === 'refunded' ? 'A stake refund was reported for this wager.' : 'No settled receipt is indexed for this ID yet.'
     }

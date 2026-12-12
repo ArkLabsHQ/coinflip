@@ -290,6 +290,21 @@ describe('Beacon server lifecycle', () => {
     }
   })
 
+  it('reports the matched pending ticket without recording a payout or leaking the funding transaction', async () => {
+    await pool.beginBootstrap(setup)
+    await pool.finishBootstrap(descriptor)
+    const { orderTxid, code, stakeSats, slot, round } = receipt
+    const admission = { orderTxid, code, stakeSats, slot, round }
+    jest.mocked(recoverBeaconReceipt).mockImplementationOnce(async (_client, _d, _id, report) => {
+      report?.({ phase: 'admitted', round, headTxid: snapshot.outpoint.txid, admission })
+      return undefined
+    })
+    await request(publicApi).get('/api/beacon/receipts/' + orderTxid).expect(200, { status: 'pending', admission })
+    expect(await receipts.recent()).toEqual([])
+    jest.mocked(recoverBeaconReceipt).mockResolvedValueOnce(receipt)
+    await request(publicApi).get('/api/beacon/receipts/' + orderTxid).expect(200, { status: 'settled', receipt })
+  })
+
   it('reconstructs an indexed receipt missing from the database and persists it', async () => {
     await pool.beginBootstrap(setup)
     await pool.finishBootstrap(descriptor)

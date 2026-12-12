@@ -157,9 +157,18 @@ async function benchmark(browser, mobile) {
       const receiptMs = await clickUntil(page, button(page, 'Find receipt'), notice, mobile)
       const reply = await response
       assert(reply.ok(), 'Public receipt API failed')
-      const { status } = await reply.json()
+      const { status, admission } = await reply.json()
+      const message = await page.locator(notice).innerText()
+      if (admission) {
+        assert.equal(status, 'pending')
+        assert.equal(admission.orderTxid, order.toLowerCase())
+        assert(message.includes('Awaiting settlement') && message.includes('reported by the pool'))
+        assert(message.includes(admission.stakeSats.toLocaleString('en-US') + ' sats'))
+        assert(message.includes('Round ' + admission.round.toLocaleString('en-US')))
+        assert(!('payoutSats' in admission || 'roll' in admission))
+      }
       const receiptApiMs = await page.evaluate(url => Math.round(performance.getEntriesByName(url).at(-1).duration), reply.url())
-      console.log(JSON.stringify({ receipt: { status, receiptMs, receiptApiMs, message: await page.locator(notice).innerText() } }))
+      console.log(JSON.stringify({ receipt: { status, receiptMs, receiptApiMs, message } }))
       assert(await noOverflow(page), 'Receipt lookup overflows')
     }
 

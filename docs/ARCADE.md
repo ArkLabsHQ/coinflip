@@ -12,6 +12,10 @@ Before funding a ticket, the table checks the pool’s exposure limit and remain
 
 ## Playing during a live draw
 
+When the index confirms your wager entered a draw, the saved wager shows its game, stake and round. A pending Coinflip also shows which side you picked. You can play in Practice while the wallet checks for settlement. Keep the saved wager in this browser. Resuming the same order will check for its result without charging another stake.
+
+Use **Find a receipt by transaction ID** to check an order without opening a wallet. A pending order with a round has been admitted according to the pool. A pending order without those details might still be waiting for admission or for the index to catch up. Neither status tells you whether you won.
+
 Guests can start a local practice round before the vault responds. You can switch games mid-animation. That cancels the local animation and spends no sats.
 
 Once you place a live wager, the timer shows elapsed time from your tap. The table shows the draw number when the indexed admission contains your ticket. You can select **Practice** or another game while you wait. A separate live ticket follows the original stake. **View live** returns to the wager and **View result** restores its game, selection and stake after verification. A practice round can finish independently. You can only have one active live wager per wallet. After a reload, reconnect the same wallet in the original browser profile. The automatic check reads the Arkade index directly, even if the table API is offline. It cannot sign or submit a transaction. Choose **Resume pending wager** if funding was interrupted, or to help settle a batch or reclaim an expired unfilled order.

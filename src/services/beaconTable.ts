@@ -3,7 +3,7 @@ import { hex } from '@scure/base'
 import { timeOfRound } from '@arkade-os/spellbook/quicknet'
 import {
   beaconOrderContract, createBeaconReceiptReader, executeBeaconStep, gameForBet, MAX_BEACON_FUNDING_INPUTS, maxBeaconStake, MIN_STAKE, recoverBeaconReceipt, refundExpiredBeaconOrder, settlementDelayed, stageBeaconOrder, verifyFlipReceipt,
-  type BeaconSettlementIssue, type FlipReceipt, type Side,
+  type BeaconAdmission, type BeaconSettlementAttempt, type BeaconSettlementIssue, type FlipReceipt, type Side,
 } from 'arkade-coinflip/beacon-vault'
 import {
   createPoolGameVault, readPoolSnapshot, submitPoolWalletStage, verifyPoolBootstrap,
@@ -16,7 +16,7 @@ import { nextReceiptCheckMs, scanBeaconQueue, shouldAssistQueue } from './beacon
 import { readWagerHistory, rememberWager, wagerHistoryKey } from './wagerHistory'
 import { releaseFundedPoolInput, reserveFundedPoolInputs, type FundedPoolContext } from './fundedPoolJournal'
 
-export type { FlipReceipt }
+export type { BeaconAdmission, FlipReceipt }
 type ShareLot = ShareLotOutpoint & { shares: bigint; ready: boolean }
 export interface TableStatus {
   poolHead?: string
@@ -236,11 +236,12 @@ async function finish(wallet: Wallet, client: arkade.Arkade, key: string, progre
   finally { assist.abort() }
 }
 
-async function assistDraw(wallet: Wallet, descriptor: PoolGameDescriptor, expectedRound: number, signal: AbortSignal) {
+async function assistDraw(wallet: Wallet, descriptor: PoolGameDescriptor, expectedRound: number, signal: AbortSignal,
+  onSettlement: (attempt: BeaconSettlementAttempt) => void) {
   await scanBeaconQueue(descriptor, async () => {
     if (signal.aborted) return
     const helper = await connect(wallet)
-    try { await executeBeaconStep(helper, descriptor, { expectedRound, signal }) }
+    try { await executeBeaconStep(helper, descriptor, { expectedRound, signal, onSettlement }) }
     finally { helper.dispose() }
   })
 }
@@ -251,16 +252,24 @@ async function observeOrder(wallet: Wallet, client: arkade.Arkade, key: string, 
   const start = Date.now()
   let lastAttempt = start
   let round: number | undefined, assistedRound: number | undefined
+  let rejected: BeaconSettlementAttempt | undefined
   progress('Joining a batch…')
   while (Date.now() - start < 75000) {
+    // A racing keeper could still settle. Check the index *after* our own rejection.
+    const failure = rejected
+    let headTxid: string | undefined
     const receipt = await recoverBeaconReceipt(client, descriptor, stage.arkTxid, event => {
       round = event.round
+      headTxid = event.headTxid
       progress(event.phase === 'verifying' ? 'Verifying payout…' : drawProgress(event.round, Date.now()))
     })
     if (receipt) {
       if (receipt !== 'refunded' && !verifyFlipReceipt(receipt)) throw new Error('The indexed draw could not be verified.')
       completeWager(key, order)
       return receipt === 'refunded' ? undefined : receipt
+    }
+    if (failure && failure.round === round && failure.txid === headTxid && failure.vout === 0) {
+      throw new Error('The operator could not verify the draw signature. Your wager is saved and will be checked automatically.')
     }
     // Let the player leave a stalled draw after trying settlement and rechecking the index.
     // Orders still awaiting admission keep polling through the unfilled-order refund window.
@@ -271,7 +280,9 @@ async function observeOrder(wallet: Wallet, client: arkade.Arkade, key: string, 
       assistedRound = round
       if (round !== undefined) {
         // A slow relay or competing submit must not hold up the indexed receipt.
-        void assistDraw(wallet, descriptor, round, signal).catch(() => {})
+        void assistDraw(wallet, descriptor, round, signal, attempt => {
+          if (!signal.aborted && attempt.issue === 'unsupported-proof') rejected = attempt
+        }).catch(() => {})
       } else {
         try {
           if ((await refundExpiredBeaconOrder(client, descriptor, stage.arkTxid)).action === 'waiting') {
@@ -323,7 +334,8 @@ export async function resumeTable(wallet: Wallet, progress: (text: string) => vo
 export type SavedWagerOutcome = { orderTxid: string; receipt?: FlipReceipt }
 
 /** Poll a confirmed journal without submitting funding, refunds or settlement transactions. */
-export async function checkSavedWager(wallet: Wallet, publish: (result: SavedWagerOutcome) => boolean): Promise<'pending' | 'done' | 'none'> {
+export async function checkSavedWager(wallet: Wallet, publish: (result: SavedWagerOutcome) => boolean,
+  onAdmission?: (admission: BeaconAdmission) => void): Promise<'pending' | 'done' | 'none'> {
   const key = await orderKey(wallet), raw = localStorage.getItem(key)
   const order = saved(key, raw)
   if (!order || order.stage.confirmed !== true) return 'none'
@@ -331,8 +343,18 @@ export async function checkSavedWager(wallet: Wallet, publish: (result: SavedWag
   if (descriptor.network !== wallet.network.name) throw new Error('Select the vault’s network to recover your wager.')
   const client = await connect(wallet)
   try {
-    const result = await recoverBeaconReceipt(client, descriptor, orderTxid)
-    if (!result) return 'pending'
+    let admission: BeaconAdmission | undefined
+    const result = await recoverBeaconReceipt(client, descriptor, orderTxid, onAdmission ? event => {
+      admission = event.admission
+    } : undefined)
+    if (!result) {
+      if (admission && admission.orderTxid === orderTxid && onAdmission) {
+        await verifyPoolBootstrap(createPoolGameVault(client, descriptor), descriptor, wallet.indexerProvider)
+        if (localStorage.getItem(key) !== raw) return 'none'
+        onAdmission(admission)
+      }
+      return 'pending'
+    }
     if (result !== 'refunded' && (result.orderTxid !== orderTxid || !verifyFlipReceipt(result))) {
       throw new Error('The saved wager could not be verified.')
     }
@@ -410,11 +432,13 @@ function checkedReceipt(orderTxid: string, receipt: FlipReceipt | 'refunded' | u
   return receipt
 }
 
-export async function indexedTableReceipt(wallet: Wallet, orderTxid: string) {
+export async function indexedTableReceipt(wallet: Wallet, orderTxid: string, onAdmission?: (admission: BeaconAdmission) => void) {
   const client = await connect(wallet)
   try {
     const resolve = receiptVaultResolver(wallet, client, await orderKey(wallet), false)
-    return checkedReceipt(orderTxid, await createBeaconReceiptReader(client)(resolve, orderTxid))
+    return checkedReceipt(orderTxid, await createBeaconReceiptReader(client)(resolve, orderTxid, onAdmission ? event => {
+      if (event.admission?.orderTxid === orderTxid) onAdmission(event.admission)
+    } : undefined))
   } finally { client.dispose() }
 }
 

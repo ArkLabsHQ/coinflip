@@ -1,4 +1,4 @@
-import { createSwapClient, IndexedDbAssetSwapRepository, type SwapClient, type Swap, type Outcome } from '@arkade-os/swap'
+import type { SwapClient, Swap, Outcome } from '@arkade-os/swap'
 import type { Wallet } from '@arkade-os/sdk'
 import { decode } from 'light-bolt11-decoder'
 import { hex } from '@scure/base'
@@ -22,7 +22,12 @@ export function initSwaps(wallet: Wallet): Promise<SwapClient> {
   const { signal } = lifetime
   const ready = closing.then(async () => {
     signal.throwIfAborted()
-    const publicKey = hex.encode(await wallet.identity.xOnlyPublicKey())
+    // Keep swap recovery active for connected wallets without loading it for guests.
+    const [{ createSwapClient, IndexedDbAssetSwapRepository }, key] = await Promise.all([
+      import('@arkade-os/swap'), wallet.identity.xOnlyPublicKey(),
+    ])
+    signal.throwIfAborted()
+    const publicKey = hex.encode(key)
     const network = wallet.network.name ?? (await wallet.getArkadeInfo()).network
     signal.throwIfAborted()
     const client = createSwapClient({

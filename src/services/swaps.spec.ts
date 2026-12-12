@@ -1,6 +1,31 @@
 import { describe, expect, it, vi } from 'vitest'
+import type { Wallet } from '@arkade-os/sdk'
 import type { Swap, SwapClient, SwapUpdate } from '@arkade-os/swap'
-import { requireSats, waitForSwap } from './swaps'
+import { destroySwaps, initSwaps, requireSats, waitForSwap } from './swaps'
+
+const swapLibrary = vi.hoisted(() => ({ loaded: vi.fn(), create: vi.fn() }))
+vi.mock('@arkade-os/swap', () => {
+  swapLibrary.loaded()
+  return { createSwapClient: swapLibrary.create, IndexedDbAssetSwapRepository: class {} }
+})
+
+it('loads the swap client on wallet connection and drops a cancelled initialization', async () => {
+  expect(swapLibrary.loaded).not.toHaveBeenCalled()
+  const key = Promise.withResolvers<Uint8Array>()
+  const wallet = { network: { name: 'regtest' }, identity: { xOnlyPublicKey: () => key.promise } } as unknown as Wallet
+  const connecting = initSwaps(wallet)
+  await vi.waitFor(() => expect(swapLibrary.loaded).toHaveBeenCalledOnce())
+  await destroySwaps()
+  key.resolve(new Uint8Array(32))
+  await expect(connecting).rejects.toThrow('Wallet disconnected')
+  expect(swapLibrary.create).not.toHaveBeenCalled()
+  const dispose = vi.fn()
+  swapLibrary.create.mockReturnValueOnce({ ready: Promise.resolve(), [Symbol.asyncDispose]: dispose })
+  await initSwaps(wallet)
+  expect(swapLibrary.create).toHaveBeenCalledOnce()
+  await destroySwaps()
+  expect(dispose).toHaveBeenCalledOnce()
+})
 
 function source(replay?: SwapUpdate) {
   let listener: ((update: SwapUpdate) => void) | undefined

@@ -138,6 +138,21 @@ it('settles six mixed arcade games, enforces exposure and admits a live wager ah
     expect(funded.coin.value).toBe(idle.coin.value + stakes)
     expect(funded.state.navSats).toBe(idle.state.navSats)
     expect(funded.state.batch).toEqual({ round: acceptedRound, ticketsHex: Buffer.concat(selected.map(candidate => candidate.ticket)).toString('hex') })
+    for (const [client, slot] of [[bettorA, 0], [bettorB, plays.length - 1]] as const) {
+      const orderTxid = ids[slot], { code, stake: stakeSats } = plays[slot]
+      const calls = await waitForIndexedResult(`admission progress for ${orderTxid}`, async () => {
+        const progress = jest.fn()
+        expect(await recoverBeaconReceipt(client, descriptor, orderTxid, progress)).toBeUndefined()
+        return progress.mock.calls.length ? progress.mock.calls : undefined
+      })
+      expect(calls).toHaveLength(1)
+      expect(calls[0][0]).toMatchObject({
+        phase: 'admitted', round: acceptedRound, headTxid: accepted.txid,
+        admission: { orderTxid, round: acceptedRound, stakeSats, code, slot },
+      })
+      expect(calls[0][0]).not.toHaveProperty('receipt')
+      expect(calls[0][0].admission).not.toHaveProperty('payoutSats')
+    }
     if (process.env.BEACON_TEST_RENEWAL === '1') {
       let renewal: PoolRenewalJournal | undefined
       const renewed = await renewPool(b, descriptor, {
@@ -278,9 +293,15 @@ it('settles six mixed arcade games, enforces exposure and admits a live wager ah
     try {
       const progress = jest.fn()
       expect(await recoverBeaconReceipt(bettorB, descriptor, queued, progress)).toBeUndefined()
-      expect(progress).toHaveBeenCalledWith({ phase: 'admitted', round: queuedRound })
-      expect(txReads).toHaveBeenCalledTimes(1)
-      expect(txReads).toHaveBeenCalledWith([admission.txid, queued])
+      expect(progress).toHaveBeenCalledTimes(1)
+      expect(progress.mock.calls[0][0]).toMatchObject({
+        phase: 'admitted', round: queuedRound, headTxid: admission.txid,
+        admission: { orderTxid: queued, round: queuedRound, stakeSats: queuedStake, code: 1, slot: 0 },
+      })
+      const checkpointTxid = hex.encode(Transaction.fromRaw(queuedHead.sourceTx).getInput(1).txid!)
+      expect(txReads).toHaveBeenCalledTimes(2)
+      expect(txReads).toHaveBeenNthCalledWith(1, [admission.txid, queued])
+      expect(txReads).toHaveBeenNthCalledWith(2, [checkpointTxid])
       expect(coinReads).toHaveBeenCalledTimes(2)
     } finally {
       txReads.mockRestore()

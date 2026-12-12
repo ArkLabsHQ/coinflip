@@ -34,7 +34,7 @@ const name = '@arkade-os/spellbook'
 const entrypoints = {
   quicknet: ['verifyQuicknet', 'createQuicknetVerifier', 'deriveQuicknetDraw', 'fetchRound', 'QuicknetProofUnavailableError'],
   'token-vault': ['quoteVaultDeposit', 'quoteVaultWithdrawal', 'summarizeVaultActivity'],
-  'beacon-order': ['encodeBeaconTicket', 'decodeBeaconTicket', 'encodeBeaconBatch', 'decodeBeaconBatch', 'planBeaconSettlement', 'assertBeaconSettlement', 'createTxidBatchReader'],
+  'beacon-order': ['encodeBeaconTicket', 'decodeBeaconTicket', 'encodeBeaconBatch', 'decodeBeaconBatch', 'identifyBeaconAdmission', 'planBeaconSettlement', 'assertBeaconSettlement', 'createTxidBatchReader'],
   renewal: ['registerExecutorRenewals', 'buildExecutorRenewalTemplate', 'traceRenewalChain', 'traceRenewalOrigin'],
   funding: ['selectFunding', 'maxFundingAmount'],
   odds: ['quoteFixedOdds', 'maxFixedOddsStake', 'fixedOddsEquityRange', 'minFixedOddsWins', 'selectWagerBatch', 'selectWagerBatchFromPages'],
@@ -141,6 +141,18 @@ assert.equal(decodeBeaconTicket(ticket).stakeSats, 900)
 
 const taprootScript = byte => Uint8Array.of(81, 32, ...new Uint8Array(32).fill(byte))
 const funded = { script: taprootScript(0x11), amount: 30_000n }
+for (const { identifyBeaconAdmission } of [beaconOrderEsm, beaconOrderCjs]) {
+  const ids = [1, 2].map(n => new Uint8Array(32).fill(n))
+  const checkpoints = ids.map(txid => ({
+    inputsLength: 1,
+    getInput: () => ({ txid, index: 0, witnessUtxo: { script: funded.script, amount: 900n } }),
+  }))
+  const copies = [ticket, ticket.slice()]
+  assert.deepEqual(identifyBeaconAdmission(copies, ticket, ids[1], funded.script, checkpoints),
+    { slot: 1, stakeSats: 900, code: 2 })
+  assert.throws(() => identifyBeaconAdmission(copies, ticket, ids[0], funded.script, [checkpoints[0], checkpoints[0]]))
+  assert.throws(() => identifyBeaconAdmission(copies, ticket, ids[1], taprootScript(0x12), checkpoints))
+}
 const [first, losing, last] = [0x22, 0x33, 0x44].map(taprootScript)
 const settlementSlots = [
   { script: first, stake: 750, payoutSats: 3_975n },

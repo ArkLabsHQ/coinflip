@@ -106,6 +106,14 @@ During active play or a manual resume, the browser can advance the queue directl
 
 An unfilled ticket can also be returned directly with `refundExpiredBeaconOrder(client, descriptor, orderTxid)` after its deadline. This returns the full stake to the ticket's original payout script without spending the vault.
 
+## Pending orders
+
+The receipt endpoint retains `status: "pending"` until it finds a settlement or refund. A pending response may also contain `admission` with `orderTxid`, `round`, zero-based `slot`, `stakeSats` and selection `code`. An unknown ID or lagging index can return pending without an admission. No pending record enters the settled receipt database.
+
+The reader follows order and vault renewals. For a funded batch, it fetches all referenced checkpoints in one request. Spellbook's `identifyBeaconAdmission` checks each input's script, stake and outpoint before matching the original ticket bytes at the corresponding slot. This distinguishes identical ticket bytes funded by separate orders. A guest sees the pool's report. A connected browser reads the index directly and checks the vault. The settlement path still checks the signed draw and payout outputs.
+
+If the wallet observes a rejected signature scheme while helping settlement, it rechecks the index. A matching rejection for the same funded output and round releases the player from the foreground wait. The signed journal stays in place and the background watcher keeps checking. A competing settlement, a renewed output or a missing relay proof follows the ordinary recovery path.
+
 ## Public vault history
 
 `GET /api/beacon/activity` returns the active vault's control transaction ID in `head`, decimal strings for satoshi totals and up to 60 events in reverse order. Match `head` against `snapshot.outpoint.txid` before using the numbers. A missing snapshot, an ambiguous chain or a missing checkpoint yields HTTP 503. Retry after the index catches up. The overview loads separately.

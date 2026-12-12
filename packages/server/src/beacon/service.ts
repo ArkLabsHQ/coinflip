@@ -1,7 +1,7 @@
 import { arkade, type Wallet } from '@arkade-os/sdk'
 import { readPoolActivity } from 'arkade-coinflip/dist/pool-activity.js'
 import type { PoolGameDescriptor, PoolGameSnapshot } from 'arkade-coinflip'
-import { executeBeaconStep, recoverBeaconReceipt, settlementDelayed, type BeaconSettlementAttempt, type FlipReceipt } from 'arkade-coinflip/dist/beacon-vault.js'
+import { executeBeaconStep, recoverBeaconReceipt, settlementDelayed, type BeaconAdmission, type BeaconSettlementAttempt, type FlipReceipt } from 'arkade-coinflip/dist/beacon-vault.js'
 import { registerBeaconRenewals, type BeaconExecutorConfig } from 'arkade-coinflip/dist/beacon-executor.js'
 import type { PoolAdapter } from '../pool/adapter.js'
 import type { SQLitePoolRepository } from '../pool/repository.js'
@@ -20,7 +20,8 @@ export interface BeaconPublicState {
 
 export type BeaconReceiptState =
   | { status: 'settled'; receipt: FlipReceipt }
-  | { status: 'pending' | 'refunded' }
+  | { status: 'pending'; admission?: BeaconAdmission }
+  | { status: 'refunded' }
 
 export class BeaconService {
   private client?: Promise<arkade.Arkade>
@@ -124,8 +125,11 @@ export class BeaconService {
   private async recoverReceipt(orderTxid: string): Promise<BeaconReceiptState> {
     const descriptor = await this.descriptor()
     if (!descriptor) return { status: 'pending' }
-    const recovered = await recoverBeaconReceipt(await this.connect(), descriptor, orderTxid)
-    if (!recovered) return { status: 'pending' }
+    let admission: BeaconAdmission | undefined
+    const recovered = await recoverBeaconReceipt(await this.connect(), descriptor, orderTxid, event => {
+      if (event.admission?.orderTxid === orderTxid) admission = event.admission
+    })
+    if (!recovered) return { status: 'pending', admission }
     if (recovered === 'refunded') return { status: 'refunded' }
     await this.receipts.save([recovered])
     return { status: 'settled', receipt: recovered }

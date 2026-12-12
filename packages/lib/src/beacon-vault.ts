@@ -3,7 +3,7 @@ import {
   type VirtualCoin, type Wallet,
 } from '@arkade-os/sdk'
 import { base64, hex } from '@scure/base'
-import { assertBeaconSettlement, createTxidBatchReader, encodeBeaconBatch, decodeBeaconBatch, planBeaconSettlement } from '@arkade-os/spellbook/beacon-order'
+import { assertBeaconSettlement, createTxidBatchReader, encodeBeaconBatch, decodeBeaconBatch, identifyBeaconAdmission, planBeaconSettlement } from '@arkade-os/spellbook/beacon-order'
 import { traceRenewalChain, traceRenewalOrigin } from '@arkade-os/spellbook/renewal'
 import { selectWagerBatch, selectWagerBatchFromPages, type WagerCandidate } from '@arkade-os/spellbook/odds'
 import { selectFunding, maxFundingAmount } from '@arkade-os/spellbook/funding'
@@ -340,8 +340,9 @@ async function receipts(client: Client, descriptor: PoolGameDescriptor, head: Po
     return { ...draw, orderTxid: hex.encode(order.txid), edgeBps, round: head.state.batch!.round, txid: settlement.id, signature, randomness: hex.encode(quicknetRandomness(signature)) }
   })
 }
-/** Read-only milestones for a ticket. Only the returned receipt proves an outcome. */
-export type BeaconReceiptProgress = { phase: 'admitted' | 'verifying'; round: number }
+export type BeaconAdmission = Pick<FlipReceipt, 'orderTxid' | 'round' | 'slot' | 'stakeSats' | 'code'>
+/** Admission identifies the funded order. Only a settled receipt proves an outcome. */
+export type BeaconReceiptProgress = { phase: 'admitted' | 'verifying'; round: number; admission?: BeaconAdmission; headTxid?: string }
 
 export async function recoverBeaconReceipt(client: Client, descriptor: PoolGameDescriptor, orderTxid: string,
   report?: (progress: BeaconReceiptProgress) => void): Promise<FlipReceipt | 'refunded' | undefined> {
@@ -396,10 +397,26 @@ async function indexedReceipt(client: Client, resolve: ReceiptVault, orderTxid: 
   if (!batch || !tickets?.some(item => hex.encode(item) === hex.encode(ticket))) {
     throw new Error('Ticket is missing from admission')
   }
-  report?.({ phase: 'admitted', round: batch.round })
   const head = await traverseRenewals(client, descriptor, initial, true)
   const spent = head.coin as VirtualCoin
-  if (!spent?.arkTxId) return undefined
+  if (!spent?.arkTxId) {
+    if (!report) return undefined
+    // The ticket alone can be copied. Match its actual input at the committed slot
+    // before showing any information about a pending wager.
+    const checkpoints = await readCheckpoints(admission, tickets.length, readTx)
+    if (!checkpoints.every((tx): tx is Transaction => !!tx)) return undefined
+    if (admission.inputsLength !== tickets.length + 1 ||
+        checkpoints.some((_, slot) => admission.getInput(slot + 1).index !== 0)) throw new Error('Invalid admission inputs')
+    const fields = identifyBeaconAdmission(tickets, ticket, hex.decode(order.txid), script, checkpoints)
+    const output = original.getOutput(0)
+    if (decodeArcadeTicket(ticket).stakeSats !== first.value || order.value !== first.value ||
+        output.amount !== BigInt(first.value) || !output.script || hex.encode(output.script) !== first.script ||
+        first.assets?.length || order.assets?.length) throw new Error('Admission differs from the original order')
+    report({ phase: 'admitted', round: batch.round, headTxid: head.coin.txid,
+      admission: { orderTxid, round: batch.round, ...fields } })
+    return undefined
+  }
+  report?.({ phase: 'admitted', round: batch.round })
   report?.({ phase: 'verifying', round: batch.round })
   const [indexedSettlement, settlement, checkpoints] = await Promise.all([
     load(spent.arkTxId), readTx(spent.arkTxId), readCheckpoints(admission, tickets.length, readTx),

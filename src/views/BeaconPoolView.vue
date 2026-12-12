@@ -115,6 +115,7 @@
       </section>
     </div>
 
+    <LiveDrawStatus v-if="status?.draw && !poolNotice" :draw="status.draw" />
     <PoolActivity v-if="status?.poolHead" :head="status.poolHead" />
 
     <section class="casino-ledger" aria-labelledby="pool-rules-heading">
@@ -139,6 +140,7 @@ import { useRouter } from 'vue-router'
 import type { Wallet } from '@arkade-os/sdk'
 import WalletRenewal from '@/components/arcade/WalletRenewal.vue'
 import PoolActivity from '@/components/arcade/PoolActivity.vue'
+import LiveDrawStatus from '@/components/arcade/LiveDrawStatus.vue'
 import { formatAmount, needsCoinRenewal, parseSats, percentage, useBeaconTable } from '@/composables/useBeaconTable'
 import { depositTable, resumeLiquidity, withdrawTable } from '@/services/beaconTable'
 import type { ShareLotOutpoint } from '@/services/beaconLiquidity'

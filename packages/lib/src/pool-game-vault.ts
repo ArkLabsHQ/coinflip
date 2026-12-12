@@ -58,6 +58,8 @@ export interface PoolGameSnapshot {
   supply: string
   phase: PoolGameState['phase']
   batch?: PoolGameState['batch']
+  /** Indexed Unix seconds of the original admission, omitted for replacement heads. */
+  admittedAt?: number
   expiresAt: number | null
   expiresAtHeight: number | null
   readyForOperations: boolean
@@ -193,13 +195,18 @@ function snapshotState(state: PoolGameState) {
 }
 
 export function poolGameSnapshot(position: PoolGamePosition): PoolGameSnapshot {
-  const coin = position.coin as arkade.Utxo & { expiresAtHeight?: number }
+  const coin = position.coin as arkade.Utxo & Partial<Pick<VirtualCoin, 'createdAt' | 'isPreconfirmed'>> & { expiresAtHeight?: number }
+  // Admission spends the vault and at least one ticket. Renewal preserves the
+  // round but its replacement coin's creation time says nothing about admission.
+  const admittedAt = position.state.phase === 'funded' && coin.isPreconfirmed && coin.createdAt instanceof Date &&
+    Transaction.fromRaw(position.sourceTx).inputsLength > 1 ? coin.createdAt.getTime() / 1000 : 0
   const expiresAt = coin.expiresAt?.getTime() ?? null, expiresAtHeight = coin.expiresAtHeight ?? null
   const requiredLifetimeSeconds = position.minimumInputLifetimeSeconds ?? POOL_FRESH_MIN_TTL, recoveryMarginSeconds = position.recoveryMarginSeconds ?? 2400
   const admissionClosesAt = !coin.isSwept && expiresAtHeight === null && expiresAt !== null ? expiresAt - (requiredLifetimeSeconds + 60) * 1000 : null
   const readyForOperations = admissionClosesAt !== null && admissionClosesAt > Date.now()
   const rescueOpensAt = expiresAtHeight === null && expiresAt !== null ? expiresAt - requiredLifetimeSeconds * 1000 : null
   return { outpoint: { txid: coin.txid, vout: coin.vout }, valueSats: String(coin.value), ...snapshotState(position.state),
+    ...(Number.isSafeInteger(admittedAt) && admittedAt > 0 ? { admittedAt } : {}),
     expiresAt, expiresAtHeight, readyForOperations, admissionClosesAt, rescueOpensAt, requiredLifetimeSeconds, recoveryMarginSeconds,
     ...(!readyForOperations ? { recoveryReason: 'Pool batch lifetime is unknown or too close to expiry; renewal is required before new operations' } : {}) }
 }

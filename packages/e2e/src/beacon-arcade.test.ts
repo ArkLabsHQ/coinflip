@@ -7,7 +7,7 @@ import {
 } from 'arkade-coinflip/dist/beacon-vault'
 import { futureRound, timeOfRound } from 'arkade-coinflip/dist/beacon'
 import {
-  bootstrapPool, createPoolGameVault, poolStatePackets, readPoolGamePosition, renewPool,
+  bootstrapPool, createPoolGameVault, poolGameSnapshot, poolStatePackets, readPoolGamePosition, renewPool,
   type PoolBootstrapJournal, type PoolRenewalJournal,
 } from 'arkade-coinflip/dist/pool-game-vault'
 import { waitForIndexedResult, waitForVaultHead } from './test-helpers/await-beacon-index'
@@ -135,6 +135,8 @@ it('settles six mixed arcade games, enforces exposure and admits a live wager ah
     const funded = await head({ txid: accepted.txid, vout: 0 })
     const stakes = plays.reduce((sum, play) => sum + play.stake, 0)
     expect(funded.coin.txid).toBe(accepted.txid)
+    expect(poolGameSnapshot(idle).admittedAt).toBeUndefined()
+    expect(poolGameSnapshot(funded).admittedAt).toBeGreaterThan(0)
     expect(funded.coin.value).toBe(idle.coin.value + stakes)
     expect(funded.state.navSats).toBe(idle.state.navSats)
     expect(funded.state.batch).toEqual({ round: acceptedRound, ticketsHex: Buffer.concat(selected.map(candidate => candidate.ticket)).toString('hex') })
@@ -159,6 +161,7 @@ it('settles six mixed arcade games, enforces exposure and admits a live wager ah
         load: async () => renewal, save: async next => { renewal = structuredClone(next) },
       })
       expect(renewed.snapshot.batch).toEqual(funded.state.batch)
+      expect(renewed.snapshot.admittedAt).toBeUndefined()
       expect(renewed.nextHead.txid).not.toBe(funded.coin.txid)
     }
 

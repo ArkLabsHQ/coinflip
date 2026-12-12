@@ -86,6 +86,17 @@ try {
 
 The public API serves the descriptor and recent results at `GET /api/beacon` and individual outcomes at `GET /api/beacon/receipts/:orderTxid`. A standalone receipt verifies the beacon and arithmetic. Use the indexed recovery function to connect those fields to the funded ticket, the actual slot and payout outputs. A missing result is pending. Recheck the same ID before submitting anything else.
 
+### Measuring a live wager
+
+The public pool page shows the current funded round and its scheduled UTC time. It shows the indexed admission time only on the original funded output. A renewal carries the same tickets forward, so its timestamp cannot date their admission. The keeper reports proof availability and operator rejection separately. A verified Quicknet signature alone cannot establish that the vault paid anyone.
+
+`npm run benchmark:mutinynet` selects a real order from the admission checkpoint or a recent receipt. It checks the deployed network and operator, verifies the bootstrap and follows the original ticket through the indexer. To repeat a measurement, set `COINFLIP_BENCH_ORDER` to the same order ID.
+
+- `orderedAt`, `admittedAt` and `settledAt` are indexer timestamps in whole Unix seconds. They exclude time spent in the wallet before indexing. A completed sample requires a replayed settlement with a verified receipt.
+- `drawAt` is the scheduled time. A proof retrieved from a relay during inspection establishes availability at inspection time only.
+- `pendingSinceDrawSec` measures how long the scheduled time has passed at inspection. Missing or out-of-order observations leave the corresponding durations null. Repeated reads of one pending ticket are still a single sample.
+- The browser reports receipt lookup, page load and pool display times separately in milliseconds. These can be measured while settlement is blocked.
+
 With a connected wallet, the table replays receipts from the Arkade indexer. A visitor without a wallet can check the signature and reproduce the draw. The browser keeps the verified public descriptors it has used for that wallet and network. In **Recent plays**, open **Find a receipt by transaction ID** and enter the wager transaction ID. The table looks up the original order script and uses the matching saved vault to verify the draw and indexed settlement. This works after the casino switches to another vault and during a casino API outage while the Arkade indexer is reachable.
 
 A pending wager keeps its original descriptor and can be resumed from the same browser profile. Keep the original application data and a copy of the descriptor for independent recovery. A fresh profile that has never seen the original vault needs its descriptor to recover a historical receipt.

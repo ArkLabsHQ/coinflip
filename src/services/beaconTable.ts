@@ -22,6 +22,7 @@ export interface TableStatus {
   poolHead?: string
   available: boolean
   settlementDelayed?: boolean
+  draw?: { round: number; admittedAt?: number; issue?: BeaconSettlementIssue; delayed: boolean }
   missingSnapshot?: 'unconfigured' | 'offline' | 'indexing'
   reason?: string
   navSats: number
@@ -184,6 +185,9 @@ export async function readTable(wallet?: Wallet): Promise<TableStatus> {
       : 'Settlement is delayed. New wagers and pool transfers are paused. Saved tickets can still be checked.'
   return {
     poolHead: snapshot.outpoint?.txid, available: snapshot.readyForOperations && !delayed, settlementDelayed: delayed,
+    draw: snapshot.phase === 'funded' && snapshot.batch && Number.isSafeInteger(snapshot.batch.round) &&
+      snapshot.batch.round > 0 && snapshot.batch.round <= 0xffffffff
+      ? { round: snapshot.batch.round, admittedAt: snapshot.admittedAt, issue, delayed } : undefined,
     reason: delayed ? reason : snapshot.recoveryReason ??
       (direct ? 'Using your saved vault. Your wallet connects directly to Arkade.' : undefined),
     navSats, maxStakeSats, minStakeSats: MIN_STAKE, maxStakeBps: descriptor.maxStakeBps,

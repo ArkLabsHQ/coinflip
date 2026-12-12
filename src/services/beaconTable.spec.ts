@@ -78,7 +78,8 @@ describe('public Arcade table', () => {
     const now = vi.spyOn(Date, 'now').mockReturnValue(due - 1)
     vi.stubGlobal('fetch', vi.fn(async () => Response.json({
       descriptor: { beacon: { games: 2 }, maxStakeBps: 2000, minHouseEdgeBps: 100 },
-      snapshot: { navSats: '100000', supply: '100000000000', readyForOperations: true, phase: 'funded', batch: { round } },
+      snapshot: { outpoint: point, navSats: '100000', supply: '100000000000', readyForOperations: true, phase: 'funded', batch: { round }, admittedAt: due / 1000 - 5 },
+      settlementIssue: Date.now() >= due + 12000 ? 'unsupported-proof' : undefined,
       recent: [],
     })))
     expect(drawProgress(round, due - 1)).toMatch(/Awaiting draw/)
@@ -87,9 +88,12 @@ describe('public Arcade table', () => {
     expect(await readTable()).toMatchObject({ busy: true, available: true, settlementDelayed: false })
     now.mockReturnValue(due + 12000)
     expect(drawProgress(round, Date.now())).toMatch(/Settlement delayed/)
-    expect(await readTable()).toMatchObject({ busy: true, available: false, settlementDelayed: true, navSats: 100000 })
+    expect(await readTable()).toMatchObject({
+      busy: true, available: false, settlementDelayed: true, navSats: 100000,
+      draw: { round, admittedAt: due / 1000 - 5, delayed: true, issue: 'unsupported-proof' },
+    })
     serveTable(2)
-    expect(await readTable()).toMatchObject({ busy: false, available: true, settlementDelayed: false })
+    expect(await readTable()).toMatchObject({ busy: false, available: true, settlementDelayed: false, draw: undefined })
   })
 
   it('ignores a coin-only vault even when it reports ready', async () => {

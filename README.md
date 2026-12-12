@@ -27,7 +27,9 @@ Open [the local Arcade](http://127.0.0.1:49113/). The preview reuses or creates 
 
 With Chrome installed and the preview running, use `npm run test:arcade` for the six games, two funded deposits and withdrawals, public pool accounting and reload recovery. Use `npm run test:duel` for two browsers with a simulated relay outage. After the funded walkthrough, use `npm run test:recent-plays` to check the feed against modified receipts while its verifier is stalled. [Regtest setup and funded tests](docs/REGTEST_BEACON.md)
 
-Run `npm run benchmark:mutinynet` with Chrome to measure the [deployed Arcade](https://coinflip.mutinynet.arkade.sh/) on desktop and a 390 px touch viewport with 4× CPU throttling. Set `COINFLIP_BENCH_ORDER` to a public order transaction ID to include receipt lookup. The benchmark uses fresh guest profiles, runs three practice draws per game and checks that public pool history reconciles to the displayed equity. It blocks writes to CoinFlip. Practice timings and receipt lookups do not measure live settlement.
+After `npm run build:server`, run `npm run benchmark:mutinynet` with Chrome. It follows a funded wager on the [deployed Arcade](https://coinflip.mutinynet.arkade.sh/), selecting the current batch or a recent receipt. Set `COINFLIP_BENCH_ORDER` to follow a specific public order transaction ID. If no live wager is available, the command exits with code 2.
+
+The [live timeline](docs/BEACON.md#measuring-a-live-wager) uses indexed transactions and the committed Quicknet round. A pending wager has no settlement time. Separate read-only guest checks measure the receipt lookup and pool page on desktop and a 390 px touch viewport with 4× CPU throttling. They never submit a wager or open a wallet.
 
 ## Install and build
 

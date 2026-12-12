@@ -12,7 +12,7 @@ assert(!order || /^[a-f0-9]{64}$/i.test(order), 'COINFLIP_BENCH_ORDER must be a 
 const timeout = 15000
 const equity = '.casino-pool-hero > p'
 const activity = '.pool-performance .performance-result'
-const notice = '.casino-lookup [role=status]'
+const notice = '.casino-lookup > .casino-message[role=status]'
 const noOverflow = page => page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)
 
 async function clickUntil(page, action, targets, mobile) {

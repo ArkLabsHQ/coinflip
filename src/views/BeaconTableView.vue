@@ -237,6 +237,11 @@
         <button v-if="timeline" type="button" class="casino-text-button" @click="copyReceiptLink">Copy receipt link</button>
         <WagerTimeline v-if="timeline" :timeline="timeline" :proof="roundProof" :settlement="receiptDraw"
           :stale="receiptHeadChanged" @retry-proof="proofRetry++" />
+        <template v-if="timeline && receiptDraw && status?.renewal">
+          <PendingIndexCheck v-if="!wallet && pendingAdmission && status.poolEvidence"
+            :admission="pendingAdmission" :timeline="timeline" :evidence="status.poolEvidence" />
+          <VaultRenewal :renewal="status.renewal" />
+        </template>
       </details>
     </section>
     <CoinDuel v-if="showDuel" :initial-side="side === 'heads' ? 0 : 1" @close="closeDuel" />
@@ -255,6 +260,8 @@ import RoundClock from '@/components/arcade/RoundClock.vue'
 import { checkReceiptDraw, lookupBeaconReceipt, type WagerTimelineData } from '@/services/beaconReceiptLookup'
 import { usePracticeDraw } from '@/composables/usePracticeDraw'
 import { useWagerProof } from '@/composables/useWagerProof'
+import PendingIndexCheck from '@/components/arcade/PendingIndexCheck.vue'
+import VaultRenewal from '@/components/arcade/VaultRenewal.vue'
 import WagerTimeline from '@/components/arcade/WagerTimeline.vue'
 import { beaconStakeCapacity, gameForBet, maxBeaconFundingStake, maxBeaconStake, quoteBeaconBet, selectBeaconFunding, type ArcadeGame } from 'arkade-coinflip/beacon-market'
 import ArcadeStage from '@/components/arcade/ArcadeStage.vue'
@@ -572,6 +579,7 @@ const lookupPanel = ref<HTMLDetailsElement>()
 const lookupExpanded = ref(false)
 const inspecting = computed(() => lookupExpanded.value && !personal.value)
 const timeline = shallowRef<WagerTimelineData>()
+const pendingAdmission = shallowRef<BeaconAdmission>()
 const proofRetry = ref(0)
 const roundProof = useWagerProof(timeline, inspecting, proofRetry)
 const receiptDraw = computed(() => {
@@ -634,6 +642,7 @@ async function inspectOrder(orderTxid: string) {
 async function lookup() {
   if (lookupBusy.value) return
   const revision = ++lookupRevision
+  pendingAdmission.value = undefined
   lookupBusy.value = true
   timeline.value = undefined
   lookupMessage.value = ''
@@ -661,6 +670,7 @@ async function lookup() {
       lookedUp.value = result.receipt
       lookupMessage.value = connected ? 'Indexed settlement verified.' : 'Draw verified. Connect a wallet to check settlement.'
     } else if (result.status === 'pending' && result.admission?.orderTxid === orderTxid) {
+      pendingAdmission.value = result.admission
       timeline.value = result.timeline
       lookupMessage.value = 'Awaiting settlement · ' + admissionLabel(result.admission) +
         (connected ? '' : ' (reported by the pool)')

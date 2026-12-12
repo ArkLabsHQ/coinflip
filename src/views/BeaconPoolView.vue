@@ -35,6 +35,7 @@
           <h2>Your position</h2>
           <p v-if="!wallet">Open your wallet to see the shares available to redeem.</p>
           <PoolPosition v-else :market="status" :format-shares="formatShares" />
+          <VaultRenewal v-if="status.renewal" :renewal="status.renewal" />
           <details class="casino-asset">
             <summary>Share token</summary>
             <div>
@@ -130,6 +131,7 @@
 <script setup lang="ts">
 import { computed, defineAsyncComponent, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
+import VaultRenewal from '@/components/arcade/VaultRenewal.vue'
 import PoolPosition from '@/components/arcade/PoolPosition.vue'
 import PoolActivity from '@/components/arcade/PoolActivity.vue'
 import LiveDrawStatus from '@/components/arcade/LiveDrawStatus.vue'

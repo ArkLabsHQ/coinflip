@@ -1,4 +1,5 @@
 import { asset, Extension, getAllNormalizedVtxos, isVtxoSpent, Transaction, type arkade } from '@arkade-os/sdk'
+import { poolInputPolicy } from './fresh-pool-input'
 import { createTxidBatchReader } from '@arkade-os/spellbook/beacon-order'
 import { summarizeVaultActivity, traceVaultLineage } from '@arkade-os/spellbook/token-vault'
 import { base64, hex } from '@scure/base'
@@ -38,6 +39,12 @@ async function poolHistory(client: arkade.Arkade, descriptor: PoolGameDescriptor
     const current = outputs.filter(c => !isVtxoSpent(c))
     if (current.length !== 1) throw new Error('No unique unspent vault output')
     if (current[0].txid !== head) throw new PoolHeadChanged('The indexed vault has moved')
+    const policy = poolInputPolicy(client)
+    if ((current[0].expiresAt?.getTime() ?? null) !== snapshot.expiresAt ||
+        (current[0].expiresAtHeight ?? null) !== snapshot.expiresAtHeight ||
+        policy.recoveryMarginSeconds !== snapshot.recoveryMarginSeconds || policy.minTTL !== snapshot.requiredLifetimeSeconds) {
+      throw new PoolReportMismatch('Vault expiry or renewal policy differs from the index')
+    }
   }
   const chain = traceVaultLineage(outputs, descriptor.bootstrapTxid, head)
 

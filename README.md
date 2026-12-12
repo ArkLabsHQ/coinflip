@@ -29,7 +29,7 @@ With Chrome installed and the preview running, use `npm run test:arcade` for the
 
 After `npm run build:server`, run `npm run benchmark:mutinynet` with Chrome. It follows a funded wager on the [deployed Arcade](https://coinflip.mutinynet.arkade.sh/), selecting the current batch or a recent receipt. Set `COINFLIP_BENCH_ORDER` to follow a specific public order transaction ID. If no live wager is available, the command exits with code 2.
 
-The [live timeline](docs/BEACON.md#measuring-a-live-wager) uses indexed transactions and the committed Quicknet round. A pending wager has no settlement time. Separate read-only guest checks measure the receipt lookup and pool page on desktop and a 390 px touch viewport with 4× CPU throttling. They never submit a wager or open a wallet.
+The [live timeline](docs/BEACON.md#measuring-a-live-wager) uses indexed transactions and the committed Quicknet round. A pending wager has no settlement time. For a pending wager, open **Check wager with Arkade** to compare the ticket, its admission and the current vault output with indexed transactions. **Vault output and renewal** shows the expiry and the earliest renewal and fallback times. The schedule does not confirm that renewal or settlement has happened. Separate read-only guest checks measure the receipt lookup and pool page on desktop and a 390 px touch viewport with 4× CPU throttling. They never submit a wager or open a wallet.
 
 ## Install and build
 
@@ -45,7 +45,7 @@ npm run test:packages:unit
 
 The public table reads odds, funding limits and delay rules from `arkade-coinflip/beacon-market` and schedules from `@arkade-os/spellbook/quicknet-clock`. For receipt checks, import `verifyFlipReceipt` from `arkade-coinflip/beacon-receipt`. A guest can see the table before loading the BLS verifier, wallet recovery tools or Lightning invoice decoder. Outcomes still require verification. The connected wallet loads the signing path in parallel with the network check and restores reserved inputs before enabling transactions.
 
-The root lockfile pins the [local Spellbook package archive](vendor/arkade-os-spellbook-0.1.0-81d0a05c1dac.tgz). This unpublished build comes from [Spellbook PR #1379](https://github.com/arkade-os/ts-sdk/pull/1379) at [0590db74](https://github.com/arkade-os/ts-sdk/commit/0590db7412beb2f0d177e0920827e196c5931c72). npm installs the archive from this checkout. See the installed package's README at `node_modules/@arkade-os/spellbook/README.md` for its imports and compiler compatibility.
+The root lockfile pins the [local Spellbook package archive](vendor/arkade-os-spellbook-0.1.0-c912f65b2751.tgz). This unpublished build comes from [Spellbook PR #1379](https://github.com/arkade-os/ts-sdk/pull/1379) at [f630e149](https://github.com/arkade-os/ts-sdk/commit/f630e149b233aa01cd179e73a3cd16b81c0edcdd). npm installs the archive from this checkout. See the installed package's README at `node_modules/@arkade-os/spellbook/README.md` for its imports and compiler compatibility.
 
 | Path | Responsibility |
 | --- | --- |

@@ -97,6 +97,14 @@ Use `recoverBeaconReceipt(client, descriptor, orderTxid, undefined, observe)` to
 
 The public pool page shows the current funded round and its scheduled UTC time. It shows the indexed admission time only on the original funded output. A renewal carries the same tickets forward, so its timestamp cannot date their admission. The keeper reports proof availability and operator rejection separately. A verified Quicknet signature alone cannot establish that the vault paid anyone.
 
+### Checking a pending wager
+
+Open the receipt link and choose **Check wager with Arkade**. A browser worker checks the vault bootstrap and history, finds the original order in the admission inputs, follows renewals, then compares the batch slot, stake, game selection and timestamps with the report. It also checks the unspent vault output, expiry and recovery policy. An indexer outage or a moving vault can leave the result unconfirmed. The independent Quicknet check verifies the round signature. Neither check reports winnings before a verified settlement.
+
+**Vault output and renewal** shows the current outpoint and UTC dates. The contract permits renewal starting `max(7200, recoveryMarginSeconds + 4800)` seconds before expiry. The keeper can take over ten minutes later if the same output remains and its renewal checks allow it. The Executor and the keeper use the same policy as the browser. Eligibility does not establish that a watch is active or that the output has been renewed. A renewal preserves the committed tickets, stakes and round. A block-based expiry is displayed as a height without estimating a date.
+
+### Browser measurements
+
 `npm run benchmark:mutinynet` selects a real order from the admission checkpoint or a recent receipt. It checks the deployed network and operator, verifies the bootstrap and follows the original ticket through the indexer. To repeat a measurement, set `COINFLIP_BENCH_ORDER` to the same order ID.
 
 - `orderedAt`, `admittedAt` and `settledAt` are indexer timestamps in whole Unix seconds. They exclude time spent in the wallet before indexing. A completed sample requires a replayed settlement with a verified receipt.

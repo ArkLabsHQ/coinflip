@@ -1,6 +1,6 @@
 import { arkade, type Wallet } from '@arkade-os/sdk'
 import { readPoolActivity } from 'arkade-coinflip/dist/pool-activity.js'
-import type { PoolGameDescriptor, PoolGameSnapshot } from 'arkade-coinflip'
+import { poolRenewalSchedule, type PoolGameDescriptor, type PoolGameSnapshot } from 'arkade-coinflip'
 import { executeBeaconStep, recoverBeaconReceipt, settlementDelayed, type BeaconAdmission, type BeaconReceiptEvidence, type BeaconSettlementAttempt, type FlipReceipt } from 'arkade-coinflip/dist/beacon-vault.js'
 import { registerBeaconRenewals, type BeaconExecutorConfig } from 'arkade-coinflip/dist/beacon-executor.js'
 import type { PoolAdapter } from '../pool/adapter.js'
@@ -177,8 +177,8 @@ export class BeaconService {
 
   private async canStartLocalRenewal(head: PoolGameSnapshot): Promise<boolean> {
     if (!this.executor) return true
-    const fallbackLead = Math.max(7200, head.recoveryMarginSeconds + 4800) - 600
-    if (head.expiresAt === null || head.expiresAt > Date.now() + fallbackLead * 1000 || this.registering ||
+    const schedule = poolRenewalSchedule(head)
+    if (schedule.kind !== 'time' || Date.now() < schedule.fallbackAt || this.registering ||
         (!this.renewalWatchIds.length && !this.nextRegistration)) return false
     const key = `${head.outpoint.txid}:${head.outpoint.vout}`
     const attempt = await executorRenewalAttempt(this.executor, this.renewalWatchIds, head.outpoint)

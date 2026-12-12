@@ -1,7 +1,24 @@
+import { renewalSchedule, type RenewalSchedule } from '@arkade-os/spellbook/renewal'
 import { validateTokenVaultFees, type TokenVaultFees } from './token-vault'
 
 export const POOL_RESERVE_SATS = 330n
 export const POOL_SHARE_UNITS_PER_SAT = 1_000_000n
+
+export function poolRenewalLead(recoveryMarginSeconds: number) {
+  if (!Number.isSafeInteger(recoveryMarginSeconds) || recoveryMarginSeconds < 2400 || recoveryMarginSeconds > 33553920) {
+    throw new RangeError('Invalid pool recovery margin')
+  }
+  return Math.max(7200, recoveryMarginSeconds + 4800)
+}
+
+export function poolRenewalSchedule(head: {
+  expiresAt: number | null; expiresAtHeight: number | null; recoveryMarginSeconds: number
+}): RenewalSchedule {
+  return renewalSchedule({
+    expiresAt: head.expiresAt, expiresAtHeight: head.expiresAtHeight,
+    beforeExpirySeconds: poolRenewalLead(head.recoveryMarginSeconds), fallbackDelaySeconds: 600,
+  })
+}
 
 export interface BeaconVaultPolicy extends TokenVaultFees {
   games: 2

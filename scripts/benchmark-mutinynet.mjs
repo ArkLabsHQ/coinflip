@@ -40,6 +40,16 @@ const resourceMs = (page, url) => page.evaluate(resource => {
   return entry ? Math.round(entry.duration) : null
 }, url)
 
+async function checkRenewal(section, wager) {
+  const panel = section.locator('.vault-renewal')
+  await panel.locator('summary').click({ timeout })
+  assert.equal(await panel.locator('code').innerText(), wager.headTxid + ':0')
+  const times = await panel.locator('time').evaluateAll(nodes => nodes.map(node => node.dateTime))
+  const { expiresAt, opensAt, fallbackAt } = wager.renewal
+  assert.deepEqual(times, [expiresAt, opensAt, fallbackAt].map(ms => new Date(ms).toISOString()))
+  return true
+}
+
 async function readReceipt(page, wager, mobile) {
   const { orderTxid } = wager
   await page.getByText('Find a receipt by transaction ID', { exact: true }).click()
@@ -51,7 +61,7 @@ async function readReceipt(page, wager, mobile) {
   ])
   assert(reply.ok(), 'Public receipt API failed')
   const { status, admission, receipt, timeline } = await reply.json()
-  let browserProof
+  let browserProof, ticketCheck, renewalChecked
   assert(['pending', 'refunded', 'settled'].includes(status), 'Invalid public receipt status')
   if (wager.status !== 'pending') assert.equal(status, wager.status, 'Receipt API disagrees with indexed status')
   const message = await page.locator(notice).innerText()
@@ -88,13 +98,21 @@ async function readReceipt(page, wager, mobile) {
           assert.equal(proof, QUICKNET_RELAYS[0] + '/' + QUICKNET.chainHash + '/public/' + wager.round)
         }
       } else browserProof = 'scheduled'
+      if (timeline.headTxid === wager.headTxid && wager.renewal?.kind === 'time') {
+        renewalChecked = await checkRenewal(page.locator('.casino-lookup'), wager)
+        const check = page.locator('.ticket-check')
+        await check.getByRole('button', { name: 'Check wager with Arkade' }).click({ timeout })
+        await check.getByRole('button', { name: 'Check wager again' }).waitFor({ timeout: 35000 })
+        ticketCheck = await check.getAttribute('data-index-status')
+        assert(['verified', 'changed', 'unavailable'].includes(ticketCheck), 'Wager differs from Arkade')
+      }
     }
   } else {
     assert.equal(wager.round, undefined, 'Receipt API omitted independently verified admission')
     assert.match(message, /No settled receipt is indexed/i)
   }
   assert(await noOverflow(page), 'Receipt lookup overflows')
-  return { status, ...times, receiptApiMs: await resourceMs(page, url), message, browserProof }
+  return { status, ...times, receiptApiMs: await resourceMs(page, url), message, browserProof, renewalChecked, ticketCheck }
 }
 
 async function readPool(page, mobile, wager) {
@@ -142,6 +160,8 @@ async function readPool(page, mobile, wager) {
       }
       batch = { round: wager.round, browserProof, maxPayoutSats: String(payouts), maxLossSats: String(loss) }
     }
+    const renewalChecked = ledger?.head === wager.headTxid && wager.renewal?.kind === 'time'
+      ? await checkRenewal(page.locator('.casino-pool-overview'), wager) : undefined
     let indexCheck
     if (ledger && snapshot.historyVisible) {
       const check = page.locator('.pool-index-check')
@@ -157,7 +177,7 @@ async function readPool(page, mobile, wager) {
       equity: snapshot.equity?.trim(),
       label: snapshot.label,
       activityReconciled: !!ledger && snapshot.historyVisible,
-      indexCheck,
+      indexCheck, renewalChecked,
       gamePnlSats: ledger?.gamePnlSats,
       lockedStakeSats: ledger?.lockedStakeSats,
       batch,

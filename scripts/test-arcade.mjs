@@ -399,6 +399,13 @@ async function liquidity(page) {
     await region.getByRole('heading', { name: 'Recent pool activity', exact: true }).waitFor()
     await region.locator('summary').filter({ hasText: latest.activity.head.slice(0, 8) }).waitFor()
     assert.equal(await amount(guest.locator('.casino-pool-hero > p')), await nav())
+    const renewal = guest.locator('.vault-renewal')
+    await renewal.locator('summary').click()
+    assert.equal(await renewal.locator('code').innerText(), latest.snapshot.outpoint.txid + ':0')
+    const expiry = latest.snapshot.expiresAt
+    const opens = expiry - Math.max(7200, latest.snapshot.recoveryMarginSeconds + 4800) * 1000
+    assert.deepEqual(await renewal.locator('time').evaluateAll(nodes => nodes.map(node => node.dateTime)),
+      [expiry, opens, opens + 600000].map(ms => new Date(ms).toISOString()))
     await region.getByRole('button', { name: 'Check with Arkade', exact: true }).click()
     await region.getByText('Matches the Arkade index', { exact: true }).waitFor({ timeout: 35000 })
     assert(await guest.evaluate(() => document.documentElement.scrollWidth <= innerWidth), 'Guest pool view overflows')

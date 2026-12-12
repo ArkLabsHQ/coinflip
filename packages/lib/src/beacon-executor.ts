@@ -1,3 +1,4 @@
+import { poolRenewalLead } from './pool-protocol'
 import { registerExecutorRenewals, type ExecutorRenewalRegistration } from '@arkade-os/spellbook/renewal'
 import { arkade, RestExecutorProvider } from '@arkade-os/sdk'
 import memberArtifact from './artifact/beacon_member.json'
@@ -16,7 +17,7 @@ export async function registerBeaconRenewals(client: arkade.Arkade, descriptor: 
   const adminUrl = config.adminUrl.replace(/\/+$/, '')
   const executor = new RestExecutorProvider(publicUrl)
   const registry = adminUrl === publicUrl ? executor : new RestExecutorProvider(adminUrl)
-  const beforeExpirySeconds = Math.max(7200, poolInputPolicy(client).recoveryMarginSeconds + 4800)
+  const beforeExpirySeconds = poolRenewalLead(poolInputPolicy(client).recoveryMarginSeconds)
   const vault = { artifact: beaconVaultArtifact(descriptor.beacon), contract: createPoolGameVault(client, descriptor), beforeExpirySeconds }
   const watches = await registerExecutorRenewals({
     network: descriptor.network, operatorKey: client.operatorKey, executor, registry,

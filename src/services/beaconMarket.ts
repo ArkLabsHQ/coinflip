@@ -1,12 +1,28 @@
+import { poolRenewalSchedule } from 'arkade-coinflip'
 import { fundedBeaconExposure, gameForBet, maxBeaconStake, MIN_STAKE, settlementDelayed, type FlipReceipt } from 'arkade-coinflip/beacon-market'
 import type { BeaconSettlementIssue } from 'arkade-coinflip/beacon-vault'
 import type { PoolGameDescriptor, PoolGameSnapshot } from 'arkade-coinflip/dist/pool-game-vault.js'
 import type { PoolEvidence } from './poolCheck'
 import type { ShareLotOutpoint } from './beaconLiquidity'
 
+export interface VaultRenewalInfo {
+  txid: string
+  schedule: ReturnType<typeof poolRenewalSchedule>
+  funded: boolean
+}
+
+function renewalInfo(snapshot: PoolGameSnapshot): VaultRenewalInfo | undefined {
+  const { outpoint } = snapshot
+  if (outpoint?.vout !== 0 || !/^[a-f0-9]{64}$/.test(outpoint.txid)) return
+  const head = { txid: outpoint.txid, funded: snapshot.phase === 'funded' }
+  try { return { ...head, schedule: poolRenewalSchedule(snapshot) } }
+  catch { return { ...head, schedule: { kind: 'unknown' } } }
+}
+
 type ShareLot = ShareLotOutpoint & { shares: bigint; ready: boolean }
 export interface TableStatus {
   poolHead?: string
+  renewal?: VaultRenewalInfo
   poolEvidence?: PoolEvidence
   available: boolean
   settlementDelayed?: boolean
@@ -107,6 +123,7 @@ export function projectTable(state: PublicState, snapshot = state.snapshot, acco
       : 'Settlement is delayed. New wagers and pool transfers are paused. Saved tickets can still be checked.'
   return {
     poolHead: snapshot.outpoint?.txid,
+    renewal: inconsistent ? undefined : renewalInfo(snapshot),
     poolEvidence: snapshot.outpoint && !inconsistent ? { descriptor, snapshot } : undefined,
     available: snapshot.readyForOperations && !delayed && !inconsistent, settlementDelayed: delayed,
     draw: round ? { round, admittedAt: snapshot.admittedAt, issue, issueAt, delayed, exposure } : undefined,

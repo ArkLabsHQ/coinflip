@@ -3,7 +3,8 @@ import { arkade, networks, RestIndexerProvider, RestOperatorProvider, Transactio
 import { fetchRound } from '@arkade-os/spellbook/quicknet'
 import { base64, hex } from '@scure/base'
 import { recoverBeaconReceipt, verifyFlipReceipt } from 'arkade-coinflip/beacon-vault'
-import { createPoolGameVault, verifyPoolBootstrap } from 'arkade-coinflip/dist/pool-game-vault.js'
+import { poolRenewalSchedule } from 'arkade-coinflip'
+import { createPoolGameVault, verifyPoolBootstrap, readPoolGamePosition, poolGameSnapshot } from 'arkade-coinflip/dist/pool-game-vault.js'
 
 const app = 'https://coinflip.mutinynet.arkade.sh'
 const operator = 'https://mutinynet.arkade.sh'
@@ -52,7 +53,8 @@ export async function inspectLiveWager(requested) {
   assert(validId(orderTxid), 'Expected a live wager transaction ID')
   const client = await arkade.Arkade.connect({ arkade: new RestOperatorProvider(operator), indexer, network: networks.mutinynet })
   try {
-    await verifyPoolBootstrap(createPoolGameVault(client, descriptor), descriptor, indexer)
+    const vault = createPoolGameVault(client, descriptor)
+    await verifyPoolBootstrap(vault, descriptor, indexer)
     let evidence
     const receipt = await recoverBeaconReceipt(client, descriptor, orderTxid, undefined, observed => { evidence = observed })
     if (receipt === 'refunded') return { orderTxid, status: 'refunded', settledAt: null }
@@ -63,6 +65,14 @@ export async function inspectLiveWager(requested) {
     assert(evidence && evidence.orderTxid === orderTxid && validId(evidence.admissionTxid), 'Missing admission evidence')
     assert.equal(evidence.settlementTxid, receipt?.txid ?? null)
     const { round, drawAt, headTxid } = evidence
+    let renewal
+    if (!receipt && headTxid === state.snapshot?.outpoint.txid) {
+      const current = await readPoolGamePosition(vault, descriptor, indexer, { includeExpired: true })
+      if (current?.coin.txid === headTxid && current.coin.vout === 0 && current.state.batch?.round === round) {
+        renewal = poolRenewalSchedule(poolGameSnapshot(current))
+        assert.deepEqual(poolRenewalSchedule(state.snapshot), renewal, 'Pool reported a different renewal window')
+      }
+    }
     let proof = receipt ? 'verified-in-settlement' : 'scheduled'
     if (!receipt && Date.now() >= drawAt * 1000) {
       try {
@@ -74,7 +84,7 @@ export async function inspectLiveWager(requested) {
     }
     const observedAt = Math.floor(Date.now() / 1000)
     return {
-      ...evidence, status: receipt ? 'settled' : 'pending', proof, observedAt,
+      ...evidence, renewal, status: receipt ? 'settled' : 'pending', proof, observedAt,
       settlementIssue: !receipt && headTxid === state.snapshot?.outpoint.txid &&
         state.snapshot.batch?.round === round ? state.settlementIssue : undefined,
       ...(receipt ? {} : { pendingSinceDrawSec: observedAt >= drawAt ? observedAt - drawAt : null }),

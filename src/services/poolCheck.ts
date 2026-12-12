@@ -1,3 +1,5 @@
+import type { BeaconAdmission } from 'arkade-coinflip/beacon-vault'
+import type { WagerTimelineData } from './beaconReceiptLookup'
 import type { PoolActivityReport, PoolShareLot } from 'arkade-coinflip/dist/pool-activity.js'
 import type { PoolGameDescriptor, PoolGameSnapshot } from 'arkade-coinflip/dist/pool-game-vault.js'
 
@@ -7,11 +9,21 @@ export interface PoolEvidence {
 }
 
 export type PoolCheckResult = 'verified' | 'mismatch' | 'changed' | 'unavailable'
-export type PoolCheckRequest = PoolEvidence & ({ activity: PoolActivityReport } | { lots: PoolShareLot[] })
+export interface PendingTicket { admission: BeaconAdmission; timeline: WagerTimelineData }
+type Query = { activity: PoolActivityReport } | { lots: PoolShareLot[] } | { ticket: PendingTicket }
+export type PoolCheckRequest = PoolEvidence & Query
 export type PositionCosts = (bigint | undefined)[] | 'changed' | 'unavailable'
 
 export function requestPoolCheck(evidence: PoolEvidence, activity: PoolActivityReport, done: (result: PoolCheckResult) => void) {
-  return requestIndexCheck(evidence, { activity }, data => {
+  return verify(evidence, { activity }, done)
+}
+
+export function requestTicketCheck(evidence: PoolEvidence, ticket: PendingTicket, done: (result: PoolCheckResult) => void) {
+  return verify(evidence, { ticket }, done)
+}
+
+function verify(evidence: PoolEvidence, query: Exclude<Query, { lots: PoolShareLot[] }>, done: (result: PoolCheckResult) => void) {
+  return requestIndexCheck(evidence, query, data => {
     done(data === 'verified' || data === 'changed' || data === 'mismatch' ? data : 'unavailable')
   })
 }
@@ -25,7 +37,7 @@ export function requestPositionCosts(evidence: PoolEvidence, lots: PoolShareLot[
   })
 }
 
-function requestIndexCheck(evidence: PoolEvidence, query: { activity: PoolActivityReport } | { lots: PoolShareLot[] }, done: (data: unknown) => void) {
+function requestIndexCheck(evidence: PoolEvidence, query: Query, done: (data: unknown) => void) {
   let worker: Worker | undefined
   let active = true
   const timer = setTimeout(() => finish('unavailable'), 30_000)
@@ -47,7 +59,7 @@ function requestIndexCheck(evidence: PoolEvidence, query: { activity: PoolActivi
     // Strip Vue proxies from the public JSON. Lot units travel as structured-cloned bigints.
     const plain = JSON.parse(JSON.stringify(evidence)) as PoolEvidence
     const request: PoolCheckRequest = 'lots' in query ? { ...plain, lots: query.lots }
-      : { ...plain, activity: JSON.parse(JSON.stringify(query.activity)) }
+      : { ...plain, ...JSON.parse(JSON.stringify(query)) }
     worker.postMessage(request)
   } catch {
     finish('unavailable')

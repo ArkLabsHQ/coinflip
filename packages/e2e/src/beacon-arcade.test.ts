@@ -148,6 +148,15 @@ it('settles six mixed arcade games, enforces exposure and admits a live wager ah
     await expect(readPoolActivity(keeper, descriptor, {
       ...pendingSnapshot, batch: { ...pendingSnapshot.batch!, ticketsHex: '00'.repeat(58 * 6) },
     }, { requireCurrent: true })).rejects.toBeInstanceOf(PoolReportMismatch)
+    expect(pendingSnapshot.expiresAt).toEqual(expect.any(Number))
+    for (const patch of [
+      { expiresAt: pendingSnapshot.expiresAt! + 1 }, { expiresAtHeight: 888 },
+      { recoveryMarginSeconds: pendingSnapshot.recoveryMarginSeconds + 1 },
+      { requiredLifetimeSeconds: pendingSnapshot.requiredLifetimeSeconds - 1 },
+    ]) {
+      await expect(readPoolActivity(keeper, descriptor, { ...pendingSnapshot, ...patch }, { requireCurrent: true }))
+        .rejects.toBeInstanceOf(PoolReportMismatch)
+    }
     await expect(readPoolActivity(keeper, descriptor, poolGameSnapshot(idle), { requireCurrent: true })).rejects.toBeInstanceOf(PoolHeadChanged)
     const pendingBatch = fundedBeaconExposure(descriptor, poolGameSnapshot(funded))
     const maxPayoutSats = plays.reduce((sum, play) => sum + grossPayout(play.stake, play.wins), 0)

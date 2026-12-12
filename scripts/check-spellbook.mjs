@@ -51,7 +51,7 @@ const entrypoints = {
   quicknet: ['verifyQuicknet', 'createQuicknetVerifier', 'deriveQuicknetDraw', 'fetchRound', 'QuicknetProofUnavailableError', 'quicknetOrderTiming', 'waitForQuicknetRound'],
   'token-vault': ['quoteVaultDeposit', 'quoteVaultWithdrawal', 'summarizeVaultActivity', 'assertVaultActivityTotals', 'vaultSharePerformance', 'traceVaultLineage', 'quoteVaultPosition'],
   'beacon-order': ['encodeBeaconTicket', 'decodeBeaconTicket', 'encodeBeaconBatch', 'decodeBeaconBatch', 'identifyBeaconAdmission', 'planBeaconSettlement', 'assertBeaconSettlement', 'createTxidBatchReader'],
-  renewal: ['registerExecutorRenewals', 'buildExecutorRenewalTemplate', 'traceRenewalChain', 'traceRenewalOrigin'],
+  renewal: ['renewalSchedule', 'registerExecutorRenewals', 'buildExecutorRenewalTemplate', 'traceRenewalChain', 'traceRenewalOrigin'],
   funding: ['selectFunding', 'maxFundingAmount'],
   odds: ['quoteFixedOdds', 'maxFixedOddsStake', 'fixedOddsEquityRange', 'minFixedOddsWins', 'summarizeWagerBatch', 'selectWagerBatch', 'selectWagerBatchFromPages'],
 }
@@ -67,6 +67,12 @@ for (const [path, primitives] of Object.entries(entrypoints)) {
       assert.equal(observed.orderToAdmissionSec, 4)
       assert.equal(observed.admissionToDrawSec, 5)
       assert.equal(observed.orderToSettlementSec, null)
+    }
+    if (path === 'renewal') {
+      const result = api.renewalSchedule({ expiresAt: 1797556616000, beforeExpirySeconds: 7200, fallbackDelaySeconds: 600 })
+      assert.deepEqual(result, { kind: 'time', expiresAt: 1797556616000, opensAt: 1797549416000, fallbackAt: 1797550016000 })
+      const pool = require('arkade-coinflip')
+      assert.deepEqual(pool.poolRenewalSchedule({ expiresAt: result.expiresAt, expiresAtHeight: null, recoveryMarginSeconds: 2400 }), result)
     }
     if (path === 'odds') {
       const limits = { maxOrders: 6, capacitySats: 900000, exposureSats: 20000 }

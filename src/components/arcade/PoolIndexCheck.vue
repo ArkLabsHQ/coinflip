@@ -20,7 +20,7 @@ const state = ref<PoolCheckResult | 'ready' | 'checking'>('ready')
 const message = {
   ready: { title: 'Verify pool activity', detail: 'Compare these figures with the Arkade indexer in your browser. No wallet needed.' },
   checking: { title: 'Checking pool history', detail: 'Reading the vault transactions from Arkade. You can keep browsing.' },
-  verified: { title: 'Matches the Arkade index', detail: 'Equity, shares, transfers, fees, game totals and pending stakes match the indexed vault history.' },
+  verified: { title: 'Matches the Arkade index', detail: 'Equity, shares, transfers, fees, game totals and pending stakes match the indexed vault history. The output expiry and renewal rules also match.' },
   changed: { title: 'The pool has changed', detail: 'Wait for the latest activity to load, then check again.' },
   mismatch: { title: 'Pool data did not match', detail: 'The displayed figures or vault details differ from the indexed pool. Check again before transferring funds.' },
   unavailable: { title: 'Couldn’t verify pool activity', detail: 'The indexer or a required transaction was unavailable. These figures are unverified.' },

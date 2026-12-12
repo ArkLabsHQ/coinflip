@@ -87,6 +87,12 @@ The same Arkade operator key authorizes contract execution and cosigns native sp
 
 **Recent plays** checks up to 30 public receipts in a background worker. Practice games, wallet actions and verified results from your own wagers remain available while those checks run. Each public row must match the current table edge, round signature, randomness, ticket, game code, stake, roll and quoted payout. A changed receipt must pass the checks again even if its order ID stays the same. If verification stalls, the page keeps unchecked results hidden and retries on refresh.
 
+**Your wagers** lists settlements and refunds from this wallet, network and browser. On completion the browser records the transaction ID in a separate list of up to 12 distinct IDs. This starts with wagers completed on this version. No account or public history service is involved. Keep the transaction ID separately if you clear site data, use private browsing or need longer history.
+
+Opening this view checks three entries at a time using the saved vault descriptors. For each ticket the client checks its payout script against the wallet, replays the admission and renewal history, then verifies the settlement outputs or refund. A failed check leaves the ID available to retry. Choose **Show older wagers** for the next page. Use **All plays → Find a receipt by transaction ID** to look up a different wager.
+
+For applications checking several orders, `createBeaconReceiptReader(client, payoutScripts)` returns a function that accepts a descriptor and an order ID. The optional set of payout scripts contains hex-encoded output scripts. Calls on the same reader share concurrent requests through Spellbook’s `createTxidBatchReader`. Each response is matched by transaction ID. Later calls fetch fresh index data so pending orders and renewals can progress.
+
 A browser worker or Node application can use the same verifier without loading the wallet SDK or vault contracts. The `arkade-coinflip/beacon-receipt` entry point uses Spellbook's Quicknet verifier, ticket decoder and fixed-odds quotes for the Arcade v2 ticket layout and the `coinflip/quicknet/v1` draw domain.
 
 ```ts

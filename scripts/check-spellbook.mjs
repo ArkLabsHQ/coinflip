@@ -34,7 +34,7 @@ const name = '@arkade-os/spellbook'
 const entrypoints = {
   quicknet: ['verifyQuicknet', 'createQuicknetVerifier', 'deriveQuicknetDraw', 'fetchRound'],
   'token-vault': ['quoteVaultDeposit', 'quoteVaultWithdrawal'],
-  'beacon-order': ['encodeBeaconTicket', 'decodeBeaconTicket', 'encodeBeaconBatch', 'decodeBeaconBatch', 'planBeaconSettlement', 'assertBeaconSettlement'],
+  'beacon-order': ['encodeBeaconTicket', 'decodeBeaconTicket', 'encodeBeaconBatch', 'decodeBeaconBatch', 'planBeaconSettlement', 'assertBeaconSettlement', 'createTxidBatchReader'],
   renewal: ['registerExecutorRenewals', 'buildExecutorRenewalTemplate', 'traceRenewalChain', 'traceRenewalOrigin'],
   funding: ['selectFunding', 'maxFundingAmount'],
   odds: ['quoteFixedOdds', 'maxFixedOddsStake', 'fixedOddsEquityRange', 'minFixedOddsWins', 'selectWagerBatch', 'selectWagerBatchFromPages'],
@@ -108,6 +108,37 @@ for (const { planBeaconSettlement, assertBeaconSettlement } of [beaconOrderEsm, 
   assert.throws(() => assertBeaconSettlement(funded, settlementSlots, 6, [
     { ...continuation, amount: 23_526n }, firstWinner, lastWinner,
   ]))
+}
+
+for (const { createTxidBatchReader } of [beaconOrderEsm, beaconOrderCjs]) {
+  const first = { txid: receipt.orderTxid, vout: 0, spent: false }
+  const second = { txid: '22'.repeat(32), vout: 0, spent: true }
+  const missing = { txid: '33'.repeat(32), vout: 0, spent: false }
+  const indexed = new Map([[first.txid, first], [second.txid, second]])
+  const batches = []
+  const started = Promise.withResolvers()
+  const reply = Promise.withResolvers()
+  const read = createTxidBatchReader(async ids => {
+    batches.push([...ids])
+    started.resolve()
+    await reply.promise
+    return [...ids].reverse().map(txid => indexed.get(txid)).filter(Boolean)
+  }, output => output.txid, 3)
+
+  const pending = [read(first.txid), read(second.txid), read(missing.txid)]
+  await started.promise
+  const repeated = read(first.txid)
+  reply.resolve()
+  assert.deepEqual(await Promise.all([...pending, repeated]), [first, second, undefined, first])
+  assert.equal(batches.length, 1)
+  assert.equal(batches[0].length, 3)
+  assert.deepEqual(new Set(batches[0]), new Set([first.txid, second.txid, missing.txid]))
+
+  const spent = { ...first, spent: true }
+  indexed.set(first.txid, spent)
+  indexed.set(missing.txid, missing)
+  assert.deepEqual(await Promise.all([read(first.txid), read(missing.txid)]), [spent, missing])
+  assert.equal(batches.length, 2)
 }
 
 // A staged subscription token keeps its subscriber commitment across renewal.
@@ -192,4 +223,4 @@ for (const select of [selectPagesEsm, selectPagesCjs]) {
   assert.deepEqual(await select([pagedQueue.slice(0, 4)], pageLimits), [pagedQueue[0], ...pagedQueue.slice(2, 4)])
   assert.deepEqual(await select([pagedQueue.slice(0, 4), pagedQueue.slice(4)], pageLimits), preferred)
 }
-console.log('Verified standalone Arcade receipts, Spellbook ESM and CommonJS, Quicknet proofs, tickets, settlement outputs, renewal history, fixed-odds capacity, paged batch selection and six compiler sources')
+console.log('Verified standalone Arcade receipts, Spellbook ESM and CommonJS, Quicknet proofs, tickets, settlement outputs, batched index reads, renewal history, fixed-odds capacity, paged batch selection and six compiler sources')

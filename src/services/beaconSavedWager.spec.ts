@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { arkade, type Wallet } from '@arkade-os/sdk'
 import { checkSavedWager } from './beaconTable'
+import { readWagerHistory, wagerHistoryKey } from './wagerHistory'
 
 const api = vi.hoisted(() => ({
   recoverBeaconReceipt: vi.fn(),
@@ -71,17 +72,28 @@ describe('saved wager background checks', () => {
     expect(await checkSavedWager(wallet, publish)).toBe('none')
     expect(publish).not.toHaveBeenCalled()
     expect(localStorage.getItem(key)).toBe(updated)
+    expect(readWagerHistory(key)).toEqual([])
   })
 
   it('only consumes an indexed result accepted by the still-current wallet view', async () => {
     publish.mockReturnValueOnce(false)
     expect(await checkSavedWager(wallet, publish)).toBe('pending')
     expect(localStorage.getItem(key)).toBe(raw)
+    expect(readWagerHistory(key)).toEqual([])
     expect(await checkSavedWager(wallet, publish)).toBe('done')
+    expect(readWagerHistory(key)).toEqual([orderTxid])
     expect(publish).toHaveBeenLastCalledWith({ orderTxid, receipt: { orderTxid } })
     expect(localStorage.getItem(key)).toBeNull()
     expect(localStorage.getItem(key + ':vault:original')).toBe(JSON.stringify(descriptor))
     expect(await checkSavedWager(wallet, publish)).toBe('none')
+  })
+
+  it('preserves unreadable history while still delivering an indexed result', async () => {
+    localStorage.setItem(wagerHistoryKey(key), 'unreadable')
+    expect(await checkSavedWager(wallet, publish)).toBe('done')
+    expect(publish).toHaveBeenCalledExactlyOnceWith({ orderTxid, receipt: { orderTxid } })
+    expect(localStorage.getItem(wagerHistoryKey(key))).toBe('unreadable')
+    expect(localStorage.getItem(key)).toBeNull()
   })
 
   it('distinguishes an indexed refund from an unknown result', async () => {
@@ -90,6 +102,7 @@ describe('saved wager background checks', () => {
     expect(publish).toHaveBeenCalledExactlyOnceWith({ orderTxid, receipt: undefined })
     expect(api.verifyPoolBootstrap).toHaveBeenCalledOnce()
     expect(api.verifyFlipReceipt).not.toHaveBeenCalled()
+    expect(readWagerHistory(key)).toEqual([orderTxid])
     expect(localStorage.getItem(key)).toBeNull()
   })
 })

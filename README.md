@@ -39,7 +39,7 @@ npm run test:unit
 npm run test:packages:unit
 ```
 
-The root lockfile pins the [local Spellbook package archive](vendor/arkade-os-spellbook-0.1.0-0ece572dc9be.tgz). This unpublished build comes from [Spellbook PR #1379](https://github.com/arkade-os/ts-sdk/pull/1379) at [57388d2d](https://github.com/arkade-os/ts-sdk/commit/57388d2d0e109a20096f530fdc8666bc3779b112). npm installs the archive from this checkout. See the installed package's README at `node_modules/@arkade-os/spellbook/README.md` for its imports and compiler compatibility.
+The root lockfile pins the [local Spellbook package archive](vendor/arkade-os-spellbook-0.1.0-d8213cb6fd00.tgz). This unpublished build comes from [Spellbook PR #1379](https://github.com/arkade-os/ts-sdk/pull/1379) at [51024e6a](https://github.com/arkade-os/ts-sdk/commit/51024e6af72aa93e737e4c62b7bb90b3014d0f2a). npm installs the archive from this checkout. See the installed package's README at `node_modules/@arkade-os/spellbook/README.md` for its imports and compiler compatibility.
 
 | Path | Responsibility |
 | --- | --- |
@@ -66,6 +66,8 @@ For delegated renewal, set both `BEACON_EXECUTOR_URL` and `BEACON_EXECUTOR_ADMIN
 Mount a dedicated persistent volume at `/app/data` to retain the vault wallet and database. Stop the previous service before running the new service against that volume. Keep the network pointed at the same Arkade operator. Startup imports active Arcade state into the current tables and keeps pre-existing database rows on disk. A configured vault keeps its original rules and share series.
 
 The [standalone receipt verifier](docs/ARCADE.md#verify-draws-without-a-wallet) checks a Quicknet draw and quoted payout in a worker. For a wager's actual settlement, use a connected wallet to replay the indexed transactions.
+
+Open **Recent plays → Your wagers** with the same wallet and browser to recheck recent settlements or refunds. The browser keeps up to 12 completed wager IDs per wallet and network. The history view verifies each payment directly against Arkade and can work while the table API is offline.
 
 The public API serves network configuration at `GET /api/network`, vault state and recent results at `GET /api/beacon`, and result lookup at `GET /api/beacon/receipts/:orderTxid`. The admin console uses the following routes.
 

@@ -60,7 +60,8 @@ async function practice(width) {
   }
   await page.getByRole('link', { name: 'How it works', exact: true }).click()
   await page.getByRole('heading', { name: 'Why is my wager still queued?' }).waitFor()
-  await page.getByText(/45 seconds.*eligible for a refund/).waitFor()
+  await page.getByText(/unaccepted ticket becomes refundable after 45 seconds/i).waitFor()
+  await page.getByText(/checks funded tickets automatically/i).waitFor()
   assert(await page.evaluate(() => document.documentElement.scrollWidth) <= width, 'Queue rules overflow')
   await page.close()
   console.log('Practice and queue rules passed at', width, 'px')
@@ -421,12 +422,40 @@ async function watchWagerAfterReload(page) {
     assert.equal(receipt.stakeSats, 1000)
     const expectedBalance = (startingBalance - receipt.stakeSats + receipt.payoutSats).toLocaleString('en-US') + ' sats'
     await button(page, 'Open wallet').filter({ hasText: expectedBalance }).waitFor()
+
+    await page.reload({ waitUntil: 'domcontentloaded' })
+    assert.equal(page.viewportSize().width, 390)
+    await button(page, 'Your wagers').waitFor()
+    const historyStart = Date.now()
+    await button(page, 'Your wagers').click()
+    const savedReceipt = receiptDetails(page, orderTxid)
+    await savedReceipt.waitFor()
+    console.log('Mobile history showed the verified receipt in', Date.now() - historyStart, 'ms')
+    await verifyDraw(savedReceipt)
+    await button(page, 'Show older wagers').click()
+    await page.locator('.casino-receipts details').nth(5).waitFor()
+    for (const width of [320, 390, 1440]) {
+      await page.setViewportSize({ width, height: 844 })
+      assert(await page.evaluate(() => document.documentElement.scrollWidth) <= width, 'Personal wagers overflow at ' + width)
+      if (process.env.ARCADE_CAPTURE) await page.locator('.casino-ledger').screenshot({ path: process.env.ARCADE_CAPTURE + '-history-' + width + '.png' })
+    }
+    await page.setViewportSize({ width: 390, height: 844 })
+    await button(page, 'All plays').click()
+    await savedReceipt.waitFor({ state: 'hidden' })
+    await button(page, 'Practice').click()
+    await button(page, 'Dice').click()
+    await button(page, 'Roll dice').click()
+    await page.locator('.casino-result strong + span').waitFor()
+    await button(page, 'Open wallet').filter({ hasText: expectedBalance }).waitFor()
+    await button(page, 'Resume pending wager').waitFor({ state: 'hidden' })
+    assert.equal(await savedWager(page), null)
+
     // A fully signed submission may already be indexed before the optional finalize call.
     assert.deepEqual(submits.filter(request => request.reloading), [])
     assert.equal(submits[0]?.path, '/v1/tx/submit')
     assert.equal(submits.filter(request => request.path === '/v1/tx/submit').length, 1)
     assert(submits.length <= 2)
-    console.log('Watched a confirmed Arcade wager after reload with the public state API offline. Verified the original receipt and one charge.')
+    console.log('Recovered a confirmed wager and reverified it from Your wagers after a second mobile reload with the public state API offline. Verified one charge.')
   } finally {
     gate.resolve()
     await page.unroute(indexReads, pauseReceipt)

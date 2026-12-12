@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto'
 import { arkade, asset, isVtxoSpent, SingleKey, Transaction, UnknownPacket, type Wallet } from '@arkade-os/sdk'
 import { base64, hex } from '@scure/base'
 import {
-  beaconOrderContract, buildBeaconAdmission, discoverBeaconOrders, executeBeaconStep, maxBeaconStake, quoteBeaconBet,
+  beaconOrderContract, buildBeaconAdmission, createBeaconReceiptReader, discoverBeaconOrders, executeBeaconStep, maxBeaconStake, quoteBeaconBet,
   recoverBeaconReceipt, stageBeaconOrder, verifyFlipReceipt,
 } from 'arkade-coinflip/dist/beacon-vault'
 import { futureRound, timeOfRound } from 'arkade-coinflip/dist/beacon'
@@ -182,6 +182,22 @@ it('settles six mixed arcade games, enforces exposure and admits a live wager ah
         total += payout
       }
     }
+    const read = createBeaconReceiptReader(bettorA)
+    const txPages = jest.spyOn(a.indexerProvider, 'getVirtualTxs')
+    const coinPages = jest.spyOn(a.indexerProvider, 'getVtxos')
+    try {
+      expect(await Promise.all(ids.map(id => read(descriptor, id)))).toEqual(settled.receipts)
+      if (process.env.BEACON_TEST_RENEWAL !== '1') {
+        expect(coinPages).toHaveBeenCalledTimes(3)
+        expect(txPages).toHaveBeenCalledTimes(3)
+      }
+    } finally {
+      txPages.mockRestore()
+      coinPages.mockRestore()
+    }
+    const oneWallet = createBeaconReceiptReader(bettorA, new Set([splitCoins[0].script]))
+    expect(await oneWallet(descriptor, ids[0])).toEqual(settled.receipts![0])
+    await expect(oneWallet(descriptor, ids[1])).rejects.toThrow('different wallet')
     const current = await head({ txid: settled.txid!, vout: 0 })
     expect(payoutTx.outputsLength).toBe(output + 2)
     expect(current.state.navSats).toBe(BigInt(initialNav + stakes - total))

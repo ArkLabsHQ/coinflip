@@ -42,11 +42,11 @@
         <div><dt>Rocket</dt><dd>Pick your multiplier before launch. The rocket must reach the target. There is no mid-flight cash-out.</dd></div>
         <div><dt>Lottery</dt><dd>Match the ball from 1 to 64. Each winning ticket pays its own fixed prize, even if other players picked the same number.</dd></div>
       </dl>
-      <p>On older coin-only vaults, the other five games are available in Practice.</p>
     </section>
 
     <section class="casino-docs-section">
       <h2>Verify a draw</h2>
+      <p>Choose <strong>Your wagers</strong> under Recent plays to check the last 12 completed wagers saved by this wallet in this browser. The browser saves their IDs and checks the actual payments against Arkade when you open the list.</p>
       <p>Open a receipt below the table or find it by wager transaction ID. Your browser can check the Quicknet signature and reproduce the draw and quoted payout from the round, signature, wager ticket and batch slot.</p>
       <p>For an independent check, get the round from a Quicknet relay and verify its BLS12-381 signature against the Quicknet group key. The round randomness is the SHA-256 hash of those signature bytes. With a connected wallet, Verify the draw also reads the admission checkpoints and settlement outputs directly from the Arkade indexer.</p>
     </section>

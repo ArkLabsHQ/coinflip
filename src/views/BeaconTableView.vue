@@ -155,12 +155,18 @@
       <div class="casino-section-heading">
         <div>
           <h2 id="receipt-heading">Recent plays</h2>
-          <p>Draws and quoted payouts are checked in your browser. A connected wallet can verify settlement.</p>
+          <p v-if="personal">Up to 12 completed wagers from this wallet and browser. Each result is checked against Arkade.</p>
+          <p v-else>Draws and quoted payouts are checked in your browser. A connected wallet can verify settlement.</p>
         </div>
         <RouterLink class="casino-link" to="/how-it-works">How verification works</RouterLink>
       </div>
+      <div v-if="wallet" class="casino-toggle history-mode" role="group" aria-label="Wager history">
+        <button type="button" :aria-pressed="!personal" @click="personal = false">All plays</button>
+        <button type="button" :aria-pressed="personal" @click="personal = true">Your wagers</button>
+      </div>
       <div v-if="receipts.length" class="casino-receipts">
-        <details v-for="item in receipts" :key="`${item.orderTxid}:${item.slot}`" :open="item === lastReceipt || item === lookedUp || undefined">
+        <details v-for="(item, position) in receipts" :key="`${personal}:${item.orderTxid}:${item.slot}`"
+          :open="(personal ? position === 0 : item === lastReceipt || item === lookedUp) || undefined">
           <summary>
             <GameIcon :game="iconOf(item)" />
             <span><strong>{{ games[iconOf(item)].label }} <span class="receipt-outcome">{{ outcomeLabel(item.code, item.roll) }}</span></strong><small>Round {{ formatAmount(item.round) }}</small></span>
@@ -182,13 +188,27 @@
             <span v-if="proofResult && proofResult.receipt === item" aria-live="polite">{{ proofResult.label }}</span>
           </div>
         </details>
-        <p v-if="copied" class="casino-muted casino-copy-status" aria-live="polite">{{ copied }}</p>
       </div>
-      <p v-if="feedPhase !== 'ready'" class="casino-muted" role="status">
+      <template v-if="personal">
+        <div v-for="refund in refunds" :key="refund.orderTxid" class="history-refund">
+          <strong>Stake returned</strong>
+          <code>{{ refund.orderTxid.slice(0, 8) }}…{{ refund.orderTxid.slice(-6) }}</code>
+          <button type="button" class="casino-text-button" @click="copy(refund.orderTxid, 'Wager ID')">Copy ID</button>
+        </div>
+        <p v-if="historyBusy" role="status" class="casino-empty">Checking indexed receipts…</p>
+        <p v-else-if="historyFailed" role="status" class="casino-empty">
+          Some wagers couldn’t be verified.
+          <button type="button" class="casino-text-button" @click="retryHistory">Retry</button>
+        </p>
+        <p v-else-if="!receipts.length && !refunds.length" class="casino-empty">Your completed live wagers will appear here.</p>
+        <button v-if="more && !historyBusy" type="button" class="casino-secondary history-more" @click="showMore">Show older wagers</button>
+      </template>
+      <p v-else-if="feedPhase !== 'ready'" class="casino-muted" role="status">
         {{ feedPhase === 'checking' ? 'Checking recent draws…' : 'Recent draws could not be checked. Retrying on refresh.' }}
       </p>
       <p v-else-if="!receipts.length" class="casino-empty">Verified draws will appear here with their round and transaction details.</p>
-      <details class="casino-lookup">
+      <p v-if="copied" class="casino-muted casino-copy-status" aria-live="polite">{{ copied }}</p>
+      <details v-show="!personal" class="casino-lookup">
         <summary>Find a receipt by transaction ID</summary>
         <form @submit.prevent="lookup">
           <label for="wager-lookup">Wager transaction ID</label>
@@ -209,6 +229,7 @@ import { useRouter } from 'vue-router'
 import WalletRenewal from '@/components/arcade/WalletRenewal.vue'
 import { formatAmount, needsCoinRenewal, parseSats, useBeaconTable } from '@/composables/useBeaconTable'
 import { useRecentPlays } from '@/composables/useRecentPlays'
+import { useWagerHistory } from '@/composables/useWagerHistory'
 import { useArcadeTicket } from '@/composables/useArcadeTicket'
 import type { FlipReceipt } from '@/services/beaconTable'
 import RoundClock from '@/components/arcade/RoundClock.vue'
@@ -440,7 +461,9 @@ function restoreWager(pick: number, sats: number) {
   }
 }
 const { plays, phase: feedPhase } = useRecentPlays(status)
+const { personal, verified, refunds, busy: historyBusy, failed: historyFailed, more, showMore, retry: retryHistory } = useWagerHistory(table)
 const receipts = computed(() => {
+  if (personal.value) return verified.value
   const found = [lookedUp.value, lastReceipt.value, ...plays.value]
   const seen = new Set<string>()
   return found.filter(item => {
@@ -511,8 +534,17 @@ async function verifyProof(item: FlipReceipt) {
   }
 }
 
+let lookupRevision = 0
+watch([wallet, table.owner], () => {
+  lookupRevision++
+  lookupInput.value = lookupMessage.value = copied.value = ''
+  lookupBusy.value = lookupFailed.value = false
+  lookedUp.value = proofResult.value = undefined
+})
+
 async function lookup() {
   if (lookupBusy.value) return
+  const revision = ++lookupRevision
   lookupBusy.value = true
   lookupMessage.value = ''
   lookupFailed.value = false
@@ -520,6 +552,7 @@ async function lookup() {
   try {
     const connected = wallet.value
     const result = await lookupBeaconReceipt(lookupInput.value, connected)
+    if (revision !== lookupRevision) return
     if (result.status === 'settled') {
       lookedUp.value = result.receipt
       lookupMessage.value = connected ? 'Indexed settlement verified.' : 'Draw verified. Connect a wallet to check settlement.'
@@ -527,10 +560,11 @@ async function lookup() {
       lookupMessage.value = result.status === 'refunded' ? 'A stake refund was reported for this wager.' : 'No settled receipt is indexed for this ID yet.'
     }
   } catch (error) {
+    if (revision !== lookupRevision) return
     lookupFailed.value = true
     lookupMessage.value = error instanceof Error ? error.message : 'Receipt lookup failed. Try again shortly.'
   } finally {
-    lookupBusy.value = false
+    if (revision === lookupRevision) lookupBusy.value = false
   }
 }
 
@@ -603,6 +637,11 @@ async function submit() {
 </script>
 
 <style scoped>
+.history-mode { width: min(100%, 300px); margin-block: 14px 6px; }
+.history-more { margin-top: 12px; }
+.history-refund { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; padding-block: 12px; border-bottom: 1px solid var(--line); }
+.history-refund code { color: var(--muted); }
+.history-refund button { margin-left: auto; }
 .stake-capacity {
   display: flex;
   flex-wrap: wrap;

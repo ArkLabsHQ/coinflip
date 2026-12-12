@@ -11,6 +11,8 @@ import type { TableStatus } from '@/services/beaconTable'
 const api = vi.hoisted(() => ({
   readTable: vi.fn(),
   checkSavedWager: vi.fn(),
+  savedWagerIds: vi.fn(),
+  readWagerPage: vi.fn(),
   playTable: vi.fn(),
   resumeTable: vi.fn(),
   indexedTableReceipt: vi.fn(),
@@ -77,7 +79,7 @@ async function mount(component: typeof BeaconPoolView | typeof BeaconTableView, 
     button(label)!.click()
     await nextTick()
   }
-  return { view, text, button, amount, submit, router }
+  return { view, text, button, amount, submit, router, store }
 }
 
 type TableView = Awaited<ReturnType<typeof mount>>
@@ -357,6 +359,52 @@ describe('Beacon casino', () => {
     table.amount('beacon-wager', '1000')
     await table.submit('Place wager')
     expect(api.playTable).toHaveBeenCalledExactlyOnceWith(wallet, 1000, 'heads', expect.any(Function))
+  })
+
+  it('checks only requested wallet pages, keeps verified rows on partial failure and retries missing orders', async () => {
+    const ids = ['a', 'b', 'c', 'd'].map(char => char.repeat(64))
+    const row = (orderTxid: string, round: number) => ({ orderTxid, result: {
+      orderTxid, round, stakeSats: 1000, payoutSats: 0, code: 1, roll: 4, slot: 0, edgeBps: 100,
+    } })
+    api.savedWagerIds.mockResolvedValue({ storageKey: 'saved-ids', ids })
+    api.readWagerPage
+      .mockResolvedValueOnce([row(ids[0], 404), { orderTxid: ids[1] }, { orderTxid: ids[2], result: 'refunded' }])
+      .mockResolvedValueOnce([row(ids[1], 403)]).mockResolvedValueOnce([row(ids[3], 401)])
+    const table = await mount(BeaconTableView)
+    expect(api.savedWagerIds).not.toHaveBeenCalled()
+    await table.submit('Your wagers')
+    await vi.waitFor(() => expect(table.text()).toContain('Some wagers couldn’t be verified'))
+    expect(api.readWagerPage).toHaveBeenCalledExactlyOnceWith(wallet, ids.slice(0, 3))
+    expect(table.text()).toContain('Stake returned')
+    expect(table.view.querySelector('.casino-receipts details[open]')?.textContent).toContain(ids[0])
+    await table.submit('Retry')
+    await vi.waitFor(() => expect(table.text()).toContain('Round 403'))
+    expect(api.readWagerPage).toHaveBeenLastCalledWith(wallet, [ids[1]])
+    await table.submit('Show older wagers')
+    await vi.waitFor(() => expect(table.text()).toContain('Round 401'))
+    expect(api.readWagerPage).toHaveBeenLastCalledWith(wallet, [ids[3]])
+    await table.submit('All plays')
+    expect(table.text()).not.toContain('Round 404')
+    expect(api.playTable).not.toHaveBeenCalled()
+    expect(api.resumeTable).not.toHaveBeenCalled()
+  })
+
+  it('drops a late personal page after switching wallets and leaves practice available during a read', async () => {
+    const page = Promise.withResolvers<unknown>()
+    const id = 'a'.repeat(64)
+    api.savedWagerIds.mockResolvedValue({ ids: [id], storageKey: 'history' })
+    api.readWagerPage.mockReturnValue(page.promise)
+    const table = await mount(BeaconTableView)
+    await table.submit('Your wagers')
+    await vi.waitFor(() => expect(table.text()).toContain('Checking indexed receipts'))
+    await table.submit('Dice')
+    await table.submit('Roll dice')
+    expect(table.view.querySelector('.casino-result')?.textContent).toContain('Rolled')
+    table.store.state.wallet.publicKey = 'another-owner'
+    page.resolve([{ orderTxid: id, result: 'refunded' }])
+    await nextTick()
+    expect(table.text()).not.toContain('Stake returned')
+    expect(table.button('All plays')?.getAttribute('aria-pressed')).toBe('true')
   })
 
   it('checks a public draw against the actual indexed settlement when connected', async () => {

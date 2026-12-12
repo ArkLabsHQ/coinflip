@@ -1,8 +1,8 @@
-import { arkade, type Wallet } from '@arkade-os/sdk'
+import { arkade, ArkAddress, DefaultContractHandler, DelegateContractHandler, ExecutorContractHandler, type Wallet } from '@arkade-os/sdk'
 import { hex } from '@scure/base'
 import { timeOfRound } from '@arkade-os/spellbook/quicknet'
 import {
-  beaconOrderContract, executeBeaconStep, gameForBet, MAX_BEACON_FUNDING_INPUTS, maxBeaconStake, MIN_STAKE, recoverBeaconReceipt, refundExpiredBeaconOrder, settlementDelayed, stageBeaconOrder, verifyFlipReceipt,
+  beaconOrderContract, createBeaconReceiptReader, executeBeaconStep, gameForBet, MAX_BEACON_FUNDING_INPUTS, maxBeaconStake, MIN_STAKE, recoverBeaconReceipt, refundExpiredBeaconOrder, settlementDelayed, stageBeaconOrder, verifyFlipReceipt,
   type FlipReceipt, type Side,
 } from 'arkade-coinflip/beacon-vault'
 import {
@@ -13,6 +13,7 @@ import {
   depositVaultLiquidity, pendingVaultLiquidity, recoverVaultLiquidity, vaultLiquidityCoins, withdrawVaultLiquidity, type ShareLotOutpoint,
 } from './beaconLiquidity'
 import { nextReceiptCheckMs, scanBeaconQueue, shouldAssistQueue } from './beaconQueue'
+import { readWagerHistory, rememberWager, wagerHistoryKey } from './wagerHistory'
 import { releaseFundedPoolInput, reserveFundedPoolInputs, type FundedPoolContext } from './fundedPoolJournal'
 
 export type { FlipReceipt }
@@ -80,6 +81,12 @@ function writeVaultCache(entry: string, raw: string): boolean {
     if (localStorage.getItem(entry) !== raw) localStorage.setItem(entry, raw)
     return true
   } catch { return false }
+}
+function completeWager(key: string, order: SavedOrder) {
+  const { descriptor, stage } = order
+  writeVaultCache(`${key}:vault:${descriptor.controlAssetId}`, JSON.stringify(descriptor))
+  rememberWager(key, stage.arkTxid)
+  localStorage.removeItem(key)
 }
 export function restoreBeaconOrder(wallet: Wallet, context: FundedPoolContext) {
   const key = prefix + context.network + ':' + context.publicKey
@@ -228,8 +235,7 @@ async function finish(wallet: Wallet, client: arkade.Arkade, key: string, progre
     })
     if (receipt) {
       if (receipt !== 'refunded' && !verifyFlipReceipt(receipt)) throw new Error('The indexed draw could not be verified.')
-      localStorage.removeItem(key)
-      writeVaultCache(`${key}:vault:${descriptor.controlAssetId}`, JSON.stringify(descriptor))
+      completeWager(key, order)
       return receipt === 'refunded' ? undefined : receipt
     }
     // Let the player leave a stalled draw after trying settlement and rechecking the index.
@@ -306,26 +312,41 @@ export async function checkSavedWager(wallet: Wallet, publish: (result: SavedWag
     return await exclusive(key, async () => {
       if (localStorage.getItem(key) !== raw) return 'none' as const
       if (!publish({ orderTxid, receipt: result === 'refunded' ? undefined : result })) return 'pending' as const
-      writeVaultCache(`${key}:vault:${descriptor.controlAssetId}`, JSON.stringify(descriptor))
-      localStorage.removeItem(key)
+      completeWager(key, order)
       return 'done' as const
     })
   } finally { client.dispose() }
 }
-export async function indexedTableReceipt(wallet: Wallet, orderTxid: string) {
-  const { vtxos } = await wallet.indexerProvider.getVtxos({ outpoints: [{ txid: orderTxid, vout: 0 }], spendableOnly: false })
-  const order = vtxos.find(coin => coin.txid === orderTxid && coin.vout === 0)
-  if (!order) return undefined
+async function ownedPayoutScripts(wallet: Wallet) {
+  const scripts = new Set([wallet.defaultContractScript, hex.encode(ArkAddress.decode(await wallet.getAddress()).pkScript)])
+  const pubKey = hex.encode(await wallet.identity.xOnlyPublicKey())
+  const manager = await wallet.getContractManager()
+  const contracts = await manager.getContracts({ type: ['default', 'delegate', 'executor'] })
+  for (const { type, params } of contracts) {
+    try {
+      if (type === 'executor') {
+        if (params.template === 'renewal' && params.owner?.slice(2) === pubKey) {
+          scripts.add(hex.encode(ExecutorContractHandler.createScript(params).pkScript))
+        }
+      } else if (params.pubKey === pubKey && (type === 'default' || type === 'delegate')) {
+        const handler = type === 'default' ? DefaultContractHandler : DelegateContractHandler
+        scripts.add(hex.encode(handler.createScript(params).pkScript))
+      }
+    } catch { /* Skip local contract records that cannot be reconstructed. */ }
+  }
+  return scripts
+}
 
-  const key = await orderKey(wallet), archive = key + ':vault:'
+function receiptVaultResolver(wallet: Wallet, client: arkade.Arkade, key: string, localOnly: boolean) {
+  const archive = key + ':vault:'
   const current = table.get(wallet)
   const candidates = [current, cachedVault(localStorage.getItem(key + ':vault')),
     ...Object.keys(localStorage).filter(entry => entry.startsWith(archive)).map(entry => cachedVault(localStorage.getItem(entry)))]
-  const client = await connect(wallet)
-  try {
+  const verified = new Map<string, Promise<PoolGameDescriptor>>()
+  async function resolve(script: string) {
     const matchesOrder = (descriptor: PoolGameDescriptor | undefined): descriptor is PoolGameDescriptor => {
       if (descriptor?.beacon?.games !== 2 || descriptor.network !== wallet.network.name) return false
-      try { return hex.encode(beaconOrderContract(client, descriptor).pkScript) === order.script }
+      try { return hex.encode(beaconOrderContract(client, descriptor).pkScript) === script }
       catch { return false }
     }
     let descriptor = candidates.find(matchesOrder)
@@ -333,7 +354,7 @@ export async function indexedTableReceipt(wallet: Wallet, orderTxid: string) {
       const originalVault = saved(key)?.descriptor
       if (matchesOrder(originalVault)) descriptor = originalVault
     }
-    if (!descriptor && !current) {
+    if (!descriptor && !current && !localOnly) {
       await readTable(wallet)
       const activeVault = table.get(wallet)
       if (matchesOrder(activeVault)) descriptor = activeVault
@@ -342,9 +363,47 @@ export async function indexedTableReceipt(wallet: Wallet, orderTxid: string) {
     if (descriptor !== table.get(wallet)) {
       await verifyPoolBootstrap(createPoolGameVault(client, descriptor), descriptor, wallet.indexerProvider)
     }
-    const receipt = await recoverBeaconReceipt(client, descriptor, orderTxid)
-    if (receipt && receipt !== 'refunded' && !verifyFlipReceipt(receipt)) throw new Error('The indexed draw could not be verified.')
-    return receipt
+    return descriptor
+  }
+  return (script: string) => {
+    const existing = verified.get(script)
+    if (existing) return existing
+    const resolution = resolve(script)
+    verified.set(script, resolution)
+    return resolution
+  }
+}
+
+function checkedReceipt(orderTxid: string, receipt: FlipReceipt | 'refunded' | undefined) {
+  if (receipt && receipt !== 'refunded' && (receipt.orderTxid !== orderTxid || !verifyFlipReceipt(receipt))) {
+    throw new Error('The indexed draw could not be verified.')
+  }
+  return receipt
+}
+
+export async function indexedTableReceipt(wallet: Wallet, orderTxid: string) {
+  const client = await connect(wallet)
+  try {
+    const resolve = receiptVaultResolver(wallet, client, await orderKey(wallet), false)
+    return checkedReceipt(orderTxid, await createBeaconReceiptReader(client)(resolve, orderTxid))
+  } finally { client.dispose() }
+}
+
+export async function savedWagerIds(wallet: Wallet) {
+  const key = await orderKey(wallet)
+  return { storageKey: wagerHistoryKey(key), ids: readWagerHistory(key) }
+}
+
+export type WagerHistoryEntry = { orderTxid: string; result?: FlipReceipt | 'refunded' }
+export async function readWagerPage(wallet: Wallet, ids: string[]): Promise<WagerHistoryEntry[]> {
+  if (!ids.length || ids.length > 3) throw new Error('Expected one to three wagers')
+  const [key, scripts] = await Promise.all([orderKey(wallet), ownedPayoutScripts(wallet)])
+  const client = await connect(wallet)
+  try {
+    const resolve = receiptVaultResolver(wallet, client, key, true)
+    const read = createBeaconReceiptReader(client, scripts)
+    const results = await Promise.allSettled(ids.map(async id => checkedReceipt(id, await read(resolve, id))))
+    return results.map((entry, i) => ({ orderTxid: ids[i], result: entry.status === 'fulfilled' ? entry.value : undefined }))
   } finally { client.dispose() }
 }
 

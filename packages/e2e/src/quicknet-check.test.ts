@@ -1,6 +1,7 @@
 import { arkade, ArkAddress, getAllNormalizedVtxos, SingleKey } from '@arkade-os/sdk'
 import { hex } from '@scure/base'
-import { quicknetCheck } from 'arkade-coinflip/dist/quicknet-check'
+import { bootstrapPool, type PoolBootstrapJournal } from 'arkade-coinflip/dist/pool-game-vault'
+import { assertRecentQuicknetCheck, quicknetCheck } from 'arkade-coinflip/dist/quicknet-check'
 import { createTestWallet, fundWallet, regtest } from './helpers'
 import { waitForIndexedResult } from './test-helpers/await-beacon-index'
 
@@ -16,11 +17,19 @@ it('checks Quicknet with a fixed return address and distinguishes a proof-free r
     const recipient = hex.encode(ArkAddress.decode(await wallet.getAddress()).pkScript)
     const check = quicknetCheck(client, recipient)
     const script = hex.encode(ArkAddress.decode(check.address).pkScript)
-    for (const path of ['check', 'refund'] as const) {
+    let journal: PoolBootstrapJournal | undefined
+    const setup = (quicknetCheck: string) => bootstrapPool(wallet, {
+      name: 'Proof gate', network: 'regtest', operatorUrl: regtest.ark, initialNavSats: '5000',
+      minHouseEdgeBps: 100, maxStakeBps: 2000, quicknetCheck,
+      beacon: { games: 2, depositFeeBps: 50, withdrawalFeeBps: 75, admissionProof: 1 },
+    }, { load: async () => journal, save: async next => { journal = structuredClone(next) } })
+    await expect(assertRecentQuicknetCheck(client)).rejects.toThrow('funding outpoint')
+    for (const path of ['refund', 'check'] as const) {
       await wallet.send({ recipients: [{ address: check.address, amount: check.amount }] })
       const { txid, vout } = await waitForIndexedResult('probe funding', async () =>
         (await getAllNormalizedVtxos(indexer, [script], { spendableOnly: true })).find(c => c.value === check.amount))
-      const point = { txid, vout }
+      const point = { txid, vout }, key = txid + ':' + vout
+      await expect(assertRecentQuicknetCheck(client, key)).rejects.toThrow('indexed Quicknet proof spend')
       expect(await check.inspect(point)).toEqual({ status: 'funded' })
       if (path === 'refund') {
         const failed = jest.spyOn(wallet.arkProvider, 'submitTx').mockRejectedValueOnce(new Error('unsupported pubkey scheme'))
@@ -37,6 +46,21 @@ it('checks Quicknet with a fixed return address and distinguishes a proof-free r
       const returned = await indexer.getVtxos({ outpoints: [{ txid: spend, vout: 0 }], spendableOnly: false })
       expect(returned.vtxos[0]).toMatchObject({ value: check.amount, script: recipient })
       await expect(check.submit(point, path)).rejects.toThrow('no longer spendable')
+      if (path === 'refund') {
+        await expect(setup(key)).rejects.toThrow('indexed Quicknet proof spend')
+        expect(journal).toBeUndefined()
+      } else {
+        const clock = jest.spyOn(Date, 'now').mockReturnValue(result.fundedAt! + 900_001)
+        try {
+          await expect(assertRecentQuicknetCheck(client, key)).rejects.toThrow('last 15 minutes')
+          clock.mockReturnValue(result.fundedAt! - 1)
+          await expect(assertRecentQuicknetCheck(client, key)).rejects.toThrow('last 15 minutes')
+        } finally { clock.mockRestore() }
+        const { descriptor, snapshot } = await setup(key)
+        expect(descriptor.beacon.admissionProof).toBe(1)
+        expect(snapshot.navSats).toBe('5000')
+        expect((await setup('invalid-after-funding')).descriptor).toEqual(descriptor)
+      }
     }
   } finally {
     await client?.dispose()

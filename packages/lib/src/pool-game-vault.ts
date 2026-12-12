@@ -7,7 +7,9 @@ import {
   type NormalizedExtendedVirtualCoin, type SignerSession, type VirtualCoin, type VtxoReservation, type Wallet,
 } from '@arkade-os/sdk'
 import { base64, hex } from '@scure/base'
-import { createTxidBatchReader, type TxidBatchReader } from '@arkade-os/spellbook/txid-reader'
+import type { TxidBatchReader } from '@arkade-os/spellbook/txid-reader'
+import { createPoolTransactionReader } from './pool-transactions'
+import { assertRecentQuicknetCheck } from './quicknet-check'
 import { sha256 } from '@scure/btc-signer/utils.js'
 import arcadeArtifact from './artifact/beacon_arcade.json'
 import checkedArtifact from './artifact/beacon_arcade_checked.json'
@@ -194,12 +196,7 @@ export function createPoolSourceInspector(contract: Contract, descriptor: PoolGa
   }
 }
 
-export function createPoolTransactionReader(indexer: Pick<IndexerProvider, 'getVirtualTxs'>): TxidBatchReader<Transaction> {
-  return createTxidBatchReader<Transaction>(async ids => {
-    const { txs } = await indexer.getVirtualTxs(ids)
-    return txs.map(encoded => Transaction.fromPSBT(base64.decode(encoded)))
-  }, tx => tx.id, 24)
-}
+export { createPoolTransactionReader }
 
 async function source(txid: string, indexer: Pick<IndexerProvider, 'getVirtualTxs'>): Promise<Transaction> {
   const txs = (await indexer.getVirtualTxs([txid])).txs.map(encoded => Transaction.fromPSBT(base64.decode(encoded))).filter(tx => tx.id === txid)
@@ -625,6 +622,10 @@ export async function bootstrapPool(wallet: Wallet, options: PoolBootstrapReques
     }
     const supply = initialNavSats * POOL_SHARE_UNITS_PER_SAT
     if (!journal.genesis) {
+      if (info.network === 'mutinynet' || options.quicknetCheck !== undefined) {
+        if (preview.beacon.admissionProof !== 1) throw new Error('A Quicknet admission check is required for new vaults')
+        await assertRecentQuicknetCheck(client, options.quicknetCheck)
+      }
       const target = initialNavSats + 660n, coins: NormalizedExtendedVirtualCoin[] = []
       const plain = (await wallet.getSpendableVtxos({ requireSynced: true, genericallySpendableOnly: true })).filter(coin => !coin.assets?.length)
       const minimumExpiry = Date.now() + (poolInputPolicy(client).minTTL + 120) * 1000

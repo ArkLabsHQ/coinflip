@@ -1,3 +1,5 @@
+import { arcadeApi } from './arcadeLane'
+
 export interface WalletNetwork {
   network: string
   operatorUrl: string
@@ -31,7 +33,7 @@ function storageKey(publicKey: string, operatorUrl: string): string {
 
 export async function getWalletNetwork(publicKey: string, operatorUrl: string): Promise<WalletNetwork> {
   try {
-    const response = await fetch((process.env.VUE_APP_API_URL || '') + '/api/network', {
+    const response = await fetch(arcadeApi + '/api/network', {
       signal: AbortSignal.timeout(8000), cache: 'no-store',
     })
     if (!response.ok) throw new Error('Arcade network configuration is unavailable')

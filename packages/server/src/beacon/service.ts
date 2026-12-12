@@ -1,5 +1,6 @@
 import { arkade, type Wallet } from '@arkade-os/sdk'
 import { QUICKNET, verifyStoredQuicknetProof, type QuicknetProofRecord } from '@arkade-os/spellbook/quicknet'
+import { assertRecentQuicknetCheck } from 'arkade-coinflip/dist/quicknet-check.js'
 import { readPoolActivity } from 'arkade-coinflip/dist/pool-activity.js'
 import { poolRenewalSchedule, WATCH_REFRESH_MS, type PoolRenewalWatch, type PoolGameDescriptor, type PoolGameSnapshot } from 'arkade-coinflip'
 import { executeBeaconStep, recoverBeaconReceipt, settlementDelayed, type BeaconAdmission, type BeaconReceiptEvidence, type BeaconSettlementAttempt, type FlipReceipt } from 'arkade-coinflip/dist/beacon-vault.js'
@@ -37,7 +38,7 @@ export class BeaconService {
   private nextMaintenance = 0
   private drawAtMs?: number
   private verifiedDraw?: { txid: string; record: QuicknetProofRecord }
-  private admissionHold?: { id: string; held: boolean; dirty: boolean }
+  private admissionHold?: { id: string; held: boolean; dirty: boolean; since: number }
   private lastAttempt?: BeaconSettlementAttempt & { observedAt: number }
   private ledger?: { head: string; result: ReturnType<typeof readPoolActivity> }
   private registering = false
@@ -101,18 +102,43 @@ export class BeaconService {
         this.logError(error)
         return 'recovery-only'
       }
-      if (this.admissionHold?.id !== id) this.admissionHold = { id, held, dirty: false }
+      if (this.admissionHold?.id !== id) this.admissionHold = { id, held, dirty: false, since: Date.now() }
     }
     if (this.admissionHold.held) return descriptor.beacon.admissionProof === 1 ? 'unsupported-proof' : 'recovery-only'
   }
 
   private holdAdmissions(descriptor: PoolGameDescriptor, held: boolean) {
     const id = descriptor.controlAssetId
-    if (this.admissionHold?.id === id && this.admissionHold.held === held && !this.admissionHold.dirty) return
+    if (this.admissionHold?.id === id && this.admissionHold.held === held && !this.admissionHold.dirty) {
+      if (held) this.admissionHold.since = Date.now()
+      return
+    }
     this.view = undefined
-    const hold = { id, held, dirty: true }
+    const hold = { id, held, dirty: true, since: Date.now() }
     this.admissionHold = hold
     void this.receipts.setAdmissionHeld?.(id, held).then(() => { hold.dirty = false }, error => this.logError(error))
+  }
+
+  async resumeAdmissions(outpoint: string): Promise<boolean> {
+    const { descriptor, admissionPause } = await this.state(true)
+    const hold = this.admissionHold
+    if (descriptor?.beacon.admissionProof !== 1 || admissionPause !== 'unsupported-proof' ||
+        !hold?.held || hold.dirty || hold.id !== descriptor.controlAssetId || !this.receipts.setAdmissionHeld) return false
+    const fundedAt = await assertRecentQuicknetCheck(await this.connect(), outpoint)
+    const current = await this.state(true)
+    if (current.status !== 'paused' || !current.snapshot?.readyForOperations ||
+        current.descriptor?.controlAssetId !== hold.id || await this.pool.activeRenewal() ||
+        this.admissionHold !== hold || !Number.isSafeInteger(fundedAt) || fundedAt <= hold.since) return false
+
+    // Keep funding paused during the write. A concurrent rejection must record its own hold.
+    hold.dirty = true
+    try {
+      await this.receipts.setAdmissionHeld(hold.id, false)
+      if (this.admissionHold !== hold) return false
+      hold.held = false
+      this.view = undefined
+      return true
+    } finally { hold.dirty = false }
   }
 
   private async readState(): Promise<BeaconPublicState> {

@@ -57,13 +57,13 @@ export class PoolService {
   async bootstrap(request: PoolBootstrapRequest): Promise<void> {
     const plan = normalize(request)
     if (this.setup) throw new PoolError('Vault setup is already in progress', 409)
-    const setup = this.bootstrapLocked(plan)
+    const setup = this.bootstrapLocked(plan, request.quicknetCheck)
     this.setup = setup
     try { await setup }
     finally { this.setup = undefined }
   }
 
-  private async bootstrapLocked(request: PoolBootstrapRequest): Promise<void> {
+  private async bootstrapLocked(request: PoolBootstrapRequest, quicknetCheck?: string): Promise<void> {
     const existing = await this.repo.bootstrap()
     const saved = existing && normalize(JSON.parse(existing.request_json))
     if (!saved || saved.beacon.admissionProof === 1) request.beacon.admissionProof = 1
@@ -79,7 +79,8 @@ export class PoolService {
       throw new PoolError('Vault setup is already in progress', 409)
     }
     try {
-      const { descriptor, snapshot } = await this.adapter.bootstrap(request, {
+      const funding = quicknetCheck === undefined ? request : { ...request, quicknetCheck }
+      const { descriptor, snapshot } = await this.adapter.bootstrap(funding, {
         load: async () => {
           const saved = (await this.repo.bootstrap())?.journal_json
           return saved ? JSON.parse(saved) as PoolBootstrapJournal : undefined

@@ -83,6 +83,13 @@
       <p id="settlement-issue" role="status"></p>
       <p class="muted" id="proof-recovery" role="status"></p>
       <p class="muted" id="admission-issue" role="status"></p>
+      <form id="resume-admissions" hidden>
+        <label>New Quicknet check funding outpoint
+          <input name="quicknetCheck" required maxlength="75" pattern="[0-9A-Fa-f]{64}:(0|[1-9][0-9]{0,9})" placeholder="txid:vout" autocomplete="off">
+        </label>
+        <p class="muted">Use an indexed proof funded after the latest rejection and restart, within the last 15 minutes. A refund cannot reopen this pool.</p>
+        <button id="resume-button" type="submit">Verify and resume wagers</button>
+      </form>
       <p class="muted" id="settlement-attempts" role="status"></p>
     </section>
     <section aria-labelledby="wallet-title">
@@ -110,6 +117,18 @@
         <label>Deposit fee <small>(basis points)</small><input name="depositFeeBps" required type="number" min="0" max="1000" step="1" value="50"></label>
         <label>Withdrawal fee <small>(basis points)</small><input name="withdrawalFeeBps" required type="number" min="0" max="1000" step="1" value="75"></label>
       </div>
+      <div id="quicknet-check-field" hidden>
+        <label for="quicknet-check">Quicknet check funding outpoint</label>
+        <input id="quicknet-check" name="quicknetCheck" placeholder="txid:vout" maxlength="75"
+          pattern="[0-9A-Fa-f]{64}:(0|[1-9][0-9]{0,9})" aria-describedby="quicknet-check-help"
+          autocomplete="off" spellcheck="false" disabled>
+        <p class="muted" id="quicknet-check-help">
+          Get the dedicated test address from <code>scripts/check-quicknet-operator.mjs</code>.
+          Enter the outpoint that funded the test within the last 15 minutes.
+          CoinFlip checks that the indexed spend included a valid Quicknet proof and paid the fixed return address.
+          Refunded checks cannot be used.
+        </p>
+      </div>
       <p class="muted" id="funding" role="status"></p>
       <p class="muted" id="capacity"></p>
       <button type="button" id="faucet" hidden></button>
@@ -120,6 +139,7 @@
 <dialog id="confirm" aria-labelledby="confirm-title">
   <h2 id="confirm-title">Confirm immutable terms</h2>
   <p id="review-summary"></p>
+  <p class="muted" id="review-quicknet" hidden>CoinFlip will verify the indexed Quicknet check before funding the vault.</p>
   <p>Funding commits the game rules and liquidity fees. This vault’s terms cannot be edited.</p>
   <form method="dialog" class="actions">
     <button value="cancel" autofocus>Go back</button>
@@ -138,7 +158,7 @@
   const percent = value => Number(value) / 100 + '%'
   const statusNames = {
     unconfigured: 'Unconfigured', initializing: 'Setup in progress', ready: 'Idle',
-    busy: 'Settling a round', delayed: 'Settlement delayed', unavailable: 'Unavailable',
+    busy: 'Settling a round', delayed: 'Settlement delayed', paused: 'Wagers paused', unavailable: 'Unavailable',
   }
   const settlementMessages = new Map([
     ['unsupported-proof', 'The operator rejected the Quicknet signature scheme.'],
@@ -167,6 +187,10 @@
   let busy = false
   let refreshing = false
   let reviewedPlan
+
+  function needsQuicknetCheck() {
+    return state?.status === 'unconfigured' && wallet?.network === 'mutinynet'
+  }
 
   function fundingGap() {
     const equity = byId('equity')
@@ -212,6 +236,7 @@
   }
 
   function updateButtons() {
+    byId('resume-button').disabled = refreshing || busy
     byId('refresh').disabled = refreshing
     set('refresh', refreshing ? 'Refreshing…' : 'Refresh status')
     byId('settle').disabled = busy || refreshing || !wallet?.balance.boarding.confirmed
@@ -298,9 +323,15 @@
       : state?.admissionPause === 'unsupported-proof'
         ? 'Quicknet verification failed. New wagers are paused. The keeper can still refund expired orders and retry existing orders.'
         : '')
+    byId('resume-admissions').hidden = !(state?.status === 'paused' && state.admissionPause === 'unsupported-proof' && snapshot?.readyForOperations)
     set('settlement-attempts', fundedRound ? settlementAttemptSummary(state.settlementAttempts, snapshot) : '')
     const resuming = state?.status === 'initializing'
     byId('setup').hidden = !state || !['unconfigured', 'initializing'].includes(state.status)
+    const needsCheck = needsQuicknetCheck()
+    const proof = byId('quicknet-check')
+    proof.required = needsCheck
+    proof.disabled = !needsCheck
+    byId('quicknet-check-field').hidden = !needsCheck
     byId('setup-title').textContent = resuming ? 'Resume vault setup' : 'Create Arcade vault'
     if (resuming) {
       set('setup-detail', 'A setup attempt is pending. To resume an interrupted attempt, submit the original vault name, equity and fees.')
@@ -356,6 +387,16 @@
     }
   }
 
+  byId('resume-admissions').addEventListener('submit', event => {
+    event.preventDefault()
+    if (busy || refreshing || event.currentTarget.hidden) return
+    const quicknetCheck = new FormData(event.currentTarget).get('quicknetCheck').toLowerCase()
+    void action(async () => {
+      await request('/api/admin/beacon/resume', { quicknetCheck })
+      byId('resume-admissions').reset()
+      return 'Proof verified. This pool can accept wagers again.'
+    })
+  })
   byId('equity').addEventListener('input', updateButtons)
   byId('faucet').addEventListener('click', () => {
     const amount = fundingGap()
@@ -402,7 +443,16 @@
     const initialNavSats = String(Number(fields.get('initialNavSats')))
     const depositFeeBps = Number(fields.get('depositFeeBps'))
     const withdrawalFeeBps = Number(fields.get('withdrawalFeeBps'))
-    reviewedPlan = { name, initialNavSats, beacon: { depositFeeBps, withdrawalFeeBps, games: 2 } }
+    let quicknetCheck
+    if (needsQuicknetCheck()) {
+      const outpoint = fields.get('quicknetCheck')?.trim()
+      const match = /^[0-9a-f]{64}:(0|[1-9][0-9]{0,9})$/i.exec(outpoint || '')
+      if (!match || Number(match[1]) > 0xffffffff) return notice('Enter the Quicknet check funding outpoint in txid:vout form.', true)
+      quicknetCheck = outpoint.toLowerCase()
+    }
+    reviewedPlan = { name, initialNavSats, beacon: { depositFeeBps, withdrawalFeeBps, games: 2 },
+      ...(quicknetCheck && { quicknetCheck }) }
+    byId('review-quicknet').hidden = !quicknetCheck
     set('review-summary', name + ' · ' + sats(initialNavSats) + ' in equity · ' +
       percent(depositFeeBps) + ' deposit fee · ' + percent(withdrawalFeeBps) + ' withdrawal fee.')
     byId('confirm').returnValue = 'cancel'

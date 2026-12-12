@@ -11,6 +11,7 @@ const port = Number(process.env.COINFLIP_BEACON_PORT || 49113)
 assert(Number.isInteger(port) && port > 0 && port < 65536)
 const app = 'http://127.0.0.1:' + port
 const operator = stack.ark
+const independentOnly = process.argv.includes('--independent-pool')
 const liquidityOnly = process.env.COINFLIP_BEACON_LIQUIDITY_ONLY === '1'
 const games = [
   ['Slots', 'Spin reels', 2], ['Dice', 'Roll dice', 65], ['Wheel', 'Spin wheel', 15],
@@ -642,6 +643,7 @@ async function guestSettlement(orderTxid) {
 async function independentPool() {
   const { lanes } = await api('lanes')
   const id = lanes.find(name => name !== 'primary')
+  if (independentOnly) assert(id, 'Start the local server with a separate BEACON_LANES pool')
   if (!id) return
   assert.match(id, /^[a-z][a-z0-9-]{0,23}$/)
   const base = app + '/lanes/' + id
@@ -658,12 +660,16 @@ async function independentPool() {
   const original = (await api('beacon')).snapshot.outpoint
   const page = await openTable(390)
   try {
-    await page.route(app + '/api/beacon', route => route.abort())
+    for (const path of ['/api/beacon', '/api/network']) {
+      await page.route(app + path, route => route.fulfill({ status: 503, json: { error: 'Pool is offline' } }))
+    }
     await page.reload()
     const link = page.locator('[data-pool="' + id + '"]')
     await link.filter({ hasText: 'Open' }).click()
     await page.waitForURL(base + '/')
+    const network = page.waitForResponse(base + '/api/network')
     await fund(page)
+    assert.equal((await network).status(), 200)
     await wagerButton(page, 'Spin reels · 1,000 sats').click()
     const order = await settledWager(page)
     const result = await read('beacon/receipts/' + order)
@@ -685,7 +691,7 @@ async function independentPool() {
       await guest.locator('.casino-lookup').getByText('Draw verified.', { exact: false }).waitFor()
       assert(await guest.evaluate(() => document.documentElement.scrollWidth <= innerWidth))
     } finally { await guest.close() }
-    console.log('Verified funded play, share view and guest receipt in a separate pool with the main state endpoint offline')
+    console.log('Verified funded play, share view and guest receipt in a separate pool with the main state and network endpoints offline')
   } finally { await page.close() }
 }
 
@@ -703,7 +709,8 @@ async function fullArcade() {
 }
 
 try {
-  if (liquidityOnly) {
+  if (independentOnly) await independentPool()
+  else if (liquidityOnly) {
     const page = await openTable(1440)
     await fund(page)
     await liquidity(page)

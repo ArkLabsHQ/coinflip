@@ -43,6 +43,7 @@ export function validateBeaconVaultPolicy(policy: BeaconVaultPolicy): BeaconVaul
 }
 
 export interface PoolBootstrapRequest {
+  quicknetCheck?: string
   name: string
   initialNavSats: string
   operatorFeeBps?: 0

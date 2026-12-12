@@ -1,13 +1,14 @@
-import { Router } from 'express'
+import { Router, type RequestHandler } from 'express'
 import path from 'node:path'
 import type { Wallet } from '@arkade-os/sdk'
+
+export const dashboard: RequestHandler = (_req, res) => {
+  res.set('Cache-Control', 'no-store').sendFile(path.join(__dirname, 'dashboard.html'))
+}
 
 export function createAdminRoutes(wallet: Wallet) {
   const admin = Router()
   let settling = false
-  admin.get('/', (_req, res) => {
-    res.set('Cache-Control', 'no-store').sendFile(path.join(__dirname, 'dashboard.html'))
-  })
   admin.get('/api/wallet', async (_req, res) => {
     res.set('Cache-Control', 'no-store')
     try {

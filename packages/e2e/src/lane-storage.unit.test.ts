@@ -7,11 +7,10 @@ const oldDirectory = process.env.DATA_DIR
 const oldRequirement = process.env.REQUIRE_EXISTING_WALLET
 process.env.DATA_DIR = directory
 process.env.REQUIRE_EXISTING_WALLET = '1'
-const { closeDb, initDb, listLaneIds, openLaneDb } = require('arkade-coinflip-server/dist/db.js') as typeof import('arkade-coinflip-server/dist/db.js')
+const { openPrimaryDb, listLaneIds, openLaneDb } = require('arkade-coinflip-server/dist/db.js') as typeof import('arkade-coinflip-server/dist/db.js')
 const { SQLiteBeaconReceipts } = require('arkade-coinflip-server/dist/beacon/repository.js') as typeof import('arkade-coinflip-server/dist/beacon/repository.js')
 
 afterAll(() => {
-  closeDb()
   if (oldDirectory === undefined) delete process.env.DATA_DIR
   else process.env.DATA_DIR = oldDirectory
   if (oldRequirement === undefined) delete process.env.REQUIRE_EXISTING_WALLET
@@ -21,7 +20,7 @@ afterAll(() => {
 
 it('preserves independent lane wallet and receipt data across reopen', async () => {
   // Native SQLite errors can originate outside the Jest VM's Error realm.
-  await expect(initDb()).rejects.toMatchObject({ code: 'SQLITE_CANTOPEN' })
+  await expect(openPrimaryDb()).rejects.toMatchObject({ code: 'SQLITE_CANTOPEN' })
   expect(existsSync(join(directory, 'coinflip.db'))).toBe(false)
   expect(listLaneIds()).toEqual([])
   const first = openLaneDb('first')
@@ -43,6 +42,19 @@ it('preserves independent lane wallet and receipt data across reopen', async () 
   } finally {
     reopened.close()
   }
+})
+
+it('will not replace a missing primary wallet or create a missing discovered lane on restart', async () => {
+  delete process.env.REQUIRE_EXISTING_WALLET
+  try {
+    await expect(openPrimaryDb(true)).rejects.toMatchObject({ code: 'SQLITE_CANTOPEN' })
+    expect(existsSync(join(directory, 'coinflip.db'))).toBe(false)
+    expect(() => openLaneDb('missing', false)).toThrow()
+    expect(existsSync(join(directory, 'lanes', 'lane-missing'))).toBe(false)
+    const primary = await openPrimaryDb()
+    primary.close()
+    await expect(openPrimaryDb()).rejects.toThrow('Existing operator wallet required')
+  } finally { process.env.REQUIRE_EXISTING_WALLET = '1' }
 })
 
 it('discovers but refuses an existing lane whose database or wallet is missing', () => {

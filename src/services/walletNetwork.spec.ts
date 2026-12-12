@@ -15,6 +15,23 @@ describe('wallet network configuration', () => {
     expect(fetcher).toHaveBeenCalledExactlyOnceWith('/api/network', expect.objectContaining({ signal: expect.any(AbortSignal) }))
   })
 
+  it('connects a new wallet on a healthy lane when Main is offline', async () => {
+    const previousUrl = location.href
+    history.replaceState(null, '', '/lanes/green/pool')
+    vi.resetModules()
+    try {
+      fetcher.mockImplementation(async (url: string) => url === '/lanes/green/api/network'
+        ? Response.json(connection) : new Response(null, { status: 503 }))
+      const { getWalletNetwork: getLaneNetwork } = await import('./walletNetwork')
+      expect(await getLaneNetwork('new-wallet', 'http://old.test')).toEqual(connection)
+      expect(fetcher).toHaveBeenCalledExactlyOnceWith('/lanes/green/api/network',
+        expect.objectContaining({ signal: expect.any(AbortSignal) }))
+    } finally {
+      history.replaceState(null, '', previousUrl)
+      vi.resetModules()
+    }
+  })
+
   it('uses only the same wallet/operator cache after checking the live network', async () => {
     expect(rememberWalletNetwork('wallet-a', connection)).toBe(true)
     fetcher.mockRejectedValueOnce(new Error('Arcade offline'))

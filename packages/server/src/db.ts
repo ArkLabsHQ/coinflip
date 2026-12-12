@@ -11,20 +11,24 @@ const DB_PATH = path.join(DATA_DIR, 'coinflip.db')
 const LANES_DIR = path.join(DATA_DIR, 'lanes')
 const LANE_PREFIX = 'lane-'
 
-let db: Database.Database
+export interface PoolStorage {
+  executor: SQLExecutor
+  close(): void
+}
 
-export async function initDb(): Promise<void> {
-  if (!fs.existsSync(DATA_DIR)) {
-    fs.mkdirSync(DATA_DIR, { recursive: true })
+export async function openPrimaryDb(previousPools = false): Promise<PoolStorage> {
+  fs.mkdirSync(DATA_DIR, { recursive: true })
+  const info = fs.lstatSync(DB_PATH, { throwIfNoEntry: false })
+  if (info && (!info.isFile() || !info.size)) throw new Error('Existing operator database required')
+  const existing = !!info || previousPools || process.env.REQUIRE_EXISTING_WALLET === '1'
+  const storage = openDatabase(DB_PATH, existing, 'Existing operator wallet required. Check the data volume before starting.')
+  try {
+    await migrateArcadePool(storage.executor)
+    return storage
+  } catch (error) {
+    storage.close()
+    throw error
   }
-
-  const requireExisting = process.env.REQUIRE_EXISTING_WALLET === '1'
-  db = new Database(DB_PATH, { fileMustExist: requireExisting })
-  if (requireExisting && !db.prepare('SELECT 1 FROM house_wallet WHERE id = 1').get()) {
-    throw new Error('Existing operator wallet required. Check the data volume before starting.')
-  }
-  initializeSchema(db)
-  await migrateArcadePool(getSqlExecutor())
 }
 
 function initializeSchema(connection: Database.Database): void {
@@ -61,25 +65,29 @@ export function listLaneIds(): string[] {
     .sort()
 }
 
-export function openLaneDb(id: string): { executor: SQLExecutor; close(): void } {
+export function openLaneDb(id: string, allowNew = true): PoolStorage {
   if (!isLaneId(id)) throw new Error('Invalid Arcade lane ID')
   fs.mkdirSync(LANES_DIR, { recursive: true })
   assertDirectory(LANES_DIR)
   const directory = path.join(LANES_DIR, LANE_PREFIX + id)
-  const fresh = fs.mkdirSync(directory, { recursive: true }) !== undefined
+  const fresh = allowNew && fs.mkdirSync(directory, { recursive: true }) !== undefined
   assertDirectory(directory)
   const filename = path.join(directory, 'coinflip.db')
   if (!fresh) {
     const info = fs.lstatSync(filename, { throwIfNoEntry: false })
     if (!info?.isFile() || info.size === 0) throw new Error('Existing Arcade lane database required for ' + id)
   }
-  const connection = new Database(filename, { fileMustExist: !fresh })
+  return openDatabase(filename, !fresh, 'Existing Arcade lane wallet required for ' + id)
+}
+
+function openDatabase(filename: string, existing: boolean, missingWallet: string): PoolStorage {
+  const connection = new Database(filename, { fileMustExist: existing })
   try {
-    if (!fresh && !connection.prepare('SELECT 1 FROM house_wallet WHERE id = 1').get()) {
-      throw new Error('Existing Arcade lane wallet required for ' + id)
+    if (existing && !connection.prepare('SELECT 1 FROM house_wallet WHERE id = 1').get()) {
+      throw new Error(missingWallet)
     }
     initializeSchema(connection)
-    return { executor: executorFor(() => connection), close: () => { if (connection.open) connection.close() } }
+    return { executor: executorFor(connection), close: () => { if (connection.open) connection.close() } }
   } catch (error) {
     connection.close()
     throw error
@@ -93,24 +101,16 @@ function bindParams(params?: unknown[]): unknown[] {
   )
 }
 
-export function closeDb(): void {
-  if (db && db.open) db.close()
-}
-
-export function getSqlExecutor(): SQLExecutor {
-  return executorFor(() => db)
-}
-
-function executorFor(connection: () => Database.Database): SQLExecutor {
+function executorFor(connection: Database.Database): SQLExecutor {
   return {
     run: async (sql: string, params?: unknown[]): Promise<void> => {
-      connection().prepare(sql).run(...bindParams(params))
+      connection.prepare(sql).run(...bindParams(params))
     },
     get: async <T = Record<string, unknown>>(sql: string, params?: unknown[]): Promise<T | undefined> => {
-      return connection().prepare(sql).get(...bindParams(params)) as T | undefined
+      return connection.prepare(sql).get(...bindParams(params)) as T | undefined
     },
     all: async <T = Record<string, unknown>>(sql: string, params?: unknown[]): Promise<T[]> => {
-      return connection().prepare(sql).all(...bindParams(params)) as T[]
+      return connection.prepare(sql).all(...bindParams(params)) as T[]
     },
   }
 }

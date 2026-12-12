@@ -38,7 +38,7 @@ export function createBeaconRoutes(beacon: Pick<BeaconService, 'state' | 'receip
   return router
 }
 
-export function createBeaconAdminRoutes(pool: Pick<PoolService, 'bootstrap' | 'bootstrapStatus'>, beacon: Pick<BeaconService, 'state' | 'executorStatus' | 'proofRecovery' | 'settlementAttempts'>): Router {
+export function createBeaconAdminRoutes(pool: Pick<PoolService, 'bootstrap' | 'bootstrapStatus'>, beacon: Pick<BeaconService, 'state' | 'executorStatus' | 'proofRecovery' | 'settlementAttempts' | 'resumeAdmissions'>): Router {
   const router = Router()
   router.get('/api/admin/beacon', async (_req, res) => {
     res.set('Cache-Control', 'no-store')
@@ -52,6 +52,17 @@ export function createBeaconAdminRoutes(pool: Pick<PoolService, 'bootstrap' | 'b
       res.json({ ...state, status, bootstrapStatus, executor: beacon.executorStatus(), proofRecovery, settlementAttempts })
     } catch {
       res.status(503).json({ error: 'Beacon setup status is unavailable' })
+    }
+  })
+  router.post('/api/admin/beacon/resume', async (req, res) => {
+    try {
+      if (await beacon.resumeAdmissions(req.body?.quicknetCheck)) {
+        res.json({ resumed: true })
+      } else {
+        res.status(409).json({ error: 'A paused, idle checked vault and a proof funded after its last rejection are required.' })
+      }
+    } catch {
+      res.status(503).json({ error: 'Could not verify a recent Quicknet check. Confirm the funding outpoint and indexed proof.' })
     }
   })
   router.post('/api/admin/beacon/bootstrap', async (req, res) => {

@@ -1,0 +1,160 @@
+import { existsSync, mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { setTimeout as delay } from 'node:timers/promises'
+import { hashSync } from 'bcryptjs'
+import request from 'supertest'
+import type { Wallet } from '@arkade-os/sdk'
+
+type ServerModule = typeof import('arkade-coinflip-server')
+type StorageModule = typeof import('arkade-coinflip-server/dist/db.js')
+type WalletModule = typeof import('arkade-coinflip-server/dist/wallet.js')
+type Runtime = Awaited<ReturnType<ServerModule['bootstrap']>>
+
+const originalEnv = process.env
+const adminUser = 'operator'
+const adminPassword = 'test-password'
+const network = { network: 'regtest', operatorUrl: 'http://operator.invalid', esploraUrl: null }
+const green = '/lanes/green'
+let directory: string
+let server: ServerModule
+let storage: StorageModule
+let wallets: WalletModule
+
+beforeEach(() => {
+  directory = mkdtempSync(join(tmpdir(), 'arcade-startup-'))
+  process.env = { ...originalEnv, DATA_DIR: directory, BEACON_LANES: '', REQUIRE_EXISTING_WALLET: '1',
+    ARK_SERVER_PUBLIC_URL: network.operatorUrl, ESPLORA_PUBLIC_URL: '', ESPLORA_URL: '',
+    ADMIN_HOST: '0.0.0.0', ADMIN_BASIC_AUTH_B64: Buffer.from(adminUser + ':' + hashSync(adminPassword, 4)).toString('base64') }
+  jest.isolateModules(() => {
+    server = require('arkade-coinflip-server') as ServerModule
+    storage = require('arkade-coinflip-server/dist/db.js') as StorageModule
+    wallets = require('arkade-coinflip-server/dist/wallet.js') as WalletModule
+  })
+  jest.spyOn(console, 'error').mockImplementation(() => {})
+})
+
+afterEach(() => {
+  jest.restoreAllMocks()
+  process.env = originalEnv
+  rmSync(directory, { recursive: true, force: true })
+})
+
+function fakeWallet() {
+  const dispose = jest.fn(async () => {})
+  return { wallet: { network: { name: network.network }, dispose } as unknown as Wallet, dispose }
+}
+
+async function seedGreen() {
+  const lane = storage.openLaneDb('green')
+  try {
+    await lane.executor.run('INSERT INTO house_wallet(id,private_key_hex,public_key_hex) VALUES(1,?,?)', ['old-key', 'old-public-key'])
+    await lane.executor.run('INSERT INTO beacon_receipts VALUES(?,?,?,?,?)', ['saved-order', 'saved-tx', 0, 1, '{}'])
+  } finally { lane.close() }
+}
+
+async function readWhenReady(api: Runtime['api'], path: string) {
+  const deadline = Date.now() + 2000
+  while (true) {
+    const response = await request(api).get(path).timeout({ deadline: 1000 })
+    if (response.status !== 503 || Date.now() >= deadline) return response
+    await delay(10)
+  }
+}
+
+it('serves a discovered pool when the required Main database is missing and reopens its saved wallet on restart', async () => {
+  await seedGreen()
+  const opened = jest.spyOn(wallets, 'openWallet').mockImplementation(async db => {
+    expect(await db.get('SELECT public_key_hex FROM house_wallet')).toEqual({ public_key_hex: 'old-public-key' })
+    expect(await db.get('SELECT receipt_json FROM beacon_receipts')).toEqual({ receipt_json: '{}' })
+    return fakeWallet().wallet
+  })
+  for (let boot = 1; boot <= 2; boot++) {
+    if (boot === 2) {
+      process.env.REQUIRE_EXISTING_WALLET = '0'
+      process.env.BEACON_LANES = 'fresh'
+    }
+    const runtime = await server.bootstrap()
+    runtime.start()
+    try {
+      const offline = boot === 1 ? ['primary'] : ['primary', 'fresh']
+      const lanes = boot === 1 ? ['primary', 'green'] : ['primary', 'fresh', 'green']
+      expect(await readWhenReady(runtime.api, green + '/api/network')).toMatchObject({ status: 200, body: network })
+      await request(runtime.api).get('/health').expect(200, { status: 'ok', offline })
+      await request(runtime.api).get('/api/lanes').expect(200, { lanes })
+      await request(runtime.api).get('/api/network').expect(200, network)
+      await request(runtime.api).get('/api/beacon').expect('Cache-Control', 'no-store').expect(503)
+      await request(runtime.api).get(green + '/api/beacon').expect(200, {
+        status: 'unconfigured', descriptor: null, snapshot: null, recent: [],
+      })
+      await request(runtime.api).get('/lanes/unknown/api/beacon').expect(404)
+      await request(runtime.api).get(green + '/api/admin/beacon').expect(404)
+      await request(runtime.admin).get(green + '/api/admin/beacon').expect(401)
+      await request(runtime.admin).get(green + '/api/admin/beacon').auth(adminUser, adminPassword).expect(200)
+      expect(existsSync(join(directory, 'coinflip.db'))).toBe(false)
+      expect(existsSync(join(directory, 'lanes', 'lane-fresh'))).toBe(false)
+      expect(opened).toHaveBeenCalledTimes(boot)
+    } finally { await runtime.stop() }
+  }
+})
+
+it.each([false, true])('isolates an unresolved Main wallet and safely handles its completion (stopping=%s)', async stopping => {
+  process.env.REQUIRE_EXISTING_WALLET = '0'
+  const primary = await storage.openPrimaryDb()
+  try {
+    await primary.executor.run('INSERT INTO house_wallet(id,private_key_hex,public_key_hex) VALUES(1,?,?)', ['main-key', 'main-public-key'])
+  } finally { primary.close() }
+  await seedGreen()
+  const primaryWallet = fakeWallet()
+  const greenWallet = fakeWallet()
+  let release!: () => void
+  const waitForWallet = new Promise<Wallet>(resolve => { release = () => resolve(primaryWallet.wallet) })
+  jest.spyOn(wallets, 'openWallet').mockImplementation(async db => {
+    const saved = await db.get<{ public_key_hex: string }>('SELECT public_key_hex FROM house_wallet')
+    return saved?.public_key_hex === 'old-public-key' ? greenWallet.wallet : waitForWallet
+  })
+  const start = jest.spyOn(server.BeaconService.prototype, 'start')
+  const boot = server.bootstrap()
+  const deadline = new AbortController()
+  let runtime: Runtime | undefined
+  let shutdown: Promise<void> | undefined
+  try {
+    runtime = await Promise.race([
+      boot,
+      delay(2000, undefined, { signal: deadline.signal }).then(() => { throw new Error('Main wallet blocked application startup') }),
+    ])
+    runtime.start()
+    runtime.start()
+    expect(await readWhenReady(runtime.api, green + '/api/beacon')).toMatchObject({ status: 200 })
+    await request(runtime.api).get('/api/beacon').expect(503)
+    expect(start).toHaveBeenCalledTimes(1)
+    if (stopping) {
+      shutdown = runtime.stop()
+      release()
+      await shutdown
+      expect(start).toHaveBeenCalledTimes(1)
+      expect(primaryWallet.dispose).toHaveBeenCalledTimes(1)
+      expect(greenWallet.dispose).toHaveBeenCalledTimes(1)
+    } else {
+      release()
+      expect(await readWhenReady(runtime.api, '/api/beacon')).toMatchObject({ status: 200 })
+      expect(start).toHaveBeenCalledTimes(2)
+    }
+  } finally {
+    deadline.abort()
+    release()
+    if (!runtime) runtime = await boot.catch(() => undefined)
+    await (shutdown ?? runtime?.stop())
+  }
+})
+
+it('returns unavailable health when no pool can start without creating a replacement wallet', async () => {
+  const opened = jest.spyOn(wallets, 'openWallet')
+  const runtime = await server.bootstrap()
+  try {
+    await request(runtime.api).get('/health').expect(503, { status: 'unavailable' })
+    await request(runtime.api).get('/api/lanes').expect(200, { lanes: ['primary'] })
+    expect(existsSync(join(directory, 'coinflip.db'))).toBe(false)
+    expect(opened).not.toHaveBeenCalled()
+  } finally { await runtime.stop() }
+})

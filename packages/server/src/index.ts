@@ -2,10 +2,10 @@ import { EventSource } from 'eventsource'
 import express from 'express'
 import cors from 'cors'
 import path from 'node:path'
-import { getSqlExecutor, initDb, closeDb, isLaneId, listLaneIds, openLaneDb, type SQLExecutor } from './db.js'
+import { openPrimaryDb, type PoolStorage, isLaneId, listLaneIds, openLaneDb, type SQLExecutor } from './db.js'
 import { openWallet, operatorUrl } from './wallet.js'
 import { adminAccess } from './admin/access.js'
-import { createAdminRoutes } from './admin/routes.js'
+import { createAdminRoutes, dashboard } from './admin/routes.js'
 import { SQLitePoolRepository } from './pool/repository.js'
 import { PoolService } from './pool/service.js'
 import { makePoolAdapter } from './pool/adapter.js'
@@ -47,64 +47,104 @@ export async function bootstrap() {
   Object.assign(globalThis, { EventSource })
   const requested = process.env.BEACON_LANES?.trim().split(',').map(id => id.trim()).filter(Boolean) ?? []
   if (!requested.every(isLaneId)) throw new Error('Invalid pool ID in BEACON_LANES')
-  await initDb()
-  const primary = await openPool(getSqlExecutor(), closeDb)
-  const { wallet, beacon } = primary
-  // Removing a name from the environment must never retire its keeper or renewal watches.
-  const extras = [...new Set([...listLaneIds(), ...requested])].sort()
-  const running = new Map<string, Lane>([['primary', primary]])
+  let discovered: string[] = []
+  let discoveryFailed = false
+  try { discovered = listLaneIds() }
+  catch (error) {
+    discoveryFailed = true
+    console.error('Cannot list independent pools', error)
+  }
+  const ids = ['primary', ...new Set([...discovered, ...requested].sort())]
+  const running = new Map<string, Lane>()
+  const pending = new Set<Promise<void>>()
+  const retries = new Map<string, NodeJS.Timeout>()
+  let started = false, closing = false
   const api = express()
   api.use(cors())
-  api.get('/health', (_req, res) => { res.json({ status: 'ok' }) })
+  api.get('/health', (_req, res) => {
+    res.set('Cache-Control', 'no-store')
+    if (!running.size) return res.status(503).json({ status: 'unavailable' })
+    const offline = ids.filter(id => !running.has(id))
+    res.json({ status: 'ok', ...(offline.length && { offline }), ...(discoveryFailed && { discoveryFailed }) })
+  })
   const admin = express()
   admin.use(protect)
   admin.use(express.json({ limit: '16kb' }))
   for (const app of [api, admin]) {
     app.get('/api/lanes', (_req, res) => {
-      res.set('Cache-Control', 'no-store').json({ lanes: ['primary', ...extras] })
+      res.set('Cache-Control', 'no-store').json({ lanes: ids })
     })
   }
-  const network = {
-    network: wallet.network.name,
+  const offline = (res: express.Response) => res.status(503).set('Cache-Control', 'no-store').json({ error: 'Pool is offline' })
+  const network = (lane: Lane) => ({
+    network: lane.wallet.network.name,
     operatorUrl: process.env.ARK_SERVER_PUBLIC_URL || operatorUrl,
     esploraUrl: process.env.ESPLORA_PUBLIC_URL || process.env.ESPLORA_URL || null,
+  })
+  // Existing wallets read the deployment-wide network even on a separate pool URL.
+  api.get('/api/network', (_req, res) => {
+    const lane = running.get('primary') ?? running.values().next().value
+    if (lane) res.json(network(lane))
+    else offline(res)
+  })
+
+  const newPools: Array<() => void> = []
+  const dispose = async (lane: Lane) => {
+    try { await lane.wallet.dispose() } finally { lane.close() }
   }
-  const mount = (lane: Lane, web: express.Router, ops: express.Router) => {
-    web.get('/api/network', (_req, res) => { res.json(network) })
-    web.use(createBeaconRoutes(lane.beacon))
-    ops.use(createAdminRoutes(lane.wallet))
-    ops.use(createBeaconAdminRoutes(lane.pool, lane.beacon))
-  }
-  let started = false, closing = false
-  // Do not wait on another pool's wallet, indexer or state read to serve a healthy pool.
-  const initialize = extras.map(async id => {
-    const base = '/lanes/' + id
+  for (const id of ids) {
+    const primary = id === 'primary'
+    const base = primary ? '' : '/lanes/' + id
     const web = express.Router(), ops = express.Router()
     const ready: express.RequestHandler = (_req, res, next) => {
       if (running.has(id)) next()
-      else res.status(503).json({ error: 'Pool is offline' })
+      else offline(res)
     }
     api.use(base + '/api', ready)
-    api.use(base, web)
-    admin.use(base, ready, ops)
-    let storage: ReturnType<typeof openLaneDb> | undefined
-    try {
-      storage = openLaneDb(id)
-      const lane = await openPool(storage.executor, storage.close)
-      if (closing) {
-        await lane.wallet.dispose()
-        lane.close()
-        return
-      }
-      mount(lane, web, ops)
-      running.set(id, lane)
-      if (started) lane.beacon.start()
-    } catch (error) {
-      storage?.close()
-      console.error('Pool initialization failed for', id, error)
+    api.use(base || '/', web)
+    admin.get(base + '/', dashboard)
+    admin.use(base + '/api', ready)
+    admin.use(base || '/', ops)
+    let allowNew = !discoveryFailed && !discovered.includes(id)
+    let delay = 5000
+    const begin = () => {
+      const job = initialize()
+      pending.add(job)
+      void job.finally(() => pending.delete(job))
     }
-  })
-  mount(primary, api, admin)
+    const initialize = async () => {
+      let storage: PoolStorage | undefined
+      try {
+        storage = primary ? await openPrimaryDb(!allowNew || discovered.length > 0) : openLaneDb(id, allowNew)
+        allowNew = false
+        const lane = await openPool(storage.executor, storage.close)
+        if (closing) {
+          await dispose(lane)
+          return
+        }
+        if (!primary) web.get('/api/network', (_req, res) => { res.json(network(lane)) })
+        web.use(createBeaconRoutes(lane.beacon))
+        ops.use(createAdminRoutes(lane.wallet))
+        ops.use(createBeaconAdminRoutes(lane.pool, lane.beacon))
+        running.set(id, lane)
+        if (started) lane.beacon.start()
+        console.log('Pool online', id, lane.wallet.network.name)
+        if (primary) for (const launch of newPools) launch()
+      } catch (error) {
+        storage?.close()
+        if (closing) return
+        console.error('Pool initialization failed for', id, error)
+        retries.set(id, setTimeout(() => {
+          retries.delete(id)
+          if (!closing) begin()
+        }, delay).unref())
+        delay = Math.min(delay * 2, 60_000)
+      }
+    }
+    // Known pools recover independently. Only provision new wallets on a working volume.
+    if (primary || !allowNew) begin()
+    else newPools.push(begin)
+  }
   api.use(['/api', '/lanes/:id/api'], (_req, res) => { res.sendStatus(404) })
   if (process.env.CLIENT_DIR) {
     const client = path.resolve(process.env.CLIENT_DIR)
@@ -112,28 +152,27 @@ export async function bootstrap() {
     api.get('*', (_req, res) => res.sendFile(path.join(client, 'index.html')))
   }
   return {
-    api, admin, beacon, wallet,
+    api, admin,
     start() {
       if (started || closing) return
       started = true
       for (const lane of running.values()) lane.beacon.start()
     },
     async stop() {
+      if (closing) return
       closing = true
+      for (const timer of retries.values()) clearTimeout(timer)
       for (const lane of running.values()) lane.beacon.stop()
-      await Promise.all([...initialize, ...Array.from(running.values(), async lane => {
-        try { await lane.wallet.dispose() } finally { lane.close() }
-      })])
+      await Promise.all([...pending, ...Array.from(running.values(), dispose)])
     },
   }
 }
 
 async function main() {
-  const { api, admin, start, stop, wallet } = await bootstrap()
+  const { api, admin, start, stop } = await bootstrap()
   const publicServer = api.listen(Number(process.env.PUBLIC_PORT || 3001), process.env.PUBLIC_HOST || '0.0.0.0')
   const adminServer = admin.listen(Number(process.env.ADMIN_PORT || 3002), adminHost)
   start()
-  console.log('Arcade online on', wallet.network.name)
   const shutdown = async () => {
     await Promise.all([publicServer, adminServer].map(server => new Promise<void>(resolve => server.close(() => resolve()))))
     await stop()
@@ -145,6 +184,5 @@ async function main() {
 
 if (require.main === module) main().catch(error => {
   console.error('Arcade startup failed', error)
-  closeDb()
   process.exit(1)
 })

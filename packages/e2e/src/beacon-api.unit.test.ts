@@ -6,6 +6,7 @@ import { arkade, type Wallet } from '@arkade-os/sdk'
 import type { PoolGameDescriptor, PoolGameSnapshot } from 'arkade-coinflip'
 import { executeBeaconStep, recoverBeaconReceipt, type FlipReceipt } from 'arkade-coinflip/dist/beacon-vault.js'
 import { registerBeaconRenewals } from 'arkade-coinflip/dist/beacon-executor.js'
+import { assertRecentQuicknetCheck } from 'arkade-coinflip/dist/quicknet-check.js'
 import { readPoolActivity } from 'arkade-coinflip/dist/pool-activity.js'
 import {
   BEACON_SCHEMA, BeaconService, POOL_SCHEMA, PoolService, SQLiteBeaconReceipts, SQLitePoolRepository,
@@ -13,6 +14,7 @@ import {
 } from 'arkade-coinflip-server'
 import type { PoolAdapter } from 'arkade-coinflip-server/dist/pool/adapter.js'
 
+jest.mock('arkade-coinflip/dist/quicknet-check.js', () => ({ assertRecentQuicknetCheck: jest.fn() }))
 jest.mock('arkade-coinflip/dist/beacon-vault.js', () => ({
   ...jest.requireActual('arkade-coinflip/dist/beacon-vault.js'),
   executeBeaconStep: jest.fn(),
@@ -275,6 +277,36 @@ describe('Beacon server lifecycle', () => {
     expect(await beacon.state()).not.toHaveProperty('admissionPause', expect.anything())
   })
 
+  it('only reopens an idle guarded pool after a fresh indexed proof without admitting another wager', async () => {
+    const route = '/api/admin/beacon/resume'
+    const quicknetCheck = 'aa'.repeat(32) + ':0'
+    const resume = () => request(app).post(route).send({ quicknetCheck })
+    const check = jest.mocked(assertRecentQuicknetCheck)
+    const clock = jest.spyOn(Date, 'now').mockReturnValue(50_000)
+    await pool.beginBootstrap(setup)
+    await pool.finishBootstrap(descriptor)
+    await receipts.setAdmissionHeld(descriptor.controlAssetId, true)
+    adapter.read.mockResolvedValue({ ...snapshot, readyForOperations: true })
+    await request(publicApi).post(route).send({ quicknetCheck }).expect(404)
+    check.mockRejectedValueOnce(new Error('private receipt error'))
+    await resume().expect(503).expect(({ text }) => expect(text).not.toContain('private receipt error'))
+    clock.mockReturnValue(70_000)
+    check.mockResolvedValueOnce(49_000)
+    await resume().expect(409)
+    adapter.read.mockResolvedValue({ ...snapshot, phase: 'funded', readyForOperations: true })
+    check.mockResolvedValueOnce(58_000)
+    await resume().expect(409)
+    adapter.read.mockResolvedValue({ ...snapshot, readyForOperations: true })
+    expect(await receipts.admissionHeld(descriptor.controlAssetId)).toBe(true)
+    check.mockResolvedValueOnce(59_000)
+    await resume().expect(200, { resumed: true })
+    expect(check).toHaveBeenLastCalledWith(expect.anything(), quicknetCheck)
+    expect(await receipts.admissionHeld(descriptor.controlAssetId)).toBe(false)
+    expect((await beacon.state()).status).toBe('ready')
+    expect(executeBeaconStep).not.toHaveBeenCalled()
+    await resume().expect(409)
+  })
+
   it('keeps a failed unguarded vault in recovery even after settlement and restart', async () => {
     const original = { ...descriptor, beacon: setup.beacon }
     await pool.beginBootstrap(setup)
@@ -294,6 +326,9 @@ describe('Beacon server lifecycle', () => {
     expect(await beacon.tick()).toBe(true)
     expect(await beacon.receipt(receipt.orderTxid)).toEqual({ status: 'settled', receipt })
     expect(await beacon.state()).toMatchObject({ status: 'paused', admissionPause: 'recovery-only', snapshot })
+    await request(app).post('/api/admin/beacon/resume').send({ quicknetCheck: 'ab'.repeat(32) + ':0' }).expect(409)
+    expect(assertRecentQuicknetCheck).not.toHaveBeenCalled()
+    expect(await receipts.admissionHeld(descriptor.controlAssetId)).toBe(true)
     expect(maintain).toHaveBeenCalled()
   })
 
@@ -358,6 +393,16 @@ describe('Beacon server lifecycle', () => {
     expect(adapter.bootstrap).not.toHaveBeenCalled()
     expect(arkade.Arkade.connect).not.toHaveBeenCalled()
     expect(maintain).not.toHaveBeenCalled()
+  })
+
+  it('passes the proof outpoint to funding without changing the saved plan or requiring it on replay', async () => {
+    const quicknetCheck = 'ab'.repeat(32) + ':3'
+    const route = '/api/admin/beacon/bootstrap'
+    await request(app).post(route).send({ ...setup, quicknetCheck }).expect(200)
+    expect(adapter.bootstrap).toHaveBeenCalledWith(expect.objectContaining({ quicknetCheck }), expect.anything())
+    expect(JSON.parse((await pool.bootstrap())!.request_json)).not.toHaveProperty('quicknetCheck')
+    await request(app).post(route).send(setup).expect(200)
+    expect(adapter.bootstrap).toHaveBeenCalledTimes(1)
   })
 
   it('uses the dedicated initialization route and preserves the immutable fee policy', async () => {

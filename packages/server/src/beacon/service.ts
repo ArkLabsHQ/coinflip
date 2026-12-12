@@ -3,7 +3,7 @@ import { QUICKNET, verifyStoredQuicknetProof, type QuicknetProofRecord } from '@
 import { assertRecentQuicknetCheck } from 'arkade-coinflip/dist/quicknet-check.js'
 import { readPoolActivity } from 'arkade-coinflip/dist/pool-activity.js'
 import { poolRenewalSchedule, WATCH_REFRESH_MS, type PoolRenewalWatch, type PoolGameDescriptor, type PoolGameSnapshot } from 'arkade-coinflip'
-import { executeBeaconStep, recoverBeaconReceipt, settlementDelayed, type BeaconAdmission, type BeaconReceiptEvidence, type BeaconSettlementAttempt, type FlipReceipt } from 'arkade-coinflip/dist/beacon-vault.js'
+import { BeaconOrderRetries, executeBeaconStep, refundNextBeaconOrder, recoverBeaconReceipt, settlementDelayed, type BeaconAdmission, type BeaconReceiptEvidence, type BeaconSettlementAttempt, type FlipReceipt } from 'arkade-coinflip/dist/beacon-vault.js'
 import { registerBeaconRenewals, type BeaconExecutorConfig } from 'arkade-coinflip/dist/beacon-executor.js'
 import type { PoolAdapter } from '../pool/adapter.js'
 import type { SQLitePoolRepository } from '../pool/repository.js'
@@ -21,6 +21,7 @@ export interface BeaconPublicState {
   renewalWatch?: PoolRenewalWatch
   settlementIssue?: BeaconSettlementAttempt['issue']
   settlementIssueAt?: number
+  rejectedSettlement?: BeaconSettlementAttempt['rejectedSettlement']
   error?: string
 }
 
@@ -36,6 +37,8 @@ export class BeaconService {
   private stopped = true
   private priorError?: string
   private nextMaintenance = 0
+  private maintenance?: Promise<void>
+  private readonly retries = new BeaconOrderRetries()
   private drawAtMs?: number
   private verifiedDraw?: { txid: string; record: QuicknetProofRecord }
   private admissionHold?: { id: string; held: boolean; dirty: boolean; since: number }
@@ -148,20 +151,22 @@ export class BeaconService {
     try {
       const snapshot = await this.reader.read(descriptor)
       if (snapshot) {
+        const admissionPause = await this.admissionPause(descriptor)
         // A new observation, including an unclassified error, supersedes any saved issue.
         const saved = this.lastAttempt ? undefined : await this.settlementAttempts(snapshot)
-        const latest = this.lastAttempt ?? saved
+        const attempt = this.lastAttempt
+        const latest = attempt ?? saved
         const outcome = latest && snapshot.phase === 'funded' && snapshot.batch?.round === latest.round &&
           snapshot.outpoint.txid === latest.txid && snapshot.outpoint.vout === latest.vout ? latest.outcome : undefined
         const settlementIssue = outcome === 'unsupported-proof' || outcome === 'proof-unavailable' ? outcome : undefined
-        const admissionPause = await this.admissionPause(descriptor)
         const status = snapshot.phase === 'idle' ? admissionPause ? 'paused' : 'ready'
           : settlementIssue === 'unsupported-proof' || (snapshot.batch && settlementDelayed(snapshot.batch.round)) ? 'delayed' : 'busy'
         const drawProof = snapshot.phase === 'funded' && snapshot.batch && snapshot.outpoint.vout === 0
           ? this.drawProof(snapshot.outpoint.txid, snapshot.batch.round) : undefined
         return { status, descriptor, snapshot, recent, drawProof, settlementIssue, admissionPause,
+          rejectedSettlement: settlementIssue === 'unsupported-proof' ? attempt?.rejectedSettlement : undefined,
           renewalWatch: this.renewalWatch(descriptor, snapshot),
-          settlementIssueAt: settlementIssue ? this.lastAttempt?.observedAt ?? saved?.lastAt : undefined }
+          settlementIssueAt: settlementIssue ? attempt?.observedAt ?? saved?.lastAt : undefined }
       }
     } catch (error) {
       this.logError(error)
@@ -215,6 +220,35 @@ export class BeaconService {
     return { status: 'settled', receipt: recovered }
   }
 
+  private async renewalBusy(): Promise<boolean> {
+    if (this.maintenance) return true
+    if (Date.now() >= this.nextMaintenance) {
+      this.nextMaintenance = Date.now() + 5000
+      const pending = this.maintain(this.executor ? head => this.canStartLocalRenewal(head) : undefined)
+      this.maintenance = pending
+      let timer: ReturnType<typeof setTimeout> | undefined
+      let background = false
+      try {
+        await Promise.race([pending, new Promise<void>(resolve => {
+          timer = setTimeout(() => { background = true; resolve() }, 1000)
+        })])
+      } finally {
+        clearTimeout(timer)
+        // Keep the vault fenced until the original attempt finishes, even after the scan returns.
+        if (background) {
+          void pending.catch(error => this.logError(error)).finally(() => { this.maintenance = undefined })
+        } else this.maintenance = undefined
+      }
+      if (background) return true
+    }
+    return !!await this.pool.activeRenewal()
+  }
+
+  private async refundOnly(descriptor: PoolGameDescriptor) {
+    const result = await refundNextBeaconOrder(await this.connect(), descriptor, this.retries)
+    return result.action === 'refunded'
+  }
+
   async tick(): Promise<boolean> {
     if (this.running) return false
     this.running = true
@@ -222,11 +256,13 @@ export class BeaconService {
     try {
       const descriptor = await this.descriptor()
       if (!descriptor) return false
-      if (Date.now() >= this.nextMaintenance) {
-        this.nextMaintenance = Date.now() + 5000
-        await this.maintain(this.executor ? head => this.canStartLocalRenewal(head) : undefined)
+      let busy
+      try { busy = await this.renewalBusy() }
+      catch (error) {
+        await this.refundOnly(descriptor).catch(refundError => this.logError(refundError))
+        throw error
       }
-      if (await this.pool.activeRenewal()) return false
+      if (busy) return await this.refundOnly(descriptor)
       if (this.executor) this.registerRenewals(descriptor, this.executor)
       const pause = await this.admissionPause(descriptor)
       if (this.admissionHold?.dirty && this.admissionHold.id === descriptor.controlAssetId) {
@@ -234,6 +270,7 @@ export class BeaconService {
       }
       const result = await executeBeaconStep(await this.connect(), descriptor, {
         recoveryOnly: pause === 'recovery-only',
+        retries: this.retries,
         onAdmissionProof: outcome => {
           if (descriptor.beacon.admissionProof === 1) this.holdAdmissions(descriptor, outcome === 'rejected')
         },
@@ -350,11 +387,12 @@ export class BeaconService {
     this.stopped = false
     const scan = async () => {
       let delay = 1000
+      const deferrals = this.retries.deferrals
       try {
         if (await this.tick()) delay = 100
         else if (this.drawAtMs !== undefined) delay = Math.min(delay, Math.max(20, this.drawAtMs - Date.now()))
       } catch (error) {
-        delay = 3000
+        delay = this.retries.deferrals !== deferrals ? 250 : 3000
         this.logError(error)
       }
       if (!this.stopped) {

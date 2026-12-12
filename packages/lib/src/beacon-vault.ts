@@ -15,11 +15,13 @@ import {
   signPoolWalletStage, submitPoolWalletStage, verifyPoolBootstrap, type PoolBootstrapStage,
   type PoolGameDescriptor, type PoolGamePosition, type PoolGameSnapshot,
 } from './pool-game-vault'
+import { BeaconOrderRetries, rejectedSettlement, unsupportedQuicknet, type RejectedSettlement } from './beacon-recovery'
 import { betCode, maxBeaconStake, quoteBeaconBet, type Side } from './beacon-games'
 import {
   MAX_BATCH, MIN_STAKE, decodeArcadeTicket, drawFlip, encodeTicket,
   readArcadeRound, verifyArcadeRound, type FlipReceipt,
 } from './beacon-receipt'
+export { BeaconOrderRetries } from './beacon-recovery'
 export * from './beacon-market'
 export { drawFlip, encodeTicket, verifyFlipReceipt } from './beacon-receipt'
 import orderArtifact from './artifact/beacon_order.json'
@@ -60,11 +62,11 @@ function timely(order: BeaconOrder, minTTL: number, now: number) {
     order.coin.expiresAt.getTime() > (now + minTTL + 60) * 1000
 }
 
-function wagerCandidates(orders: BeaconOrder[], descriptor: PoolGameDescriptor, minTTL: number, seen: Set<string>) {
+function wagerCandidates(orders: BeaconOrder[], descriptor: PoolGameDescriptor, minTTL: number, seen: Set<string>, retries?: BeaconOrderRetries) {
   const now = clock(), candidates: Wager[] = []
   for (const order of orders) {
     const { coin } = order
-    if (!timely(order, minTTL, now) || seen.has(coin.txid)) continue
+    if (!timely(order, minTTL, now) || seen.has(coin.txid) || retries?.ready('admit', coin.txid) === false) continue
     let exposureSats: number
     try { exposureSats = exposure(descriptor, order.ticket) } catch { continue }
     seen.add(coin.txid)
@@ -73,14 +75,14 @@ function wagerCandidates(orders: BeaconOrder[], descriptor: PoolGameDescriptor, 
   return candidates
 }
 
-async function chooseOrders(client: Client, descriptor: PoolGameDescriptor, navSats: number) {
+async function chooseOrders(client: Client, descriptor: PoolGameDescriptor, navSats: number, retries?: BeaconOrderRetries) {
   const limits = beaconBatchLimits(descriptor, navSats), minTTL = poolInputPolicy(client).minTTL
   let expired: BeaconOrder | undefined
   async function* pages() {
     const seen = new Set<string>()
     for await (const orders of orderPages(client, descriptor, MAX_BATCH)) {
-      expired ??= orders.find(refundable)
-      yield wagerCandidates(orders, descriptor, minTTL, seen)
+      expired ??= orders.find(order => refundable(order, retries))
+      yield wagerCandidates(orders, descriptor, minTTL, seen, retries)
     }
   }
 
@@ -90,8 +92,8 @@ async function chooseOrders(client: Client, descriptor: PoolGameDescriptor, navS
   const now = clock()
   if (chosen.some(({ order }) => !timely(order, minTTL, now))) {
     const orders = await discoverBeaconOrders(client, descriptor)
-    expired = orders.find(refundable)
-    chosen = selectWagerBatch(wagerCandidates(orders, descriptor, minTTL, new Set()), limits)
+    expired = orders.find(order => refundable(order, retries))
+    chosen = selectWagerBatch(wagerCandidates(orders, descriptor, minTTL, new Set(), retries), limits)
   }
   return { selected: chosen.map(candidate => candidate.order), expired }
 }
@@ -149,14 +151,21 @@ function packet(tx: Transaction, type: number) {
 async function* orderPages(client: Client, descriptor: PoolGameDescriptor, firstPageSize = 32) {
   const script = hex.encode(beaconOrderContract(client, descriptor).pkScript)
   const coins = await getAllNormalizedVtxos(index(client), [script], { spendableOnly: true })
-  const candidates = coins.filter(c => c.vout === 0 && !c.assets?.length && !isVtxoSpent(c) && c.value >= MIN_STAKE && c.value <= 1_000_000)
+  const candidates = coins.filter(c => c.vout === 0 && !c.assets?.length && !isVtxoSpent(c) &&
+    !c.isSwept && !c.isUnrolled && c.value >= MIN_STAKE && c.value <= 1_000_000)
     .sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime() || a.txid.localeCompare(b.txid))
   for (let i = 0; i < candidates.length;) {
     const group = candidates.slice(i, i + (i === 0 ? firstPageSize : 32))
     i += group.length
     const found: BeaconOrder[] = []
     const { txs } = await index(client).getVirtualTxs(group.map(c => c.txid))
-    const byId = new Map(txs.map(b => { const tx = Transaction.fromPSBT(base64.decode(b)); return [tx.id, tx] }))
+    const byId = new Map<string, Transaction>()
+    for (const encoded of txs) {
+      try {
+        const tx = Transaction.fromPSBT(base64.decode(encoded))
+        byId.set(tx.id, tx)
+      } catch { continue }
+    }
     for (const coin of group) {
       const tx = byId.get(coin.txid)
       if (!tx) continue
@@ -177,9 +186,9 @@ export async function discoverBeaconOrders(client: Client, descriptor: PoolGameD
   return found
 }
 
-async function firstRefund(client: Client, descriptor: PoolGameDescriptor) {
+async function firstRefund(client: Client, descriptor: PoolGameDescriptor, retries?: BeaconOrderRetries) {
   for await (const orders of orderPages(client, descriptor)) {
-    const expired = orders.find(refundable)
+    const expired = orders.find(order => refundable(order, retries))
     if (expired) return expired
   }
 }
@@ -460,14 +469,29 @@ async function indexedReceipt(client: Client, resolve: ReceiptVault, orderTxid: 
   return { ...record, orderTxid }
 }
 
-function refundable(order: BeaconOrder) {
-  return order.expires <= clock() && !!order.coin.sourceTx && !Extension.fromTx(Transaction.fromRaw(order.coin.sourceTx)).getAssetPacket()
+function refundable(order: BeaconOrder, retries?: BeaconOrderRetries) {
+  if (order.expires > clock() || !order.coin.sourceTx || retries?.ready('refund', order.coin.txid) === false) return false
+  try { return !Extension.fromTx(Transaction.fromRaw(order.coin.sourceTx)).getAssetPacket() }
+  catch { return false }
 }
 
 async function sendRefund(client: Client, descriptor: PoolGameDescriptor, order: BeaconOrder): Promise<Step> {
   const contract = beaconOrderContract(client, descriptor)
   const tx = contract.functions.refund().from(order.coin).to(decodeArcadeTicket(order.ticket).script, BigInt(order.coin.value))
   return { action: 'refunded', txid: (await tx.send()).txid }
+}
+
+async function tryRefund(client: Client, descriptor: PoolGameDescriptor, order: BeaconOrder, retries?: BeaconOrderRetries) {
+  try { return await sendRefund(client, descriptor, order) }
+  catch (error) {
+    retries?.failedRefund(order.coin.txid)
+    throw error
+  }
+}
+
+export async function refundNextBeaconOrder(client: Client, descriptor: PoolGameDescriptor, retries?: BeaconOrderRetries): Promise<Step> {
+  const order = await firstRefund(client, descriptor, retries)
+  return order ? tryRefund(client, descriptor, order, retries) : { action: 'waiting' }
 }
 
 export async function refundExpiredBeaconOrder(client: Client, descriptor: PoolGameDescriptor, orderTxid: string): Promise<Step> {
@@ -494,16 +518,14 @@ export interface BeaconSettlementAttempt {
   txid: string
   vout: number
   issue?: BeaconSettlementIssue
-}
-
-function unsupportedQuicknet(error: unknown) {
-  return error instanceof Error && /INVALID_ARK_PSBT.*opcode=OP_CHECKSIGFROMSTACK\b.*unsupported pubkey scheme/i.test(error.message)
+  rejectedSettlement?: RejectedSettlement
 }
 
 export async function executeBeaconStep(client: Client, descriptor: PoolGameDescriptor,
   relayOptions?: QuicknetReadOptions & {
     expectedRound?: number
     recoveryOnly?: boolean
+    retries?: BeaconOrderRetries
     onAdmissionProof?: (outcome: 'accepted' | 'rejected') => void
     onSettlement?: (attempt: BeaconSettlementAttempt) => void
     onDrawProof?: (head: { txid: string; vout: number; round: number; signature: string }) => void
@@ -514,11 +536,13 @@ export async function executeBeaconStep(client: Client, descriptor: PoolGameDesc
   relayOptions?.signal?.throwIfAborted()
   const batch = head?.state.batch
   const drawAtMs = batch && !head.coin.isSwept ? timeOfRound(batch.round) * 1000 : undefined
+  const retries = relayOptions?.retries
   const expected = relayOptions?.expectedRound
   if (expected !== undefined && expected !== batch?.round) return { action: 'waiting' }
   const now = Date.now()
   if (head && batch && drawAtMs !== undefined && drawAtMs <= now) {
     let settled
+    let builder: arkade.ArkadeTransactionBuilder | undefined
     let failure: 'proof-failed' | 'build-failed' | 'submission-failed' = 'proof-failed'
     const attempt = { round: batch.round, txid: head.coin.txid, vout: head.coin.vout }
     try {
@@ -528,7 +552,7 @@ export async function executeBeaconStep(client: Client, descriptor: PoolGameDesc
       relayOptions?.signal?.throwIfAborted()
       failure = 'build-failed'
       relayOptions?.onDrawProof?.({ ...attempt, signature })
-      const { builder } = buildBeaconSettlement(client, descriptor, head, signature)
+      builder = buildBeaconSettlement(client, descriptor, head, signature).builder
       failure = 'submission-failed'
       settled = await builder.send()
     } catch (error) {
@@ -536,11 +560,13 @@ export async function executeBeaconStep(client: Client, descriptor: PoolGameDesc
       const issue = failure === 'proof-failed' && error instanceof QuicknetProofUnavailableError && error.round === batch.round ? 'proof-unavailable'
         : failure === 'submission-failed' && unsupportedQuicknet(error)
           ? 'unsupported-proof' : undefined
-      relayOptions?.onSettlement?.({ ...attempt, outcome: issue ?? failure, issue })
+      const rejection = builder && issue === 'unsupported-proof' && relayOptions?.onSettlement
+        ? await rejectedSettlement(builder, error).catch(() => undefined) : undefined
+      relayOptions?.onSettlement?.({ ...attempt, outcome: issue ?? failure, issue, rejectedSettlement: rejection })
       if (expected !== undefined) throw error
       // An operator rejecting settlement must not strand unadmitted orders behind it.
-      const expired = await firstRefund(client, descriptor)
-      if (expired) return sendRefund(client, descriptor, expired)
+      const refund = await refundNextBeaconOrder(client, descriptor, retries)
+      if (refund.action === 'refunded') return refund
       throw error
     }
     relayOptions?.onSettlement?.({ ...attempt, outcome: 'submitted' })
@@ -549,7 +575,7 @@ export async function executeBeaconStep(client: Client, descriptor: PoolGameDesc
   if (expected !== undefined) return { action: 'waiting', drawAtMs }
   let expired: BeaconOrder | undefined
   if (head && !batch && !relayOptions?.recoveryOnly && poolGameSnapshot(head).readyForOperations) {
-    const plan = await chooseOrders(client, descriptor, Number(head.state.navSats))
+    const plan = await chooseOrders(client, descriptor, Number(head.state.navSats), retries)
     const { selected } = plan
     expired = plan.expired
     if (selected.length) {
@@ -561,16 +587,17 @@ export async function executeBeaconStep(client: Client, descriptor: PoolGameDesc
         result = await admission.send()
       } catch (error) {
         relayOptions?.signal?.throwIfAborted()
+        if (retries?.failedAdmission(error, selected)) throw error
         if (descriptor.beacon.admissionProof !== 1 || !unsupportedQuicknet(error)) throw error
         relayOptions?.onAdmissionProof?.('rejected')
         // A full batch can end selection before the first expired order is visible.
-        const refundable = expired ?? await firstRefund(client, descriptor)
-        if (refundable) return sendRefund(client, descriptor, refundable)
+        const refundable = expired ?? await firstRefund(client, descriptor, retries)
+        if (refundable) return tryRefund(client, descriptor, refundable, retries)
         throw error
       }
       if (descriptor.beacon.admissionProof === 1) relayOptions?.onAdmissionProof?.('accepted')
       return { action: 'admitted', txid: result.txid }
     }
-  } else expired = await firstRefund(client, descriptor)
-  return expired ? sendRefund(client, descriptor, expired) : { action: 'waiting', drawAtMs }
+  } else expired = await firstRefund(client, descriptor, retries)
+  return expired ? tryRefund(client, descriptor, expired, retries) : { action: 'waiting', drawAtMs }
 }

@@ -69,7 +69,7 @@ assert(Array.isArray(lanes) && lanes.includes('primary') && new Set(lanes).size 
   lanes.every(id => typeof id === 'string' && /^[a-z][a-z0-9-]{0,23}$/.exec(id)?.[0] === id), 'Invalid public pool registry')
 const [rows, ticket, proofAt] = await Promise.all([
   Promise.all(lanes.map(id => inspect(id).catch(() => ({ id, failure: 'unavailable' })))),
-  values.regtest ? undefined : inspectLiveWager(original).catch(() => undefined),
+  values.regtest ? undefined : inspectLiveWager(original, { traceRejection: true }).catch(() => undefined),
   values.check === undefined ? undefined : withIndexer(client => assertRecentQuicknetCheck(client, values.check)).catch(() => null),
 ])
 const summary = summarizePoolReadiness(rows)

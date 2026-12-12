@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { arkade, networks, RestIndexerProvider, RestOperatorProvider, Transaction } from '@arkade-os/sdk'
 import { fetchRound } from '@arkade-os/spellbook/quicknet'
 import { base64, hex } from '@scure/base'
-import { recoverBeaconReceipt, verifyFlipReceipt } from 'arkade-coinflip/beacon-vault'
+import { buildBeaconSettlement, recoverBeaconReceipt, verifyFlipReceipt } from 'arkade-coinflip/beacon-vault'
 import { poolRenewalSchedule } from 'arkade-coinflip'
 import { createPoolGameVault, verifyPoolBootstrap, readPoolGamePosition, poolGameSnapshot } from 'arkade-coinflip/dist/pool-game-vault.js'
 
@@ -41,8 +41,23 @@ async function chooseOrder(state, indexer) {
   return hex.encode(checkpoint.getInput(0).txid)
 }
 
+async function reconstructRejection(client, descriptor, current, signature, reported) {
+  const { builder } = buildBeaconSettlement(client, descriptor, current, signature)
+  const { arkTx } = await builder.build()
+  const candidateTxid = arkTx.id
+  assert(validId(candidateTxid), 'Invalid reconstructed settlement ID')
+  let operatorEvidence = 'unavailable'
+  if (reported?.operatorEvidence === 'mismatch' ||
+      (validId(reported?.candidateTxid) && reported.candidateTxid !== candidateTxid)) {
+    operatorEvidence = 'mismatch'
+  } else if (reported?.operatorEvidence === 'matched' && reported.candidateTxid === candidateTxid) {
+    operatorEvidence = 'matched'
+  }
+  return { candidateTxid, operatorEvidence }
+}
+
 /** Indexer times are Unix seconds. A proof fetched now cannot date its first publication. */
-export async function inspectLiveWager(requested) {
+export async function inspectLiveWager(requested, { traceRejection = false } = {}) {
   const state = await publicData('')
   const { descriptor } = state
   assert.equal(descriptor?.network, 'mutinynet')
@@ -65,28 +80,34 @@ export async function inspectLiveWager(requested) {
     assert(evidence && evidence.orderTxid === orderTxid && validId(evidence.admissionTxid), 'Missing admission evidence')
     assert.equal(evidence.settlementTxid, receipt?.txid ?? null)
     const { round, drawAt, headTxid } = evidence
-    let renewal
-    if (!receipt && headTxid === state.snapshot?.outpoint.txid) {
+    const sameHead = !receipt && headTxid === state.snapshot?.outpoint.txid
+    const settlementIssue = sameHead && state.snapshot.batch?.round === round ? state.settlementIssue : undefined
+    let renewal, verifiedHead
+    if (sameHead) {
       const current = await readPoolGamePosition(vault, descriptor, indexer, { includeExpired: true })
       if (current?.coin.txid === headTxid && current.coin.vout === 0 && current.state.batch?.round === round) {
         renewal = poolRenewalSchedule(poolGameSnapshot(current))
         assert.deepEqual(poolRenewalSchedule(state.snapshot), renewal, 'Pool reported a different renewal window')
+        verifiedHead = current
       }
     }
+    let draw
     let proof = receipt ? 'verified-in-settlement' : 'scheduled'
     if (!receipt && Date.now() >= drawAt * 1000) {
       try {
-        await fetchRound(round, { retryNotFound: true })
+        draw = await fetchRound(round, { retryNotFound: true })
         proof = 'verified-from-relay'
       } catch {
         proof = 'unavailable'
       }
     }
     const observedAt = Math.floor(Date.now() / 1000)
+    const rejection = traceRejection && settlementIssue === 'unsupported-proof' && verifiedHead && draw
+      ? await reconstructRejection(client, descriptor, verifiedHead, draw.signature, state.rejectedSettlement).catch(() => undefined)
+      : undefined
     return {
-      ...evidence, renewal, status: receipt ? 'settled' : 'pending', proof, observedAt,
-      settlementIssue: !receipt && headTxid === state.snapshot?.outpoint.txid &&
-        state.snapshot.batch?.round === round ? state.settlementIssue : undefined,
+      ...evidence, renewal, status: receipt ? 'settled' : 'pending', proof, observedAt, settlementIssue,
+      ...(rejection ? { rejection } : {}),
       ...(receipt ? {} : { pendingSinceDrawSec: observedAt >= drawAt ? observedAt - drawAt : null }),
     }
   } finally { await client.dispose() }

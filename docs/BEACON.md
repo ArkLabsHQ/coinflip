@@ -29,6 +29,16 @@ The field disappears when the current snapshot has no funded batch. A saved proo
 
 The protected response also includes `settlementAttempts` after the keeper tries to settle the exact funded output. It records `txid`, `vout`, `round`, `count`, Unix seconds `firstAt` and `lastAt`, and the latest `outcome`. Each pool retains one row across restarts. A new outpoint starts a new count, including after a renewal of the same round. The report excludes browser attempts and polls that never reached the draw. Public readers can see the last classified issue and time for this output, including during a restart. They never receive this record or raw operator messages.
 
+On `unsupported-proof`, the keeper tries to rebuild the unsigned settlement from the same head and verified draw. `GET /api/beacon` can then include `rejectedSettlement.candidateTxid` and `rejectedSettlement.operatorEvidence`. The ID belongs to an attempted settlement. Continue using the order ID for receipts and the vault outpoint for renewal.
+
+| Operator evidence | Meaning |
+| --- | --- |
+| `matched` | The transaction ID in the operator’s structured rejection matches the local candidate. |
+| `mismatch` | The returned transaction ID differs. Check the outpoint, time and operator logs before drawing conclusions. |
+| `unavailable` | The operator response lacks a usable transaction. A local reconstruction alone cannot identify the rejected transaction. |
+
+The response omits raw PSBTs. This comparison stays in memory and expires with the current attempt, funded output or process. The read-only restart audit reconstructs the candidate independently using the indexed head and a verified relay signature. A match confirms the unsigned transaction ID. It cannot establish the running verifier version, identical witness data or a completed settlement.
+
 | Latest outcome | What to check |
 | --- | --- |
 | `proof-unavailable` or `proof-failed` | Check the stored signature and Quicknet relays for this exact round. |
@@ -239,6 +249,12 @@ For this MutinyNet recovery the audit also checks the original bootstrap, the 50
 Exit code 0 means the observed conditions passed at the time of the audit. Exit code 2 includes the outstanding blockers. A failed command without a report gives no readiness verdict. For the isolated regtest preview, set `REGTEST_ENV` and `COINFLIP_BEACON_PORT` and run `node scripts/audit-pools.mjs --regtest`. That mode skips the original MutinyNet ticket and the requirement for a separate compatibility check.
 
 ## Pending orders
+
+The keeper treats a failed order separately from a failed draw. If the operator identifies a specific order input that failed script execution before signing, the keeper skips that order for six seconds and scans the remaining queue after 250 ms. Input zero belongs to the vault. A vault error, a rejected proof or an ambiguous network response never identifies an individual player for this purpose. The next scan reads the indexed state again.
+
+A failed refund defers only that order’s refund for 15 seconds. The retry queue holds up to 1,024 entries per keeper and resets on restart. The signed expiry, payout script and amount stay fixed. A malformed indexed transaction is skipped individually so valid orders on the same page can still progress.
+
+During a vault renewal the keeper continues checking for expired, unadmitted orders to refund. A slow maintenance call keeps the vault reserved until that call finishes and any pending renewal is reconciled. The refund path spends only the separate order output. An admitted player’s stake remains part of the funded batch until settlement.
 
 The receipt endpoint retains `status: "pending"` until it finds a settlement or refund. A pending response may also contain `admission` with `orderTxid`, `round`, zero-based `slot`, `stakeSats` and selection `code`. An unknown ID or lagging index can return pending without an admission. No pending record enters the settled receipt database.
 

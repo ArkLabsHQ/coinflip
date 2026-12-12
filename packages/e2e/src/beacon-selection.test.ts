@@ -1,7 +1,7 @@
 import { arkade, SingleKey, type Wallet } from '@arkade-os/sdk'
 import { hex } from '@scure/base'
 import {
-  discoverBeaconOrders, executeBeaconStep, quoteBeaconBet, recoverBeaconReceipt, stageBeaconOrder, verifyFlipReceipt,
+  BeaconOrderRetries, discoverBeaconOrders, executeBeaconStep, quoteBeaconBet, recoverBeaconReceipt, stageBeaconOrder, verifyFlipReceipt,
 } from 'arkade-coinflip/dist/beacon-vault'
 import { timeOfRound } from 'arkade-coinflip/dist/beacon'
 import {
@@ -10,7 +10,7 @@ import {
 import { createTestWallet, fundWallet, regtest, sleep } from './helpers'
 import { waitForIndexedResult, waitForVaultHead } from './test-helpers/await-beacon-index'
 
-it('refunds an expired order after guarded admission fails, then settles the eligible batches', async () => {
+it('skips a rejected refund during guarded recovery, then settles the eligible batches', async () => {
   const url = regtest.ark
   expect(['localhost', '127.0.0.1', '[::1]']).toContain(new URL(url).hostname)
   const wallets: Wallet[] = []
@@ -57,6 +57,15 @@ it('refunds an expired order after guarded admission fails, then settles the eli
       return orders.length === 7 ? orders : undefined
     })
     const queue = await waitForQueue()
+    const readTxs = keeper.indexer!.getVirtualTxs.bind(keeper.indexer)
+    const mixed = jest.spyOn(keeper.indexer!, 'getVirtualTxs').mockImplementationOnce(async ids => {
+      const page = await readTxs(ids)
+      return { ...page, txs: ['not a PSBT', ...page.txs] }
+    })
+    try {
+      expect((await readQueue()).map(order => order.coin.txid)).toEqual(queue.map(order => order.coin.txid))
+      expect(mixed).toHaveBeenCalled()
+    } finally { mixed.mockRestore() }
     expect(queue.slice(0, 2).map(o => o.coin.txid)).toEqual([oldest, lottery])
     expect(queue.slice(2).map(o => o.coin.txid).sort()).toEqual([...laterCoins].sort())
     const coins = queue.filter(o => o.coin.txid !== lottery)
@@ -67,16 +76,29 @@ it('refunds an expired order after guarded admission fails, then settles the eli
     expect(left).toBe(516)
     expect(laterCoins).toHaveLength(5)
 
-    const refundStake = 500
-    const expiring = await stageBeaconOrder(bettor, player, descriptor, refundStake, 0, async () => {}, 3)
-    const expired = await waitForOrder(expiring)
-    const remaining = expired.expires * 1000 + 1000 - Date.now()
+    const expiring: string[] = []
+    for (const stake of [500, 600]) {
+      expiring.push(await stageBeaconOrder(bettor, player, descriptor, stake, 0, async () => {}, 3))
+    }
+    const [blocked, expired] = await waitForIndexedResult('both expiring orders', async () => {
+      const orders = (await readQueue()).filter(order => expiring.includes(order.coin.txid))
+      return orders.length === 2 ? orders : undefined
+    })
+    const remaining = Math.max(blocked.expires, expired.expires) * 1000 + 1000 - Date.now()
     if (remaining > 0) await sleep(remaining)
+
+    const retries = new BeaconOrderRetries()
+    const refundError = new Error('Rejected first refund')
+    const rejectRefund = jest.spyOn(founder.arkProvider, 'submitTx').mockRejectedValueOnce(refundError)
+    try {
+      await expect(executeBeaconStep(keeper, descriptor, { recoveryOnly: true, retries })).rejects.toThrow(refundError)
+      expect(rejectRefund).toHaveBeenCalledTimes(1)
+    } finally { rejectRefund.mockRestore() }
 
     const onAdmissionProof = jest.fn()
     const rejection = 'INVALID_ARK_PSBT (1): input 0: failed to execute arkade script: script=1 opcode=OP_CHECKSIGFROMSTACK position=425: unsupported pubkey scheme'
     const rejectAdmission = jest.spyOn(founder.arkProvider, 'submitTx').mockRejectedValueOnce(new Error(rejection))
-    const refund = await executeBeaconStep(keeper, descriptor, { onAdmissionProof })
+    const refund = await executeBeaconStep(keeper, descriptor, { onAdmissionProof, retries })
       .finally(() => rejectAdmission.mockRestore())
     expect(onAdmissionProof.mock.calls).toEqual([['rejected']])
     expect(refund.action).toBe('refunded')
@@ -84,8 +106,12 @@ it('refunds an expired order after guarded admission fails, then settles the eli
       const { vtxos } = await founder.indexerProvider.getVtxos({ outpoints: [{ txid: refund.txid!, vout: 0 }], spendableOnly: false })
       return vtxos.find(({ txid, vout }) => txid === refund.txid && vout === 0)
     })
-    expect(refundOutput).toMatchObject({ value: refundStake, script: '5120' + hex.encode(expired.ticket.subarray(0, 32)) })
-    expect(await waitForIndexedResult('expired order receipt', () => recoverBeaconReceipt(player, descriptor, expiring)))
+    expect(refundOutput).toMatchObject({ value: expired.coin.value, script: '5120' + hex.encode(expired.ticket.subarray(0, 32)) })
+    expect(await waitForIndexedResult('expired order receipt', () => recoverBeaconReceipt(player, descriptor, expired.coin.txid)))
+      .toBe('refunded')
+    expect(await recoverBeaconReceipt(player, descriptor, blocked.coin.txid)).toBeUndefined()
+    expect((await executeBeaconStep(keeper, descriptor, { recoveryOnly: true })).action).toBe('refunded')
+    expect(await waitForIndexedResult('retried order receipt', () => recoverBeaconReceipt(player, descriptor, blocked.coin.txid)))
       .toBe('refunded')
     const afterRefund = await head(snapshot.outpoint.txid)
     expect(afterRefund.state).toEqual(originalHead.state)
@@ -143,14 +169,19 @@ it('refunds an expired order after guarded admission fails, then settles the eli
     const coinQueue = await waitForQueue()
     const queueIds = coinQueue.map(o => o.coin.txid)
     expect([...queueIds].sort()).toEqual([...queuedCoins].sort())
-    const oldestSix = queueIds.slice(0, 6), last = queueIds[6]
+    const oldestSix = queueIds.slice(0, 6), deferredId = queueIds[0]
 
     const reads = jest.spyOn(keeper.indexer!, 'getVirtualTxs')
     let first
     let fetchedOrderIds: string[]
     try {
-      first = await executeBeaconStep(keeper, descriptor)
+      const failOne = 'INVALID_ARK_PSBT (1): input 1: failed to execute arkade script: rejected ticket'
+      const denied = jest.spyOn(founder.arkProvider, 'submitTx').mockRejectedValueOnce(new Error(failOne))
+      try {
+        await expect(executeBeaconStep(keeper, descriptor, { retries })).rejects.toThrow(failOne)
+      } finally { denied.mockRestore() }
       fetchedOrderIds = reads.mock.calls.flatMap(([ids]) => ids).filter(id => queueIds.includes(id))
+      first = await executeBeaconStep(keeper, descriptor, { retries })
     } finally { reads.mockRestore() }
     expect(first.action).toBe('admitted')
 
@@ -166,13 +197,13 @@ it('refunds an expired order after guarded admission fails, then settles the eli
       return result
     }
 
-    await settleCoins(first.txid!, coinQueue.slice(0, 6))
-    await waitForOrder(last)
-    expect(await recoverBeaconReceipt(player, descriptor, last)).toBeUndefined()
+    await settleCoins(first.txid!, coinQueue.slice(1))
+    await waitForOrder(deferredId)
+    expect(await recoverBeaconReceipt(player, descriptor, deferredId)).toBeUndefined()
     const final = await executeBeaconStep(keeper, descriptor)
     expect(final.action).toBe('admitted')
-    const settledLast = await settleCoins(final.txid!, [coinQueue[6]])
-    expect(await waitForIndexedResult('last coin receipt', () => recoverBeaconReceipt(player, descriptor, last)))
+    const settledLast = await settleCoins(final.txid!, [coinQueue[0]])
+    expect(await waitForIndexedResult('last coin receipt', () => recoverBeaconReceipt(player, descriptor, deferredId)))
       .toEqual(settledLast.receipts?.[0])
     expect(fetchedOrderIds).toEqual(oldestSix)
   } finally {

@@ -4,7 +4,7 @@ import request from 'supertest'
 import { QUICKNET, timeOfRound } from '@arkade-os/spellbook/quicknet'
 import { arkade, type Wallet } from '@arkade-os/sdk'
 import type { PoolGameDescriptor, PoolGameSnapshot } from 'arkade-coinflip'
-import { executeBeaconStep, recoverBeaconReceipt, type FlipReceipt } from 'arkade-coinflip/dist/beacon-vault.js'
+import { executeBeaconStep, recoverBeaconReceipt, refundNextBeaconOrder, type FlipReceipt } from 'arkade-coinflip/dist/beacon-vault.js'
 import { registerBeaconRenewals } from 'arkade-coinflip/dist/beacon-executor.js'
 import { assertRecentQuicknetCheck } from 'arkade-coinflip/dist/quicknet-check.js'
 import { readPoolActivity } from 'arkade-coinflip/dist/pool-activity.js'
@@ -19,6 +19,7 @@ jest.mock('arkade-coinflip/dist/beacon-vault.js', () => ({
   ...jest.requireActual('arkade-coinflip/dist/beacon-vault.js'),
   executeBeaconStep: jest.fn(),
   recoverBeaconReceipt: jest.fn(),
+  refundNextBeaconOrder: jest.fn(),
 }))
 jest.mock('arkade-coinflip/dist/beacon-executor.js', () => ({ registerBeaconRenewals: jest.fn() }))
 jest.mock('arkade-coinflip/dist/pool-activity.js', () => ({ readPoolActivity: jest.fn() }))
@@ -165,9 +166,16 @@ describe('Beacon server lifecycle', () => {
       expect(body).not.toHaveProperty('settlementIssueAt')
     })
 
-    const rejection = new Error('OP_CHECKSIGFROMSTACK: unsupported pubkey scheme at private operator')
+    const rawPsbt = 'private settlement PSBT'
+    const rejection = Object.assign(new Error('OP_CHECKSIGFROMSTACK: unsupported pubkey scheme at private operator'), {
+      metadata: { tx: rawPsbt },
+    })
+    const rejectedSettlement = { candidateTxid: 'ab'.repeat(32), operatorEvidence: 'matched' } as const
     const rejected: typeof executeBeaconStep = async (_client, _descriptor, options) => {
-      options?.onSettlement?.({ ...funded.outpoint, round: funded.batch.round, outcome: 'unsupported-proof', issue: 'unsupported-proof' })
+      options?.onSettlement?.({
+        ...funded.outpoint, round: funded.batch.round, outcome: 'unsupported-proof',
+        issue: 'unsupported-proof', rejectedSettlement,
+      })
       throw rejection
     }
     jest.mocked(executeBeaconStep).mockImplementationOnce(rejected)
@@ -178,12 +186,16 @@ describe('Beacon server lifecycle', () => {
           status: 'delayed', snapshot: funded, settlementIssue: 'unsupported-proof',
           settlementIssueAt: Math.floor(firstAttemptAt / 1000),
         })
-        if (server === publicApi) expect(body).not.toHaveProperty('settlementAttempts')
+        if (server === publicApi) {
+          expect(body).not.toHaveProperty('settlementAttempts')
+          expect(body.rejectedSettlement).toEqual(rejectedSettlement)
+        }
         else expect(body.settlementAttempts).toEqual({
           ...funded.outpoint, round: funded.batch.round, outcome: 'unsupported-proof', count: 1,
           firstAt: Math.floor(firstAttemptAt / 1000), lastAt: Math.floor(firstAttemptAt / 1000),
         })
         expect(text).not.toContain(rejection.message)
+        expect(text).not.toContain(rawPsbt)
       })
     }
 
@@ -194,14 +206,23 @@ describe('Beacon server lifecycle', () => {
     await request(publicApi).get('/api/beacon').expect(200).expect(({ body }) => {
       expect(body).toMatchObject({
         settlementIssue: 'unsupported-proof', settlementIssueAt: Math.floor(nextAttemptAt / 1000),
+        rejectedSettlement,
       })
     })
+
+    adapter.read.mockResolvedValue({ ...funded, outpoint: { ...funded.outpoint, txid: '77'.repeat(32) } })
+    now.mockReturnValue(Date.now() + 301)
+    await request(publicApi).get('/api/beacon').expect(200).expect(({ body }) => {
+      expect(body).not.toHaveProperty('rejectedSettlement')
+    })
+    adapter.read.mockResolvedValue(funded)
 
     beacon.stop()
     serve()
     await request(publicApi).get('/api/beacon').expect(200).expect(({ body }) => {
       expect(body).toMatchObject({ status: 'delayed', settlementIssue: 'unsupported-proof', settlementIssueAt: Math.floor(nextAttemptAt / 1000) })
       expect(body).not.toHaveProperty('settlementAttempts')
+      expect(body).not.toHaveProperty('rejectedSettlement')
     })
     await request(app).get('/api/admin/beacon').expect(200).expect(({ body }) => {
       expect(body.settlementAttempts).toMatchObject({ count: 2, firstAt: Math.floor(firstAttemptAt / 1000), lastAt: Math.floor(nextAttemptAt / 1000) })
@@ -218,6 +239,7 @@ describe('Beacon server lifecycle', () => {
         expect(body.status).toBe(status)
         expect(body).not.toHaveProperty('settlementIssue')
         expect(body).not.toHaveProperty('settlementIssueAt')
+        expect(body).not.toHaveProperty('rejectedSettlement')
       })
       await request(app).get('/api/admin/beacon').expect(200).expect(({ body }) => {
         expect(body).not.toHaveProperty('settlementAttempts')
@@ -226,6 +248,11 @@ describe('Beacon server lifecycle', () => {
 
     adapter.read.mockResolvedValue(funded)
     now.mockReturnValue(Date.now() + 301)
+    jest.mocked(executeBeaconStep).mockImplementationOnce(rejected)
+    await expect(beacon.tick()).rejects.toBe(rejection)
+    await request(publicApi).get('/api/beacon').expect(200).expect(({ body }) => {
+      expect(body.rejectedSettlement).toEqual(rejectedSettlement)
+    })
     const unclassified = new Error('Temporary private operator error')
     jest.mocked(executeBeaconStep).mockImplementationOnce(async (_client, _descriptor, options) => {
       options?.onSettlement?.({ ...funded.outpoint, round: funded.batch.round, outcome: 'submission-failed' })
@@ -236,9 +263,10 @@ describe('Beacon server lifecycle', () => {
       expect(body.status).toBe('busy')
       expect(body).not.toHaveProperty('settlementIssue')
       expect(body).not.toHaveProperty('settlementIssueAt')
+      expect(body).not.toHaveProperty('rejectedSettlement')
     })
     await request(app).get('/api/admin/beacon').expect(200).expect(({ body, text }) => {
-      expect(body.settlementAttempts).toMatchObject({ count: 3, outcome: 'submission-failed' })
+      expect(body.settlementAttempts).toMatchObject({ count: 4, outcome: 'submission-failed' })
       expect(text).not.toContain(unclassified.message)
     })
   })
@@ -453,6 +481,56 @@ describe('Beacon server lifecycle', () => {
     expect(await receipts.recent()).toEqual([arcadeReceipt])
   })
 
+  it('refunds an expired order while a vault renewal reserves the head', async () => {
+    await pool.beginBootstrap(setup)
+    await pool.finishBootstrap(descriptor)
+    const active = { operation_id: 'renewal' } as NonNullable<Awaited<ReturnType<typeof pool.activeRenewal>>>
+    jest.spyOn(pool, 'activeRenewal').mockResolvedValue(active)
+    jest.mocked(refundNextBeaconOrder).mockResolvedValueOnce({ action: 'refunded', txid: receipt.txid })
+
+    expect(await beacon.tick()).toBe(true)
+    expect(refundNextBeaconOrder).toHaveBeenCalledTimes(1)
+    expect(refundNextBeaconOrder).toHaveBeenCalledWith(expect.anything(), descriptor, expect.anything())
+    expect(executeBeaconStep).not.toHaveBeenCalled()
+  })
+
+  it('keeps processing refunds during slow maintenance without starting another vault operation', async () => {
+    await pool.beginBootstrap(setup)
+    await pool.finishBootstrap(descriptor)
+    let finish!: () => void
+    maintain.mockImplementationOnce(() => new Promise<void>(resolve => { finish = resolve }))
+    jest.mocked(refundNextBeaconOrder).mockResolvedValue({ action: 'waiting' })
+    jest.mocked(executeBeaconStep).mockResolvedValueOnce({ action: 'waiting' })
+    jest.useFakeTimers()
+    try {
+      const first = beacon.tick()
+      await jest.advanceTimersByTimeAsync(1000)
+      expect(await first).toBe(false)
+      await jest.advanceTimersByTimeAsync(5000)
+      expect(await beacon.tick()).toBe(false)
+      expect(maintain).toHaveBeenCalledTimes(1)
+      expect(refundNextBeaconOrder).toHaveBeenCalledTimes(2)
+      expect(executeBeaconStep).not.toHaveBeenCalled()
+      finish()
+      await jest.advanceTimersByTimeAsync(0)
+      await beacon.tick()
+      expect(executeBeaconStep).toHaveBeenCalledTimes(1)
+    } finally { jest.useRealTimers() }
+  })
+
+  it('attempts an expired order refund even when vault maintenance fails', async () => {
+    await pool.beginBootstrap(setup)
+    await pool.finishBootstrap(descriptor)
+    const failure = new Error('Vault maintenance failed')
+    maintain.mockRejectedValueOnce(failure)
+    jest.mocked(refundNextBeaconOrder).mockResolvedValueOnce({ action: 'refunded', txid: receipt.txid })
+
+    await expect(beacon.tick()).rejects.toBe(failure)
+    expect(refundNextBeaconOrder).toHaveBeenCalledTimes(1)
+    expect(refundNextBeaconOrder).toHaveBeenCalledWith(expect.anything(), descriptor, expect.anything())
+    expect(executeBeaconStep).not.toHaveBeenCalled()
+  })
+
   it('runs one executor at a time and stores the receipts by order identity', async () => {
     await pool.beginBootstrap(setup)
     await pool.finishBootstrap(descriptor)
@@ -475,6 +553,28 @@ describe('Beacon server lifecycle', () => {
     expect(await receipts.recent()).toEqual([receipt])
     await request(app).get(`/api/beacon/receipts/${receipt.orderTxid.toUpperCase()}`).expect(200, { status: 'settled', receipt })
     expect(recoverBeaconReceipt).not.toHaveBeenCalled()
+  })
+
+  it('moves on promptly after one failed order while keeping its retry timer separate', async () => {
+    await pool.beginBootstrap(setup)
+    await pool.finishBootstrap(descriptor)
+    jest.useFakeTimers()
+    const execute = jest.mocked(executeBeaconStep)
+    jest.spyOn(console, 'error').mockImplementation(() => {})
+    execute.mockImplementationOnce(async (_client, _descriptor, options) => {
+      options!.retries!.failedRefund(receipt.orderTxid)
+      throw new Error('one failed refund')
+    }).mockResolvedValueOnce({ action: 'waiting' })
+    try {
+      beacon.start()
+      await jest.advanceTimersByTimeAsync(249)
+      expect(execute).toHaveBeenCalledTimes(1)
+      await jest.advanceTimersByTimeAsync(1)
+      expect(execute).toHaveBeenCalledTimes(2)
+      const queue = execute.mock.calls[1][2]?.retries
+      expect(queue?.ready('refund', receipt.orderTxid)).toBe(false)
+      expect(queue?.ready('refund', receipt.txid)).toBe(true)
+    } finally { beacon.stop(); jest.useRealTimers() }
   })
 
   it('wakes for the funded draw and backs off after a signer failure', async () => {

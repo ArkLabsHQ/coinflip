@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import { arkade, asset, isVtxoSpent, SingleKey, Transaction, UnknownPacket, type Wallet } from '@arkade-os/sdk'
+import { ArkError, arkade, asset, isVtxoSpent, SingleKey, Transaction, UnknownPacket, type Wallet } from '@arkade-os/sdk'
 import { base64, hex } from '@scure/base'
 import { BeaconService } from 'arkade-coinflip-server'
 import { makePoolAdapter } from 'arkade-coinflip-server/dist/pool/adapter.js'
@@ -360,7 +360,11 @@ it('settles six arcade games, isolates a stalled batch and recovers its original
     const attempted = { txid: queuedHead.coin.txid, vout: queuedHead.coin.vout, round: queuedRound }
     expect(onSettlement).toHaveBeenLastCalledWith({ ...attempted, issue: 'proof-unavailable', outcome: 'proof-unavailable' })
     const rejection = 'INVALID_ARK_PSBT (1): input 0: failed to execute arkade script: script=1 opcode=OP_CHECKSIGFROMSTACK position=425: unsupported pubkey scheme'
-    const rejectSettlement = jest.spyOn(founder.arkProvider, 'submitTx').mockRejectedValueOnce(new Error(rejection))
+    let rejectedId: string | undefined
+    const rejectSettlement = jest.spyOn(founder.arkProvider, 'submitTx').mockImplementationOnce(async tx => {
+      rejectedId = Transaction.fromPSBT(base64.decode(tx)).id
+      throw new ArkError(1, rejection, 'INVALID_ARK_PSBT', { tx })
+    })
     let stored: string | undefined
     const proofStore = {
       save: async (proof: QuicknetProofRecord) => { stored = JSON.stringify(proof) },
@@ -370,7 +374,11 @@ it('settles six arcade games, isolates a stalled batch and recovers its original
     const refunded = await executeBeaconStep(keeper, descriptor, { onSettlement, onDrawProof, proofStore }).finally(() => rejectSettlement.mockRestore())
     expect(JSON.parse(stored!)).toMatchObject({ version: 1, round: queuedRound })
     expect(onDrawProof).toHaveBeenCalledWith({ ...attempted, signature: JSON.parse(stored!).signature })
-    expect(onSettlement).toHaveBeenLastCalledWith({ ...attempted, issue: 'unsupported-proof', outcome: 'unsupported-proof' })
+    expect(rejectedId).toMatch(/^[a-f0-9]{64}$/)
+    expect(onSettlement).toHaveBeenLastCalledWith({
+      ...attempted, issue: 'unsupported-proof', outcome: 'unsupported-proof',
+      rejectedSettlement: { candidateTxid: rejectedId, operatorEvidence: 'matched' },
+    })
     expect(refunded.action).toBe('refunded')
     expect((await head(queuedHead.coin)).state).toEqual(queuedHead.state)
 

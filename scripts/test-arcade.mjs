@@ -324,6 +324,24 @@ async function liquidity(page) {
   assert.equal(await held(), larger + smaller)
   await page.getByText('2 redeemable lots', { exact: false }).waitFor()
 
+  async function checkPosition(lotShares, deposits) {
+    let supply = BigInt(latest.snapshot.supply), equity = BigInt(latest.snapshot.navSats), net = 0n
+    for (const shares of lotShares) {
+      const gross = shares * equity / supply
+      const payout = shares === supply ? gross : gross - fee(gross, vault.descriptor.beacon.withdrawalFeeBps)
+      net += payout
+      equity -= payout
+      supply -= shares
+    }
+    await button(page, 'Check my return').click()
+    await page.locator('.position-cost').waitFor({ timeout: 35000 })
+    assert.equal(await amount(page.locator('.position-cost')), deposits)
+    assert.equal(BigInt((await page.locator('.position-pnl').innerText()).replace(/[^0-9-]/g, '')), net - BigInt(deposits))
+    assert.equal(await amount(page.locator('.position-net dd')), Number(net))
+  }
+  await checkPosition([larger, smaller], 30_000)
+  if (process.env.ARCADE_CAPTURE) await page.locator('.casino-pool-position').screenshot({ path: process.env.ARCADE_CAPTURE + '-position.png' })
+
   await button(page, 'Withdraw').click()
   const lots = page.getByLabel('Share lot', { exact: true })
   const options = lots.locator('option')
@@ -353,11 +371,15 @@ async function liquidity(page) {
   await lots.selectOption({ index: 1 })
   await withdraw(smaller)
   assert.equal(await held(), larger)
+  assert.equal(await page.locator('.position-cost').count(), 0, 'Previous lot cost survived a withdrawal')
+  await checkPosition([larger], 20_000)
+  if (process.env.ARCADE_CAPTURE) await page.locator('.casino-pool-position').screenshot({ path: process.env.ARCADE_CAPTURE + '-position-mobile.png' })
   if (process.env.ARCADE_CAPTURE) await performance.screenshot({ path: process.env.ARCADE_CAPTURE + '-pool-activity.png' })
   assert.equal(await options.count(), 1)
   await checkLayout(1440)
   await withdraw(larger)
   assert.equal(await held(), 0n)
+  assert.equal(await page.locator('.position-pnl').count(), 0, 'Closed position still shows estimated returns')
   const guest = await browser.newPage({ viewport: { width: 390, height: 844 }, locale: 'en-US' })
   try {
     await guest.route('**/plausible.io/**', route => route.abort())

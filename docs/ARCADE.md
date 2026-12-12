@@ -121,6 +121,16 @@ Supply the edge from the vault descriptor you expect. A losing ticket has zero p
 
 Open [Liquidity pool](https://coinflip.mutinynet.arkade.sh/pool) without a wallet to see the active pool's profit or loss, transfers and fees. Expand a row for the full transaction ID and the settlement or fee breakdown. The latest 60 changes are available in groups of six. Totals cover the whole active vault.
 
+### Your shares
+
+When you connect your wallet, **Your position** shows your share of the pool, the current value of your holdings and estimated withdrawal proceeds. The estimate redeems one lot at a time in the order shown, updating equity and supply after each withdrawal. Fees left in the pool and whole-sat rounding can change the next lot’s value. The last outstanding share receives the remaining equity without a withdrawal fee. A lot that cannot pay a whole sat after fees prevents a full exit estimate.
+
+Select **Check my return** to compare estimated proceeds with the original deposits for the shares you still hold. The browser checks the vault history and looks up share outputs directly with the Arkade indexer. It can match a full deposit lot and the wallet’s subsequent split returning its extra sats to the same script. It checks the complete history even when the deposit is older than the 60 displayed events.
+
+Transferred, renewed, partially redeemed or otherwise unrecognized lots may have no provable acquisition cost. If any cost is unknown, the app withholds total profit or loss. The estimate includes deposit and withdrawal fees, excludes unrelated wallet costs and omits shares you already sold or redeemed. A new pool output or a change of holdings clears the check.
+
+### Checking public activity
+
 Select **Check with Arkade** under **Pool performance** to check the displayed figures without connecting a wallet. A browser worker contacts Arkade directly when you click. It reconstructs the vault script, checks the opening transaction and follows the control asset through spends and renewals to the unspent output. It compares equity, share supply, committed tickets, game profit or loss, transfers, fees and the latest 60 entries. A new snapshot or changed figures clear the result.
 
 The MutinyNet check uses the fixed operator at `https://mutinynet.arkade.sh` and the original activation transaction `b9ee504c7b6dfe5771ed8e83ebcb19e7c63e2c545be10041fad0be7a30206c78`. A match means the displayed report agrees with that index at the time checked. The indexer supplies the transaction history. The draw proof and individual settlement receipts have their own checks. If the pool moves during the check, let the page refresh and try again.

@@ -40,7 +40,7 @@ assert.equal(require('arkade-coinflip/beacon-vault').verifyFlipReceipt, receiptA
 const name = '@arkade-os/spellbook'
 const entrypoints = {
   quicknet: ['verifyQuicknet', 'createQuicknetVerifier', 'deriveQuicknetDraw', 'fetchRound', 'QuicknetProofUnavailableError', 'quicknetOrderTiming', 'waitForQuicknetRound'],
-  'token-vault': ['quoteVaultDeposit', 'quoteVaultWithdrawal', 'summarizeVaultActivity', 'assertVaultActivityTotals', 'vaultSharePerformance', 'traceVaultLineage'],
+  'token-vault': ['quoteVaultDeposit', 'quoteVaultWithdrawal', 'summarizeVaultActivity', 'assertVaultActivityTotals', 'vaultSharePerformance', 'traceVaultLineage', 'quoteVaultPosition'],
   'beacon-order': ['encodeBeaconTicket', 'decodeBeaconTicket', 'encodeBeaconBatch', 'decodeBeaconBatch', 'identifyBeaconAdmission', 'planBeaconSettlement', 'assertBeaconSettlement', 'createTxidBatchReader'],
   renewal: ['registerExecutorRenewals', 'buildExecutorRenewalTemplate', 'traceRenewalChain', 'traceRenewalOrigin'],
   funding: ['selectFunding', 'maxFundingAmount'],
@@ -81,6 +81,11 @@ for (const [path, primitives] of Object.entries(entrypoints)) {
         { navSats: 100000n, supply: 100000n, lockedStakeSats: 500n },
       ], { depositFeeBps: 50, withdrawalFeeBps: 75 })
       api.assertVaultActivityTotals(totals, 100000n)
+      const holder = api.quoteVaultPosition(10_000n, 10_000n, [{ shares: 2500n, costSats: 2400n }], 75)
+      assert.equal(holder.ownershipPpm, 250000n)
+      assert.equal(holder.payoutSats, 2481n)
+      assert.equal(holder.pnlSats, 81n)
+      assert.equal(api.quoteVaultPosition(100n, 100n, [{ shares: 10n }]).pnlSats, undefined)
       const performance = api.vaultSharePerformance(
         { navSats: 100000n, supply: 100000000000n }, { navSats: 198000n, supply: 200000000000n }, 1000000n,
       )

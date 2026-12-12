@@ -1,4 +1,5 @@
 import { asset, Extension, getAllNormalizedVtxos, isVtxoSpent, Transaction, type arkade } from '@arkade-os/sdk'
+import { createTxidBatchReader } from '@arkade-os/spellbook/beacon-order'
 import { summarizeVaultActivity, traceVaultLineage } from '@arkade-os/spellbook/token-vault'
 import { base64, hex } from '@scure/base'
 import {
@@ -8,7 +9,8 @@ import {
 
 // Keep only decoded states, never the PSBTs. A client reading a new vault or a
 // different lineage must rebuild the history before replacing this prefix.
-type Point = PoolGameState & { txid: string; lockedStakeSats: bigint }
+interface Deposit { shares: bigint; costSats: bigint; script: string; value: bigint }
+type Point = PoolGameState & { txid: string; lockedStakeSats: bigint; deposit?: Deposit }
 const verified = new WeakMap<arkade.Arkade, { policy: string; points: Point[] }>()
 
 export class PoolHeadChanged extends Error {}
@@ -16,6 +18,11 @@ export class PoolReportMismatch extends Error {}
 
 export async function readPoolActivity(client: arkade.Arkade, descriptor: PoolGameDescriptor, snapshot: PoolGameSnapshot,
   options: { requireCurrent?: boolean } = {}) {
+  return (await poolHistory(client, descriptor, snapshot, options)).report
+}
+
+async function poolHistory(client: arkade.Arkade, descriptor: PoolGameDescriptor, snapshot: PoolGameSnapshot,
+  options: { requireCurrent?: boolean }) {
   const indexer = client.indexer
   if (!indexer || snapshot.outpoint.vout !== 0) throw new Error('Missing pool index')
   const vault = createPoolGameVault(client, descriptor)
@@ -74,7 +81,18 @@ export async function readPoolActivity(client: arkade.Arkade, descriptor: PoolGa
   const checks: { id: string; previous: typeof chain[number] }[] = []
   for (const { index, kind } of summary.events.slice(Math.max(1, prefix.length))) {
     const previous = chain[index - 1], tx = sources[index - prefix.length]
-    const proof = Extension.fromTx(tx).getAssetPacket()?.groups.find(g =>
+    const groups = Extension.fromTx(tx).getAssetPacket()?.groups
+    if (kind === 'deposit') {
+      const issued = groups?.find(g => g.assetId?.toString() === descriptor.shareAssetId)
+      const point = points[index], before = points[index - 1], change = tx.getOutput(1)
+      const shares = point.supply - before.supply
+      if (groups?.length !== 2 || !issued?.isReissuance() || issued.inputs.length || issued.outputs.length !== 1 ||
+          issued.outputs[0].vout !== 1 || issued.outputs[0].amount !== shares || !change.script || !change.amount) {
+        throw new Error('Deposit does not match the issued shares')
+      }
+      point.deposit = { shares, costSats: point.navSats - before.navSats, script: hex.encode(change.script), value: change.amount }
+    }
+    const proof = groups?.find(g =>
       g.assetId?.toString() === descriptor.controlAssetId)?.inputs[0]?.input.type === asset.AssetInputType.Proof
     if (kind === 'renewal') {
       if (!proof || previous.arkTxId || points[index].batch?.round !== points[index - 1].batch?.round ||
@@ -95,7 +113,7 @@ export async function readPoolActivity(client: arkade.Arkade, descriptor: PoolGa
   })
   verified.set(client, { policy, points })
   const { events, ...totals } = summary
-  return {
+  const report = {
     head, initialSupply: bootstrap.supply.toString(), supply: tip.supply.toString(),
     ...Object.fromEntries(Object.entries(totals).map(([field, amount]) => [field, amount.toString()])) as {
       [K in keyof typeof totals]: string
@@ -106,6 +124,55 @@ export async function readPoolActivity(client: arkade.Arkade, descriptor: PoolGa
       round: (points[index].batch ?? points[index - 1]?.batch)?.round,
     })),
   }
+  return { report, points }
+}
+
+export interface PoolShareLot { txid: string; vout: number; shares: bigint }
+
+/** Trace wallet-owned lots to an exact mint, optionally through its same-script cash release. */
+export async function readPoolLotCosts(client: arkade.Arkade, descriptor: PoolGameDescriptor, snapshot: PoolGameSnapshot,
+  lots: readonly PoolShareLot[]) {
+  const { points } = await poolHistory(client, descriptor, snapshot, { requireCurrent: true })
+  const deposits = new Map(points.map(point => [point.txid, point.deposit]))
+  const read = createTxidBatchReader<Transaction>(async ids => {
+    const { txs } = await client.indexer!.getVirtualTxs(ids)
+    return txs.map(b => Transaction.fromPSBT(base64.decode(b)))
+  }, tx => tx.id, 24)
+
+  async function origin(lot: PoolShareLot) {
+    if (lot.vout === 1) return deposits.get(lot.txid)
+    if (lot.vout !== 0 || deposits.has(lot.txid)) return
+    const release = await read(lot.txid)
+    if (!release || release.inputsLength !== 1 || release.outputsLength !== 4) return
+    const input = release.getInput(0)
+    if (!input.txid || input.index !== 0) return
+    const cp = await read(hex.encode(input.txid))
+    if (!cp || cp.inputsLength !== 1) return
+    const prior = cp.getInput(0)
+    if (!prior.txid || prior.index !== 1) return
+    const deposit = deposits.get(hex.encode(prior.txid))
+    if (!deposit || deposit.value < 660n || prior.witnessUtxo?.amount !== deposit.value ||
+        hex.encode(prior.witnessUtxo.script) !== deposit.script) return
+    const carrier = release.getOutput(0), cash = release.getOutput(1)
+    if (carrier.amount !== 330n || cash.amount !== deposit.value - 330n ||
+        !carrier.script || !cash.script || hex.encode(carrier.script) !== deposit.script || hex.encode(cash.script) !== deposit.script) return
+    const groups = Extension.fromTx(release).getAssetPacket()?.groups
+    if (groups?.length !== 1) return
+    const [group] = groups
+    if (group.assetId?.toString() !== descriptor.shareAssetId || group.inputs.length !== 1 ||
+        group.inputs[0].vin !== 0 || group.inputs[0].amount !== deposit.shares || group.outputs.length !== 1 ||
+        group.outputs[0].vout !== 0 || group.outputs[0].amount !== deposit.shares) return
+    return deposit
+  }
+
+  const origins = await Promise.all(lots.map(origin))
+  const used = new Set<Deposit>()
+  return origins.map((deposit, i) => {
+    if (!deposit || deposit.shares !== lots[i].shares) return undefined
+    if (used.has(deposit)) throw new Error('Duplicate deposit in share position')
+    used.add(deposit)
+    return deposit.costSats
+  })
 }
 
 export type PoolActivityReport = Awaited<ReturnType<typeof readPoolActivity>>

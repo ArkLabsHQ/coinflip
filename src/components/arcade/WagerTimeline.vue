@@ -9,9 +9,17 @@
     <div class="timeline-proof" aria-live="polite" aria-atomic="true">
       <span class="casino-dot" :class="{ 'is-live': proof === 'verified' }" aria-hidden="true"></span>
       <div>
-        <strong>{{ proofLabels[proof] }}</strong>
-        <p v-if="rejected">The keeper reports that the operator rejected this proof. Your wager stays in the same round while settlement is pending.</p>
+        <div class="timeline-proof-heading">
+          <strong>{{ proofLabels[proof] }}</strong>
+          <a v-if="proof === 'verified'" class="casino-link" :href="proofUrl" target="_blank" rel="noopener noreferrer">View proof ↗</a>
+          <button v-else-if="proof === 'unavailable'" type="button" class="casino-text-button" @click="emit('retryProof')">Retry proof</button>
+        </div>
+        <p v-if="stale">The pool has moved since this receipt was checked. Find the receipt again to read the latest settlement status.</p>
+        <p v-else-if="settlement?.issue === 'unsupported-proof'">The keeper reports that the operator rejected this proof. Your wager stays in the same round while settlement is pending. The keeper will retry settlement.</p>
+        <p v-else-if="settlement?.issue === 'proof-unavailable'">The keeper is retrying the Quicknet relays. Your wager stays in the same round.</p>
+        <p v-else-if="settlement?.delayed">Settlement is taking longer than expected. Your wager stays in the same round.</p>
         <p v-else-if="proof === 'verified'">Settlement is still pending.</p>
+        <p v-if="issueAt">Last failed attempt · {{ issueAt.text }}</p>
       </div>
     </div>
   </section>
@@ -19,12 +27,17 @@
 
 <script setup lang="ts">
 import { computed } from 'vue'
+import { QUICKNET, QUICKNET_RELAYS } from '@arkade-os/spellbook/quicknet'
+import type { TableStatus } from '@/services/beaconMarket'
 
 const props = defineProps<{
   timeline: { round: number; orderedAt: number | null; admittedAt: number | null; drawAt: number }
   proof: 'scheduled' | 'checking' | 'verified' | 'unavailable'
-  rejected: boolean
+  settlement?: Pick<NonNullable<TableStatus['draw']>, 'issue' | 'issueAt' | 'delayed'>
+  stale?: boolean
 }>()
+const emit = defineEmits<{ retryProof: [] }>()
+const proofUrl = computed(() => `${QUICKNET_RELAYS[0]}/${QUICKNET.chainHash}/public/${props.timeline.round}`)
 const roundFormat = new Intl.NumberFormat()
 const utc = new Intl.DateTimeFormat(undefined, {
   year: 'numeric', month: 'short', day: 'numeric',
@@ -36,15 +49,20 @@ const proofLabels = {
   verified: 'Quicknet proof verified',
   unavailable: 'Quicknet proof unavailable',
 }
+function timestamp(seconds?: number | null) {
+  if (!seconds || !Number.isSafeInteger(seconds) || seconds < 0) return
+  const date = new Date(seconds * 1000)
+  if (!Number.isFinite(date.getTime())) return
+  return { iso: date.toISOString(), text: utc.format(date) + ' UTC' }
+}
+const issueAt = computed(() => props.stale || !props.settlement?.issue ? undefined : timestamp(props.settlement.issueAt))
 const events = computed(() => [
   { label: 'Order indexed', seconds: props.timeline.orderedAt },
   { label: 'Admitted', seconds: props.timeline.admittedAt },
   { label: 'Scheduled draw', seconds: props.timeline.drawAt },
 ].flatMap(({ label, seconds }) => {
-  if (seconds === null || !Number.isSafeInteger(seconds) || seconds <= 0) return []
-  const date = new Date(seconds * 1000)
-  if (!Number.isFinite(date.getTime())) return []
-  return [{ label, iso: date.toISOString(), text: utc.format(date) + ' UTC' }]
+  const date = timestamp(seconds)
+  return date ? [{ label, ...date }] : []
 }))
 </script>
 
@@ -75,5 +93,6 @@ const events = computed(() => [
 }
 .timeline-times + .timeline-proof { border-top: 1px solid var(--line); padding-top: 10px; }
 .timeline-proof .casino-dot { margin-top: .48em; flex: none; }
+.timeline-proof-heading { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 12px; }
 .timeline-proof p { color: var(--muted); margin: 3px 0 0; }
 </style>

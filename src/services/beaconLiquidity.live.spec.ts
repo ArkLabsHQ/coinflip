@@ -8,7 +8,8 @@ import { arkade, ArkError, SingleKey, Transaction, type Wallet } from '@arkade-o
 import { quoteVaultDeposit, quoteVaultWithdrawal } from 'arkade-coinflip'
 import { followBeaconRenewals } from 'arkade-coinflip/dist/beacon-vault.js'
 import { registerBeaconRenewals } from 'arkade-coinflip/dist/beacon-executor.js'
-import { bootstrapPool, createPoolFreshInput, createPoolGameVault, readPoolGamePosition, type PoolBootstrapJournal } from 'arkade-coinflip/dist/pool-game-vault.js'
+import { readPoolLotCosts } from 'arkade-coinflip/dist/pool-activity.js'
+import { bootstrapPool, poolGameSnapshot, createPoolFreshInput, createPoolGameVault, readPoolGamePosition, type PoolBootstrapJournal } from 'arkade-coinflip/dist/pool-game-vault.js'
 import { expect, it, vi } from 'vitest'
 import { readTable, resumeLiquidity, withdrawTable } from './beaconTable'
 import { depositVaultLiquidity, pendingVaultLiquidity, recoverVaultLiquidity, vaultLiquidityCoins, withdrawVaultLiquidity } from './beaconLiquidity'
@@ -99,6 +100,11 @@ it('preserves LP fee accounting and replays the approved native transaction afte
     expect(afterDeposit?.state).toMatchObject({ navSats: deposit.nextNavSats, supply: deposit.nextSupply, phase: 'idle' })
     const { shareCoins } = await vaultLiquidityCoins(memberWallet, client, descriptor)
     expect(shareCoins.map(coin => [coin.assets![0].amount, coin.value])).toEqual([[deposit.mintedShares, 330]])
+    const original = { txid: shareCoins[0].txid, vout: shareCoins[0].vout, shares: deposit.mintedShares }
+    const position = poolGameSnapshot(afterDeposit!)
+    expect(await readPoolLotCosts(client, descriptor, position, [original])).toEqual([10_000n])
+    expect(await readPoolLotCosts(client, descriptor, position, [{ ...original, shares: original.shares - 1n }])).toEqual([undefined])
+    await expect(readPoolLotCosts(client, descriptor, position, [original, original])).rejects.toThrow('Duplicate deposit')
 
     if (!checkRenewal) {
       const service = createFundedPoolInputRenewal({
@@ -138,7 +144,12 @@ it('preserves LP fee accounting and replays the approved native transaction afte
     expect(submitted[0]).toBe(submitted[1])
     const afterWithdrawal = await readPoolGamePosition(vault, descriptor, memberWallet.indexerProvider)
     expect(afterWithdrawal?.state).toMatchObject({ navSats: withdrawal.nextNavSats, supply: withdrawal.nextSupply, phase: 'idle' })
-    expect((await vaultLiquidityCoins(memberWallet, client, descriptor)).largestShareLot).toBe(deposit.mintedShares - requested)
+    const remaining = await vaultLiquidityCoins(memberWallet, client, descriptor)
+    expect(remaining.largestShareLot).toBe(deposit.mintedShares - requested)
+    const change = remaining.shareCoins[0]
+    expect(await readPoolLotCosts(client, descriptor, poolGameSnapshot(afterWithdrawal!), [
+      { txid: change.txid, vout: change.vout, shares: remaining.largestShareLot },
+    ])).toEqual([undefined])
 
     const competing = vi.spyOn(memberWallet.arkProvider, 'submitTx').mockImplementation(async (psbt, checks) => {
       if (checks.length === 2) throw new Error('Simulated delay before vault submission')

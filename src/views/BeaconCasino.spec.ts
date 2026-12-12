@@ -550,6 +550,48 @@ describe('Beacon casino', () => {
     await vi.waitFor(() => expect(status()).toBe('No settled receipt is indexed for this ID yet.'))
   })
 
+  it('rechecks once when the head moves during receipt lookup and retries only the admitted proof', async () => {
+    const admission = { orderTxid: 'a'.repeat(64), round: 34_757_129, slot: 0, code: 1, stakeSats: 500 }
+    const old = 'b'.repeat(64)
+    const current = 'c'.repeat(64)
+    const timeline = { headTxid: old, orderedAt: 1797074742, admittedAt: 1797074746 }
+    const first = Promise.withResolvers<Response>()
+    const pending = () => Response.json({ status: 'pending', admission, timeline })
+    const fetch = vi.fn().mockReturnValueOnce(first.promise).mockImplementation(async () => pending())
+    vi.stubGlobal('fetch', fetch)
+    api.readTable.mockResolvedValue({ ...ready, poolHead: old,
+      draw: { round: admission.round, delayed: true, issue: 'unsupported-proof', issueAt: 1797074760 } })
+    requestProof.mockImplementationOnce((_round, done) => { done(); return vi.fn() })
+    const visible = vi.spyOn(document, 'hidden', 'get').mockReturnValue(false)
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date('2026-12-12T12:00:00Z'))
+    try {
+      const table = await mount(BeaconTableView, false, '/#receipt/' + admission.orderTxid)
+      const panel = table.view.querySelector<HTMLDetailsElement>('.casino-lookup')!
+      panel.dispatchEvent(new Event('toggle'))
+      await vi.advanceTimersByTimeAsync(0)
+      expect(fetch).toHaveBeenCalledTimes(1)
+      api.readTable.mockResolvedValue({ ...ready, poolHead: current,
+        draw: { round: admission.round, delayed: true, issue: 'unsupported-proof', issueAt: 1797074770 } })
+      await vi.advanceTimersByTimeAsync(6_000)
+      first.resolve(pending())
+      await vi.advanceTimersByTimeAsync(0)
+      expect(fetch).toHaveBeenCalledTimes(2)
+      expect(table.text()).toContain('The pool has moved since this receipt was checked.')
+      expect(table.text()).not.toContain('Last failed attempt')
+      expect(table.view.querySelector('.wager-timeline a')).toBeNull()
+      table.button('Retry proof')!.click()
+      await vi.advanceTimersByTimeAsync(0)
+      expect(requestProof.mock.calls.map(([round]) => round)).toEqual([admission.round, admission.round])
+      expect(table.view.querySelector('.wager-timeline a')?.getAttribute('href')).toContain('/public/34757129')
+      expect(fetch).toHaveBeenCalledTimes(2)
+      expect(api.playTable).not.toHaveBeenCalled()
+    } finally {
+      vi.useRealTimers()
+      visible.mockRestore()
+    }
+  })
+
   it('shows a verified saved ticket without interrupting practice or accepting a stale table response', async () => {
     const held = Promise.withResolvers<TableStatus>()
     const readyToReveal = Promise.withResolvers<void>()

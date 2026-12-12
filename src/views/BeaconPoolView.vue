@@ -34,14 +34,7 @@
         <section class="casino-pool-position">
           <h2>Your position</h2>
           <p v-if="!wallet">Open your wallet to see the shares available to redeem.</p>
-          <template v-else>
-            <dl class="casino-position-stats">
-              <div><dt>Shares held</dt><dd>{{ formatShares(totalShares) }} <small>shares</small></dd></div>
-              <div><dt>Estimated value</dt><dd>{{ formatAmount(positionSats) }} <small>sats before fees</small></dd></div>
-            </dl>
-            <p v-if="readyLots.length">{{ readyLots.length }} redeemable {{ readyLots.length === 1 ? 'lot' : 'lots' }}. Withdraw one lot per transaction.</p>
-            <p v-if="agingLots.length">Renewal needed for {{ formatShares(agingShares) }} shares in {{ agingLots.length }} {{ agingLots.length === 1 ? 'lot' : 'lots' }}. Select Withdraw to review renewal.</p>
-          </template>
+          <PoolPosition v-else :market="status" :format-shares="formatShares" />
           <details class="casino-asset">
             <summary>Share token</summary>
             <div>
@@ -137,6 +130,7 @@
 <script setup lang="ts">
 import { computed, defineAsyncComponent, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
+import PoolPosition from '@/components/arcade/PoolPosition.vue'
 import PoolActivity from '@/components/arcade/PoolActivity.vue'
 import LiveDrawStatus from '@/components/arcade/LiveDrawStatus.vue'
 import { formatAmount, needsCoinRenewal, parseSats, percentage, useBeaconTable, type TableAction } from '@/composables/useBeaconTable'
@@ -188,8 +182,6 @@ const showActions = computed(() => !poolNotice.value || !!status.value?.liquidit
 const lotKey = (lot: ShareLotOutpoint) => `${lot.txid}:${lot.vout}`
 const readyLots = computed(() => status.value?.shareLots.filter(lot => lot.ready) ?? [])
 const agingLots = computed(() => status.value?.shareLots.filter(lot => !lot.ready) ?? [])
-const totalShares = computed(() => status.value?.shareLots.reduce((total, lot) => total + lot.shares, 0n) ?? 0n)
-const agingShares = computed(() => agingLots.value.reduce((total, lot) => total + lot.shares, 0n))
 const chosenLotKey = ref('')
 const selectedLot = computed(() => readyLots.value.find(lot => lotKey(lot) === chosenLotKey.value) ?? readyLots.value[0])
 const selectedLotKey = computed({
@@ -201,10 +193,6 @@ const selectedLotKey = computed({
     quoteChanged.value = false
     actionError.value = ''
   },
-})
-const positionSats = computed(() => {
-  const market = status.value
-  return market && market.supply > 0n ? totalShares.value * BigInt(market.navSats) / market.supply : 0n
 })
 const depositAmount = computed(() => parseSats(amount.value))
 const renewShares = computed(() => withdrawing.value ? agingLots.value[0]?.shares : undefined)

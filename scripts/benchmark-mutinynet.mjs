@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { chromium } from 'playwright-core'
 import { assertVaultActivityTotals } from '@arkade-os/spellbook/token-vault'
+import { QUICKNET, QUICKNET_RELAYS } from '@arkade-os/spellbook/quicknet'
 import { inspectLiveWager } from './inspect-live-wager.mjs'
 
 const app = 'https://coinflip.mutinynet.arkade.sh'
@@ -82,6 +83,10 @@ async function readReceipt(page, wager, mobile) {
         const label = card.getByText(/^Quicknet proof (verified|unavailable)$/)
         await label.waitFor({ timeout })
         browserProof = await label.innerText()
+        if (browserProof === 'Quicknet proof verified') {
+          const proof = await card.getByRole('link', { name: /View proof/ }).getAttribute('href')
+          assert.equal(proof, QUICKNET_RELAYS[0] + '/' + QUICKNET.chainHash + '/public/' + wager.round)
+        }
       } else browserProof = 'scheduled'
     }
   } else {

@@ -235,7 +235,8 @@
         </form>
         <p v-if="lookupMessage" class="casino-message" :class="{ 'is-error': lookupFailed }" role="status">{{ lookupMessage }}</p>
         <button v-if="timeline" type="button" class="casino-text-button" @click="copyReceiptLink">Copy receipt link</button>
-        <WagerTimeline v-if="timeline" :timeline="timeline" :proof="roundProof" :rejected="proofRejected" />
+        <WagerTimeline v-if="timeline" :timeline="timeline" :proof="roundProof" :settlement="receiptDraw"
+          :stale="receiptHeadChanged" @retry-proof="proofRetry++" />
       </details>
     </section>
     <CoinDuel v-if="showDuel" :initial-side="side === 'heads' ? 0 : 1" @close="closeDuel" />
@@ -563,9 +564,14 @@ const lookupPanel = ref<HTMLDetailsElement>()
 const lookupExpanded = ref(false)
 const inspecting = computed(() => lookupExpanded.value && !personal.value)
 const timeline = shallowRef<WagerTimelineData>()
-const roundProof = useWagerProof(timeline, inspecting)
-const proofRejected = computed(() => !!timeline.value && timeline.value.headTxid === status.value?.poolHead &&
-  timeline.value.round === status.value.draw?.round && status.value.draw.issue === 'unsupported-proof')
+const proofRetry = ref(0)
+const roundProof = useWagerProof(timeline, inspecting, proofRetry)
+const receiptDraw = computed(() => {
+  const { draw, poolHead } = status.value ?? {}
+  return timeline.value && draw?.round === timeline.value.round && timeline.value.headTxid === poolHead ? draw : undefined
+})
+const receiptHeadChanged = computed(() => !!timeline.value && !!status.value?.poolHead &&
+  timeline.value.headTxid !== status.value.poolHead)
 
 // Recheck on a new head, including renewal. Only a new receipt can replace
 // the pending state, even if the relay proof is already verified.
@@ -618,11 +624,24 @@ async function lookup() {
   lookupMessage.value = ''
   lookupFailed.value = false
   lookedUp.value = undefined
+  const path = router.currentRoute.value.path
+  const orderTxid = lookupInput.value.trim().toLowerCase()
+  const isCurrent = () => revision === lookupRevision && path === router.currentRoute.value.path &&
+    orderTxid === lookupInput.value.trim().toLowerCase()
+  let rechecking = false
   try {
     const connected = wallet.value
-    const orderTxid = lookupInput.value.trim().toLowerCase()
-    const result = await lookupBeaconReceipt(orderTxid, connected)
-    if (revision !== lookupRevision) return
+    const head = status.value?.poolHead
+    let result = await lookupBeaconReceipt(orderTxid, connected)
+    if (!isCurrent()) return
+    const latest = status.value?.poolHead
+    // The head watcher has no timeline to refresh while a lookup is in flight.
+    if (inspecting.value && latest && latest !== head && result.status === 'pending' &&
+      result.timeline?.headTxid !== latest) {
+      rechecking = true
+      result = await lookupBeaconReceipt(orderTxid, connected)
+      if (!isCurrent() || !inspecting.value) return
+    }
     if (result.status === 'settled') {
       lookedUp.value = result.receipt
       lookupMessage.value = connected ? 'Indexed settlement verified.' : 'Draw verified. Connect a wallet to check settlement.'
@@ -634,7 +653,7 @@ async function lookup() {
       lookupMessage.value = result.status === 'refunded' ? 'A stake refund was reported for this wager.' : 'No settled receipt is indexed for this ID yet.'
     }
   } catch (error) {
-    if (revision !== lookupRevision) return
+    if (!isCurrent() || (rechecking && !inspecting.value)) return
     lookupFailed.value = true
     lookupMessage.value = error instanceof Error ? error.message : 'Receipt lookup failed. Try again shortly.'
   } finally {

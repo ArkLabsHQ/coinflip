@@ -27,7 +27,7 @@ afterEach(() => {
 
 describe('WagerTimeline', () => {
   it('renders indexed timestamps and the scheduled draw in UTC', () => {
-    const { view } = mount({ timeline, proof: 'verified', rejected: false })
+    const { view } = mount({ timeline, proof: 'verified' })
     expect(view.querySelector('section')?.getAttribute('aria-label')).toContain(new Intl.NumberFormat().format(timeline.round))
     expect(Array.from(view.querySelectorAll('dt'), term => term.textContent)).toEqual([
       'Order indexed', 'Admitted', 'Scheduled draw',
@@ -40,27 +40,46 @@ describe('WagerTimeline', () => {
       expect.stringMatching(/11:25:42 UTC$/), expect.stringMatching(/11:25:46 UTC$/), expect.stringMatching(/11:25:51 UTC$/),
     ])
     expect(view.querySelector('[aria-live="polite"]')?.textContent).toContain('Settlement is still pending.')
+    expect(view.querySelector('a')?.href).toMatch(new RegExp('/public/' + timeline.round + '$'))
   })
 
   it('updates proof and rejection status and omits unavailable indexed times', async () => {
-    const { view, props } = mount({ timeline: { ...timeline, orderedAt: null, admittedAt: null }, proof: 'scheduled', rejected: false })
+    let retries = 0
+    const onRetryProof = () => { retries++ }
+    const { view, props } = mount({ timeline: { ...timeline, orderedAt: null, admittedAt: null }, proof: 'scheduled', onRetryProof })
     const status = () => view.querySelector('[aria-live="polite"]')?.textContent
     expect(Array.from(view.querySelectorAll('dt'), term => term.textContent)).toEqual(['Scheduled draw'])
     expect(status()).toContain('Waiting for the Quicknet draw')
 
-    props.value = { timeline, proof: 'checking', rejected: false }
+    props.value = { timeline, proof: 'checking', settlement: { delayed: true }, onRetryProof }
     await nextTick()
     expect(status()).toContain('Checking Quicknet proof')
+    expect(status()).toContain('Settlement is taking longer than expected.')
+    expect(view.querySelector('a')).toBeNull()
 
-    props.value = { timeline, proof: 'verified', rejected: true }
+    const settlement = { issue: 'unsupported-proof', issueAt: timeline.drawAt + 5, delayed: true } as const
+    props.value = { timeline, proof: 'verified', settlement, onRetryProof }
     await nextTick()
     expect(status()).toContain('Quicknet proof verified')
     expect(status()).toContain('The keeper reports that the operator rejected this proof.')
     expect(status()).toContain('Your wager stays in the same round while settlement is pending.')
+    expect(status()).toMatch(/Last failed attempt.*11:25:56 UTC/)
+    expect(view.querySelectorAll('time')).toHaveLength(3)
 
-    props.value = { timeline, proof: 'unavailable', rejected: false }
+    props.value = { timeline, proof: 'verified', settlement, stale: true, onRetryProof }
+    await nextTick()
+    expect(status()).toContain('Find the receipt again')
+    expect(status()).not.toContain('Last failed attempt')
+    expect(status()).not.toContain('rejected')
+
+    props.value = { timeline, proof: 'unavailable', onRetryProof }
     await nextTick()
     expect(status()).toContain('Quicknet proof unavailable')
     expect(status()).not.toContain('rejected')
+    expect(view.querySelector('a')).toBeNull()
+    const retry = view.querySelector('button')
+    expect(retry?.textContent).toBe('Retry proof')
+    retry?.click()
+    expect(retries).toBe(1)
   })
 })

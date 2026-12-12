@@ -25,15 +25,20 @@
         </span>
       </div>
       <dl class="batch-totals" aria-label="Pending stakes and potential payouts">
-        <div><dt>Stakes held</dt><dd>{{ number.format(draw.exposure.stakeSats) }} sats</dd></div>
+        <div><dt>Pending player stakes</dt><dd>{{ number.format(draw.exposure.stakeSats) }} sats</dd></div>
         <div><dt>Max payouts</dt><dd>{{ number.format(draw.exposure.maxPayoutSats) }} sats</dd></div>
         <div><dt>Max pool loss</dt><dd>{{ number.format(draw.exposure.maxLossSats) }} sats</dd></div>
       </dl>
+      <p v-if="committed" class="batch-commitment">
+        <strong>{{ number.format(committed.navSats) }} sats of pool equity</strong> are committed until settlement.
+      </p>
       <details class="batch-explainer">
         <summary>How the pool limits losses</summary>
-        <p>These are the amounts if every ticket wins. Payouts include the stakes above. The pool covers the difference.</p>
-        <p>This batch reserves {{ number.format(draw.exposure.exposureSats) }} of the {{ number.format(draw.exposure.limitSats) }} sats allowed.
-          Each ticket reserves the larger of its stake and its possible net win.</p>
+        <p>The payout limit assumes every ticket wins and includes the stakes. The pool covers the difference.</p>
+        <p v-if="committed">The single vault output holds {{ number.format(committed.valueSats) }} sats, including the equity,
+          pending stakes and the {{ number.format(committed.carrierSats) }}-sat control-asset carrier.</p>
+        <p>Admission counts {{ number.format(draw.exposure.exposureSats) }} sats toward the {{ number.format(draw.exposure.limitSats) }}-sat limit.
+          Each ticket counts for the larger of its stake and its possible net win.</p>
       </details>
     </template>
     <p v-else class="batch-missing">Couldn’t reconcile this batch’s stakes.</p>
@@ -62,12 +67,23 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
 import { QUICKNET, QUICKNET_RELAYS, timeOfRound } from '@arkade-os/spellbook/quicknet-clock'
+import type { PoolGameSnapshot } from 'arkade-coinflip/dist/pool-game-vault.js'
 import { useWagerProof } from '@/composables/useWagerProof'
 import type { TableStatus } from '@/services/beaconMarket'
 import GameIcon from './GameIcon.vue'
 import { games, menu } from './games'
 
-const props = defineProps<{ draw: NonNullable<TableStatus['draw']> }>()
+const props = defineProps<{
+  draw: NonNullable<TableStatus['draw']>
+  snapshot?: Pick<PoolGameSnapshot, 'phase' | 'batch' | 'navSats' | 'valueSats'>
+}>()
+const committed = computed(() => {
+  const { draw, snapshot } = props
+  // The pool supplies evidence only when the stake and funded output reconcile.
+  if (!draw.exposure || snapshot?.phase !== 'funded' || snapshot.batch?.round !== draw.round) return
+  const navSats = Number(snapshot.navSats), valueSats = Number(snapshot.valueSats)
+  return { navSats, valueSats, carrierSats: valueSats - navSats - draw.exposure.stakeSats }
+})
 const activeGames = computed(() => menu.filter(game => props.draw.exposure?.games[game]))
 const retry = ref(0)
 const drawSchedule = computed(() => {
@@ -158,6 +174,8 @@ const status = computed(() => {
 .batch-totals > div { background: var(--surface); padding: 10px 12px; border-radius: 9px; }
 .batch-totals dt, .batch-explainer, .batch-missing { font-size: .83rem; color: var(--muted); }
 .batch-totals dd { margin: 2px 0 0; font-weight: 650; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.batch-commitment { margin: 10px 0 0; font-size: .9rem; color: var(--muted); }
+.batch-commitment strong { color: var(--ink); font-weight: 650; }
 .batch-explainer summary { padding: 7px 0; color: var(--brass); cursor: pointer; }
 .batch-explainer p { margin: 2px 0 7px; }
 .batch-proof { margin-top: 12px; gap: 7px; }

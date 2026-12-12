@@ -1,4 +1,5 @@
 import { arkade, type Wallet } from '@arkade-os/sdk'
+import { verifyStoredQuicknetProof } from '@arkade-os/spellbook/quicknet'
 import { readPoolActivity } from 'arkade-coinflip/dist/pool-activity.js'
 import { poolRenewalSchedule, type PoolGameDescriptor, type PoolGameSnapshot } from 'arkade-coinflip'
 import { executeBeaconStep, recoverBeaconReceipt, settlementDelayed, type BeaconAdmission, type BeaconReceiptEvidence, type BeaconSettlementAttempt, type FlipReceipt } from 'arkade-coinflip/dist/beacon-vault.js'
@@ -48,7 +49,7 @@ export class BeaconService {
     private readonly wallet: Wallet,
     private readonly pool: Pick<SQLitePoolRepository, 'bootstrap' | 'activeRenewal'>,
     private readonly reader: Pick<PoolAdapter, 'read'>,
-    private readonly receipts: Pick<SQLiteBeaconReceipts, 'receipt' | 'recent' | 'save'>,
+    private readonly receipts: Pick<SQLiteBeaconReceipts, 'receipt' | 'recent' | 'save'> & Partial<Pick<SQLiteBeaconReceipts, 'proofStore'>>,
     private readonly maintain: (canStart?: PoolRenewalGate) => Promise<void>,
     private readonly executor?: BeaconExecutorConfig & { fetch?: typeof globalThis.fetch },
   ) {}
@@ -159,6 +160,7 @@ export class BeaconService {
       if (await this.pool.activeRenewal()) return false
       if (this.executor) this.registerRenewals(descriptor, this.executor)
       const result = await executeBeaconStep(await this.connect(), descriptor, {
+        proofStore: this.receipts.proofStore,
         onSettlement: attempt => {
           const { issue } = attempt
           this.lastIssue = issue ? { ...attempt, issue, observedAt: Math.floor(Date.now() / 1000) } : undefined
@@ -186,6 +188,19 @@ export class BeaconService {
     if (attempt === 'clear') this.executorHead = undefined
     // Arkade accepts one live intent for each outpoint if Executor recovers between this check and registration.
     return this.executorHead !== key
+  }
+
+  // A verified, persisted signature is useful after a restart. It says nothing about payment.
+  async proofRecovery(snapshot: PoolGameSnapshot | null) {
+    if (snapshot?.phase !== 'funded' || !snapshot.batch) return
+    const { round } = snapshot.batch
+    const store = this.receipts.proofStore
+    if (!store) return 'unavailable'
+    try {
+      const record = await store.load(round)
+      if (record === undefined) return 'missing'
+      return verifyStoredQuicknetProof(round, record) ? 'saved' : 'invalid'
+    } catch { return 'unavailable' }
   }
 
   executorStatus() {

@@ -7,7 +7,7 @@ import { assertBeaconSettlement, createTxidBatchReader, encodeBeaconBatch, decod
 import { traceRenewalChain, traceRenewalOrigin } from '@arkade-os/spellbook/renewal'
 import { selectWagerBatch, selectWagerBatchFromPages, type WagerCandidate } from '@arkade-os/spellbook/odds'
 import { beaconBatchLimits, quoteBeaconBatch, selectBeaconFunding, settlementDelayed, sameFlipReceipt } from './beacon-market'
-import { futureRound, quicknetOrderTiming, quicknetRandomness, QuicknetProofUnavailableError, timeOfRound, type QuicknetFetchOptions } from './beacon'
+import { futureRound, quicknetOrderTiming, quicknetRandomness, QuicknetProofUnavailableError, timeOfRound, type QuicknetReadOptions } from './beacon'
 import {
   assetFields, createPoolGameVault, poolGamePositionFromSource, poolGameSnapshot, poolInputPolicy, poolStatePackets, readPoolGamePosition, readPoolGamePositionAt,
   signPoolWalletStage, submitPoolWalletStage, verifyPoolBootstrap, type PoolBootstrapStage,
@@ -468,7 +468,7 @@ export interface BeaconSettlementAttempt {
 }
 
 export async function executeBeaconStep(client: Client, descriptor: PoolGameDescriptor,
-  relayOptions?: QuicknetFetchOptions & { expectedRound?: number; onSettlement?: (attempt: BeaconSettlementAttempt) => void }): Promise<Step> {
+  relayOptions?: QuicknetReadOptions & { expectedRound?: number; onSettlement?: (attempt: BeaconSettlementAttempt) => void }): Promise<Step> {
   relayOptions?.signal?.throwIfAborted()
   const vault = createPoolGameVault(client, descriptor)
   const head = await readPoolGamePosition(vault, descriptor, index(client), { includeExpired: true })

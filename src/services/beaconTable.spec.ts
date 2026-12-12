@@ -107,6 +107,7 @@ describe('public Arcade table', () => {
     expect(drawProgress(round, Date.now())).toMatch(/Settlement delayed/)
     expect(await readTable()).toMatchObject({
       busy: true, available: false, settlementDelayed: true, navSats: 100000,
+      poolEvidence: { snapshot: { phase: 'funded', navSats: '100000', valueSats: '100830', batch: { round } } },
       draw: {
         round, admittedAt: due / 1000 - 5, delayed: true, issue: 'unsupported-proof', issueAt: due / 1000 + 10,
         exposure: { count: 1, stakeSats: 500, maxPayoutSats: 990, maxLossSats: 490, exposureSats: 500, games: { coin: 1 } },
@@ -124,7 +125,8 @@ describe('public Arcade table', () => {
       recent: [],
     })))
     expect(await readTable()).toMatchObject({
-      available: false, busy: true, draw: { round: 34757129, exposure: undefined }, reason: expect.stringMatching(/reconciled/),
+      available: false, busy: true, poolEvidence: undefined, draw: { round: 34757129, exposure: undefined },
+      reason: expect.stringMatching(/reconciled/),
     })
   })
 

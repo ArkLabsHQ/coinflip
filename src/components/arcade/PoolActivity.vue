@@ -32,7 +32,7 @@
           </div>
           <div><dt>Settled stakes</dt><dd>{{ sats(activity.stakedSats) }}</dd></div>
           <div><dt>Paid to players</dt><dd>{{ sats(activity.paidSats) }}</dd></div>
-          <div><dt>Awaiting settlement</dt><dd>{{ sats(activity.lockedStakeSats) }}</dd></div>
+          <div><dt>Pending player stakes</dt><dd>{{ sats(activity.lockedStakeSats) }}</dd></div>
         </dl>
         <dl class="performance-transfers">
           <div><dt>Opening equity</dt><dd>{{ sats(activity.initialSats) }}</dd></div>

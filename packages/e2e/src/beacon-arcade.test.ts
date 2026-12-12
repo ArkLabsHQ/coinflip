@@ -3,6 +3,8 @@ import { arkade, asset, isVtxoSpent, SingleKey, Transaction, UnknownPacket, type
 import { base64, hex } from '@scure/base'
 import { BeaconService } from 'arkade-coinflip-server'
 import { makePoolAdapter } from 'arkade-coinflip-server/dist/pool/adapter.js'
+import { createQuicknetVerifier, type QuicknetProofRecord } from '@arkade-os/spellbook/quicknet'
+import * as receiptModule from 'arkade-coinflip/dist/beacon-receipt.js'
 import type { FlipReceipt } from 'arkade-coinflip/dist/beacon-receipt.js'
 import {
   beaconOrderContract, buildBeaconAdmission, createBeaconReceiptReader, discoverBeaconOrders, executeBeaconStep, fundedBeaconExposure, maxBeaconStake, quoteBeaconBet,
@@ -345,7 +347,13 @@ it('settles six arcade games, isolates a stalled batch and recovers its original
     expect(onSettlement).toHaveBeenLastCalledWith({ ...attempted, issue: 'proof-unavailable' })
     const rejection = 'INVALID_ARK_PSBT (1): input 0: failed to execute arkade script: script=1 opcode=OP_CHECKSIGFROMSTACK position=425: unsupported pubkey scheme'
     const rejectSettlement = jest.spyOn(founder.arkProvider, 'submitTx').mockRejectedValueOnce(new Error(rejection))
-    const refunded = await executeBeaconStep(keeper, descriptor, { onSettlement }).finally(() => rejectSettlement.mockRestore())
+    let stored: string | undefined
+    const proofStore = {
+      save: async (proof: QuicknetProofRecord) => { stored = JSON.stringify(proof) },
+      load: jest.fn(async (_round: number) => stored && JSON.parse(stored)),
+    }
+    const refunded = await executeBeaconStep(keeper, descriptor, { onSettlement, proofStore }).finally(() => rejectSettlement.mockRestore())
+    expect(JSON.parse(stored!)).toMatchObject({ version: 1, round: queuedRound })
     expect(onSettlement).toHaveBeenLastCalledWith({ ...attempted, issue: 'unsupported-proof' })
     expect(refunded.action).toBe('refunded')
     expect((await head(queuedHead.coin)).state).toEqual(queuedHead.state)
@@ -427,9 +435,13 @@ it('settles six arcade games, isolates a stalled batch and recovers its original
     expect(fetchWrongDraw).not.toHaveBeenCalled()
     // The operator rejected the first submission. A relay outage must not block this exact proof on retry.
     const unavailableRelay = jest.fn(async () => new Response(null, { status: 503 }))
+    // A cold verifier cannot reuse the previous keeper's in-memory BLS checks.
+    proofStore.load.mockClear()
+    const cold = jest.spyOn(receiptModule, 'readArcadeRound').mockImplementationOnce(createQuicknetVerifier().readRound)
     const queuedSettlement = await executeBeaconStep(keeper, descriptor, {
-      expectedRound: queuedRound, fetch: unavailableRelay, onSettlement,
-    })
+      expectedRound: queuedRound, fetch: unavailableRelay, onSettlement, proofStore,
+    }).finally(() => cold.mockRestore())
+    expect(proofStore.load).toHaveBeenCalledWith(queuedRound)
     expect(unavailableRelay).not.toHaveBeenCalled()
     expect(onSettlement).toHaveBeenLastCalledWith(attempted)
     expect(queuedSettlement.action).toBe('settled')

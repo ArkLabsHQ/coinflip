@@ -38,7 +38,7 @@ export function createBeaconRoutes(beacon: Pick<BeaconService, 'state' | 'receip
   return router
 }
 
-export function createBeaconAdminRoutes(pool: Pick<PoolService, 'bootstrap' | 'bootstrapStatus'>, beacon: Pick<BeaconService, 'state' | 'executorStatus'>): Router {
+export function createBeaconAdminRoutes(pool: Pick<PoolService, 'bootstrap' | 'bootstrapStatus'>, beacon: Pick<BeaconService, 'state' | 'executorStatus' | 'proofRecovery'>): Router {
   const router = Router()
   router.get('/api/admin/beacon', async (_req, res) => {
     res.set('Cache-Control', 'no-store')
@@ -46,7 +46,8 @@ export function createBeaconAdminRoutes(pool: Pick<PoolService, 'bootstrap' | 'b
       const bootstrapStatus = await pool.bootstrapStatus()
       const state = await beacon.state(true)
       const status = bootstrapStatus === 'creating' || bootstrapStatus === 'unknown' ? 'initializing' : state.status
-      res.json({ ...state, status, bootstrapStatus, executor: beacon.executorStatus() })
+      const proofRecovery = await beacon.proofRecovery(state.snapshot)
+      res.json({ ...state, status, bootstrapStatus, executor: beacon.executorStatus(), proofRecovery })
     } catch {
       res.status(503).json({ error: 'Beacon setup status is unavailable' })
     }

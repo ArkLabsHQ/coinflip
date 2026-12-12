@@ -193,7 +193,10 @@ async function readPool(page, mobile, wager) {
         await label.waitFor({ timeout })
         browserProof = await label.innerText()
       }
-      batch = { round: wager.round, browserProof, maxPayoutSats: String(payouts), maxLossSats: String(loss) }
+      const commitment = await card.locator('.batch-commitment strong').innerText({ timeout })
+      const committedEquitySats = String(BigInt(commitment.replace(/\D/g, '')))
+      assert.equal(committedEquitySats, String(BigInt(snapshot.equity.replace(/\D/g, ''))), 'Commitment differs from pool equity')
+      batch = { round: wager.round, browserProof, committedEquitySats, maxPayoutSats: String(payouts), maxLossSats: String(loss) }
     }
     const renewalChecked = ledger?.head === wager.headTxid && wager.renewal?.kind === 'time'
       ? await checkRenewal(page.locator('.casino-pool-overview'), wager) : undefined

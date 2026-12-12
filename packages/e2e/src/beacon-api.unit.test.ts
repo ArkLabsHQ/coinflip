@@ -1,6 +1,7 @@
 import Database from 'better-sqlite3'
 import express from 'express'
 import request from 'supertest'
+import { QUICKNET } from '@arkade-os/spellbook/quicknet'
 import { arkade, type Wallet } from '@arkade-os/sdk'
 import type { PoolGameDescriptor, PoolGameSnapshot } from 'arkade-coinflip'
 import { executeBeaconStep, recoverBeaconReceipt, type FlipReceipt } from 'arkade-coinflip/dist/beacon-vault.js'
@@ -112,6 +113,42 @@ describe('Beacon server lifecycle', () => {
     await request(publicApi).get('/api/beacon').expect(200).expect(({ body }) => {
       expect(body).toMatchObject({ status: 'delayed', descriptor, snapshot: funded })
     })
+  })
+
+  it('rechecks the stored proof for the current funded round only in the operator console', async () => {
+    await pool.beginBootstrap(setup)
+    await pool.finishBootstrap(descriptor)
+    const round = 34752452
+    const signature = '85e83d64a1bfb4f8bf12723554487d114b59d033c223224fdce3bef878e67d50938c996fd2f466cdef9a9bad34a4aa5a'
+    const funded = { ...snapshot, phase: 'funded', batch: { round, ticketsHex: receipt.ticketHex } }
+    adapter.read.mockResolvedValue(funded)
+    const check = (status?: string) => request(app).get('/api/admin/beacon').expect(200).expect(({ body, text }) => {
+      expect(body.proofRecovery).toBe(status)
+      expect(text).not.toContain(signature)
+    })
+    await check('missing')
+    jest.mocked(executeBeaconStep).mockImplementationOnce(async (_client, _descriptor, options) => {
+      expect(options?.proofStore).toBe(receipts.proofStore)
+      await options!.proofStore!.save({ version: 1, chainHash: QUICKNET.chainHash, round, signature })
+      return { action: 'waiting' }
+    })
+    await beacon.tick()
+    beacon.stop()
+    serve()
+    await check('saved')
+    await request(publicApi).get('/api/beacon').expect(200).expect(({ body, text }) => {
+      expect(body).not.toHaveProperty('proofRecovery')
+      expect(text).not.toContain(signature)
+    })
+    adapter.read.mockResolvedValue({ ...funded, batch: { ...funded.batch, round: round + 1 } })
+    await check('missing')
+    adapter.read.mockResolvedValue(funded)
+    db.exec("UPDATE beacon_proof SET signature = 'corrupt'")
+    await check('invalid')
+    db.exec('DROP TABLE beacon_proof')
+    await check('unavailable')
+    adapter.read.mockResolvedValue(snapshot)
+    await check()
   })
 
   it('reports a rejected proof for the matching funded output without exposing the operator error', async () => {

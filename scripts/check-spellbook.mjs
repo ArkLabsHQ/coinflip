@@ -56,7 +56,7 @@ assert.equal(require('arkade-coinflip/beacon-vault').verifyFlipReceipt, receiptA
 
 const name = '@arkade-os/spellbook'
 const entrypoints = {
-  quicknet: ['verifyQuicknet', 'createQuicknetVerifier', 'deriveQuicknetDraw', 'fetchRound', 'QuicknetProofUnavailableError', 'quicknetOrderTiming', 'waitForQuicknetRound'],
+  quicknet: ['verifyQuicknet', 'verifyStoredQuicknetProof', 'createQuicknetVerifier', 'deriveQuicknetDraw', 'fetchRound', 'QuicknetProofUnavailableError', 'quicknetOrderTiming', 'waitForQuicknetRound'],
   'token-vault': ['quoteVaultDeposit', 'quoteVaultWithdrawal', 'summarizeVaultActivity', 'assertVaultActivityTotals', 'vaultSharePerformance', 'traceVaultLineage', 'quoteVaultPosition'],
   'beacon-order': ['encodeBeaconTicket', 'decodeBeaconTicket', 'encodeBeaconBatch', 'decodeBeaconBatch', 'identifyBeaconAdmission', 'planBeaconSettlement', 'assertBeaconSettlement', 'createTxidBatchReader'],
   renewal: ['renewalSchedule', 'registerExecutorRenewals', 'buildExecutorRenewalTemplate', 'traceRenewalChain', 'traceRenewalOrigin'],
@@ -122,7 +122,7 @@ const proofRound = 34_739_869
 const proofSignature = 'b4e8d7936bbd0a2b935855bc4bff29855c95ad2e4ec86d19474f959e518af12227cbf88be4cdd70c22d7752ed4e22438'
 const proofRandomness = 'b094366724aaa3f95d3d5ece2e7734615fed4a115bf3ba75510cdada9e30d6ce'
 const quicknetId = name + '/quicknet'
-for (const { createQuicknetVerifier, fetchRound: fetchOnce, waitForQuicknetRound, QuicknetProofUnavailableError, QUICKNET } of [await import(quicknetId), require(quicknetId)]) {
+for (const { createQuicknetVerifier, verifyStoredQuicknetProof, fetchRound: fetchOnce, waitForQuicknetRound, QuicknetProofUnavailableError, QUICKNET } of [await import(quicknetId), require(quicknetId)]) {
   const { verify, fetchRound, readRound } = createQuicknetVerifier(2)
   const relay = 'https://fixture.invalid'
   const requests = []
@@ -139,7 +139,19 @@ for (const { createQuicknetVerifier, fetchRound: fetchOnce, waitForQuicknetRound
   assert.deepEqual(requests, [roundUrl, roundUrl])
   assert.deepEqual(remote, { round: proofRound, signature: proofSignature, randomness: proofRandomness })
   const disconnected = { relays: [relay], fetch: async () => { throw new Error('no relay') } }
-  const recovered = await readRound(proofRound, disconnected)
+  let json
+  const proofStore = {
+    load: async () => JSON.parse(json),
+    save: async proof => { json = JSON.stringify(proof) },
+  }
+  const recovered = await readRound(proofRound, { ...disconnected, proofStore })
+  assert.deepEqual(verifyStoredQuicknetProof(proofRound, JSON.parse(json)), remote)
+  assert.equal(verifyStoredQuicknetProof(proofRound + 1, JSON.parse(json)), undefined)
+  const cold = createQuicknetVerifier()
+  assert.deepEqual(await cold.readRound(proofRound, { ...disconnected, proofStore }), remote)
+  json = JSON.stringify({ ...JSON.parse(json), signature: '00'.repeat(48) })
+  await assert.rejects(createQuicknetVerifier().readRound(proofRound, { ...disconnected, proofStore }),
+    QuicknetProofUnavailableError)
   assert.deepEqual(recovered, remote)
   recovered.signature = '00'.repeat(48)
   assert.deepEqual(await readRound(proofRound, disconnected), remote)

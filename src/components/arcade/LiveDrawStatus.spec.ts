@@ -5,15 +5,17 @@ import LiveDrawStatus from './LiveDrawStatus.vue'
 const requestProof = vi.hoisted(() => vi.fn<typeof import('@/services/roundProof').requestRoundProof>(() => vi.fn()))
 vi.mock('@/services/roundProof', () => ({ requestRoundProof: requestProof }))
 
-type Draw = InstanceType<typeof LiveDrawStatus>['$props']['draw']
+type Props = InstanceType<typeof LiveDrawStatus>['$props']
+type Draw = Props['draw']
 const round = 34757129
 const admittedAt = Date.parse('2026-12-12T11:25:46Z') / 1000
+const exposure = { count: 1, games: { coin: 1 }, stakeSats: 500, maxPayoutSats: 990, maxLossSats: 490, exposureSats: 500, limitSats: 20000 }
 let dispose: (() => void) | undefined
 
-function mount(initial: Draw) {
+function mount(initial: Draw, snapshot?: Props['snapshot']) {
   const draw = ref(initial)
   const view = document.createElement('main')
-  const app = createApp({ render: () => h(LiveDrawStatus, { draw: draw.value }) })
+  const app = createApp({ render: () => h(LiveDrawStatus, { draw: draw.value, snapshot }) })
   app.mount(view)
   dispose = () => app.unmount()
   return { view, draw }
@@ -32,7 +34,7 @@ describe('Live draw status', () => {
     vi.spyOn(Date, 'now').mockReturnValue((admittedAt + 60) * 1000)
     const { view, draw } = mount({
       round, admittedAt, issueAt: admittedAt + 10, issue: 'unsupported-proof', delayed: true,
-      exposure: { count: 1, games: { coin: 1 }, stakeSats: 500, maxPayoutSats: 990, maxLossSats: 490, exposureSats: 500, limitSats: 20000 },
+      exposure,
     })
     expect(Array.from(view.querySelectorAll('.batch-totals dd'), el => el.textContent)).toEqual(['500 sats', '990 sats', '490 sats'])
     expect(view.querySelector('.batch-games')?.textContent).toContain('Coinflip × 1')
@@ -56,6 +58,31 @@ describe('Live draw status', () => {
     expect(view.querySelector('.batch-totals')).toBeNull()
     expect(view.textContent).not.toContain('Quicknet proof verified')
     expect(requestProof.mock.calls[2][0]).toBe(round + 1)
+  })
+
+  it('distinguishes committed equity, the funded output and the potential loss', async () => {
+    const { view, draw } = mount({ round, delayed: true, exposure }, {
+      phase: 'funded', batch: { round, ticketsHex: '' }, navSats: '100000', valueSats: '100830',
+    })
+    const amount = new Intl.NumberFormat()
+    expect(view.querySelector('.batch-commitment')?.textContent).toContain(
+      amount.format(100_000) + ' sats of pool equity are committed until settlement.',
+    )
+    expect(view.querySelector('.batch-explainer')?.textContent).toContain(
+      'The single vault output holds ' + amount.format(100_830) + ' sats',
+    )
+    expect(view.querySelector('.batch-explainer')?.textContent).toContain('Admission counts 500 sats')
+    expect(view.querySelector('.batch-totals')?.textContent).toContain('Max pool loss490 sats')
+
+    draw.value = { ...draw.value, round: round + 1 }
+    await nextTick()
+    expect(view.querySelector('.batch-commitment')).toBeNull()
+    expect(view.querySelector('.batch-explainer')?.textContent).not.toContain(amount.format(100_830))
+
+    draw.value = { round, delayed: true }
+    await nextTick()
+    expect(view.querySelector('.batch-commitment')).toBeNull()
+    expect(view.querySelector('.batch-totals')).toBeNull()
   })
 
   it('shows the indexed admission and scheduled UTC draw for an operator rejection', () => {

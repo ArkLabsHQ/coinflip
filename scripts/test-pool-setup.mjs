@@ -91,15 +91,31 @@ try {
   state.settlementIssue = 'unsupported-proof'
   await refreshStatus()
   const issue = page.locator('#settlement-issue')
+  const proofRecovery = page.locator('#proof-recovery')
   assert.equal(await issue.innerText(), 'Round 34,757,129 is pending. The operator rejected the Quicknet signature scheme.')
   assert.equal(await page.locator('#vault-status').innerText(), 'Settlement delayed')
   assert.equal(await page.locator('#vault-detail').innerText(), state.snapshot.recoveryReason)
+  assert.equal(await proofRecovery.innerText(), '')
   state.settlementIssue = 'proof-unavailable'
   await refreshStatus()
   assert.equal(await issue.innerText(), 'Round 34,757,129 is pending. No relay supplied a verified Quicknet proof yet.')
+  for (const [status, message] of [
+    ['saved', 'A rechecked local copy of this round’s Quicknet proof is available. The operator still needs to execute settlement.'],
+    ['missing', 'No local Quicknet proof is saved for this round.'],
+    ['invalid', 'The saved Quicknet proof for this round failed verification.'],
+    ['unavailable', 'The console could not check for a local Quicknet proof for this round.'],
+  ]) {
+    state.proofRecovery = status
+    await refreshStatus()
+    assert.equal(await proofRecovery.innerText(), message)
+  }
+  state.proofRecovery = 'saved'
+  await refreshStatus()
+  assert.match(await proofRecovery.innerText(), /still needs to execute settlement/)
   state.snapshot.phase = 'idle'
   await refreshStatus()
   assert.equal(await issue.innerText(), '')
+  assert.equal(await proofRecovery.innerText(), '')
 
   const primaryLink = page.getByRole('link', { name: 'Main pool' })
   const northLink = page.getByRole('link', { name: 'Pool north' })

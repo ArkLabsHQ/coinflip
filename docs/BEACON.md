@@ -8,6 +8,21 @@ The component running the Arkade script VM must support BLS12-381 in `OP_CHECKSI
 
 `GET /api/beacon` returns `busy` during a batch and `delayed` if it is still funded 12 seconds after the scheduled draw. The keeper continues to retry the same proof and process expired unaccepted orders. Keep the existing vault, order journals and Executor watches during recovery. Confirm the original round and ticket against the indexed settlement before reporting a payout.
 
+## Keeping a draw through a restart
+
+Before a keeper submits a settlement, it saves the verified public Quicknet signature for that pool in SQLite. The store holds one versioned record per pool. On restart, the keeper reads the funded output from Arkade again. Spellbook checks the stored signature against that exact round and the pinned chain, verifies BLS and derives randomness again. A missing or damaged record sends the reader back to the relays. A slow or unavailable store does not prevent normal settlement. The record contains no wallet keys or proposed payout.
+
+For a funded round, the protected operator console checks the copy on disk independently of the in-memory verifier. `GET /api/admin/beacon` returns the following `proofRecovery` values.
+
+| Value | Meaning |
+| --- | --- |
+| `saved` | A fresh verification of the stored signature succeeded for the current round. |
+| `missing` | The store has no record for this round. A draw might still be scheduled. |
+| `invalid` | The saved record failed verification. The keeper can use a verified relay response. |
+| `unavailable` | The copy could not be read. Check the pool's storage. |
+
+The field disappears when the current snapshot has no funded batch. A saved proof cannot fix a rejected signature scheme. Check the operator's execution error and keep the original funded output and renewal watches intact. Only an indexed settlement can confirm payment.
+
 ## Why a delayed batch holds one pool
 
 An accepted ticket no longer has a separate order output. Admission combines the balance, control asset and accepted stakes in one funded output. Settlement needs the original signed round. Renewal preserves the same commitments. A depositor or another player cannot split out the remaining balance while the batch is pending. The 20% exposure limit caps game risk but leaves the whole output committed.

@@ -73,7 +73,7 @@ describe('Pool activity', () => {
     expect(view.querySelector('.pool-price')?.textContent).toContain('0.9985 sats')
     expect(view.querySelector('.pool-price .is-loss')?.textContent).toBe('−0.15%')
     const totals = Array.from(view.querySelectorAll('dl:first-of-type dt'))
-    expect(totals.find(item => item.textContent === 'Awaiting settlement')?.nextElementSibling?.textContent).toBe('550 sats')
+    expect(totals.find(item => item.textContent === 'Pending player stakes')?.nextElementSibling?.textContent).toBe('550 sats')
     expect(view.textContent).toContain('Fees kept by pool')
     expect(view.querySelector('summary')?.textContent).toContain('Round')
     expect(view.querySelector('details code')?.textContent).toBe(activity(firstHead).events[0].txid)

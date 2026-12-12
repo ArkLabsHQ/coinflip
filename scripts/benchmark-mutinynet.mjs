@@ -68,7 +68,22 @@ async function readReceipt(page, wager, mobile) {
   if (status === 'settled') {
     assert.equal(receipt.orderTxid, orderTxid)
     assert.match(message, /Draw verified/i)
-    if (wager.settlementTxid) assert.equal(receipt.txid, wager.settlementTxid)
+    if (wager.settlementTxid) {
+      assert.equal(receipt.txid, wager.settlementTxid)
+      await page.locator('.casino-lookup').getByRole('button', { name: 'View receipt' }).click({ timeout })
+      const card = page.locator('.casino-receipts details[open]').filter({
+        has: page.locator('code').filter({ hasText: new RegExp('^' + orderTxid + '$') }),
+      })
+      await card.getByRole('button', { name: 'Verify settlement' }).click({ timeout })
+      const replay = card.locator('.settlement-timeline')
+      await replay.waitFor({ timeout: 35000 })
+      assert.equal(await replay.getAttribute('data-settlement-txid'), wager.settlementTxid)
+      const displayed = await replay.locator('time').evaluateAll(nodes => nodes.map(node => node.dateTime))
+      const indexed = [wager.orderedAt, wager.admittedAt, wager.drawAt, wager.settledAt].filter(t => t !== null)
+      assert.deepEqual(displayed, indexed.map(t => new Date(t * 1000).toISOString()))
+      browserProof = 'Settlement verified'
+      ticketCheck = 'verified'
+    }
   } else if (status === 'refunded') {
     assert.match(message, /refund was reported/i)
   } else if (admission) {

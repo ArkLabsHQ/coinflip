@@ -470,12 +470,12 @@ describe('Beacon casino', () => {
     ] })
     api.indexedTableReceipt.mockResolvedValueOnce(receipt).mockResolvedValueOnce({ ...receipt, txid: 'a'.repeat(64) })
     const table = await mount(BeaconTableView)
-    await table.submit('Verify the draw')
+    await table.submit('Verify settlement')
     await vi.waitFor(() => expect(table.text()).toContain('Verified the signature, ticket, draw and settlement outputs.'))
     expect(table.view.querySelectorAll('.casino-receipts details')).toHaveLength(1)
     expect(table.text()).not.toContain('9,999 sats')
     expect(api.indexedTableReceipt).toHaveBeenCalledWith(wallet, receipt.orderTxid, expect.any(Function), expect.any(Function))
-    await table.submit('Verify the draw')
+    await table.submit('Verify settlement')
     await vi.waitFor(() => expect(table.text()).toContain('does not match an indexed settlement'))
   })
 
@@ -506,7 +506,7 @@ describe('Beacon casino', () => {
       expect(table.button('Resume pending wager')?.disabled).toBe(false)
       expect(table.button('View result')).toBeUndefined()
       api.indexedTableReceipt.mockImplementationOnce(async (_wallet, _order, onAdmission, observe) => {
-        observe({ ...admission, headTxid: 'b'.repeat(64), orderedAt: 1797074742, admittedAt: 1797074746 })
+        observe({ ...admission, settlementTxid: null, settledAt: null, headTxid: 'b'.repeat(64), orderedAt: 1797074742, admittedAt: 1797074746 })
         onAdmission(admission)
       })
       await table.submit('Check draw proof')

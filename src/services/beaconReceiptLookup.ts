@@ -6,7 +6,7 @@ import { gameForBet, MAX_BATCH, MIN_STAKE, type FlipReceipt } from 'arkade-coinf
 type Observations = Pick<BeaconReceiptEvidence, 'headTxid' | 'orderedAt' | 'admittedAt'>
 export type WagerTimelineData = Observations & { round: number; drawAt: number }
 type ReceiptStatus = { status: 'pending'; admission?: BeaconAdmission; timeline?: WagerTimelineData } |
-  { status: 'refunded' } | { status: 'settled'; receipt: FlipReceipt }
+  { status: 'refunded' } | { status: 'settled'; receipt: FlipReceipt; evidence?: BeaconReceiptEvidence }
 
 function pending(orderTxid: string, details?: BeaconAdmission, observations?: Observations): ReceiptStatus {
   if (!details) return { status: 'pending' }
@@ -41,11 +41,11 @@ export async function lookupBeaconReceipt(input: string, wallet?: Wallet | null)
     let admission: BeaconAdmission | undefined
     let evidence: BeaconReceiptEvidence | undefined
     const indexed = await indexedTableReceipt(wallet, orderTxid, details => { admission = details }, observed => {
-      if (observed.orderTxid === orderTxid && !observed.settlementTxid) evidence = observed
+      if (observed.orderTxid === orderTxid) evidence = observed
     })
-    if (!indexed) return pending(orderTxid, admission, evidence)
+    if (!indexed) return pending(orderTxid, admission, evidence?.settlementTxid === null ? evidence : undefined)
     if (indexed === 'refunded') return { status: 'refunded' }
-    return { status: 'settled', receipt: indexed }
+    return { status: 'settled', receipt: indexed, evidence: evidence?.settlementTxid === indexed.txid ? evidence : undefined }
   }
   const base = process.env.VUE_APP_API_URL || ''
   const response = await fetch(`${base}/api/beacon/receipts/${orderTxid}`, { cache: 'no-store', signal: AbortSignal.timeout(8000) })

@@ -174,7 +174,7 @@
         <div>
           <h2 id="receipt-heading">Recent plays</h2>
           <p v-if="personal">Up to 12 completed wagers from this wallet and browser. Each result is checked against Arkade.</p>
-          <p v-else>Draws and quoted payouts are checked in your browser. A connected wallet can verify settlement.</p>
+          <p v-else>Your browser checks each draw and payout calculation. Open a receipt to verify settlement with Arkade.</p>
         </div>
         <RouterLink class="casino-link" to="/how-it-works">How verification works</RouterLink>
       </div>
@@ -182,7 +182,7 @@
         <button type="button" :aria-pressed="!personal" @click="personal = false">All plays</button>
         <button type="button" :aria-pressed="personal" @click="personal = true">Your wagers</button>
       </div>
-      <div v-if="receipts.length" class="casino-receipts">
+      <div v-if="receipts.length" ref="receiptList" class="casino-receipts">
         <details v-for="(item, position) in receipts" :key="`${personal}:${item.orderTxid}:${item.slot}`"
           :open="(personal ? position === 0 : item === lastReceipt || item === lookedUp) || undefined">
           <summary>
@@ -202,9 +202,12 @@
             </div>
           </dl>
           <div class="casino-proof-action">
-            <button type="button" class="casino-text-button" @click="verifyProof(item)">Verify the draw</button>
+            <button type="button" class="casino-text-button" :disabled="proofResult?.receipt === item && proofResult.checking"
+              @click="verifyProof(item)">Verify settlement</button>
+            <button type="button" class="casino-text-button" @click="copyReceiptLink(item.orderTxid)">Copy receipt link</button>
             <span v-if="proofResult && proofResult.receipt === item" aria-live="polite">{{ proofResult.label }}</span>
           </div>
+          <SettlementTimeline v-if="proofResult?.receipt === item && proofResult.evidence" :evidence="proofResult.evidence" />
         </details>
       </div>
       <template v-if="personal">
@@ -234,7 +237,8 @@
           <button type="submit" class="casino-secondary" :disabled="lookupBusy || !lookupInput.trim()">{{ lookupBusy ? 'Looking up…' : 'Find receipt' }}</button>
         </form>
         <p v-if="lookupMessage" class="casino-message" :class="{ 'is-error': lookupFailed }" role="status">{{ lookupMessage }}</p>
-        <button v-if="timeline" type="button" class="casino-text-button" @click="copyReceiptLink">Copy receipt link</button>
+        <button v-if="lookedUp" type="button" class="casino-text-button" @click="viewReceipt">View receipt</button>
+        <button v-if="timeline" type="button" class="casino-text-button" @click="copyReceiptLink(lookupInput)">Copy receipt link</button>
         <WagerTimeline v-if="timeline" :timeline="timeline" :proof="roundProof" :settlement="receiptDraw"
           :stale="receiptHeadChanged" @retry-proof="proofRetry++" />
         <template v-if="timeline && receiptDraw && status?.renewal">
@@ -257,7 +261,9 @@ import { useWagerHistory } from '@/composables/useWagerHistory'
 import { useArcadeTicket } from '@/composables/useArcadeTicket'
 import type { BeaconAdmission, FlipReceipt } from '@/services/beaconTable'
 import RoundClock from '@/components/arcade/RoundClock.vue'
-import { checkReceiptDraw, lookupBeaconReceipt, type WagerTimelineData } from '@/services/beaconReceiptLookup'
+import { useSettlementCheck } from '@/composables/useSettlementCheck'
+import SettlementTimeline from '@/components/arcade/SettlementTimeline.vue'
+import { lookupBeaconReceipt, type WagerTimelineData } from '@/services/beaconReceiptLookup'
 import { usePracticeDraw } from '@/composables/usePracticeDraw'
 import { useWagerProof } from '@/composables/useWagerProof'
 import PendingIndexCheck from '@/components/arcade/PendingIndexCheck.vue'
@@ -322,8 +328,9 @@ const {
   play: drawPractice, reset: cancelPracticeDraw,
 } = usePracticeDraw()
 const recovered = ref('')
-const proofResult = shallowRef<{ receipt: FlipReceipt; label: string }>()
-const lookedUp = ref<FlipReceipt>()
+const { proofResult, verifyProof, resetProof, showSettlement } = useSettlementCheck(wallet, status)
+const receiptList = ref<HTMLElement>()
+const lookedUp = shallowRef<FlipReceipt>()
 const lookupInput = ref('')
 const lookupBusy = ref(false)
 const lookupMessage = ref('')
@@ -539,41 +546,6 @@ function proofFields(item: FlipReceipt) {
   ]
 }
 
-async function verifyProof(item: FlipReceipt) {
-  const txid = item.orderTxid
-  const request = { receipt: item, label: 'Checking the draw…' }
-  proofResult.value = request
-  const valid = await checkReceiptDraw(item).catch(() => undefined)
-  if (proofResult.value !== request) return
-  if (valid === undefined) {
-    proofResult.value = { receipt: item, label: 'Draw verification is unavailable. Try again.' }
-    return
-  }
-  if (!valid) {
-    proofResult.value = { receipt: item, label: 'The receipt did not verify.' }
-    return
-  }
-  if (!wallet.value) {
-    proofResult.value = { receipt: item, label: 'Signature, draw and quoted payout match. Connect a wallet to check the settlement.' }
-    return
-  }
-  const checking = { receipt: item, label: 'Checking the indexed settlement…' }
-  proofResult.value = checking
-  const current = proofResult.value
-  try {
-    const found = await lookupBeaconReceipt(txid, wallet.value)
-    if (current !== proofResult.value) return
-    const match = found.status === 'settled' &&
-      found.receipt.ticketHex === item.ticketHex && found.receipt.slot === item.slot &&
-      found.receipt.txid === item.txid && found.receipt.edgeBps === item.edgeBps &&
-      found.receipt.round === item.round && found.receipt.signature === item.signature
-    proofResult.value = { receipt: item, label: match ? 'Verified the signature, ticket, draw and settlement outputs.'
-      : 'The receipt does not match an indexed settlement.' }
-  } catch {
-    if (current === proofResult.value) proofResult.value = { receipt: item, label: 'The draw matches. Settlement verification is unavailable.' }
-  }
-}
-
 let lookupRevision = 0
 const lookupPanel = ref<HTMLDetailsElement>()
 const lookupExpanded = ref(false)
@@ -595,6 +567,10 @@ watch([() => status.value?.poolHead, inspecting], ([head, open]) => {
   if (open && head && timeline.value && head !== timeline.value.headTxid && !lookupBusy.value) void lookup()
 })
 watch(lookupInput, () => {
+  if (lookedUp.value) {
+    if (proofResult.value?.receipt === lookedUp.value) resetProof()
+    lookedUp.value = undefined
+  }
   timeline.value = undefined
   lookupMessage.value = ''
   lookupFailed.value = false
@@ -611,7 +587,8 @@ watch([wallet, table.owner], ([active, owner], [previous, oldOwner]) => {
   lookupRevision++
   lookupInput.value = lookupMessage.value = copied.value = ''
   lookupBusy.value = lookupFailed.value = false
-  lookedUp.value = proofResult.value = undefined
+  lookedUp.value = undefined
+  resetProof()
   timeline.value = undefined
 })
 
@@ -622,8 +599,16 @@ watch(() => router.currentRoute.value.hash, async hash => {
   if (router.currentRoute.value.hash === hash) void inspectOrder(match[1].toLowerCase())
 }, { immediate: true, flush: 'post' })
 
-function copyReceiptLink() {
-  return copy(window.location.origin + '/#receipt/' + lookupInput.value.trim().toLowerCase(), 'Receipt link')
+function copyReceiptLink(orderTxid: string) {
+  return copy(window.location.origin + '/#receipt/' + orderTxid.trim().toLowerCase(), 'Receipt link')
+}
+
+function viewReceipt() {
+  const card = receiptList.value?.querySelector('details')
+  if (!card || !lookedUp.value || receipts.value[0] !== lookedUp.value) return
+  card.open = true
+  card.querySelector('summary')?.focus({ preventScroll: true })
+  card.scrollIntoView?.({ block: 'center' })
 }
 
 async function inspectOrder(orderTxid: string) {
@@ -643,6 +628,7 @@ async function lookup() {
   if (lookupBusy.value) return
   const revision = ++lookupRevision
   pendingAdmission.value = undefined
+  resetProof()
   lookupBusy.value = true
   timeline.value = undefined
   lookupMessage.value = ''
@@ -668,7 +654,8 @@ async function lookup() {
     }
     if (result.status === 'settled') {
       lookedUp.value = result.receipt
-      lookupMessage.value = connected ? 'Indexed settlement verified.' : 'Draw verified. Connect a wallet to check settlement.'
+      if (connected) showSettlement(result.receipt, result.evidence)
+      lookupMessage.value = connected ? 'Indexed settlement verified.' : 'Draw verified. Open the receipt to check settlement.'
     } else if (result.status === 'pending' && result.admission?.orderTxid === orderTxid) {
       pendingAdmission.value = result.admission
       timeline.value = result.timeline

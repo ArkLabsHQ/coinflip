@@ -1,22 +1,24 @@
 import { arkade, RestIndexerProvider, RestOperatorProvider } from '@arkade-os/sdk'
 import { matchesPoolActivity, PoolHeadChanged, PoolReportMismatch, readPoolActivity, readPoolLotCosts } from 'arkade-coinflip/dist/pool-activity.js'
-import { recoverBeaconReceipt, type BeaconReceiptEvidence } from 'arkade-coinflip/beacon-vault'
+import { recoverBeaconReceipt, verifyIndexedBeaconReceipt, type BeaconReceiptEvidence } from 'arkade-coinflip/beacon-vault'
 import { matchesPendingTicket } from './pendingTicket'
 import { fundedBeaconExposure } from 'arkade-coinflip/beacon-market'
-import type { PoolCheckRequest, PoolCheckResult, PositionCosts } from './poolCheck'
+import type { PoolCheckRequest, PoolCheckResult, PositionCosts, SettlementCheck } from './poolCheck'
 import { poolIndexTarget } from './poolIndexTarget'
 
-async function verify(request: PoolCheckRequest): Promise<PoolCheckResult | PositionCosts> {
-  const { descriptor, snapshot } = request
+async function verify(request: PoolCheckRequest): Promise<PoolCheckResult | PositionCosts | SettlementCheck> {
+  const { descriptor } = request
   const url = poolIndexTarget(descriptor, self.location.hostname)
-  if (!url || snapshot.outpoint.vout !== 0 || descriptor.beacon.games !== 2 ||
-      ('activity' in request && request.activity.head !== snapshot.outpoint.txid)) return 'mismatch'
+  if (!url || descriptor.beacon.games !== 2 || ('snapshot' in request && request.snapshot.outpoint.vout !== 0) ||
+      ('activity' in request && request.activity.head !== request.snapshot.outpoint.txid)) return 'mismatch'
   const info = await new RestOperatorProvider(url).getInfo()
   if (info.network !== descriptor.network) return 'mismatch'
   const client = await arkade.Arkade.connect({
     arkade: { getInfo: async () => info }, indexer: new RestIndexerProvider(url),
   })
   try {
+    if ('receipt' in request) return await verifyIndexedBeaconReceipt(client, descriptor, request.receipt)
+    const { snapshot } = request
     if ('lots' in request) return await readPoolLotCosts(client, descriptor, snapshot, request.lots)
     if ('ticket' in request) {
       let observed: BeaconReceiptEvidence | undefined

@@ -115,7 +115,9 @@ function checkedDraws(recent: FlipReceipt[], expectedEdgeBps: number) {
 }
 ```
 
-Supply the edge from the vault descriptor you expect. A losing ticket has zero payout at every edge, so checking the arithmetic alone cannot detect an altered edge. The verifier checks the format of both transaction IDs. Proving that those transactions included the ticket, committed it before the draw and paid the right address requires indexed replay with `recoverBeaconReceipt`. Connect a wallet and select **Verify the draw** to run that check in the Arcade.
+Supply the edge from the vault descriptor you expect. A losing ticket has zero payout at every edge, so checking the arithmetic alone cannot detect an altered edge. The verifier checks the format of both transaction IDs. Proving that those transactions included the ticket, committed it before the draw and paid the right address requires indexed replay with `recoverBeaconReceipt`. In the Arcade, open a receipt and select **Verify settlement**. Guests can run this check without a wallet. **Copy receipt link** shares the wager ID and public result.
+
+For an independent check, import `verifyIndexedBeaconReceipt` from `arkade-coinflip/beacon-vault` and pass a read-only Arkade client, the original vault descriptor and the receipt. The function checks the bootstrap, replays the ticket through any renewals and compares every receipt field with the indexed settlement. It returns timing evidence on success, `mismatch` for conflicting claims or `unavailable` for missing evidence. Indexer and verification errors can also throw. Only a matching evidence object confirms settlement.
 
 ## Pool performance
 

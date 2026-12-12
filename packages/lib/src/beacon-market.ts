@@ -10,7 +10,7 @@ import { POOL_RESERVE_SATS } from './pool-protocol'
 import type { PoolGameDescriptor, PoolGameSnapshot } from './pool-game-vault'
 
 export * from './beacon-games'
-export { MAX_BATCH, MIN_STAKE } from './beacon-ticket'
+export { MAX_BATCH, MIN_STAKE, sameFlipReceipt } from './beacon-ticket'
 export type { FlipReceipt } from './beacon-receipt'
 
 export const MAX_BEACON_FUNDING_INPUTS = 8

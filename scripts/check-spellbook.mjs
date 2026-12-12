@@ -16,6 +16,7 @@ for (const clock of [await import(clockModule), require(clockModule)]) {
 }
 assert.deepEqual(Object.keys(require.cache).filter(path => !beforeReceipt.has(path) && /@noble|@scure/.test(path)), [])
 for (const market of [await import(marketModule), require(marketModule)]) {
+  assert.equal(typeof market.sameFlipReceipt, 'function')
   assert.equal(market.gameForBet(0), 'coin')
   assert.equal(market.maxBeaconFundingStake([1000], 1000), 1000)
   assert.equal(market.settlementDelayed(34757129, 1797074763000), true)
@@ -29,6 +30,13 @@ const receipt = {
   txid: 'cf8fed796ab9d1756d9bab26f5ea4c41a15376c0aedaec990cf9bdac99cff529',
   signature: '8479b599b87c4313dce6768e8a04a84710a0f15091ef6f452790f39d43427cf3a088217f15c7a8dec98cd675747ccc35',
   randomness: '45b4da8373d1efa946021d6d501f6896e3f0f0b16e8e098f7e70fbeae6824d7b',
+}
+for (const market of [await import(marketModule), require(marketModule)]) {
+  assert(market.sameFlipReceipt(receipt, { ...receipt }))
+  for (const [field, value] of Object.entries(receipt)) {
+    const changed = typeof value === 'string' ? value + 'x' : value + 1
+    assert(!market.sameFlipReceipt(receipt, { ...receipt, [field]: changed }), 'Unchecked receipt field: ' + field)
+  }
 }
 const receiptApis = [await import(receiptModule), require(receiptModule)]
 for (const { verifyFlipReceipt, verifyTableReceipt } of receiptApis) {

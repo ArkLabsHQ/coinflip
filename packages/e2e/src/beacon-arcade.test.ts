@@ -3,7 +3,7 @@ import { arkade, asset, isVtxoSpent, SingleKey, Transaction, UnknownPacket, type
 import { base64, hex } from '@scure/base'
 import {
   beaconOrderContract, buildBeaconAdmission, createBeaconReceiptReader, discoverBeaconOrders, executeBeaconStep, fundedBeaconExposure, maxBeaconStake, quoteBeaconBet,
-  recoverBeaconReceipt, stageBeaconOrder, verifyFlipReceipt,
+  recoverBeaconReceipt, stageBeaconOrder, verifyFlipReceipt, verifyIndexedBeaconReceipt,
 } from 'arkade-coinflip/dist/beacon-vault'
 import { matchesPoolActivity, PoolHeadChanged, PoolReportMismatch, readPoolActivity } from 'arkade-coinflip/dist/pool-activity'
 import { futureRound, timeOfRound } from 'arkade-coinflip/dist/beacon'
@@ -289,6 +289,13 @@ it('settles six mixed arcade games, enforces exposure and admits a live wager ah
       txPages.mockRestore()
       coinPages.mockRestore()
     }
+    const claimed = settled.receipts![0]
+    expect(await verifyIndexedBeaconReceipt(bettorB, descriptor, claimed)).toMatchObject({
+      orderTxid: ids[0], admissionTxid: accepted.txid, headTxid: activeHead, settlementTxid: settled.txid,
+      orderedAt: expect.any(Number), admittedAt: expect.any(Number), settledAt: expect.any(Number),
+    })
+    expect(await verifyIndexedBeaconReceipt(bettorB, descriptor, { ...claimed, txid: accepted.txid! })).toBe('mismatch')
+    expect(await verifyIndexedBeaconReceipt(bettorB, descriptor, { ...claimed, payoutSats: claimed.payoutSats + 1 })).toBe('mismatch')
     const oneWallet = createBeaconReceiptReader(bettorA, new Set([splitCoins[0].script]))
     expect(await oneWallet(descriptor, ids[0])).toEqual(settled.receipts![0])
     await expect(oneWallet(descriptor, ids[1])).rejects.toThrow('different wallet')

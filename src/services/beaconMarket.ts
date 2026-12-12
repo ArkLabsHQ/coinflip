@@ -21,6 +21,7 @@ function renewalInfo(snapshot: PoolGameSnapshot): VaultRenewalInfo | undefined {
 
 type ShareLot = ShareLotOutpoint & { shares: bigint; ready: boolean }
 export interface TableStatus {
+  receiptVault?: PoolGameDescriptor
   poolHead?: string
   renewal?: VaultRenewalInfo
   poolEvidence?: PoolEvidence
@@ -100,7 +101,7 @@ export function projectTable(state: PublicState, snapshot = state.snapshot, acco
     }
     return { ...unavailable, pending, reason: 'No Arcade vault is open on this network.' }
   }
-  if (!snapshot) return { ...unavailable, pending, liquidityPending, shareAssetId: descriptor.shareAssetId,
+  if (!snapshot) return { ...unavailable, pending, liquidityPending, receiptVault: descriptor, shareAssetId: descriptor.shareAssetId,
     edgeBps: descriptor.minHouseEdgeBps, missingSnapshot: 'indexing', reason: 'Waiting for the indexed vault.' }
   const navSats = Number(snapshot.navSats), maxStakeSats = maxBeaconStake(navSats, descriptor.maxStakeBps)
   const sameBatch = snapshot.phase === 'funded' && snapshot.batch && state.snapshot?.batch?.round === snapshot.batch.round &&
@@ -122,6 +123,7 @@ export function projectTable(state: PublicState, snapshot = state.snapshot, acco
     : issue === 'proof-unavailable' ? 'Waiting for a verified draw from Quicknet. The original round stays locked.'
       : 'Settlement is delayed. New wagers and pool transfers are paused. Saved tickets can still be checked.'
   return {
+    receiptVault: descriptor,
     poolHead: snapshot.outpoint?.txid,
     renewal: inconsistent ? undefined : renewalInfo(snapshot),
     poolEvidence: snapshot.outpoint && !inconsistent ? { descriptor, snapshot } : undefined,

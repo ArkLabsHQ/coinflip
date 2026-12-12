@@ -165,7 +165,7 @@ function receiptDetails(page, orderTxid) {
   })
 }
 async function verifyDraw(details) {
-  await button(details, 'Verify the draw').click()
+  await button(details, 'Verify settlement').click()
   await details.getByText('Verified the signature, ticket, draw and settlement outputs.').waitFor()
 }
 async function settledWager(page, orderTxid) {
@@ -585,6 +585,38 @@ async function watchWagerAfterReload(page) {
   }
 }
 
+async function guestSettlement(orderTxid) {
+  const { receipt } = await api('beacon/receipts/' + orderTxid)
+  const guest = await openTable(390)
+  try {
+    await guest.route(app + '/api/beacon', route => route.fulfill({
+      json: { ...vault, status: 'unavailable', snapshot: null, recent: [] },
+    }))
+    await guest.goto(app + '/#receipt/' + orderTxid)
+    await guest.reload()
+    const form = guest.locator('.casino-lookup')
+    await form.getByText('Draw verified.', { exact: false }).waitFor()
+    await button(form, 'View receipt').click()
+    const card = receiptDetails(guest, orderTxid)
+    await verifyDraw(card)
+    const timeline = card.locator('.settlement-timeline')
+    assert.equal(await timeline.getAttribute('data-settlement-txid'), receipt.txid)
+    assert.equal(await timeline.locator('time').count(), 4)
+    assert(await guest.evaluate(() => document.documentElement.scrollWidth <= innerWidth))
+    const changed = { ...receipt, txid: 'f'.repeat(64) }
+    await guest.route(app + '/api/beacon/receipts/' + orderTxid, route => route.fulfill({
+      json: { status: 'settled', receipt: changed },
+    }))
+    await button(form, 'Find receipt').click()
+    await card.getByText(changed.txid, { exact: true }).waitFor()
+    await button(card, 'Verify settlement').click()
+    await card.getByText('The receipt does not match an indexed settlement.', { exact: true }).waitFor()
+    assert.equal(await timeline.count(), 0)
+    assert.equal(await guest.evaluate(() => localStorage.getItem('wallet_privkey')), null)
+    console.log('Mobile guest verified a historical payout without a pool snapshot and rejected a changed settlement ID')
+  } finally { await guest.close() }
+}
+
 async function fullArcade() {
   for (const width of [320, 390, 1440]) await practice(width)
   await settlementNotice()
@@ -592,6 +624,7 @@ async function fullArcade() {
   await fund(page)
   const order = await play(page)
   await liquidity(page)
+  await guestSettlement(order)
   await recoverAfterReload(page, order)
   await watchWagerAfterReload(page)
 }

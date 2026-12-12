@@ -6,7 +6,7 @@ import { base64, hex } from '@scure/base'
 import { assertBeaconSettlement, createTxidBatchReader, encodeBeaconBatch, decodeBeaconBatch, identifyBeaconAdmission, planBeaconSettlement } from '@arkade-os/spellbook/beacon-order'
 import { traceRenewalChain, traceRenewalOrigin } from '@arkade-os/spellbook/renewal'
 import { selectWagerBatch, selectWagerBatchFromPages, type WagerCandidate } from '@arkade-os/spellbook/odds'
-import { beaconBatchLimits, quoteBeaconBatch, selectBeaconFunding, settlementDelayed } from './beacon-market'
+import { beaconBatchLimits, quoteBeaconBatch, selectBeaconFunding, settlementDelayed, sameFlipReceipt } from './beacon-market'
 import { futureRound, quicknetOrderTiming, quicknetRandomness, QuicknetProofUnavailableError, timeOfRound, type QuicknetFetchOptions } from './beacon'
 import {
   assetFields, createPoolGameVault, poolGamePositionFromSource, poolGameSnapshot, poolInputPolicy, poolStatePackets, readPoolGamePosition, readPoolGamePositionAt,
@@ -328,6 +328,20 @@ type ObserveReceipt = (evidence: BeaconReceiptEvidence) => void
 export async function recoverBeaconReceipt(client: Client, descriptor: PoolGameDescriptor, orderTxid: string,
   report?: (progress: BeaconReceiptProgress) => void, observe?: ObserveReceipt): Promise<FlipReceipt | 'refunded' | undefined> {
   return createBeaconReceiptReader(client)(descriptor, orderTxid, report, observe)
+}
+
+/** Replay a historical order from its pinned vault, independent of the current vault output. */
+export async function verifyIndexedBeaconReceipt(client: Client, descriptor: PoolGameDescriptor, claim: FlipReceipt):
+  Promise<BeaconReceiptEvidence | 'unavailable' | 'mismatch'> {
+  if (claim.edgeBps !== descriptor.minHouseEdgeBps || !/^[a-f0-9]{64}$/.test(claim.orderTxid)) return 'mismatch'
+  const vault = createPoolGameVault(client, descriptor)
+  await verifyPoolBootstrap(vault, descriptor, index(client))
+  let observed: BeaconReceiptEvidence | undefined
+  const receipt = await recoverBeaconReceipt(client, descriptor, claim.orderTxid, undefined, e => { observed = e })
+  if (!receipt) return 'unavailable'
+  if (receipt === 'refunded' || !sameFlipReceipt(receipt, claim)) return 'mismatch'
+  if (!observed || observed.orderTxid !== receipt.orderTxid || observed.settlementTxid !== receipt.txid) return 'unavailable'
+  return observed
 }
 
 type ReceiptVault = PoolGameDescriptor | ((orderScript: string) => Promise<PoolGameDescriptor>)

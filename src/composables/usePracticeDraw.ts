@@ -1,5 +1,5 @@
 import { computed, onScopeDispose, shallowRef } from 'vue'
-import { futureRound, QUICKNET, QUICKNET_RELAYS } from '@arkade-os/spellbook/quicknet'
+import { futureRound, QUICKNET, QUICKNET_RELAYS } from '@arkade-os/spellbook/quicknet-clock'
 import { winsBeaconBet } from 'arkade-coinflip/beacon-market'
 import { requestRoundProof } from '@/services/roundProof'
 

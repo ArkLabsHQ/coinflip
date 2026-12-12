@@ -43,9 +43,9 @@ npm run test:unit
 npm run test:packages:unit
 ```
 
-The public table reads odds, funding limits, delay rules and receipt checks from `arkade-coinflip/beacon-market`. This entry point works without a wallet, the Arkade SDK or compiled vault artifacts. The connected wallet loads the signing path in parallel with the network check and restores reserved inputs before enabling transactions.
+The public table reads odds, funding limits and delay rules from `arkade-coinflip/beacon-market` and schedules from `@arkade-os/spellbook/quicknet-clock`. For receipt checks, import `verifyFlipReceipt` from `arkade-coinflip/beacon-receipt`. A guest can see the table before loading the BLS verifier, wallet recovery tools or Lightning invoice decoder. Outcomes still require verification. The connected wallet loads the signing path in parallel with the network check and restores reserved inputs before enabling transactions.
 
-The root lockfile pins the [local Spellbook package archive](vendor/arkade-os-spellbook-0.1.0-290902651c6f.tgz). This unpublished build comes from [Spellbook PR #1379](https://github.com/arkade-os/ts-sdk/pull/1379) at [e94c467e](https://github.com/arkade-os/ts-sdk/commit/e94c467ec32ec8e5cadcc0af336436e04af9ff10). npm installs the archive from this checkout. See the installed package's README at `node_modules/@arkade-os/spellbook/README.md` for its imports and compiler compatibility.
+The root lockfile pins the [local Spellbook package archive](vendor/arkade-os-spellbook-0.1.0-81d0a05c1dac.tgz). This unpublished build comes from [Spellbook PR #1379](https://github.com/arkade-os/ts-sdk/pull/1379) at [0590db74](https://github.com/arkade-os/ts-sdk/commit/0590db7412beb2f0d177e0920827e196c5931c72). npm installs the archive from this checkout. See the installed package's README at `node_modules/@arkade-os/spellbook/README.md` for its imports and compiler compatibility.
 
 | Path | Responsibility |
 | --- | --- |

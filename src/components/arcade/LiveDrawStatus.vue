@@ -61,7 +61,7 @@
 
 <script setup lang="ts">
 import { computed, ref } from 'vue'
-import { QUICKNET, QUICKNET_RELAYS, timeOfRound } from '@arkade-os/spellbook/quicknet'
+import { QUICKNET, QUICKNET_RELAYS, timeOfRound } from '@arkade-os/spellbook/quicknet-clock'
 import { useWagerProof } from '@/composables/useWagerProof'
 import type { TableStatus } from '@/services/beaconMarket'
 import GameIcon from './GameIcon.vue'

@@ -9,7 +9,24 @@ export default defineConfig(({ mode }) => {
     base,
     cacheDir: /^\d+$/.test(process.env.COINFLIP_BEACON_PORT || '')
       ? `node_modules/.vite-beacon-${process.env.COINFLIP_BEACON_PORT}` : undefined,
-    plugins: [vue()],
+    plugins: [vue(), {
+      name: 'guest-startup',
+      apply: 'build',
+      generateBundle(_, bundle) {
+        const queue = Object.values(bundle).filter(chunk => chunk.type === 'chunk' && chunk.isEntry)
+        const seen = new Set<string>()
+        for (const chunk of queue) {
+          if (chunk.type !== 'chunk' || seen.has(chunk.fileName)) continue
+          seen.add(chunk.fileName)
+          for (const id of Object.keys(chunk.modules)) {
+            if (/\/(?:@scure\/bip3[29]|light-bolt11-decoder|@arkade-os\/(?:sdk|swap))\/|\/bls12-381\.js/.test(id.replaceAll('\\', '/'))) {
+              this.error(`Guest startup unexpectedly loads ${id}`)
+            }
+          }
+          for (const file of chunk.imports) if (bundle[file]) queue.push(bundle[file])
+        }
+      },
+    }],
     define: { global: 'globalThis', 'process.env': JSON.stringify({ ...env, BASE_URL: base, NODE_ENV: mode }) },
     resolve: {
       alias: { '@': fileURLToPath(new URL('./src', import.meta.url)) },

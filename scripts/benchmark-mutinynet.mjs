@@ -201,7 +201,22 @@ async function benchmark(browser, wager, mobile) {
       const nav = performance.getEntriesByType('navigation')[0]
       const resources = performance.getEntriesByType('resource').filter(entry => new URL(entry.name).origin === location.origin)
       const appBundle = [...document.scripts].find(script => script.type === 'module' && script.src)?.src
+      const scripts = resources.filter(r => new URL(r.name).pathname.endsWith('.js') && r.initiatorType !== 'worker')
+      const telemetry = performance.getEntriesByType('resource').find(r => new URL(r.name).hostname === 'plausible.io' && r.initiatorType === 'script')
+      const beacon = resources.find(r => new URL(r.name).pathname === '/api/beacon')
       return {
+        initialScripts: scripts.map(r => ({
+          path: new URL(r.name).pathname,
+          startMs: Math.round(r.startTime),
+          endMs: Math.round(r.responseEnd),
+          decodedBytes: r.decodedBodySize,
+          encodedBytes: r.encodedBodySize,
+        })),
+        initialScriptBytes: scripts.reduce((total, entry) => total + entry.decodedBodySize, 0),
+        analyticsEndMs: telemetry ? Math.round(telemetry.responseEnd) : null,
+        beaconStartMs: beacon ? Math.round(beacon.startTime) : null,
+        domInteractiveMs: Math.round(nav.domInteractive),
+        domContentLoadedMs: Math.round(nav.domContentLoadedEventEnd),
         bundle: appBundle && new URL(appBundle).pathname,
         ttfbMs: Math.round(nav.responseStart - nav.startTime),
         fcpMs: Math.round(performance.getEntriesByName('first-contentful-paint')[0].startTime),
@@ -211,7 +226,7 @@ async function benchmark(browser, wager, mobile) {
     })
     const pageTiming = {
       ...load, beaconMs: await resourceMs(page, stateUrl), poolState: state.status,
-      settlementIssue: state.settlementIssue, guestLiveBlocked: liveBlocked,
+      settlementIssue: state.settlementIssue, settlementIssueAt: state.settlementIssueAt, guestLiveBlocked: liveBlocked,
     }
     const receipt = await readReceipt(page, wager, mobile)
     const pool = await readPool(page, mobile, wager)

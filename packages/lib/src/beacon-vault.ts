@@ -19,7 +19,7 @@ import {
   fetchArcadeRound, verifyArcadeRound, type FlipReceipt,
 } from './beacon-receipt'
 export * from './beacon-market'
-export { drawFlip, encodeTicket } from './beacon-receipt'
+export { drawFlip, encodeTicket, verifyFlipReceipt } from './beacon-receipt'
 import orderArtifact from './artifact/beacon_order.json'
 
 const orderProgram = arkade.programFromArtifact(orderArtifact, { singleOperatorKey: true })

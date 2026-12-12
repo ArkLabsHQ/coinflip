@@ -1,16 +1,17 @@
 // Shared by the read-only market and the signing path. Keep the wallet SDK out of this module.
 import { selectFunding, maxFundingAmount } from '@arkade-os/spellbook/funding'
-import { timeOfRound } from './beacon'
+import { timeOfRound } from '@arkade-os/spellbook/quicknet-clock'
 import { hex } from '@scure/base'
 import { BEACON_TICKET_SIZE, decodeBeaconBatch } from '@arkade-os/spellbook/beacon-order'
 import { summarizeWagerBatch } from '@arkade-os/spellbook/odds'
-import { MAX_BATCH, decodeArcadeTicket } from './beacon-receipt'
+import { MAX_BATCH, decodeArcadeTicket } from './beacon-ticket'
 import { quoteBeaconBet, type ArcadeGame } from './beacon-games'
 import { POOL_RESERVE_SATS } from './pool-protocol'
 import type { PoolGameDescriptor, PoolGameSnapshot } from './pool-game-vault'
 
 export * from './beacon-games'
-export { MAX_BATCH, MIN_STAKE, verifyFlipReceipt, type FlipReceipt } from './beacon-receipt'
+export { MAX_BATCH, MIN_STAKE } from './beacon-ticket'
+export type { FlipReceipt } from './beacon-receipt'
 
 export const MAX_BEACON_FUNDING_INPUTS = 8
 const MIN_CHANGE = 330

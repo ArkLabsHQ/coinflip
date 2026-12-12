@@ -1,7 +1,7 @@
 import type { Wallet } from '@arkade-os/sdk'
 import type { BeaconAdmission, BeaconReceiptEvidence } from 'arkade-coinflip/beacon-vault'
-import { timeOfRound } from '@arkade-os/spellbook/quicknet'
-import { gameForBet, MAX_BATCH, MIN_STAKE, verifyFlipReceipt, type FlipReceipt } from 'arkade-coinflip/beacon-market'
+import { timeOfRound } from '@arkade-os/spellbook/quicknet-clock'
+import { gameForBet, MAX_BATCH, MIN_STAKE, type FlipReceipt } from 'arkade-coinflip/beacon-market'
 
 type Observations = Pick<BeaconReceiptEvidence, 'headTxid' | 'orderedAt' | 'admittedAt'>
 export type WagerTimelineData = Observations & { round: number; drawAt: number }
@@ -28,6 +28,11 @@ function pending(orderTxid: string, details?: BeaconAdmission, observations?: Ob
   return { status: 'pending', admission, timeline: { headTxid, orderedAt, admittedAt, round, drawAt: timeOfRound(round) } }
 }
 
+export async function checkReceiptDraw(receipt: FlipReceipt) {
+  const { verifyFlipReceipt } = await import('arkade-coinflip/beacon-receipt')
+  return verifyFlipReceipt(receipt)
+}
+
 export async function lookupBeaconReceipt(input: string, wallet?: Wallet | null): Promise<ReceiptStatus> {
   const orderTxid = input.trim().toLowerCase()
   if (!/^[\da-f]{64}$/.test(orderTxid)) throw new Error('Enter the 64-character wager transaction ID.')
@@ -51,7 +56,7 @@ export async function lookupBeaconReceipt(input: string, wallet?: Wallet | null)
   if (result?.status === 'pending') return pending(orderTxid, result.admission, result.timeline)
   if (result?.status === 'refunded') return { status: 'refunded' }
   if (result?.status === 'settled' && result.receipt?.orderTxid === orderTxid &&
-      /^[\da-f]{64}$/.test(result.receipt.txid) && verifyFlipReceipt(result.receipt)) {
+      /^[\da-f]{64}$/.test(result.receipt.txid) && await checkReceiptDraw(result.receipt)) {
     return { status: 'settled', receipt: result.receipt }
   }
   throw new Error('The receipt could not be verified.')

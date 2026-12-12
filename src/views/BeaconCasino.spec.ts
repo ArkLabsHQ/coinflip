@@ -520,6 +520,26 @@ describe('Beacon casino', () => {
     } finally { visible.mockRestore() }
   })
 
+  it('upgrades an open receipt to indexed verification when the saved wallet connects', async () => {
+    const id = 'a'.repeat(64)
+    const fetch = vi.fn().mockResolvedValue(Response.json({ status: 'pending' }))
+    vi.stubGlobal('fetch', fetch)
+    connected.wallet.mockReturnValue(null)
+    const table = await mount(BeaconTableView, true, '/#receipt/' + id)
+    await vi.waitFor(() => expect(fetch).toHaveBeenCalledOnce())
+    table.store.state.ark.status = 'connecting'
+    await nextTick()
+    connected.wallet.mockReturnValue(wallet)
+    api.indexedTableReceipt.mockResolvedValueOnce('refunded')
+    table.store.state.ark.status = 'connected'
+    await vi.waitFor(() => expect(table.text()).toContain('A stake refund was reported'))
+    expect(api.indexedTableReceipt).toHaveBeenCalledWith(wallet, id, expect.any(Function), expect.any(Function))
+    table.store.state.wallet.publicKey = 'another-owner'
+    await nextTick()
+    expect(table.view.querySelector<HTMLInputElement>('#wager-lookup')?.value).toBe('')
+    expect(api.playTable).not.toHaveBeenCalled()
+  })
+
   it('opens a public receipt link without submitting or resuming a wager', async () => {
     const admission = { orderTxid: 'a'.repeat(64), round: 34_757_129, slot: 0, code: 1, stakeSats: 500 }
     const timeline = { headTxid: 'b'.repeat(64), orderedAt: 1797074742, admittedAt: 1797074746 }

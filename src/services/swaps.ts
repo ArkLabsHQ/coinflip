@@ -1,6 +1,5 @@
 import type { SwapClient, Swap, Outcome } from '@arkade-os/swap'
 import type { Wallet } from '@arkade-os/sdk'
-import { decode } from 'light-bolt11-decoder'
 import { hex } from '@scure/base'
 
 interface SwapSession {
@@ -116,15 +115,4 @@ export async function sendPayment(destination: string, amount?: number): Promise
   if (result.kind === 'swap') {
     await waitForSwap(client, result.swap.id, ['paid', 'claimed', 'filled'], AbortSignal.any([lifetime.signal, AbortSignal.timeout(120_000)]))
   }
-}
-
-/** BOLT11 amount is millisats; do not round a fractional sat into a different payment. */
-export function invoiceSats(invoice: string): number {
-  try {
-    const amount = decode(invoice.replace(/^lightning:/i, '')).sections.find(section => section.name === 'amount')
-    if (!amount || !('value' in amount)) return 0
-    const millisats = BigInt(String(amount.value))
-    if (millisats % 1000n !== 0n || millisats <= 0n || millisats > BigInt(Number.MAX_SAFE_INTEGER) * 1000n) return 0
-    return Number(millisats / 1000n)
-  } catch { return 0 }
 }

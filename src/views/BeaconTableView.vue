@@ -245,7 +245,6 @@
 
 <script setup lang="ts">
 import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, watch, ref, shallowRef } from 'vue'
-import CoinDuel from '@/components/arcade/CoinDuel.vue'
 import { useRouter } from 'vue-router'
 import { formatAmount, needsCoinRenewal, parseSats, useBeaconTable } from '@/composables/useBeaconTable'
 import { useRecentPlays } from '@/composables/useRecentPlays'
@@ -253,17 +252,18 @@ import { useWagerHistory } from '@/composables/useWagerHistory'
 import { useArcadeTicket } from '@/composables/useArcadeTicket'
 import type { BeaconAdmission, FlipReceipt } from '@/services/beaconTable'
 import RoundClock from '@/components/arcade/RoundClock.vue'
-import { lookupBeaconReceipt, type WagerTimelineData } from '@/services/beaconReceiptLookup'
+import { checkReceiptDraw, lookupBeaconReceipt, type WagerTimelineData } from '@/services/beaconReceiptLookup'
 import { usePracticeDraw } from '@/composables/usePracticeDraw'
 import { useWagerProof } from '@/composables/useWagerProof'
 import WagerTimeline from '@/components/arcade/WagerTimeline.vue'
-import { beaconStakeCapacity, gameForBet, maxBeaconFundingStake, maxBeaconStake, quoteBeaconBet, selectBeaconFunding, verifyFlipReceipt, type ArcadeGame } from 'arkade-coinflip/beacon-market'
+import { beaconStakeCapacity, gameForBet, maxBeaconFundingStake, maxBeaconStake, quoteBeaconBet, selectBeaconFunding, type ArcadeGame } from 'arkade-coinflip/beacon-market'
 import ArcadeStage from '@/components/arcade/ArcadeStage.vue'
 import GameIcon from '@/components/arcade/GameIcon.vue'
 import { games, menu, formatChance, formatRate, iconOf, wagerLabel, outcomeLabel } from '@/components/arcade/games'
 
 type Side = 'heads' | 'tails'
 
+const CoinDuel = defineAsyncComponent(() => import('@/components/arcade/CoinDuel.vue'))
 const WalletRenewal = defineAsyncComponent(() => import('@/components/arcade/WalletRenewal.vue'))
 
 const emit = defineEmits<{ 'open-wallet': [] }>()
@@ -534,7 +534,15 @@ function proofFields(item: FlipReceipt) {
 
 async function verifyProof(item: FlipReceipt) {
   const txid = item.orderTxid
-  if (!verifyFlipReceipt(item)) {
+  const request = { receipt: item, label: 'Checking the draw…' }
+  proofResult.value = request
+  const valid = await checkReceiptDraw(item).catch(() => undefined)
+  if (proofResult.value !== request) return
+  if (valid === undefined) {
+    proofResult.value = { receipt: item, label: 'Draw verification is unavailable. Try again.' }
+    return
+  }
+  if (!valid) {
     proofResult.value = { receipt: item, label: 'The receipt did not verify.' }
     return
   }
@@ -584,7 +592,14 @@ watch(lookupInput, () => {
   lookupFailed.value = false
 }, { flush: 'sync' })
 onBeforeUnmount(() => { lookupRevision++ })
-watch([wallet, table.owner], () => {
+watch([wallet, table.owner], ([active, owner], [previous, oldOwner]) => {
+  if (active && !previous && owner && owner === oldOwner && !personal.value && lookupPanel.value?.open) {
+    if (lookupBusy.value || lookupMessage.value) {
+      lookupBusy.value = false
+      void lookup()
+    }
+    return
+  }
   lookupRevision++
   lookupInput.value = lookupMessage.value = copied.value = ''
   lookupBusy.value = lookupFailed.value = false

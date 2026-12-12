@@ -4,7 +4,7 @@ import { createStore } from 'vuex'
 import { createMemoryHistory, createRouter } from 'vue-router'
 import WalletDrawer from './WalletDrawer.vue'
 
-vi.mock('@/services/swaps', () => ({ createLnDeposit: vi.fn(), waitForDeposit: vi.fn(), sendPayment: vi.fn(), invoiceSats: () => 0 }))
+vi.mock('@/services/swaps', () => ({ createLnDeposit: vi.fn(), waitForDeposit: vi.fn(), sendPayment: vi.fn() }))
 
 const cleanups = new Set<() => void>()
 beforeEach(() => vi.clearAllMocks())

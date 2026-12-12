@@ -27,7 +27,7 @@
 
 <script setup lang="ts">
 import { computed } from 'vue'
-import { QUICKNET, QUICKNET_RELAYS } from '@arkade-os/spellbook/quicknet'
+import { QUICKNET, QUICKNET_RELAYS } from '@arkade-os/spellbook/quicknet-clock'
 import type { TableStatus } from '@/services/beaconMarket'
 
 const props = defineProps<{

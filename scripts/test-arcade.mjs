@@ -4,6 +4,7 @@ import { setTimeout as wait } from 'node:timers/promises'
 import { stack, checkProject } from './beacon-regtest.mjs'
 import { fileURLToPath } from 'node:url'
 import { chromium } from 'playwright-core'
+import { encodeTicket } from 'arkade-coinflip/beacon-receipt'
 import { playVerifiedPractice } from './test-arcade-draws.mjs'
 
 const port = Number(process.env.COINFLIP_BEACON_PORT || 49113)
@@ -73,7 +74,13 @@ async function settlementNotice() {
   const snapshot = vault.snapshot
   assert(snapshot?.outpoint, 'Expected a funded local vault')
   const issue = { status: 'delayed', settlementIssue: 'unsupported-proof' }
-  const funded = { ...snapshot, phase: 'funded', batch: { round: 34757129 } }
+  const stake = 500
+  const script = Uint8Array.of(0x51, 32, ...new Uint8Array(32).fill(1))
+  const ticket = encodeTicket(script, stake, 'heads', 1797074751, new Uint8Array(16))
+  const funded = {
+    ...snapshot, phase: 'funded', valueSats: String(BigInt(snapshot.valueSats) + BigInt(stake)),
+    batch: { round: 34757129, ticketsHex: Buffer.from(ticket).toString('hex') },
+  }
   let state = { ...vault, ...issue, snapshot: funded }
   await page.route(app + '/api/beacon', route => route.fulfill({ json: state }))
   try {
@@ -82,6 +89,10 @@ async function settlementNotice() {
     await notice.waitFor()
     assert(await button(page, 'Live').isDisabled())
     assert(await page.evaluate(() => document.documentElement.scrollWidth) <= width, 'Settlement notice overflows')
+    state = { ...state, snapshot: { ...funded, valueSats: snapshot.navSats } }
+    await page.reload({ waitUntil: 'domcontentloaded' })
+    await page.getByText('The pending stakes could not be reconciled.', { exact: false }).waitFor()
+    assert(await button(page, 'Live').isDisabled())
     state = { ...vault, ...issue, snapshot: { ...snapshot, phase: 'idle', batch: null, readyForOperations: true } }
     await page.reload({ waitUntil: 'domcontentloaded' })
     await page.waitForFunction(() => [...document.querySelectorAll('button')]

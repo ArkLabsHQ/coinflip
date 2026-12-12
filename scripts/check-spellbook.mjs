@@ -6,6 +6,21 @@ import { createRequire } from 'node:module'
 const require = createRequire(import.meta.url)
 const receiptModule = 'arkade-coinflip/beacon-receipt'
 const beforeReceipt = new Set(Object.keys(require.cache))
+const clockModule = '@arkade-os/spellbook/quicknet-clock'
+const marketModule = 'arkade-coinflip/beacon-market'
+for (const clock of [await import(clockModule), require(clockModule)]) {
+  assert.equal(clock.futureRound(1797074746, 3), 34757129)
+  assert.equal(clock.timeOfRound(34757129), 1797074751)
+  assert.equal(clock.roundAt(1797074751), 34757129)
+  assert.equal(clock.quicknetOrderTiming(34757129, {}).settledAt, null)
+}
+assert.deepEqual(Object.keys(require.cache).filter(path => !beforeReceipt.has(path) && /@noble|@scure/.test(path)), [])
+for (const market of [await import(marketModule), require(marketModule)]) {
+  assert.equal(market.gameForBet(0), 'coin')
+  assert.equal(market.maxBeaconFundingStake([1000], 1000), 1000)
+  assert.equal(market.settlementDelayed(34757129, 1797074763000), true)
+}
+assert.deepEqual(Object.keys(require.cache).filter(path => /bls12-381|beacon-receipt\.js$/.test(path)), [])
 const receipt = {
   round: 34_740_468, slot: 0, edgeBps: 100, code: 1, roll: 34, stakeSats: 1000, payoutSats: 0,
   side: 'tails', result: 'heads',
@@ -24,12 +39,6 @@ for (const { verifyFlipReceipt, verifyTableReceipt } of receiptApis) {
   for (const change of [{ roll: 35 }, { stakeSats: 999 }, { payoutSats: 1 }, { signature: '00' + receipt.signature.slice(2) }]) {
     assert.equal(verifyFlipReceipt({ ...receipt, ...change }), false)
   }
-}
-const marketModule = 'arkade-coinflip/beacon-market'
-for (const market of [await import(marketModule), require(marketModule)]) {
-  assert.equal(market.gameForBet(0), 'coin')
-  assert.equal(market.maxBeaconFundingStake([1000], 1000), 1000)
-  assert.equal(market.verifyFlipReceipt(receipt), true)
 }
 const receiptDependencies = Object.keys(require.cache).filter(path => !beforeReceipt.has(path))
 assert.ok(receiptDependencies.some(path => path === require.resolve(receiptModule)))

@@ -100,6 +100,7 @@ import { useStore } from 'vuex'
 import { useRoute, useRouter } from 'vue-router'
 import { setupDestination } from '@/router/guard'
 import { copyToClipboard } from '@/utils/clipboard'
+import { createWalletKeys, restoreWalletKeys } from '@/utils/walletKeys'
 import {
   isCredentialBackupSupported,
   saveWalletToBrowser,
@@ -129,7 +130,7 @@ export default defineComponent({
     const savedToBrowser = ref(false)
 
     async function createWallet() {
-      await store.dispatch('createNewWallet')
+      await store.dispatch('saveWallet', createWalletKeys())
       // New wallets are mnemonic-backed; show the recovery phrase as the backup.
       newPrivateKey.value = store.getters.walletMnemonic
       showPrivateKey.value = true
@@ -137,7 +138,7 @@ export default defineComponent({
 
     async function restoreWallet() {
       try {
-        await store.dispatch('restoreWallet', privateKey.value)
+        await store.dispatch('saveWallet', restoreWalletKeys(privateKey.value))
         router.push(destination.value)
       } catch {
         error.value = 'Invalid recovery phrase or key'

@@ -300,6 +300,16 @@ describe('Beacon server lifecycle', () => {
       return undefined
     })
     await request(publicApi).get('/api/beacon/receipts/' + orderTxid).expect(200, { status: 'pending', admission })
+    const timeline = { headTxid: snapshot.outpoint.txid, orderedAt: 1797074742, admittedAt: 1797074746 }
+    jest.mocked(recoverBeaconReceipt).mockImplementationOnce(async (_client, _d, _id, report, observe) => {
+      observe?.({
+        ...admission, ...timeline, admissionTxid: 'cc'.repeat(32), settlementTxid: null, settledAt: null,
+        drawAt: 1797074751, orderToAdmissionSec: 4, admissionToDrawSec: 5, drawToSettlementSec: null, orderToSettlementSec: null,
+      })
+      report?.({ phase: 'admitted', round, headTxid: snapshot.outpoint.txid, admission })
+      return undefined
+    })
+    await request(publicApi).get('/api/beacon/receipts/' + orderTxid).expect(200, { status: 'pending', admission, timeline })
     expect(await receipts.recent()).toEqual([])
     jest.mocked(recoverBeaconReceipt).mockResolvedValueOnce(receipt)
     await request(publicApi).get('/api/beacon/receipts/' + orderTxid).expect(200, { status: 'settled', receipt })

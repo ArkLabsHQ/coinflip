@@ -7,6 +7,7 @@ vi.mock('./beaconTable', () => ({ indexedTableReceipt: vi.fn() }))
 
 const orderTxid = 'ab'.repeat(32)
 const admission = { orderTxid, round: 34757129, slot: 1, code: 0, stakeSats: 500 }
+const timeline = { headTxid: 'cc'.repeat(32), orderedAt: 1797074742, admittedAt: 1797074746 }
 
 afterEach(() => {
   vi.unstubAllGlobals()
@@ -27,6 +28,22 @@ describe('pending receipt lookup', () => {
     'rejects inconsistent public admission metadata %j', async patch => {
       vi.stubGlobal('fetch', async () => Response.json({ status: 'pending', admission: { ...admission, ...patch } }))
       await expect(lookupBeaconReceipt(orderTxid)).rejects.toThrow()
+    },
+  )
+
+  it('derives the schedule from the round and excludes unverified fields from the timeline', async () => {
+    vi.stubGlobal('fetch', async () => Response.json({
+      status: 'pending', admission, timeline: { ...timeline, drawAt: 99, settledAt: 100, payoutSats: 990, proof: 'verified' },
+    }))
+    expect(await lookupBeaconReceipt(orderTxid)).toEqual({
+      status: 'pending', admission, timeline: { ...timeline, round: admission.round, drawAt: 1797074751 },
+    })
+  })
+
+  it.each([{ headTxid: 'wrong' }, { orderedAt: 0 }, { admittedAt: '100' }, { orderedAt: 1.5 }])(
+    'rejects malformed indexed dates and head IDs %j', async patch => {
+      vi.stubGlobal('fetch', async () => Response.json({ status: 'pending', admission, timeline: { ...timeline, ...patch } }))
+      await expect(lookupBeaconReceipt(orderTxid)).rejects.toThrow('Invalid wager timeline')
     },
   )
 

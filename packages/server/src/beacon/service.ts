@@ -1,7 +1,7 @@
 import { arkade, type Wallet } from '@arkade-os/sdk'
 import { readPoolActivity } from 'arkade-coinflip/dist/pool-activity.js'
 import type { PoolGameDescriptor, PoolGameSnapshot } from 'arkade-coinflip'
-import { executeBeaconStep, recoverBeaconReceipt, settlementDelayed, type BeaconAdmission, type BeaconSettlementAttempt, type FlipReceipt } from 'arkade-coinflip/dist/beacon-vault.js'
+import { executeBeaconStep, recoverBeaconReceipt, settlementDelayed, type BeaconAdmission, type BeaconReceiptEvidence, type BeaconSettlementAttempt, type FlipReceipt } from 'arkade-coinflip/dist/beacon-vault.js'
 import { registerBeaconRenewals, type BeaconExecutorConfig } from 'arkade-coinflip/dist/beacon-executor.js'
 import type { PoolAdapter } from '../pool/adapter.js'
 import type { SQLitePoolRepository } from '../pool/repository.js'
@@ -20,7 +20,7 @@ export interface BeaconPublicState {
 
 export type BeaconReceiptState =
   | { status: 'settled'; receipt: FlipReceipt }
-  | { status: 'pending'; admission?: BeaconAdmission }
+  | { status: 'pending'; admission?: BeaconAdmission; timeline?: Pick<BeaconReceiptEvidence, 'orderedAt' | 'admittedAt' | 'headTxid'> }
   | { status: 'refunded' }
 
 export class BeaconService {
@@ -126,10 +126,19 @@ export class BeaconService {
     const descriptor = await this.descriptor()
     if (!descriptor) return { status: 'pending' }
     let admission: BeaconAdmission | undefined
+    let evidence: BeaconReceiptEvidence | undefined
     const recovered = await recoverBeaconReceipt(await this.connect(), descriptor, orderTxid, event => {
       if (event.admission?.orderTxid === orderTxid) admission = event.admission
+    }, observed => {
+      if (observed.orderTxid === orderTxid && !observed.settlementTxid) evidence = observed
     })
-    if (!recovered) return { status: 'pending', admission }
+    if (!recovered) {
+      if (evidence && admission && evidence.round === admission.round && evidence.slot === admission.slot) {
+        const { orderedAt, admittedAt, headTxid } = evidence
+        return { status: 'pending', admission, timeline: { orderedAt, admittedAt, headTxid } }
+      }
+      return { status: 'pending', admission }
+    }
     if (recovered === 'refunded') return { status: 'refunded' }
     await this.receipts.save([recovered])
     return { status: 'settled', receipt: recovered }

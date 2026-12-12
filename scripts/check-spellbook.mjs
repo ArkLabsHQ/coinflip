@@ -39,7 +39,7 @@ assert.equal(require('arkade-coinflip/beacon-vault').verifyFlipReceipt, receiptA
 
 const name = '@arkade-os/spellbook'
 const entrypoints = {
-  quicknet: ['verifyQuicknet', 'createQuicknetVerifier', 'deriveQuicknetDraw', 'fetchRound', 'QuicknetProofUnavailableError'],
+  quicknet: ['verifyQuicknet', 'createQuicknetVerifier', 'deriveQuicknetDraw', 'fetchRound', 'QuicknetProofUnavailableError', 'quicknetOrderTiming'],
   'token-vault': ['quoteVaultDeposit', 'quoteVaultWithdrawal', 'summarizeVaultActivity', 'assertVaultActivityTotals'],
   'beacon-order': ['encodeBeaconTicket', 'decodeBeaconTicket', 'encodeBeaconBatch', 'decodeBeaconBatch', 'identifyBeaconAdmission', 'planBeaconSettlement', 'assertBeaconSettlement', 'createTxidBatchReader'],
   renewal: ['registerExecutorRenewals', 'buildExecutorRenewalTemplate', 'traceRenewalChain', 'traceRenewalOrigin'],
@@ -50,6 +50,15 @@ for (const [path, primitives] of Object.entries(entrypoints)) {
   const id = name + '/' + path
   for (const api of [await import(id), require(id)]) {
     for (const key of primitives) assert.equal(typeof api[key], 'function', id + '.' + key)
+    if (path === 'quicknet') {
+      const observed = api.quicknetOrderTiming(34757129, {
+        order: new Date('2026-12-12T11:25:42Z'), admission: new Date('2026-12-12T11:25:46Z'),
+      })
+      assert.equal(observed.drawAt, 1797074751)
+      assert.equal(observed.orderToAdmissionSec, 4)
+      assert.equal(observed.admissionToDrawSec, 5)
+      assert.equal(observed.orderToSettlementSec, null)
+    }
     if (path === 'token-vault') {
       const totals = api.summarizeVaultActivity([
         { navSats: 100000n, supply: 100000n, lockedStakeSats: 0n },

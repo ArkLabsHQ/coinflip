@@ -434,7 +434,7 @@ describe('Beacon casino', () => {
     await vi.waitFor(() => expect(table.text()).toContain('Verified the signature, ticket, draw and settlement outputs.'))
     expect(table.view.querySelectorAll('.casino-receipts details')).toHaveLength(1)
     expect(table.text()).not.toContain('9,999 sats')
-    expect(api.indexedTableReceipt).toHaveBeenCalledWith(wallet, receipt.orderTxid, expect.any(Function))
+    expect(api.indexedTableReceipt).toHaveBeenCalledWith(wallet, receipt.orderTxid, expect.any(Function), expect.any(Function))
     await table.submit('Verify the draw')
     await vi.waitFor(() => expect(table.text()).toContain('does not match an indexed settlement'))
   })
@@ -465,7 +465,31 @@ describe('Beacon casino', () => {
       expect(table.view.querySelector('.arcade-stage')?.classList.contains('is-drawing')).toBe(false)
       expect(table.button('Resume pending wager')?.disabled).toBe(false)
       expect(table.button('View result')).toBeUndefined()
+      api.indexedTableReceipt.mockImplementationOnce(async (_wallet, _order, onAdmission, observe) => {
+        observe({ ...admission, headTxid: 'b'.repeat(64), orderedAt: 1797074742, admittedAt: 1797074746 })
+        onAdmission(admission)
+      })
+      await table.submit('Check draw proof')
+      await vi.waitFor(() => expect(table.view.querySelectorAll('.wager-timeline time')).toHaveLength(3))
+      expect(table.view.querySelector<HTMLDetailsElement>('.casino-lookup')?.open).toBe(true)
+      expect(api.playTable).not.toHaveBeenCalled()
+      expect(api.resumeTable).not.toHaveBeenCalled()
+      table.amount('wager-lookup', 'b'.repeat(64))
+      await nextTick()
+      expect(table.view.querySelector('.wager-timeline')).toBeNull()
     } finally { visible.mockRestore() }
+  })
+
+  it('opens a public receipt link without submitting or resuming a wager', async () => {
+    const admission = { orderTxid: 'a'.repeat(64), round: 34_757_129, slot: 0, code: 1, stakeSats: 500 }
+    const timeline = { headTxid: 'b'.repeat(64), orderedAt: 1797074742, admittedAt: 1797074746 }
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce(Response.json({ status: 'pending', admission, timeline })))
+    const table = await mount(BeaconTableView, false, '/#receipt/' + admission.orderTxid)
+    await vi.waitFor(() => expect(table.view.querySelectorAll('.wager-timeline time')).toHaveLength(3))
+    expect(table.view.querySelector<HTMLDetailsElement>('.casino-lookup')?.open).toBe(true)
+    expect(table.button('Copy receipt link')).toBeDefined()
+    expect(api.playTable).not.toHaveBeenCalled()
+    expect(api.resumeTable).not.toHaveBeenCalled()
   })
 
   it('distinguishes reported pending admission from a settled receipt in guest lookup', async () => {

@@ -155,6 +155,7 @@ it('settles six mixed arcade games, enforces exposure and admits a live wager ah
       expect(calls[0][0]).not.toHaveProperty('receipt')
       expect(calls[0][0].admission).not.toHaveProperty('payoutSats')
     }
+    let activeHead = accepted.txid
     if (process.env.BEACON_TEST_RENEWAL === '1') {
       let renewal: PoolRenewalJournal | undefined
       const renewed = await renewPool(b, descriptor, {
@@ -163,6 +164,7 @@ it('settles six mixed arcade games, enforces exposure and admits a live wager ah
       expect(renewed.snapshot.batch).toEqual(funded.state.batch)
       expect(renewed.snapshot.admittedAt).toBeUndefined()
       expect(renewed.nextHead.txid).not.toBe(funded.coin.txid)
+      activeHead = renewed.nextHead.txid
     }
 
     const drawAtMs = timeOfRound(acceptedRound) * 1000
@@ -223,7 +225,17 @@ it('settles six mixed arcade games, enforces exposure and admits a live wager ah
         expect(txPages).toHaveBeenCalledTimes(coinPages.mock.calls.length - 1)
         return page
       })
-      expect(await Promise.all(ids.map(id => read(descriptor, id)))).toEqual(settled.receipts)
+      const observed = ids.map(() => jest.fn())
+      expect(await Promise.all(ids.map((id, slot) => read(descriptor, id, undefined, observed[slot])))).toEqual(settled.receipts)
+      for (const [slot, observer] of observed.entries()) {
+        expect(observer).toHaveBeenCalledTimes(1)
+        expect(observer.mock.calls[0][0]).toMatchObject({
+          orderTxid: ids[slot], slot, round: acceptedRound, admissionTxid: accepted.txid, headTxid: activeHead,
+          settlementTxid: settled.txid, orderedAt: expect.any(Number), admittedAt: poolGameSnapshot(funded).admittedAt,
+          drawAt: timeOfRound(acceptedRound), settledAt: expect.any(Number),
+        })
+        observer.mockClear()
+      }
       if (standard) {
         expect(coinPages).toHaveBeenCalledTimes(3)
         expect(txPages).toHaveBeenCalledTimes(2)
@@ -240,7 +252,8 @@ it('settles six mixed arcade games, enforces exposure and admits a live wager ah
           coinPages.mockResolvedValueOnce(orders).mockResolvedValueOnce(admissions)
             .mockResolvedValueOnce(missing === 'output' ? { vtxos: [] } : settlements)
           txPages.mockResolvedValueOnce(sources).mockResolvedValueOnce({ txs })
-          expect(await Promise.all(ids.map(id => read(descriptor, id)))).toEqual(ids.map(() => undefined))
+          expect(await Promise.all(ids.map((id, slot) => read(descriptor, id, undefined, observed[slot])))).toEqual(ids.map(() => undefined))
+          for (const observer of observed) expect(observer).not.toHaveBeenCalled()
         }
         expect(await Promise.all(ids.map(id => read(descriptor, id)))).toEqual(settled.receipts)
       }
@@ -294,8 +307,15 @@ it('settles six mixed arcade games, enforces exposure and admits a live wager ah
     const txReads = jest.spyOn(b.indexerProvider, 'getVirtualTxs')
     const coinReads = jest.spyOn(b.indexerProvider, 'getVtxos')
     try {
-      const progress = jest.fn()
-      expect(await recoverBeaconReceipt(bettorB, descriptor, queued, progress)).toBeUndefined()
+      const progress = jest.fn(), observed = jest.fn()
+      expect(await recoverBeaconReceipt(bettorB, descriptor, queued, progress, observed)).toBeUndefined()
+      expect(observed).toHaveBeenCalledTimes(1)
+      expect(observed.mock.calls[0][0]).toMatchObject({
+        orderTxid: queued, slot: 0, admissionTxid: admission.txid, headTxid: admission.txid,
+        round: queuedRound, orderedAt: expect.any(Number), admittedAt: poolGameSnapshot(queuedHead).admittedAt,
+        drawAt: timeOfRound(queuedRound), settlementTxid: null, settledAt: null, orderToSettlementSec: null,
+      })
+      expect(observed.mock.calls[0][0]).not.toHaveProperty('payoutSats')
       expect(progress).toHaveBeenCalledTimes(1)
       expect(progress.mock.calls[0][0]).toMatchObject({
         phase: 'admitted', round: queuedRound, headTxid: admission.txid,

@@ -16,6 +16,7 @@
       </button>
       <p v-if="savedAdmission" class="saved-wager-admission" role="status">
         <strong>Awaiting settlement</strong><span>{{ admissionLabel(savedAdmission) }}</span>
+        <button type="button" class="casino-text-button" :disabled="lookupBusy" @click="inspectOrder(savedAdmission.orderTxid)">Check draw proof</button>
       </p>
       <code>{{ status.pending }}</code>
       <p>{{ observing ? 'Checking automatically. You can play in Practice.' : 'Resume to check this wager without placing another.' }}</p>
@@ -217,7 +218,7 @@
       </p>
       <p v-else-if="!receipts.length" class="casino-empty">Verified draws will appear here with their round and transaction details.</p>
       <p v-if="copied" class="casino-muted casino-copy-status" aria-live="polite">{{ copied }}</p>
-      <details v-show="!personal" class="casino-lookup">
+      <details ref="lookupPanel" v-show="!personal" class="casino-lookup" @toggle="lookupExpanded = !!lookupPanel?.open">
         <summary>Find a receipt by transaction ID</summary>
         <form @submit.prevent="lookup">
           <label for="wager-lookup">Wager transaction ID</label>
@@ -225,6 +226,8 @@
           <button type="submit" class="casino-secondary" :disabled="lookupBusy || !lookupInput.trim()">{{ lookupBusy ? 'Looking up…' : 'Find receipt' }}</button>
         </form>
         <p v-if="lookupMessage" class="casino-message" :class="{ 'is-error': lookupFailed }" role="status">{{ lookupMessage }}</p>
+        <button v-if="timeline" type="button" class="casino-text-button" @click="copyReceiptLink">Copy receipt link</button>
+        <WagerTimeline v-if="timeline" :timeline="timeline" :proof="roundProof" :rejected="proofRejected" />
       </details>
     </section>
     <CoinDuel v-if="showDuel" :initial-side="side === 'heads' ? 0 : 1" @close="closeDuel" />
@@ -232,7 +235,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, defineAsyncComponent, onBeforeUnmount, watch, ref, shallowRef } from 'vue'
+import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, watch, ref, shallowRef } from 'vue'
 import CoinDuel from '@/components/arcade/CoinDuel.vue'
 import { useRouter } from 'vue-router'
 import { formatAmount, needsCoinRenewal, parseSats, useBeaconTable } from '@/composables/useBeaconTable'
@@ -241,7 +244,9 @@ import { useWagerHistory } from '@/composables/useWagerHistory'
 import { useArcadeTicket } from '@/composables/useArcadeTicket'
 import type { BeaconAdmission, FlipReceipt } from '@/services/beaconTable'
 import RoundClock from '@/components/arcade/RoundClock.vue'
-import { lookupBeaconReceipt } from '@/services/beaconReceiptLookup'
+import { lookupBeaconReceipt, type WagerTimelineData } from '@/services/beaconReceiptLookup'
+import { useWagerProof } from '@/composables/useWagerProof'
+import WagerTimeline from '@/components/arcade/WagerTimeline.vue'
 import { beaconStakeCapacity, gameForBet, maxBeaconFundingStake, maxBeaconStake, quoteBeaconBet, selectBeaconFunding, verifyFlipReceipt, winsBeaconBet, type ArcadeGame } from 'arkade-coinflip/beacon-market'
 import ArcadeStage from '@/components/arcade/ArcadeStage.vue'
 import GameIcon from '@/components/arcade/GameIcon.vue'
@@ -551,17 +556,62 @@ async function verifyProof(item: FlipReceipt) {
 }
 
 let lookupRevision = 0
+const lookupPanel = ref<HTMLDetailsElement>()
+const lookupExpanded = ref(false)
+const inspecting = computed(() => lookupExpanded.value && !personal.value)
+const timeline = shallowRef<WagerTimelineData>()
+const roundProof = useWagerProof(timeline, inspecting)
+const proofRejected = computed(() => !!timeline.value && timeline.value.headTxid === status.value?.poolHead &&
+  timeline.value.round === status.value.draw?.round && status.value.draw.issue === 'unsupported-proof')
+
+// Recheck on a new head, including renewal. Only a new receipt can replace
+// the pending state, even if the relay proof is already verified.
+watch([() => status.value?.poolHead, inspecting], ([head, open]) => {
+  if (open && head && timeline.value && head !== timeline.value.headTxid && !lookupBusy.value) void lookup()
+})
+watch(lookupInput, () => {
+  timeline.value = undefined
+  lookupMessage.value = ''
+  lookupFailed.value = false
+}, { flush: 'sync' })
+onBeforeUnmount(() => { lookupRevision++ })
 watch([wallet, table.owner], () => {
   lookupRevision++
   lookupInput.value = lookupMessage.value = copied.value = ''
   lookupBusy.value = lookupFailed.value = false
   lookedUp.value = proofResult.value = undefined
+  timeline.value = undefined
 })
+
+watch(() => router.currentRoute.value.hash, async hash => {
+  const match = /^#receipt\/([a-f0-9]{64})$/i.exec(hash)
+  if (!match) return
+  await nextTick()
+  if (router.currentRoute.value.hash === hash) void inspectOrder(match[1].toLowerCase())
+}, { immediate: true, flush: 'post' })
+
+function copyReceiptLink() {
+  return copy(window.location.origin + '/#receipt/' + lookupInput.value.trim().toLowerCase(), 'Receipt link')
+}
+
+async function inspectOrder(orderTxid: string) {
+  if (!lookupPanel.value || !/^[a-f0-9]{64}$/.test(orderTxid)) return
+  lookupRevision++
+  lookupBusy.value = false
+  personal.value = false
+  lookupInput.value = orderTxid
+  lookupPanel.value.open = true
+  const result = lookup()
+  await nextTick()
+  lookupPanel.value?.scrollIntoView?.({ block: 'center' })
+  await result
+}
 
 async function lookup() {
   if (lookupBusy.value) return
   const revision = ++lookupRevision
   lookupBusy.value = true
+  timeline.value = undefined
   lookupMessage.value = ''
   lookupFailed.value = false
   lookedUp.value = undefined
@@ -574,6 +624,7 @@ async function lookup() {
       lookedUp.value = result.receipt
       lookupMessage.value = connected ? 'Indexed settlement verified.' : 'Draw verified. Connect a wallet to check settlement.'
     } else if (result.status === 'pending' && result.admission?.orderTxid === orderTxid) {
+      timeline.value = result.timeline
       lookupMessage.value = 'Awaiting settlement · ' + admissionLabel(result.admission) +
         (connected ? '' : ' (reported by the pool)')
     } else {

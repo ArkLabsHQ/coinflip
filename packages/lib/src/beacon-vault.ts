@@ -7,7 +7,7 @@ import { assertBeaconSettlement, createTxidBatchReader, encodeBeaconBatch, decod
 import { traceRenewalChain, traceRenewalOrigin } from '@arkade-os/spellbook/renewal'
 import { selectWagerBatch, selectWagerBatchFromPages, type WagerCandidate } from '@arkade-os/spellbook/odds'
 import { selectBeaconFunding, settlementDelayed } from './beacon-market'
-import { futureRound, quicknetRandomness, QuicknetProofUnavailableError, timeOfRound, type QuicknetFetchOptions } from './beacon'
+import { futureRound, quicknetOrderTiming, quicknetRandomness, QuicknetProofUnavailableError, timeOfRound, type QuicknetFetchOptions } from './beacon'
 import {
   assetFields, createPoolGameVault, poolGamePositionFromSource, poolGameSnapshot, poolInputPolicy, poolStatePackets, readPoolGamePosition, readPoolGamePositionAt,
   signPoolWalletStage, submitPoolWalletStage, verifyPoolBootstrap, type PoolBootstrapStage,
@@ -327,9 +327,17 @@ export type BeaconAdmission = Pick<FlipReceipt, 'orderTxid' | 'round' | 'slot' |
 /** Admission identifies the funded order. Only a settled receipt proves an outcome. */
 export type BeaconReceiptProgress = { phase: 'admitted' | 'verifying'; round: number; admission?: BeaconAdmission; headTxid?: string }
 
+/** One proof read. Renewal changes the current head, never the original admission time. */
+export type BeaconReceiptEvidence = BeaconAdmission & ReturnType<typeof quicknetOrderTiming> & {
+  admissionTxid: string
+  headTxid: string
+  settlementTxid: string | null
+}
+type ObserveReceipt = (evidence: BeaconReceiptEvidence) => void
+
 export async function recoverBeaconReceipt(client: Client, descriptor: PoolGameDescriptor, orderTxid: string,
-  report?: (progress: BeaconReceiptProgress) => void): Promise<FlipReceipt | 'refunded' | undefined> {
-  return createBeaconReceiptReader(client)(descriptor, orderTxid, report)
+  report?: (progress: BeaconReceiptProgress) => void, observe?: ObserveReceipt): Promise<FlipReceipt | 'refunded' | undefined> {
+  return createBeaconReceiptReader(client)(descriptor, orderTxid, report, observe)
 }
 
 type ReceiptVault = PoolGameDescriptor | ((orderScript: string) => Promise<PoolGameDescriptor>)
@@ -341,10 +349,10 @@ export function createBeaconReceiptReader(client: Client, payoutScripts?: Readon
     const { vtxos } = await index(client).getVtxos({ outpoints: ids.map(txid => ({ txid, vout: 0 })), spendableOnly: false })
     return vtxos.filter(coin => coin.vout === 0)
   }, coin => coin.txid, 24)
-  return async (vault: ReceiptVault, orderTxid: string, report?: (progress: BeaconReceiptProgress) => void) => {
+  return async (vault: ReceiptVault, orderTxid: string, report?: (progress: BeaconReceiptProgress) => void, observe?: ObserveReceipt) => {
     if (!/^[0-9a-f]{64}$/.test(orderTxid)) throw new Error('Invalid order ID')
     try {
-      return await indexedReceipt(client, vault, orderTxid, load, readTx, payoutScripts, report)
+      return await indexedReceipt(client, vault, orderTxid, load, readTx, payoutScripts, report, observe)
     } catch (error) {
       // A renewal can be marked spent before its replacement is visible.
       if (error instanceof PendingRenewal) return undefined
@@ -355,7 +363,8 @@ export function createBeaconReceiptReader(client: Client, payoutScripts?: Readon
 
 async function indexedReceipt(client: Client, resolve: ReceiptVault, orderTxid: string,
   load: (txid: string) => Promise<VirtualCoin | undefined>, readTx: ReturnType<typeof transactionReader>,
-  payoutScripts?: ReadonlySet<string>, report?: (progress: BeaconReceiptProgress) => void): Promise<FlipReceipt | 'refunded' | undefined> {
+  payoutScripts?: ReadonlySet<string>, report?: (progress: BeaconReceiptProgress) => void,
+  observe?: ObserveReceipt): Promise<FlipReceipt | 'refunded' | undefined> {
   const first = await load(orderTxid)
   if (!first) return undefined
   const descriptor = typeof resolve === 'function' ? await resolve(first.script) : resolve
@@ -382,12 +391,8 @@ async function indexedReceipt(client: Client, resolve: ReceiptVault, orderTxid: 
   }
   const head = await traverseRenewals(client, descriptor, initial, true)
   const spent = head.coin as VirtualCoin
-  if (!spent?.arkTxId) {
-    if (!report) return undefined
-    // The ticket alone can be copied. Match its actual input at the committed slot
-    // before showing any information about a pending wager.
-    const checkpoints = await readCheckpoints(admission, tickets.length, readTx)
-    if (!checkpoints.every((tx): tx is Transaction => !!tx)) return undefined
+  // Match the exact input even when two orders copied the same ticket bytes.
+  const identify = (checkpoints: Transaction[]): BeaconAdmission => {
     if (admission.inputsLength !== tickets.length + 1 ||
         checkpoints.some((_, slot) => admission.getInput(slot + 1).index !== 0)) throw new Error('Invalid admission inputs')
     const fields = identifyBeaconAdmission(tickets, ticket, hex.decode(order.txid), script, checkpoints)
@@ -395,8 +400,21 @@ async function indexedReceipt(client: Client, resolve: ReceiptVault, orderTxid: 
     if (decodeArcadeTicket(ticket).stakeSats !== first.value || order.value !== first.value ||
         output.amount !== BigInt(first.value) || !output.script || hex.encode(output.script) !== first.script ||
         first.assets?.length || order.assets?.length) throw new Error('Admission differs from the original order')
-    report({ phase: 'admitted', round: batch.round, headTxid: head.coin.txid,
-      admission: { orderTxid, round: batch.round, ...fields } })
+    return { orderTxid, round: batch.round, ...fields }
+  }
+  const evidence = (details: BeaconAdmission, settlement?: VirtualCoin): BeaconReceiptEvidence => ({
+    ...details, admissionTxid: admission.id, headTxid: head.coin.txid, settlementTxid: settlement?.txid ?? null,
+    ...quicknetOrderTiming(batch.round, {
+      order: first.createdAt, admission: indexed.createdAt, settlement: settlement?.createdAt,
+    }),
+  })
+  if (!spent?.arkTxId) {
+    if (!report && !observe) return undefined
+    const checkpoints = await readCheckpoints(admission, tickets.length, readTx)
+    if (!checkpoints.every((tx): tx is Transaction => !!tx)) return undefined
+    const details = identify(checkpoints)
+    observe?.(evidence(details))
+    report?.({ phase: 'admitted', round: batch.round, headTxid: head.coin.txid, admission: details })
     return undefined
   }
   report?.({ phase: 'admitted', round: batch.round })
@@ -404,9 +422,14 @@ async function indexedReceipt(client: Client, resolve: ReceiptVault, orderTxid: 
   const [indexedSettlement, settlement, checkpoints] = await Promise.all([
     load(spent.arkTxId), readTx(spent.arkTxId), readCheckpoints(admission, tickets.length, readTx),
   ])
-  if (!indexedSettlement || !settlement || checkpoints.some(checkpoint => !checkpoint)) return undefined
+  if (!indexedSettlement || !settlement || !checkpoints.every((tx): tx is Transaction => !!tx)) return undefined
   const record = (await receipts(client, descriptor, head, settlement, checkpoints)).find(r => r.orderTxid === order.txid)
   if (!record || record.ticketHex !== hex.encode(ticket)) throw new Error('Ticket is missing from settlement')
+  if (observe) {
+    const details = identify(checkpoints)
+    if (record.slot !== details.slot) throw new Error('Settlement slot differs from admission')
+    observe(evidence(details, indexedSettlement))
+  }
   return { ...record, orderTxid }
 }
 

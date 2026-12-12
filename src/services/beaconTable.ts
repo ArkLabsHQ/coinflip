@@ -3,7 +3,7 @@ import { hex } from '@scure/base'
 import { timeOfRound } from '@arkade-os/spellbook/quicknet'
 import {
   beaconOrderContract, createBeaconReceiptReader, executeBeaconStep, MAX_BEACON_FUNDING_INPUTS, recoverBeaconReceipt, refundExpiredBeaconOrder, settlementDelayed, stageBeaconOrder, verifyFlipReceipt,
-  type BeaconAdmission, type BeaconSettlementAttempt, type FlipReceipt, type Side,
+  type BeaconAdmission, type BeaconReceiptEvidence, type BeaconSettlementAttempt, type FlipReceipt, type Side,
 } from 'arkade-coinflip/beacon-vault'
 import {
   createPoolGameVault, readPoolSnapshot, submitPoolWalletStage, verifyPoolBootstrap,
@@ -360,13 +360,14 @@ function checkedReceipt(orderTxid: string, receipt: FlipReceipt | 'refunded' | u
   return receipt
 }
 
-export async function indexedTableReceipt(wallet: Wallet, orderTxid: string, onAdmission?: (admission: BeaconAdmission) => void) {
+export async function indexedTableReceipt(wallet: Wallet, orderTxid: string, onAdmission?: (admission: BeaconAdmission) => void,
+  observe?: (evidence: BeaconReceiptEvidence) => void) {
   const client = await connect(wallet)
   try {
     const resolve = receiptVaultResolver(wallet, client, await orderKey(wallet), false)
     return checkedReceipt(orderTxid, await createBeaconReceiptReader(client)(resolve, orderTxid, onAdmission ? event => {
       if (event.admission?.orderTxid === orderTxid) onAdmission(event.admission)
-    } : undefined))
+    } : undefined, observe))
   } finally { client.dispose() }
 }
 

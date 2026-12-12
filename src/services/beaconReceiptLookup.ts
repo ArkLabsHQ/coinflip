@@ -1,20 +1,31 @@
 import type { Wallet } from '@arkade-os/sdk'
-import type { BeaconAdmission } from 'arkade-coinflip/beacon-vault'
+import type { BeaconAdmission, BeaconReceiptEvidence } from 'arkade-coinflip/beacon-vault'
+import { timeOfRound } from '@arkade-os/spellbook/quicknet'
 import { gameForBet, MAX_BATCH, MIN_STAKE, verifyFlipReceipt, type FlipReceipt } from 'arkade-coinflip/beacon-market'
 
-type ReceiptStatus = { status: 'pending'; admission?: BeaconAdmission } | { status: 'refunded' } | { status: 'settled'; receipt: FlipReceipt }
+type Observations = Pick<BeaconReceiptEvidence, 'headTxid' | 'orderedAt' | 'admittedAt'>
+export type WagerTimelineData = Observations & { round: number; drawAt: number }
+type ReceiptStatus = { status: 'pending'; admission?: BeaconAdmission; timeline?: WagerTimelineData } |
+  { status: 'refunded' } | { status: 'settled'; receipt: FlipReceipt }
 
-function pending(orderTxid: string, details?: BeaconAdmission): ReceiptStatus {
+function pending(orderTxid: string, details?: BeaconAdmission, observations?: Observations): ReceiptStatus {
   if (!details) return { status: 'pending' }
   const { round, slot, stakeSats, code } = details
-  if (details.orderTxid !== orderTxid || !Number.isSafeInteger(round) || round < 1 ||
+  if (details.orderTxid !== orderTxid || !Number.isSafeInteger(round) || round < 1 || round > 0xffffffff ||
       !Number.isSafeInteger(slot) || slot < 0 || slot >= MAX_BATCH ||
       !Number.isSafeInteger(stakeSats) || stakeSats < MIN_STAKE || stakeSats > 1_000_000) {
     throw new Error('Invalid wager details.')
   }
   gameForBet(code)
   // Never pass outcome fields from an unverified pending response to the table.
-  return { status: 'pending', admission: { orderTxid, round, slot, stakeSats, code } }
+  const admission = { orderTxid, round, slot, stakeSats, code }
+  if (!observations) return { status: 'pending', admission }
+  const { headTxid, orderedAt, admittedAt } = observations
+  if (typeof headTxid !== 'string' || !/^[a-f0-9]{64}$/.test(headTxid) ||
+      [orderedAt, admittedAt].some(t => t !== null && (!Number.isSafeInteger(t) || t <= 0 || t > 8640000000000))) {
+    throw new Error('Invalid wager timeline.')
+  }
+  return { status: 'pending', admission, timeline: { headTxid, orderedAt, admittedAt, round, drawAt: timeOfRound(round) } }
 }
 
 export async function lookupBeaconReceipt(input: string, wallet?: Wallet | null): Promise<ReceiptStatus> {
@@ -23,8 +34,11 @@ export async function lookupBeaconReceipt(input: string, wallet?: Wallet | null)
   if (wallet) {
     const { indexedTableReceipt } = await import('./beaconTable')
     let admission: BeaconAdmission | undefined
-    const indexed = await indexedTableReceipt(wallet, orderTxid, details => { admission = details })
-    if (!indexed) return pending(orderTxid, admission)
+    let evidence: BeaconReceiptEvidence | undefined
+    const indexed = await indexedTableReceipt(wallet, orderTxid, details => { admission = details }, observed => {
+      if (observed.orderTxid === orderTxid && !observed.settlementTxid) evidence = observed
+    })
+    if (!indexed) return pending(orderTxid, admission, evidence)
     if (indexed === 'refunded') return { status: 'refunded' }
     return { status: 'settled', receipt: indexed }
   }
@@ -34,7 +48,7 @@ export async function lookupBeaconReceipt(input: string, wallet?: Wallet | null)
     throw new Error('Receipt lookup is unavailable. Try again shortly.')
   }
   const result = await response.json() as Partial<ReceiptStatus> | null
-  if (result?.status === 'pending') return pending(orderTxid, result.admission)
+  if (result?.status === 'pending') return pending(orderTxid, result.admission, result.timeline)
   if (result?.status === 'refunded') return { status: 'refunded' }
   if (result?.status === 'settled' && result.receipt?.orderTxid === orderTxid &&
       /^[\da-f]{64}$/.test(result.receipt.txid) && verifyFlipReceipt(result.receipt)) {

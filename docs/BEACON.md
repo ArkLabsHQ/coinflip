@@ -86,6 +86,12 @@ try {
 
 The public API serves the descriptor and recent results at `GET /api/beacon` and individual outcomes at `GET /api/beacon/receipts/:orderTxid`. A standalone receipt verifies the beacon and arithmetic. Use the indexed recovery function to connect those fields to the funded ticket, the actual slot and payout outputs. A missing result is pending. Recheck the same ID before submitting anything else.
 
+### Checking a pending wager
+
+Open `/#receipt/<order-txid>` or choose **Check draw proof** on a saved wager. The link opens a read-only lookup. Guests see admission and index times reported by the pool. Connected wallets replay the indexed transactions. The browser independently checks the exact round against the pinned Quicknet key in a worker. A valid signature confirms the draw only. The scheduled time does not establish when the proof appeared. The panel rechecks a pending receipt when the pool head changes.
+
+Use `recoverBeaconReceipt(client, descriptor, orderTxid, undefined, observe)` to read indexed evidence in the same pass as recovery. The observer retains the original admission across renewals. The public pending response exposes only the head transaction ID and available order and admission times alongside the admission. Spellbook's `quicknetOrderTiming` keeps missing timestamps unknown. Settlement requires a matching checked receipt.
+
 ### Measuring a live wager
 
 The public pool page shows the current funded round and its scheduled UTC time. It shows the indexed admission time only on the original funded output. A renewal carries the same tickets forward, so its timestamp cannot date their admission. The keeper reports proof availability and operator rejection separately. A verified Quicknet signature alone cannot establish that the vault paid anyone.

@@ -45,7 +45,7 @@ npm run test:packages:unit
 
 The public table reads odds, funding limits, delay rules and receipt checks from `arkade-coinflip/beacon-market`. This entry point works without a wallet, the Arkade SDK or compiled vault artifacts. The connected wallet loads the signing path in parallel with the network check and restores reserved inputs before enabling transactions.
 
-The root lockfile pins the [local Spellbook package archive](vendor/arkade-os-spellbook-0.1.0-cabc38685e61.tgz). This unpublished build comes from [Spellbook PR #1379](https://github.com/arkade-os/ts-sdk/pull/1379) at [8af1ed3e](https://github.com/arkade-os/ts-sdk/commit/8af1ed3e122637f85198b43448022619a7cec552). npm installs the archive from this checkout. See the installed package's README at `node_modules/@arkade-os/spellbook/README.md` for its imports and compiler compatibility.
+The root lockfile pins the [local Spellbook package archive](vendor/arkade-os-spellbook-0.1.0-7c12a8949a2c.tgz). This unpublished build comes from [Spellbook PR #1379](https://github.com/arkade-os/ts-sdk/pull/1379) at [003c2190](https://github.com/arkade-os/ts-sdk/commit/003c2190c93e6ecc75ee6acd47ebfc6409cab295). npm installs the archive from this checkout. See the installed package's README at `node_modules/@arkade-os/spellbook/README.md` for its imports and compiler compatibility.
 
 | Path | Responsibility |
 | --- | --- |

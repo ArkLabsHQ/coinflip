@@ -49,7 +49,8 @@ async function readReceipt(page, wager, mobile) {
     clickUntil(page, page.getByRole('button', { name: 'Find receipt', exact: true }), { receiptMs: notice }, mobile),
   ])
   assert(reply.ok(), 'Public receipt API failed')
-  const { status, admission, receipt } = await reply.json()
+  const { status, admission, receipt, timeline } = await reply.json()
+  let browserProof
   assert(['pending', 'refunded', 'settled'].includes(status), 'Invalid public receipt status')
   if (wager.status !== 'pending') assert.equal(status, wager.status, 'Receipt API disagrees with indexed status')
   const message = await page.locator(notice).innerText()
@@ -68,12 +69,27 @@ async function readReceipt(page, wager, mobile) {
     assert(message.includes(admission.stakeSats.toLocaleString('en-US') + ' sats'))
     assert(message.includes('Round ' + admission.round.toLocaleString('en-US')))
     assert(!('payoutSats' in admission || 'roll' in admission), 'Pending wager exposed an outcome')
+    if (timeline) {
+      for (const field of ['orderedAt', 'admittedAt']) {
+        assert.equal(timeline[field], wager[field], 'Receipt timestamp differs at ' + field)
+      }
+      const card = page.locator('.casino-lookup .wager-timeline')
+      await card.waitFor({ timeout })
+      const displayed = await card.locator('time').evaluateAll(nodes => nodes.map(node => node.dateTime))
+      const indexed = [wager.orderedAt, wager.admittedAt, wager.drawAt].filter(t => t !== null)
+      assert.deepEqual(displayed, indexed.map(t => new Date(t * 1000).toISOString()))
+      if (Date.now() >= wager.drawAt * 1000) {
+        const label = card.getByText(/^Quicknet proof (verified|unavailable)$/)
+        await label.waitFor({ timeout })
+        browserProof = await label.innerText()
+      } else browserProof = 'scheduled'
+    }
   } else {
     assert.equal(wager.round, undefined, 'Receipt API omitted independently verified admission')
     assert.match(message, /No settled receipt is indexed/i)
   }
   assert(await noOverflow(page), 'Receipt lookup overflows')
-  return { status, ...times, receiptApiMs: await resourceMs(page, url), message }
+  return { status, ...times, receiptApiMs: await resourceMs(page, url), message, browserProof }
 }
 
 async function readPool(page, mobile) {

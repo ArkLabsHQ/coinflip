@@ -97,7 +97,13 @@ export async function indexedPoolSpend(indexer: SpendIndex, built: Build): Promi
   if (await indexedPoolSpendInputs(indexer, built)) return readPoolSource(built.arkTx.id, indexer)
 }
 
-export async function indexedPoolSpendInputs(indexer: SpendIndex, { arkTx, checkpoints }: Build): Promise<VirtualCoin[] | undefined> {
+export async function indexedPoolSpendInputs(indexer: SpendIndex, built: Build): Promise<VirtualCoin[] | undefined> {
+  const progress = await indexedPoolSpendProgress(indexer, built)
+  return progress?.successor ? progress.inputs : undefined
+}
+
+/** Matching spent inputs can precede finalization. Only a matching successor resolves the spend. */
+export async function indexedPoolSpendProgress(indexer: SpendIndex, { arkTx, checkpoints }: Build) {
   if (!checkpoints.length || checkpoints.length !== arkTx.inputsLength) throw new Error('Incomplete pool spend')
   const outpoints = checkpoints.map((checkpoint, vin) => {
     const input = arkTx.getInput(vin), source = checkpoint.getInput(0)
@@ -120,7 +126,8 @@ export async function indexedPoolSpendInputs(indexer: SpendIndex, { arkTx, check
   const first = arkTx.getOutput(0)
   const indexed = (await indexer.getVtxos({ outpoints: [{ txid: arkTx.id, vout: 0 }], spendableOnly: false })).vtxos
   const outputs = indexed.filter(c => c.txid === arkTx.id && c.vout === 0)
+  if (outputs.length === 0) return { inputs, successor: false }
   if (outputs.length !== 1 || BigInt(outputs[0].value) !== first.amount ||
       !first.script || outputs[0].script !== hex.encode(first.script)) return
-  return inputs
+  return { inputs, successor: true }
 }

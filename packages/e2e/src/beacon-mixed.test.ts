@@ -1,4 +1,7 @@
 import { arkade, asset, isVtxoSpent, SingleKey, UnknownPacket, type Wallet } from '@arkade-os/sdk'
+import Database from 'better-sqlite3'
+import { KeeperFinalizer } from 'arkade-coinflip-server/dist/beacon/finalizer.js'
+import { finalizations } from './test-helpers/keeper-store'
 import { hex } from '@scure/base'
 import * as liquidity from 'arkade-coinflip/dist/liquidity-input.js'
 import { encodeBeaconBatch } from '@arkade-os/spellbook/beacon-order'
@@ -25,6 +28,8 @@ const ownerScript = (payout: Uint8Array) => '5120' + hex.encode(payout)
 it('commits LP deposits and withdrawals with wagers, leaves rejected requests refundable and settles through renewal', async () => {
   const url = regtest.ark
   expect(['localhost', '127.0.0.1', '[::1]']).toContain(new URL(url).hostname)
+  const db = new Database(':memory:')
+  const store = finalizations(db)
   const wallets: Wallet[] = []
   const clients: arkade.Arkade[] = []
   try {
@@ -33,7 +38,9 @@ it('commits LP deposits and withdrawals with wagers, leaves rejected requests re
       wallets.push(wallet)
       expect((await wallet.getArkadeInfo({ requireLive: true })).network).toBe('regtest')
       await fundWallet(wallet, sats)
-      clients.push(await arkade.Arkade.connect({ arkade: wallet.arkProvider, indexer: wallet.indexerProvider, network: wallet.network }))
+      const provider = wallets.length === 1
+        ? new KeeperFinalizer(wallet.arkProvider, wallet.indexerProvider, store).provider : wallet.arkProvider
+      clients.push(await arkade.Arkade.connect({ arkade: provider, indexer: wallet.indexerProvider, network: wallet.network }))
     }
     const [founder, member, player] = wallets
     const [keeper, memberClient, playerClient] = clients
@@ -123,13 +130,29 @@ it('commits LP deposits and withdrawals with wagers, leaves rejected requests re
       if (missing.some(id => ids.includes(id))) return Promise.reject(new Error('Source temporarily unavailable'))
       return sources(ids, opts)
     })
+    // Lose the first finalize request. A new process must finish all four
+    // inputs together using only the journal and the accepted input lineage.
+    const recovered = new KeeperFinalizer(founder.arkProvider, indexer, store)
+    const interrupted = jest.spyOn(founder.arkProvider, 'finalizeTx').mockImplementationOnce(async id => {
+      const row = (await store.page(0, 8)).find(r => r.intent.txid === id)
+      expect(row?.intent.signed?.length).toBe(4)
+      await waitForIndexedResult('accepted mixed inputs', async () => {
+        const { vtxos } = await indexer.getVtxos({ outpoints: [idle.coin, first.coin, second.coin, deposit.coin]
+          .map(({ txid, vout }) => ({ txid, vout })), spendableOnly: false })
+        return vtxos.length === 4 && vtxos.every(coin => coin.arkTxId === id) ? true : undefined
+      })
+      await recovered.recover()
+      expect(interrupted.mock.calls.map(args => args[0])).toEqual([id, id])
+    })
     const blockedDeposit = unreadable(badId)
     const admitted = await executeBeaconStep(keeper, descriptor, { retries, onAdmissionProof })
-      .finally(() => blockedDeposit.mockRestore())
+      .finally(() => { blockedDeposit.mockRestore(); interrupted.mockRestore() })
     expect(onAdmissionProof.mock.calls).toEqual([['rejected'], ['accepted']])
     expect(admitted.action).toBe('admitted')
     const admission = { txid: admitted.txid! }
     const funded = await head({ txid: admission.txid, vout: 0 })
+    await recovered.recover()
+    expect((await store.page(0, 8)).some(row => row.intent.txid === admission.txid)).toBe(false)
     expect(funded.state).toMatchObject({ phase: 'funded', navSats: quote.nextNavSats, supply: quote.nextSupply })
     expect(BigInt(funded.coin.value)).toBe(quote.nextNavSats + 330n + stakes)
     const pending = await readPoolActivity(keeper, descriptor, poolGameSnapshot(funded), { requireCurrent: true })
@@ -381,6 +404,7 @@ it('commits LP deposits and withdrawals with wagers, leaves rejected requests re
       txid: laterFill.txid, refunded: false, memberSats: BigInt(later.coin.value) + laterQuote.payoutSats,
     })
   } finally {
+    db.close()
     for (const client of clients) client.dispose()
     for (const wallet of wallets) await wallet.dispose()
   }

@@ -2,9 +2,11 @@ import { BEACON_SETTLEMENT_OUTCOMES, type BeaconSettlementAttempt, type BeaconSe
 import type { QuicknetProofRecord, QuicknetProofStore } from '@arkade-os/spellbook/quicknet'
 import type { AdmissionRecovery } from 'arkade-coinflip/dist/quicknet-check.js'
 import type { SQLExecutor } from '../db.js'
+import { FINALIZATION_SCHEMA, SQLiteFinalizations } from './finalization-store.js'
 import { REJECTION_HISTORY_SCHEMA, readRejections, saveRejection } from './rejection-history.js'
 
 export const BEACON_SCHEMA = `
+${FINALIZATION_SCHEMA}
 CREATE TABLE IF NOT EXISTS beacon_receipts (
   order_txid TEXT PRIMARY KEY,
   txid TEXT NOT NULL,
@@ -80,7 +82,11 @@ function validAttempts(row: SettlementAttempts): boolean {
 }
 
 export class SQLiteBeaconReceipts {
-  constructor(private readonly db: SQLExecutor) {}
+  readonly keeperFinalizations: SQLiteFinalizations
+
+  constructor(private readonly db: SQLExecutor) {
+    this.keeperFinalizations = new SQLiteFinalizations(db)
+  }
 
   readonly proofStore: QuicknetProofStore = {
     load: (round: number): Promise<unknown> => this.db.get(

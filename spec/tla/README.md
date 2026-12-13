@@ -14,6 +14,7 @@ Run `npm run test:models` with Node 22+ and Java 21. It runs the same checks as 
 | [MixedScheduling](MixedScheduling.tla) | 10,860 | Two busy vaults or one paused vault. Protect an LP transfer and a displaced wager when a full mixed admission would exceed capacity or exposure. |
 | [RefundScheduling](RefundScheduling.tla) | 35,016 | Either refund queue can keep working when the other stalls in discovery or submission. Restart preserves indexed priority for a manual turn. |
 | [SourceDiscovery](SourceDiscovery.tla) | 116,736 | Independent queues recover a readable target despite persistent failures in both halves of a 32-row page. |
+| [KeeperFinalize](KeeperFinalize.tla) | 13,245 | Losing an accepted transaction reply or a finalize request across restart. Keep signed checkpoints, resolve by indexed evidence and make progress with a stalled sibling. |
 | [GenesisGate](GenesisGate.tla) | 366 | Interrupt a journal write, delay the index or invalidate the check. Keep one issuance plan and require a completed check before sending. |
 | [ProofResume](ProofResume.tla) | 581,416 | Separate keeper restart from lazy hold loading. Check freshness and operator history across two vaults before manually resuming. |
 | [ProofHistory](ProofHistory.tla) | 694 | Keep matched diagnostic evidence separate from the current attempt, the admission hold and renewal. Recheck the exact funded output after restart. |
@@ -117,6 +118,28 @@ This guarantee concerns discovery alone. Admission and refunds still need their 
 | `Settle`, `IndexReceipt`, `IndexSuccessor`, `Release` | The [funded six-game test](../../packages/e2e/src/beacon-arcade.test.ts) checks a captured refusal against the provider arguments, restores the stored trace on a new keeper and continues on an independent vault. Only verified indexed recovery may clear the failed batch. |
 
 The model assumes durable admission holds, fair renewal when needed, and independent eventual receipt and successor visibility after settlement. It checks renewal even when the verifier never returns. Settlement progress requires verifier recovery. Diagnostic writes can be permanently unavailable. The nine mutations cover wrong-head or idle display, losing evidence, accepting unmatched data, misreporting a saved trace as current, clearing a hold prematurely, and tying progress to a working diagnostic store or verifier. It abstracts the actual signatures, counter arithmetic, wall-clock expiry and availability of renewal inputs.
+
+### Keeper finalization after a lost reply
+
+[KeeperFinalize](KeeperFinalize.tla) follows one keeper spend on each of two independent vaults. [The provider](../../packages/server/src/beacon/finalizer.ts) records the original transaction and checkpoints in [the vault's SQLite journal](../../packages/server/src/beacon/finalization-store.ts) before submission. A recovered row never authorizes another submission. The model starts with a single selected spend. It abstracts the keeper's earlier choice of inputs, transport errors before acceptance and the separate retry of a refused spend.
+
+```mermaid
+stateDiagram-v2
+  [*] --> Prepared: persist original
+  Prepared --> Accepted: submit once
+  Accepted --> Signed: validated response or indexed signatures
+  Signed --> Finalized: finalize original ID
+  Finalized --> Finalized: same ID after lost reply
+  Finalized --> Cleared: matching indexed successor
+  Prepared --> Cleared: confirmed competing spend
+  Cleared --> [*]
+```
+
+A crash loses the volatile reply and permission to send. The operator may have accepted the spend before the crash. The public index can show the same spent inputs before finalization and during a delay publishing the successor. [Input checks](../../packages/lib/src/pool-transactions.ts) match each previous output, amount, script, checkpoint and Ark transaction. [Signature checks](../../packages/lib/src/beacon-submit.ts) use the saved checkpoint leaf and previous output. A mismatched or unsigned response cannot advance an unsigned row. A successful finalize call alone cannot erase the entry.
+
+The exhaustive check allows one crash. A healthy vault makes progress under fair scans, eventual accurate index reads, durable storage, available signatures, a responsive operator and idempotent finalization by transaction ID. An operator outage or withheld signature after a lost submit response can strand the affected spend. Recovery slots are bounded per vault. The model assumes at least one usable slot per healthy vault and does not model an unlimited backlog. The simulation allows three crashes and checks safety only.
+
+Six fault configurations remove the write before submission, recover permission to submit, accept an unverified signature, erase the journal on acknowledgment, debit twice, or block a healthy vault behind a stalled one. The second submission counterexample reaches acceptance, crashes, restarts and sends again. [Funded restart tests](../../packages/e2e/src/keeper-finalizer.test.ts) interrupt both requests and replies. The [mixed test](../../packages/e2e/src/beacon-mixed.test.ts) recovers a deposit and two tickets together with the control input.
 
 ### New vault funding and manual resumption
 

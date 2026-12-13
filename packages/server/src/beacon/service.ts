@@ -1,3 +1,4 @@
+import { KeeperFinalizer } from './finalizer.js'
 import { readIndexedReceipt, type BeaconReceiptState } from './receipt.js'
 import { arkade, type Wallet } from '@arkade-os/sdk'
 import { QUICKNET, verifyStoredQuicknetProof, type QuicknetProofRecord } from '@arkade-os/spellbook/quicknet'
@@ -38,6 +39,7 @@ export interface BeaconPublicState {
 export type { BeaconReceiptState } from './receipt.js'
 
 export class BeaconService {
+  private readonly finalizer?: KeeperFinalizer
   private readonly clients: Partial<Record<'keeper' | RefundQueue | 'guest', Promise<arkade.Arkade>>> = {}
   private readonly connecting = new PoolReads(8000, 4)
   private readonly keeperReads = new PoolReads(8000, 12, 8)
@@ -81,11 +83,14 @@ export class BeaconService {
     private readonly wallet: Wallet,
     private readonly pool: Pick<SQLitePoolRepository, 'bootstrap' | 'activeRenewal'>,
     private readonly reader: Pick<PoolAdapter, 'read'>,
-    private readonly receipts: Pick<SQLiteBeaconReceipts, 'receipt' | 'recent' | 'save'> & Partial<Pick<SQLiteBeaconReceipts, 'proofStore' | 'recordSettlementAttempt' | 'settlementAttempts' | 'rejectionHistory' | 'setAdmissionHeld' | 'rejectedBatch' | 'admissionHold' | 'clearReplayedAdmission' | 'clearReplayedBatch'>>,
+    private readonly receipts: Pick<SQLiteBeaconReceipts, 'receipt' | 'recent' | 'save'> & Partial<Pick<SQLiteBeaconReceipts, 'keeperFinalizations' | 'proofStore' | 'recordSettlementAttempt' | 'settlementAttempts' | 'rejectionHistory' | 'setAdmissionHeld' | 'rejectedBatch' | 'admissionHold' | 'clearReplayedAdmission' | 'clearReplayedBatch'>>,
     private readonly maintain: (canStart?: PoolRenewalGate) => Promise<void>,
     private readonly executor?: BeaconExecutorConfig & { fetch?: typeof globalThis.fetch },
     private readonly proofGate?: OperatorProofGate,
-  ) {}
+  ) {
+    if (receipts.keeperFinalizations) this.finalizer = new KeeperFinalizer(
+      wallet.arkProvider, wallet.indexerProvider, receipts.keeperFinalizations, error => this.logError(error))
+  }
 
   private async descriptor(): Promise<PoolGameDescriptor | undefined> {
     const bootstrap = await this.pool.bootstrap()
@@ -102,8 +107,9 @@ export class BeaconService {
       getVtxos: opts => reads.run('coins', () => provider.getVtxos(opts)),
       getVirtualTxs: (ids, opts) => reads.run('transactions', () => provider.getVirtualTxs(ids, opts)),
     }
+    const operator = scope === 'guest' ? this.wallet.arkProvider : this.finalizer?.provider ?? this.wallet.arkProvider
     this.clients[scope] ??= this.connecting.run(scope, () => arkade.Arkade.connect({
-      arkade: scope === 'keeper' ? observeKeeperSubmissions(this.wallet.arkProvider) : this.wallet.arkProvider,
+      arkade: scope === 'keeper' ? observeKeeperSubmissions(operator) : operator,
       indexer, network: this.wallet.network,
     })).catch(error => {
       delete this.clients[scope]
@@ -573,7 +579,11 @@ export class BeaconService {
   // Renewal and expired inputs must get time even when every vault turn completes
   // before the next timer fires. A slow refund scan must not delay a due draw.
   private supervise(signal: AbortSignal): void {
+    const reconcile = () => { void this.finalizer?.recover(signal).catch(() =>
+      this.logError(new Error('Cannot read keeper finalizations'))) }
+    reconcile()
     const renewal = setInterval(async () => {
+      reconcile()
       if (signal.aborted) return
       try {
         const descriptor = await this.descriptor()
@@ -670,7 +680,7 @@ export class BeaconService {
   private async finishShutdown() {
     const submitted = this.retries.spends.drain()
     const finish = async () => {
-      await Promise.allSettled([submitted, this.pendingTick, this.maintenance, ...this.recovering.values()])
+      await Promise.allSettled([submitted, this.finalizer?.drain(), this.pendingTick, this.maintenance, ...this.recovering.values()])
       await Promise.allSettled(this.journalWrites)
       if (!this.closed && this.admissionHold?.retryWrite) {
         this.persistHold(this.admissionHold)

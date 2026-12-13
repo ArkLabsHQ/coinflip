@@ -20,6 +20,12 @@ To check which CoinFlip build is serving a request, compare the `X-CoinFlip-Buil
 
 Run `npm run test:models` to check the [TLA+ models, failure cases and progress assumptions](../spec/tla/README.md). Expired player and LP requests have independent cleanup on mixed vaults, including during recovery or retirement. Losing verifier support after admission can still keep an already funded round locked.
 
+### When a keeper loses an operator reply
+
+Admission, settlement, LP fills and both refund queues use the vault’s SQLite finalization journal. Keep the database and its write-ahead log together. An accepted transaction can temporarily leave its inputs spent and its successor missing. The keeper checks the journal at startup and every two seconds independently of new games. It can finish the original transaction with the saved operator signatures or signatures verified from the index. It never uses a recovery record to submit another wager. A matching indexed successor or confirmed competing spend resolves the pending record. A refusal before acceptance, including an unsupported proof, still needs its own recovery path.
+
+The public pending query cannot distinguish an accepted spend from a finalized spend whose successor is still being indexed. Automatic finalization retries require the operator to report a checked version, currently arkd v0.9.27, v0.9.28 or the v0.9.27 Quicknet regtest build. A version string is a compatibility check and does not attest the running process. If the version is unknown or neither source has valid signatures, preserve the journal and check the operator's offchain transaction stage and failure status for the original ID. Never reset a vault to clear a missing output. See the [recovery model and funded checks](../spec/tla/README.md#keeper-finalization-after-a-lost-reply).
+
 ## Atomic liquidity and wager admission
 
 Only a **new vault** with `beacon.admissionProof = 1` and `beacon.atomicLiquidity = 1` accepts liquidity orders. New MutinyNet vaults require **Batch liquidity transfers with wagers**. The console locks this choice and restores the original mode when resuming an existing plan. The review dialog shows the selected mode. On those vaults the browser queues deposits and partial withdrawals even while a healthy batch settles. A paused or archived vault still allows a direct redemption when idle. The last LP uses a separate retirement transaction. Do not edit the descriptor of an existing vault. The new scripts produce different addresses.

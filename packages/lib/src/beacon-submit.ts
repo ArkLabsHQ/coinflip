@@ -1,12 +1,35 @@
-import type { arkade, IndexerProvider, Transaction, VirtualCoin } from '@arkade-os/sdk'
-import { hex } from '@scure/base'
+import {
+  assertAllowedSighashTypes, decodeTapscript, matchServerCheckpoints, scriptFromTapLeafScript,
+  toXOnly, verifyTapscriptSignatures, type arkade, type IndexerProvider, type Transaction, type VirtualCoin,
+} from '@arkade-os/sdk'
+import { base64, hex } from '@scure/base'
+import { tapLeafHash } from '@scure/btc-signer/payment.js'
 import { indexedPoolSpend, PoolSpendConflict, readPoolSource } from './pool-transactions'
 
 type Index = Pick<IndexerProvider, 'getVtxos' | 'getVirtualTxs'>
 type Builder = Pick<arkade.ArkadeTransactionBuilder, 'send' | 'build'>
 type Spend = { txid: string; signedArkTx: string } | { txid: string; indexed: Transaction }
 
-async function replaced(indexer: Index, coin: VirtualCoin, expected: string) {
+/** Only operator-only leaves. Keep the original prevout, leaf, witness and
+ * transaction. An index response contributes signatures and nothing else. */
+export function verifiedKeeperCheckpoints(originals: Transaction[], encoded: string[]): string[] {
+  return matchServerCheckpoints(encoded, originals, 'keeper').map(({ local, server }) => {
+    assertAllowedSighashTypes(server)
+    const input = local.getInput(0), leaf = input.tapLeafScript?.[0]
+    const signatures = server.getInput(0).tapScriptSig
+    if (local.inputsLength !== 1 || !leaf || input.tapLeafScript?.length !== 1 ||
+        input.tapScriptSig?.length || signatures?.length !== 1) throw new Error('Incomplete keeper checkpoint')
+    const script = scriptFromTapLeafScript(leaf)
+    const keys = decodeTapscript(script).params.pubkeys.map((key: Uint8Array) => hex.encode(toXOnly(key, 'keeper key')))
+    if (keys.length !== 1) throw new Error('Expected an operator-only keeper leaf')
+    const probe = local.clone()
+    probe.updateInput(0, { tapScriptSig: signatures }, true)
+    verifyTapscriptSignatures(probe, 0, keys, undefined, undefined, tapLeafHash(script))
+    return base64.encode(probe.toPSBT())
+  })
+}
+
+export async function confirmedPoolReplacement(indexer: Index, coin: VirtualCoin, expected: string) {
   const valid = (id?: string) => !!id && /^[0-9a-f]{64}$/.test(id) && !/^0+$/.test(id)
   // Renewal consumes this outpoint. Re-read the current head without inferring any payout.
   if (!coin.arkTxId) return valid(coin.settledBy)
@@ -77,7 +100,7 @@ export class KeeperSpendMonitor {
           if (tx && !done) resolve({ txid: tx.id, indexed: tx })
         } catch (error) {
           if (!done && !this.paused && built && error instanceof PoolSpendConflict &&
-              await replaced(reads, error.coin, built.arkTx.id).catch(() => false)) reject(error)
+              await confirmedPoolReplacement(reads, error.coin, built.arkTx.id).catch(() => false)) reject(error)
           // Missing or inconsistent evidence cannot release the operation.
         } finally {
           active--

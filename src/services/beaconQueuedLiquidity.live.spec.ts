@@ -11,10 +11,10 @@ import { readLiquidityOrder } from 'arkade-coinflip/liquidity-input'
 import { readPoolActivity } from 'arkade-coinflip/dist/pool-activity.js'
 import {
   bootstrapPool, createPoolGameVault, poolGameSnapshot, readPoolGamePosition,
-  type PoolBootstrapJournal,
+  type PoolBootstrapJournal, type PoolBootstrapStage,
 } from 'arkade-coinflip/dist/pool-game-vault.js'
 import { expect, it, vi } from 'vitest'
-import { checkLiquidity, depositTable, readTable, resumeLiquidity, withdrawTable } from './beaconTable'
+import { checkLiquidity, depositTable, playTable, readTable, resumeLiquidity, withdrawTable } from './beaconTable'
 
 it('queues liquidity in the browser, verifies mixed fills after reconnect, and resumes interrupted funding', async () => {
   const envFile = process.env.REGTEST_ENV ?? fileURLToPath(new URL('../../.env.regtest.quicknet', import.meta.url))
@@ -32,27 +32,35 @@ it('queues liquidity in the browser, verifies mixed fills after reconnect, and r
   for (const [key, value] of Object.entries(env)) vi.stubEnv(key, value)
 
   const storage = new Map<string, string>()
-  vi.stubGlobal('localStorage', {
+  vi.stubGlobal('localStorage', new Proxy({
     get length() { return storage.size },
     key: (index: number) => [...storage.keys()][index] ?? null,
     getItem: (key: string) => storage.get(key) ?? null,
     setItem: (key: string, value: string) => storage.set(key, value),
     removeItem: (key: string) => storage.delete(key),
-  })
+  }, {
+    ownKeys: target => [...Reflect.ownKeys(target), ...storage.keys()],
+    getOwnPropertyDescriptor: (target, key) => typeof key === 'string' && storage.has(key)
+      ? { configurable: true, enumerable: true, value: storage.get(key) }
+      : Reflect.getOwnPropertyDescriptor(target, key),
+  }))
 
   let founder: Wallet | undefined
   let member: Wallet | undefined
   let player: Wallet | undefined
+  let playerTab: Wallet | undefined
   let keeper: arkade.Arkade | undefined
   let playerClient: arkade.Arkade | undefined
   try {
     const { createTestWallet, fundWallet, sleep } = await import('../../packages/e2e/src/helpers')
     const { waitForIndexedResult, waitForVaultHead } = await import('../../packages/e2e/src/test-helpers/await-beacon-index')
     const memberKey = SingleKey.fromRandomBytes()
+    const playerKey = SingleKey.fromRandomBytes()
     founder = await createTestWallet(SingleKey.fromRandomBytes())
     member = await createTestWallet(memberKey)
-    player = await createTestWallet(SingleKey.fromRandomBytes())
-    for (const wallet of [founder, member, player]) expect((await wallet.getArkadeInfo({ requireLive: true })).network).toBe('regtest')
+    player = await createTestWallet(playerKey)
+    const rival = playerTab = await createTestWallet(playerKey)
+    for (const wallet of [founder, member, player, rival]) expect((await wallet.getArkadeInfo({ requireLive: true })).network).toBe('regtest')
     await fundWallet(founder, 150_000)
     await fundWallet(member, 50_000)
     await fundWallet(player, 20_000)
@@ -312,7 +320,10 @@ it('queues liquidity in the browser, verifies mixed fills after reconnect, and r
     await expect(checkLiquidity(restored, expiring.revision)).resolves.toBeUndefined()
     expect(submit).not.toHaveBeenCalled()
     expect(finalize).not.toHaveBeenCalled()
-    const refund = await resumeLiquidity(restored, expiring.revision)
+    // A successful submission can precede the indexed spend. Observe the
+    // original refund until visible, without ever issuing a second send.
+    const refund = await resumeLiquidity(restored, expiring.revision) ??
+      await waitForIndexedResult('LP refund', () => checkLiquidity(restored, expiring.revision))
     expect(refund).toMatchObject({ refunded: true })
     expect(submit).toHaveBeenCalledTimes(1)
     expect(await output(refund!.txid, 0)).toMatchObject({
@@ -320,11 +331,82 @@ it('queues liquidity in the browser, verifies mixed fills after reconnect, and r
     })
     expect((await head(funded.coin.txid)).state).toEqual(funded.state)
     expect(await readTable(restored)).toMatchObject({ busy: true, liquidityPending: false })
-    await settle(funded.state.batch!.round, heldWager)
+    const settledHead = await settle(funded.state.batch!.round, heldWager)
+
+    // Both tabs can see the same indexed coins. The held wager has a signed
+    // journal, while the operator still sees its source output as spendable.
+    const options = { withRecoverable: false, requireSynced: true, genericallySpendableOnly: true }
+    const samePoint = (a: { txid: string; vout: number }, b: { txid: string; vout: number }) =>
+      a.txid === b.txid && a.vout === b.vout
+    const playerCoins = activePlayer.getSpendableVtxos.bind(activePlayer)
+    const rivalCoins = rival.getSpendableVtxos.bind(rival)
+    const firstCoin = await waitForIndexedResult('existing player coin', async () =>
+      (await playerCoins(options)).find(coin => !coin.assets?.length && coin.value >= 2_000))
+    const spareSats = 2_000
+    await restored.send({ recipients: [{ address: await activePlayer.getAddress(), amount: spareSats }] })
+    const spare = await waitForIndexedResult('separate player coin in both tabs', async () => {
+      const [first, second] = await Promise.all([playerCoins(options), rivalCoins(options)])
+      if (!second.some(coin => samePoint(coin, firstCoin))) return
+      return first.find(coin => !coin.assets?.length && coin.value === spareSats && !samePoint(coin, firstCoin) &&
+        second.some(other => samePoint(other, coin)))
+    })
+    await Promise.all([readTable(activePlayer), readTable(rival)])
+    vi.spyOn(activePlayer, 'getSpendableVtxos').mockImplementation(async (...args) =>
+      (await playerCoins(...args)).filter(coin => samePoint(coin, firstCoin)))
+    let rivalInput = firstCoin
+    vi.spyOn(rival, 'getSpendableVtxos').mockImplementation(async (...args) =>
+      (await rivalCoins(...args)).filter(coin => samePoint(coin, rivalInput)))
+
+    const publicKey = hex.encode(await playerKey.xOnlyPublicKey())
+    const wagerKey = `coinflip:beacon-order:v1:regtest:${publicKey}`
+    const liquidityKey = `coinflip:beacon-liquidity:v1:regtest:${descriptor.controlAssetId}:${publicKey}`
+    const releaseWager = Promise.withResolvers<void>()
+    const interrupted = new Error('Interrupted before forwarding the wager')
+    const wagerSubmit = vi.spyOn(activePlayer.arkProvider, 'submitTx').mockImplementation(async () => {
+      await releaseWager.promise
+      throw interrupted
+    })
+    const rivalTransport = rival.arkProvider.submitTx.bind(rival.arkProvider)
+    const depositSubmit = vi.spyOn(rival.arkProvider, 'submitTx').mockImplementation(async () => {
+      throw new Error('Conflicting deposit reached the transport')
+    })
+    const rivalDeposit = quoteVaultDeposit(settledHead.state.navSats, settledHead.state.supply, 1_000n, descriptor.beacon.depositFeeBps)
+    const wager = playTable(activePlayer, 500, 'heads', () => {}).then(() => undefined, error => error)
+    try {
+      await waitForIndexedResult('held wager at submit', async () => wagerSubmit.mock.calls.length ? true : undefined)
+      const before = storage.get(wagerKey)!
+      const { stage } = JSON.parse(before) as { stage: PoolBootstrapStage }
+      expect(stage).toMatchObject({
+        submitted: true,
+        inputOutpoints: [{ txid: firstCoin.txid, vout: firstCoin.vout }],
+      })
+      expect(stage.confirmed).not.toBe(true)
+
+      await expect(depositTable(rival, 1_000, rivalDeposit.mintedShares)).rejects.toThrow()
+      expect(depositSubmit).not.toHaveBeenCalled()
+      expect(storage.get(wagerKey)).toBe(before)
+      expect(storage.has(liquidityKey)).toBe(false)
+
+      rivalInput = spare
+      depositSubmit.mockImplementation(rivalTransport)
+      const independent = await depositTable(rival, 1_000, rivalDeposit.mintedShares)
+      expect(independent).toMatchObject({ queued: true, kind: 'deposit', confirmed: true, amount: '1000' })
+      expect(depositSubmit).toHaveBeenCalledTimes(1)
+      const [, checkpoints] = depositSubmit.mock.calls[0]
+      expect(checkpoints).toHaveLength(1)
+      const input = Transaction.fromPSBT(base64.decode(checkpoints[0])).getInput(0)
+      expect({ txid: hex.encode(input.txid!), vout: input.index }).toEqual({ txid: spare.txid, vout: spare.vout })
+      expect(storage.get(wagerKey)).toBe(before)
+      expect(wagerSubmit).toHaveBeenCalledTimes(1)
+    } finally {
+      releaseWager.resolve()
+      await wager
+    }
+    expect(await wager).toBe(interrupted)
   } finally {
     keeper?.dispose()
     playerClient?.dispose()
-    await Promise.all([founder?.dispose(), member?.dispose(), player?.dispose()])
+    await Promise.all([founder?.dispose(), member?.dispose(), player?.dispose(), playerTab?.dispose()])
     vi.restoreAllMocks()
     vi.unstubAllEnvs()
     vi.unstubAllGlobals()

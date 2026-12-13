@@ -1,3 +1,4 @@
+import 'fake-indexeddb/auto'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { arkade, type Wallet } from '@arkade-os/sdk'
 import { checkSavedWager, playTable, readTable, resumeTable } from './beaconTable'
@@ -141,7 +142,7 @@ it.each(['play', 'resume', 'fallback'])('isolates a held confirmed receipt from 
   expect(locks?.size ?? 0).toBe(0)
 })
 
-it('keeps new funding serialized while an unconfirmed wager resumes, without blocking a confirmed receipt', async () => {
+it('allows a disjoint wager and a confirmed receipt while a different wager resumes', async () => {
   const locks = installLocks()
   const waiting = Promise.withResolvers<void>(), held = Promise.withResolvers<void>()
   localStorage.setItem(main, JSON.stringify(order('primary', false)))
@@ -154,28 +155,38 @@ it('keeps new funding serialized while an unconfirmed wager resumes, without blo
   const pending = resumeTable(tab(), progress, first.stage.arkTxid)
   try {
     await waiting.promise
-    expect(locks.has(main)).toBe(true)
+    expect(locks.has(main + ':journal')).toBe(true)
     api.lane = 'east'
     const b = tab()
     await readTable(b)
-    await expect(playTable(b, 500, 0, progress)).rejects.toThrow(/another tab|unconfirmed/)
-    expect(api.stageBeaconOrder).not.toHaveBeenCalled()
+    expect(await playTable(b, 500, 0, progress)).toEqual({ orderTxid: second.stage.arkTxid })
+    expect(api.stageBeaconOrder).toHaveBeenCalledOnce()
+    expect(localStorage.getItem(main)).toEqual(JSON.stringify(order('primary', false)))
     localStorage.setItem(east, JSON.stringify(second))
     expect(await checkSavedWager(b, () => true)).toBe('done')
     expect(readWagerHistory(east)).toEqual([second.stage.arkTxid])
-    expect(locks.has(main)).toBe(true)
+    expect(locks.has(main + ':journal')).toBe(true)
   } finally { held.resolve(); await pending }
   expect(api.submitPoolWalletStage).toHaveBeenCalledOnce()
   expect(locks.size).toBe(0)
 })
 
-it('rejects new funding after a tab exits with an unconfirmed order', async () => {
+it('rejects the exact reserved coin after a tab exits, even with a stale SDK selection', async () => {
   localStorage.setItem(main, JSON.stringify(order('primary', false)))
   api.lane = 'east'
   const b = tab()
   await readTable(b)
-  await expect(playTable(b, 500, 0, progress)).rejects.toThrow(/unconfirmed wager in Main/)
-  expect(api.stageBeaconOrder).not.toHaveBeenCalled()
+  const send = vi.fn()
+  api.stageBeaconOrder.mockImplementationOnce(async (_wallet, _client, _descriptor, _stake, _code, save, _ttl, _check, available) => {
+    expect(available(first.stage.inputOutpoints[0])).toBe(false)
+    expect(available(second.stage.inputOutpoints[0])).toBe(true)
+    await save({ ...second.stage, inputOutpoints: [...second.stage.inputOutpoints, ...first.stage.inputOutpoints] })
+    send()
+  })
+  await expect(playTable(b, 500, 0, progress)).rejects.toThrow(/reserved/)
+  expect(send).not.toHaveBeenCalled()
+  expect(localStorage.getItem(east)).toBeNull()
+  expect(localStorage.getItem(main)).toBe(JSON.stringify(order('primary', false)))
 })
 
 it('rejects a resume click on a wager replaced by another tab before connecting', async () => {

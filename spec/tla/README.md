@@ -28,6 +28,7 @@ Run `npm run test:models` with Node 22+ and Java 21. It runs the same checks as 
 | [PoolAvailability](PoolAvailability.tla) | 86 | Keep receipt lookup available through startup while requiring readiness for writes. |
 | [WalletRecoveryRead](WalletRecoveryRead.tla) | 536 | Keep local recovery visible during wallet scans and reject stale network replies. |
 | [TransferRevision](TransferRevision.tla) | 153 | Bind an LP action to the visible request and stage across a concurrent change or completion. |
+| [WalletInputClaim](WalletInputClaim.tla) | 168 | Reserve overlapping wallet inputs once and let a disjoint deposit proceed despite a lost reply. |
 | [WorkerConnect](WorkerConnect.tla) | 36,288 | Give each of four roles a connection retry despite a lost reply. Bound outstanding requests and discard obsolete replies. |
 
 These are separate abstractions. The counts measure each model independently. TLC checks every reachable state at these bounds. It does not execute the VM, a relay, browser storage, the enclave or real-time scheduling. Cryptography, the authoritative index, valid signatures, the funding inputs and the approved bootstrap identity are inputs to these models. The six games share the same admission and settlement machinery. The accounting fixture uses coin and dice tickets, with all subsets of winners. Separate [game tests](../../packages/e2e/src/beacon-games.unit.test.ts) exercise the payout rules.
@@ -395,6 +396,47 @@ node <tla-model>/scripts/tla.mjs check spec/tla/FinalizationCleanup --coverage
 node <tla-model>/scripts/tla.mjs trace spec/tla/FinalizationCleanup --cfg FinalizationCleanup_OldGuard.cfg
 node <tla-model>/scripts/tla.mjs sim spec/tla/FinalizationCleanup --cfg FinalizationCleanup_Sim.cfg --num 20000 --depth 100 --seed 34757129
 ```
+
+## Reserve wallet inputs across tabs
+
+[WalletInputClaim](WalletInputClaim.tla) follows a wager for coin 1, a renewal
+using coins 1 and 2, and a deposit with separate funds. Both competing tabs can
+see the same balance before either saves a signed request. The participant
+that loses the race retains no part of the selection.
+
+```mermaid
+stateDiagram-v2
+  [*] --> Selected: Select using wallet balance
+  Selected --> Rejected: Claim finds overlap
+  Selected --> Saved: Claim persists every input
+  Saved --> Sent: Post
+  Sent --> Unknown: Lose reply
+  Unknown --> Done: Retire on verified completion
+  Sent --> Done: Retire on verified completion
+```
+
+- **Select** maps to `availablePoolInputs` and wallet eligibility in
+  [wager funding](../../src/services/beaconTable.ts),
+  [LP transfers](../../src/services/beaconLiquidity.ts) and
+  [renewal](../../src/services/fundedPoolInputRenewal.ts). The balance can go
+  stale during signing.
+- **Claim** maps to [inputTurn](../../src/services/poolInputClaims.ts).
+  A short IndexedDB write transaction serializes the final check and first
+  journal save across cooperating tabs. The callback reads local journals
+  synchronously and saves the complete stage or the exact renewal proof.
+  No network call or user prompt runs inside it. A transaction abort cannot
+  undo a localStorage write. A saved stage stays recoverable in that case.
+- **Post** requires a successful save. **Lose** leaves all inputs reserved.
+  **Retire** abstracts verified completion. The model assumes spent inputs
+  stay unavailable via the synchronized wallet and operator. It omits
+  cancellation, separate devices, stale clients and storage loss.
+- Weak fairness of selection, claiming and submission for the deposit, plus
+  available storage and a responsive wallet, give eventual submission even
+  if neither other request receives a reply. This does not imply acceptance
+  or settlement. Six mutations remove the recheck, retain partial inputs,
+  send before saving, release on a lost reply, lock the whole wallet or
+  remove fair claim scheduling. See the [concurrent claim tests](../../src/services/poolInputClaims.spec.ts)
+  and [funded wager and deposit test](../../src/services/beaconQueuedLiquidity.live.spec.ts).
 
 ## Recover only the displayed transfer
 

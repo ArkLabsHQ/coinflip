@@ -4,6 +4,7 @@ import { ArkAddress, asset, Batch, DefaultVtxo, Extension, SettlementEventType, 
   type NormalizedExtendedVirtualCoin, type SettlementEvent, type Wallet } from '@arkade-os/sdk'
 import { base64, hex } from '@scure/base'
 import { createFundedPoolInputRenewal, restorePoolInputRenewalHolds } from './fundedPoolInputRenewal'
+import { saveRenewal, type SavedRenewal } from './poolInputClaims'
 import type { FundedPoolContext } from './fundedPoolJournal'
 import type { FundedPoolInputRenewalDisplay } from './fundedPoolTypes'
 
@@ -46,6 +47,23 @@ async function fixture(values: Array<{ value: number; shares?: bigint; otherAsse
   const service = createFundedPoolInputRenewal(options)
   return { service, options, wallet, coins, address, context, sign, join, registerIntent, createBatchHandler, reserveVtxos, releases, states,
     fee: (input: string) => { config = { ...config, offchainInput: `${input}.0` } }, stale: () => { current = false } }
+}
+
+async function savedRenewals(context: FundedPoolContext): Promise<SavedRenewal[]> {
+  const db = await new Promise<IDBDatabase>((resolve, reject) => {
+    const request = indexedDB.open('coinflip-pool-input-renewal-v1')
+    request.onsuccess = () => resolve(request.result)
+    request.onerror = () => reject(request.error)
+  })
+  try {
+    return await new Promise((resolve, reject) => {
+      const request = db.transaction('renewals').objectStore('renewals').getAll()
+      request.onsuccess = () => resolve(request.result.filter(row =>
+        row.state === 'pending' && row.context.publicKey === context.publicKey &&
+        row.context.network === context.network && row.context.operatorUrl === context.operatorUrl))
+      request.onerror = () => reject(request.error)
+    })
+  } finally { db.close() }
 }
 
 describe('reviewed wallet input renewal', () => {
@@ -128,6 +146,104 @@ describe('reviewed wallet input renewal', () => {
     await expect(resumed.recover()).rejects.toThrow(/registration is unknown/)
     expect(f.registerIntent).toHaveBeenCalledOnce(); expect(f.sign).toHaveBeenCalledOnce()
   })
+  it('rejects a reviewed renewal when another tab saves an overlapping wager and allows a disjoint renewal', async () => {
+    const f = await fixture([{ value: 10000 }, { value: 2200, shares: 500n }])
+    const plain = await f.service.prepare({ kind: 'plain', amount: 5000n })
+    const share = await f.service.prepare({ kind: 'shares', amount: 500n })
+    expect(plain.inputs).toHaveLength(1)
+    expect(share.inputs).toHaveLength(1)
+    expect(share.inputs[0].outpoint).not.toEqual(plain.inputs[0].outpoint)
+    const key = 'coinflip:beacon-order:v1:' + f.context.network + ':' + f.context.publicKey + ':lane:side'
+    const wager = JSON.stringify({
+      descriptor: { network: f.context.network, operatorUrl: f.context.operatorUrl, beacon: { games: 2 } },
+      stage: { arkTxid: 'aa'.repeat(32), confirmed: false, submitted: true, inputOutpoints: [plain.inputs[0].outpoint] },
+    })
+    localStorage.setItem(key, wager)
+    try {
+      await expect(f.service.confirm(plain)).rejects.toThrow()
+      expect(f.sign).not.toHaveBeenCalled()
+      expect(f.registerIntent).not.toHaveBeenCalled()
+      expect(localStorage.getItem(key)).toBe(wager)
+      expect(await savedRenewals(f.context)).toHaveLength(0)
+      await expect(f.service.confirm(share)).rejects.toThrow('batch stream interrupted')
+      expect(f.registerIntent).toHaveBeenCalledOnce()
+      const proof = Transaction.fromPSBT(base64.decode(f.registerIntent.mock.calls[0][0].proof))
+      expect(hex.encode(proof.getInput(1).txid!)).toBe(share.inputs[0].outpoint.txid)
+      expect(proof.getInput(1).index).toBe(share.inputs[0].outpoint.vout)
+      expect(localStorage.getItem(key)).toBe(wager)
+    } finally { localStorage.removeItem(key) }
+  })
+
+  it('blocks a competing reviewed renewal during and after a lost registration reply', async () => {
+    const first = await fixture(), second = await fixture()
+    const rival = createFundedPoolInputRenewal({ ...second.options, context: { ...first.context } })
+    const quote = await first.service.prepare(), other = await rival.prepare()
+    expect(quote.id).not.toBe(other.id)
+    expect(quote.inputs.map(input => input.outpoint)).toEqual(other.inputs.map(input => input.outpoint))
+    const entered = Promise.withResolvers<void>(), reply = Promise.withResolvers<string>()
+    void reply.promise.catch(() => {})
+    first.registerIntent.mockImplementationOnce(() => { entered.resolve(); return reply.promise })
+    const outcome = first.service.confirm(quote).catch(error => error)
+    try {
+      await Promise.race([entered.promise, outcome.then(error => { throw error })])
+      const saved = await savedRenewals(first.context)
+      expect(saved).toHaveLength(1)
+      expect(saved[0]).toMatchObject({ quote: { id: quote.id }, journal: { registrationAttempted: true } })
+      await expect(rival.confirm(other)).rejects.toThrow()
+      expect(second.sign).not.toHaveBeenCalled()
+      expect(second.registerIntent).not.toHaveBeenCalled()
+      expect(await savedRenewals(first.context)).toEqual(saved)
+      reply.reject(new Error('registration reply lost'))
+      expect(await outcome).toEqual(new Error('registration reply lost'))
+      await expect(rival.confirm(other)).rejects.toThrow()
+      expect(first.registerIntent).toHaveBeenCalledOnce()
+      expect(second.registerIntent).not.toHaveBeenCalled()
+      expect(first.releases[0]).not.toHaveBeenCalled()
+      expect(await savedRenewals(first.context)).toEqual(saved)
+    } finally {
+      reply.reject(new Error('registration reply lost'))
+      await outcome
+    }
+  })
+
+  it('rechecks competing transfer inputs after signing and before registration', async () => {
+    const f = await fixture(), quote = await f.service.prepare()
+    const key = 'coinflip:beacon-liquidity:v1:regtest:pool:' + f.context.publicKey
+    const sign = f.sign.getMockImplementation()!
+    f.sign.mockImplementationOnce(tx => {
+      localStorage.setItem(key, JSON.stringify({ stage: { inputOutpoints: [quote.inputs[0].outpoint] } }))
+      return sign(tx)
+    })
+    try {
+      await expect(f.service.confirm(quote)).rejects.toThrow(/reserved/)
+      expect(f.sign).toHaveBeenCalledOnce()
+      expect(f.registerIntent).not.toHaveBeenCalled()
+      expect(await savedRenewals(f.context)).toHaveLength(0)
+    } finally { localStorage.removeItem(key) }
+  })
+
+  it('keeps disjoint pending renewals visible and releases a reservation retired in another tab', async () => {
+    const f = await fixture([{ value: 10000 }, { value: 2200, shares: 500n }])
+    const share = await f.service.prepare({ kind: 'shares', amount: 500n })
+    await expect(f.service.confirm(share)).rejects.toThrow('batch stream interrupted')
+    const plain = createFundedPoolInputRenewal({ ...f.options, shareAssetId: undefined })
+    await plain.refresh()
+    expect(f.states.at(-1)?.status).toBe('idle')
+    const quote = await plain.prepare()
+    await expect(plain.confirm(quote)).rejects.toThrow('batch stream interrupted')
+    await expect(plain.recover()).rejects.toThrow('batch stream interrupted')
+    expect(f.join).toHaveBeenCalledTimes(3)
+    const rows = await savedRenewals(f.context)
+    expect(rows).toHaveLength(2)
+    await saveRenewal({ ...rows.find(row => row.quote.id === quote.id)!, state: 'aborted' })
+    await f.service.refresh()
+    expect(f.states.at(-1)?.status).toBe('recovery')
+    expect(f.releases[1]).toHaveBeenCalledOnce()
+    expect(f.releases[0]).not.toHaveBeenCalled()
+    await plain.refresh()
+    expect(f.states.at(-1)?.status).toBe('idle')
+  })
+
   it('resumes only by explicit recovery using the saved session and accepted intent', async () => {
     const f = await fixture(), quote = await f.service.prepare()
     await expect(f.service.confirm(quote)).rejects.toThrow('batch stream interrupted')

@@ -115,7 +115,8 @@ async function chooseOrders(client: Client, descriptor: PoolGameDescriptor, navS
 }
 
 export async function stageBeaconOrder(wallet: Wallet, client: Client, descriptor: PoolGameDescriptor, stake: number, side: Side | number,
-  save: (stage: PoolBootstrapStage) => Promise<void>, validFor = 45, beforeSend?: () => void): Promise<string> {
+  save: (stage: PoolBootstrapStage) => Promise<void>, validFor = 45, beforeSend?: () => void,
+  available?: (point: { txid: string; vout: number }) => boolean): Promise<string> {
   assertVaultFundingAllowed(descriptor, client.network?.name, wallet.network?.name)
   const code = betCode(side)
   const contract = createPoolGameVault(client, descriptor)
@@ -132,7 +133,7 @@ export async function stageBeaconOrder(wallet: Wallet, client: Client, descripto
   if (!Number.isInteger(validFor) || validFor < 3 || validFor > 120) throw new Error('Order lifetime is out of range')
   const expires = clock() + validFor, ttl = poolInputPolicy(client).minTTL
   const coins = await wallet.getSpendableVtxos({ withRecoverable: false, requireSynced: true, genericallySpendableOnly: true })
-  const funding = selectBeaconFunding(coins.filter(c => !c.assets?.length && !isVtxoSpent(c) && !c.isSwept && !c.isUnrolled &&
+  const funding = selectBeaconFunding(coins.filter(c => (!available || available(c)) && !c.assets?.length && !isVtxoSpent(c) && !c.isSwept && !c.isUnrolled &&
     c.expiresAt && c.expiresAt.getTime() > (expires + ttl + 60) * 1000 && c.expiresAtHeight === undefined), stake)
   if (!funding.length) throw new Error('Choose a stake your fresh wallet funds can cover with spendable change')
   const lock = wallet.reserveVtxos(funding.map(({ txid, vout }) => ({ txid, vout })))

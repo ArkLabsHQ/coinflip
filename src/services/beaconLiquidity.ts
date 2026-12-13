@@ -1,6 +1,7 @@
 import { Extension, Transaction, arkade, assertAllowedSighashTypes, isArkError, isVtxoSpent, matchServerCheckpoints, type Wallet } from '@arkade-os/sdk'
 import { base64, hex } from '@scure/base'
 import { assertVaultFundingAllowed } from 'arkade-coinflip'
+import { availablePoolInputs, claimPoolInputs, stageWriter, walletInputOwner } from './poolInputClaims'
 import { guardJournal } from './guardJournal'
 import { ownedPayoutScripts } from './payoutScripts'
 import { liquidityOrderContract, recoverLiquidityOutcome, refundLiquidityOrder, stageLiquidityOrder } from 'arkade-coinflip/liquidity-input'
@@ -234,7 +235,7 @@ async function releaseShareCash(ctx: Context, journal: Journal, txid: string): P
     ctx.record.assertCurrent()
     const built = buildPoolShareCashRelease(coin, descriptor.shareAssetId, client.checkpoint)
     journal.cashRelease = await signPoolWalletStage(wallet, built)
-    ctx.record.save(journal)
+    await claimPoolInputs(await walletInputOwner(wallet), journal.cashRelease.inputOutpoints, () => ctx.record.save(journal))
   }
   const stage = journal.cashRelease
   const hold = holdInput(wallet, key, stage)
@@ -379,13 +380,16 @@ export async function queueVaultLiquidity(wallet: Wallet, client: arkade.Arkade,
   return exclusive(key, async () => {
     if (load(key)) throw new Error('Recover the pending liquidity operation before starting another')
     const record = guardJournal(key, null, changed)
+    const owner = await walletInputOwner(wallet)
+    const available = await availablePoolInputs(owner)
     let saved: BatchJournal | undefined
+    const persist = stageWriter(owner, stage => {
+      const next: BatchJournal = { version: 2, stage }
+      record.save(next)
+      saved = next
+    })
     try {
-      await stageLiquidityOrder(wallet, client, descriptor, kind, amount, minimum, async stage => {
-        const next: BatchJournal = { version: 2, stage }
-        record.save(next)
-        saved = next
-      }, 30, shareLot, record.assertCurrent)
+      await stageLiquidityOrder(wallet, client, descriptor, kind, amount, minimum, persist, 30, shareLot, record.assertCurrent, available)
       if (!saved) throw new Error('Missing liquidity funding transaction')
       return summary(saved, await revisionOf(key, JSON.stringify(saved)))
     } finally {
@@ -489,10 +493,13 @@ async function changeLiquidity(wallet: Wallet, client: arkade.Arkade, descriptor
     if (load(key)) throw new Error('Recover the pending liquidity operation before starting another')
     const ctx = { wallet, client, descriptor, key, record: guardJournal(key, null, changed) }
     const { contract, position } = await activeHead(ctx)
-    const { plainCoins, shareCoins } = await vaultLiquidityCoins(wallet, client, descriptor)
+    const owner = await walletInputOwner(wallet)
+    const [{ plainCoins, shareCoins }, available] = await Promise.all([
+      vaultLiquidityCoins(wallet, client, descriptor), availablePoolInputs(owner),
+    ])
     const coin = kind === 'deposit'
-      ? plainCoins.find(item => BigInt(item.value) >= amount + 330n)
-      : shareCoins.find(item => item.assets![0].amount >= amount && (!shareLot || samePoint(item, shareLot)))
+      ? plainCoins.find(item => available(item) && BigInt(item.value) >= amount + 330n)
+      : shareCoins.find(item => available(item) && item.assets![0].amount >= amount && (!shareLot || samePoint(item, shareLot)))
     if (!coin) throw new Error(kind === 'deposit' ? 'A fresh wallet coin must cover the deposit and 330 sats of change'
       : shareLot ? 'The selected share lot is no longer available. Review your position and try again.'
         : 'The withdrawal needs a fresh wallet share coin with enough shares')
@@ -508,7 +515,7 @@ async function changeLiquidity(wallet: Wallet, client: arkade.Arkade, descriptor
       const spend = covenantDraft(await authorizePoolFreshSpend(wallet.identity, await built.builder.build(), authorization))
       const stage = await signPoolWalletStage(wallet, staging)
       journal = { version: 1, stage, spend, validUntil: authorization.validUntil }
-      ctx.record.save(journal)
+      await claimPoolInputs(owner, stage.inputOutpoints, () => ctx.record.save(journal))
     } catch (error) {
       releaseFundedPoolInput(wallet, hold)
       throw error

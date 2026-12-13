@@ -65,7 +65,7 @@ function shareTransfer(descriptor: PoolGameDescriptor, shares: bigint) {
 
 export async function stageLiquidityOrder(wallet: Wallet, client: Client, descriptor: PoolGameDescriptor,
   kind: LiquidityOrder['kind'], amount: bigint, minimum: bigint, save: (stage: PoolBootstrapStage) => Promise<void>,
-  validFor = 120, shareLot?: Point, beforeSend?: () => void): Promise<string> {
+  validFor = 120, shareLot?: Point, beforeSend?: () => void, available?: (point: Point) => boolean): Promise<string> {
   const gate = liquidityOrderContract(client, descriptor)
   if (kind === 'deposit') assertVaultFundingAllowed(descriptor, client.network.name, wallet.network.name)
   if (!Number.isInteger(validFor) || validFor < 3 || validFor > 120) throw new Error('Liquidity order lifetime is out of range')
@@ -79,7 +79,7 @@ export async function stageLiquidityOrder(wallet: Wallet, client: Client, descri
   const expires = clock() + validFor, horizon = (expires + poolInputPolicy(client).minTTL + 60) * 1000
   const carrier = Number(POOL_RESERVE_SATS)
   const coins = (await wallet.getSpendableVtxos({ withRecoverable: false, requireSynced: true, genericallySpendableOnly: true }))
-    .filter(coin => unlocked(coin, horizon) && Number.isSafeInteger(coin.value) && coin.value >= carrier)
+    .filter(coin => (!available || available(coin)) && unlocked(coin, horizon) && Number.isSafeInteger(coin.value) && coin.value >= carrier)
   if (amount <= 0n || minimum <= 0n || (kind === 'deposit' ? amount > 1_000_000n : amount > 1_000_000_000_000n)) {
     throw new Error('Invalid liquidity order amount')
   }

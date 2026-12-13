@@ -1,7 +1,7 @@
 import { arkade, SingleKey, type Wallet } from '@arkade-os/sdk'
 import { hex } from '@scure/base'
 import {
-  BeaconOrderRetries, discoverBeaconOrders, executeBeaconStep, quoteBeaconBet, recoverBeaconReceipt, stageBeaconOrder, verifyFlipReceipt,
+  BeaconOrderRetries, discoverBeaconOrders, executeBeaconStep, quoteBeaconBet, recoverBeaconReceipt, refundNextBeaconOrder, stageBeaconOrder, verifyFlipReceipt,
 } from 'arkade-coinflip/dist/beacon-vault'
 import { timeOfRound } from 'arkade-coinflip/dist/beacon'
 import {
@@ -206,6 +206,50 @@ it('skips a rejected refund during guarded recovery, then settles the eligible b
     expect(await waitForIndexedResult('last coin receipt', () => recoverBeaconReceipt(player, descriptor, deferredId)))
       .toEqual(settledLast.receipts?.[0])
     expect(fetchedOrderIds).toEqual(oldestSix)
+
+    const newOrders = new Set<string>()
+    for (const stake of [700, 800]) {
+      newOrders.add(await stageBeaconOrder(bettor, player, descriptor, stake, 0, async () => {}, 3))
+    }
+    const [held, independent] = await waitForIndexedResult('orders for concurrent refund', async () => {
+      const orders = (await readQueue()).filter(order => newOrders.has(order.coin.txid))
+      return orders.length === 2 ? orders : undefined
+    })
+    const untilExpired = Math.max(held.expires, independent.expires) * 1000 + 1000 - Date.now()
+    if (untilExpired > 0) await sleep(untilExpired)
+    const waiting = new BeaconOrderRetries({ waitForRefundMs: 200 })
+    const before = await head(settledLast.txid!)
+    const submit = founder.arkProvider.submitTx.bind(founder.arkProvider)
+    let release!: () => void
+    const gate = new Promise<void>(resolve => { release = resolve })
+    const started: { held?: ReturnType<typeof submit> } = {}
+    const submitting = jest.spyOn(founder.arkProvider, 'submitTx').mockImplementationOnce((...args) => {
+      started.held = gate.then(() => submit(...args))
+      return started.held
+    })
+    const indexedRefund = (orderId: string) => waitForIndexedResult(
+      `refund for ${orderId}`, () => recoverBeaconReceipt(player, descriptor, orderId),
+    )
+    try {
+      expect(await refundNextBeaconOrder(keeper, descriptor, waiting)).toEqual({ action: 'waiting' })
+      expect(submitting).toHaveBeenCalledTimes(1)
+      const nextRefund = await refundNextBeaconOrder(keeper, descriptor, waiting)
+      expect(['waiting', 'refunded']).toContain(nextRefund.action)
+      expect(await indexedRefund(independent.coin.txid)).toBe('refunded')
+      expect(await recoverBeaconReceipt(player, descriptor, held.coin.txid)).toBeUndefined()
+      expect(await refundNextBeaconOrder(keeper, descriptor, waiting)).toEqual({ action: 'waiting' })
+      expect(submitting).toHaveBeenCalledTimes(2)
+      release()
+      expect(await indexedRefund(held.coin.txid)).toBe('refunded')
+      const after = await head(settledLast.txid!)
+      expect(after.state).toEqual(before.state)
+      expect(after.coin.value).toBe(before.coin.value)
+      expect(submitting).toHaveBeenCalledTimes(2)
+    } finally {
+      release()
+      await started.held?.then(() => indexedRefund(held.coin.txid)).catch(() => {})
+      submitting.mockRestore()
+    }
   } finally {
     for (const client of clients) client.dispose()
     for (const wallet of wallets) await wallet.dispose()

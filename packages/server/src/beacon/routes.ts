@@ -3,13 +3,28 @@ import { createDuelRoutes } from './duels.js'
 import { PoolError, type PoolService } from '../pool/service.js'
 import type { BeaconService } from './service.js'
 
+const TABLE_RESPONSE_TIMEOUT_MS = 4000
+const INDEX_RESPONSE_TIMEOUT_MS = 6000
+
+async function waitForRead<T>(read: Promise<T>, timeoutMs: number): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const deadline = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error('Beacon read response deadline exceeded')), timeoutMs)
+  })
+  try {
+    return await Promise.race([read, deadline])
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
 export function createBeaconRoutes(beacon: Pick<BeaconService, 'state' | 'receipt' | 'activity'>): Router {
   const router = Router()
   router.use(createDuelRoutes())
   router.get('/api/beacon', async (_req, res) => {
     res.set('Cache-Control', 'no-store')
     try {
-      res.json(await beacon.state())
+      res.json(await waitForRead(beacon.state(), TABLE_RESPONSE_TIMEOUT_MS))
     } catch {
       res.status(503).json({ error: 'Beacon table is unavailable' })
     }
@@ -17,7 +32,7 @@ export function createBeaconRoutes(beacon: Pick<BeaconService, 'state' | 'receip
   router.get('/api/beacon/activity', async (_req, res) => {
     res.set('Cache-Control', 'no-store')
     try {
-      res.json(await beacon.activity())
+      res.json(await waitForRead(beacon.activity(), INDEX_RESPONSE_TIMEOUT_MS))
     } catch {
       res.status(503).json({ error: 'Pool history is incomplete. Retry after the index updates.' })
     }
@@ -30,7 +45,7 @@ export function createBeaconRoutes(beacon: Pick<BeaconService, 'state' | 'receip
       return
     }
     try {
-      res.json(await beacon.receipt(orderTxid.toLowerCase()))
+      res.json(await waitForRead(beacon.receipt(orderTxid.toLowerCase()), INDEX_RESPONSE_TIMEOUT_MS))
     } catch {
       res.status(503).json({ error: 'Receipt lookup is unavailable' })
     }

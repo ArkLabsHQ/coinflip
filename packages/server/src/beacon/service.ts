@@ -16,7 +16,7 @@ export interface BeaconPublicState {
   snapshot: PoolGameSnapshot | null
   recent: FlipReceipt[]
   status: 'unconfigured' | 'ready' | 'busy' | 'delayed' | 'unavailable' | 'paused'
-  admissionPause?: 'unsupported-proof' | 'recovery-only'
+  admissionPause?: 'unsupported-proof' | 'recovery-only' | 'keeper-delayed'
   drawProof?: QuicknetProofRecord
   renewalWatch?: PoolRenewalWatch
   settlementIssue?: BeaconSettlementAttempt['issue']
@@ -38,7 +38,10 @@ export class BeaconService {
   private priorError?: string
   private nextMaintenance = 0
   private maintenance?: Promise<void>
-  private readonly retries = new BeaconOrderRetries()
+  private readonly retries = new BeaconOrderRetries({ waitForRefundMs: 1000, onLateError: error => this.logError(error) })
+  private scanningRefunds = false
+  private slowTurn?: AbortController
+  private lastProgressAt = 0
   private drawAtMs?: number
   private verifiedDraw?: { txid: string; record: QuicknetProofRecord }
   private admissionHold?: { id: string; held: boolean; dirty: boolean; since: number }
@@ -108,6 +111,7 @@ export class BeaconService {
       if (this.admissionHold?.id !== id) this.admissionHold = { id, held, dirty: false, since: Date.now() }
     }
     if (this.admissionHold.held) return descriptor.beacon.admissionProof === 1 ? 'unsupported-proof' : 'recovery-only'
+    if (!this.stopped && Date.now() - this.lastProgressAt >= 8000) return 'keeper-delayed'
   }
 
   private holdAdmissions(descriptor: PoolGameDescriptor, held: boolean) {
@@ -259,11 +263,12 @@ export class BeaconService {
       let busy
       try { busy = await this.renewalBusy() }
       catch (error) {
+        if (this.executor) this.registerRenewals(descriptor, this.executor)
         await this.refundOnly(descriptor).catch(refundError => this.logError(refundError))
         throw error
       }
-      if (busy) return await this.refundOnly(descriptor)
       if (this.executor) this.registerRenewals(descriptor, this.executor)
+      if (busy) return await this.refundOnly(descriptor)
       const pause = await this.admissionPause(descriptor)
       if (this.admissionHold?.dirty && this.admissionHold.id === descriptor.controlAssetId) {
         this.holdAdmissions(descriptor, this.admissionHold.held)
@@ -289,10 +294,11 @@ export class BeaconService {
           void this.receipts.recordSettlementAttempt?.(attempt, observedAt).catch(() => {})
         },
       })
+      this.lastProgressAt = Date.now()
       this.drawAtMs = result.drawAtMs
       if (result.action === 'settled' && descriptor.beacon.admissionProof === 1) this.holdAdmissions(descriptor, false)
       if (result.receipts?.length) await this.receipts.save(result.receipts)
-      if (result.action !== 'waiting') this.view = undefined
+      if (result.action !== 'waiting' || pause === 'keeper-delayed') this.view = undefined
       this.priorError = undefined
       return result.action !== 'waiting'
     } finally {
@@ -382,19 +388,46 @@ export class BeaconService {
     }).finally(() => { this.registering = false; this.view = undefined })
   }
 
+  private watchTurn(): AbortController {
+    const turn = new AbortController()
+    const { signal } = turn
+    const timer = setInterval(async () => {
+      if (signal.aborted) return
+      try {
+        const descriptor = await this.descriptor()
+        if (!descriptor || signal.aborted) return
+        if (this.executor) this.registerRenewals(descriptor, this.executor)
+        if (this.scanningRefunds) return
+        this.scanningRefunds = true
+        try { await refundNextBeaconOrder(await this.connect(), descriptor, this.retries, signal) }
+        finally { this.scanningRefunds = false }
+      } catch (error) {
+        if (!signal.aborted) this.logError(error)
+      }
+    }, 2000)
+    timer.unref()
+    signal.addEventListener('abort', () => clearInterval(timer), { once: true })
+    return turn
+  }
+
   start(): void {
     if (!this.stopped) return
     this.stopped = false
+    this.lastProgressAt = Date.now()
     const scan = async () => {
       let delay = 1000
       const deferrals = this.retries.deferrals
+      const turn = this.watchTurn()
+      this.slowTurn = turn
       try {
         if (await this.tick()) delay = 100
         else if (this.drawAtMs !== undefined) delay = Math.min(delay, Math.max(20, this.drawAtMs - Date.now()))
       } catch (error) {
         delay = this.retries.deferrals !== deferrals ? 250 : 3000
         this.logError(error)
-      }
+      } finally { turn.abort() }
+      if (this.slowTurn !== turn) return
+      this.slowTurn = undefined
       if (!this.stopped) {
         this.timer = setTimeout(() => { void scan() }, delay)
         this.timer.unref()
@@ -405,6 +438,7 @@ export class BeaconService {
 
   stop(): void {
     this.stopped = true
+    this.slowTurn?.abort()
     if (this.timer) clearTimeout(this.timer)
   }
 

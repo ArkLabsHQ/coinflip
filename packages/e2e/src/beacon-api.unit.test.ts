@@ -555,6 +555,76 @@ describe('Beacon server lifecycle', () => {
     expect(recoverBeaconReceipt).not.toHaveBeenCalled()
   })
 
+  it('pauses only the stalled lane and renews watches while its original operation is unresolved', async () => {
+    await pool.beginBootstrap(setup)
+    await pool.finishBootstrap(descriptor)
+    const active = { id: '1', address: 'regtest', templateId: 'aa'.repeat(32) }
+    const register = jest.mocked(registerBeaconRenewals)
+    register.mockResolvedValueOnce({ idle: active, funded: active, orders: active, members: active })
+      .mockResolvedValueOnce({ idle: active, funded: active, orders: active, members: active })
+    serve({ publicUrl: 'https://executor.invalid', adminUrl: 'http://127.0.0.1:7088' })
+    let release!: () => void
+    const execute = jest.mocked(executeBeaconStep)
+    execute.mockImplementationOnce(async () => {
+      await new Promise<void>(resolve => { release = resolve })
+      return { action: 'waiting' }
+    })
+    jest.mocked(refundNextBeaconOrder).mockResolvedValue({ action: 'waiting' })
+    jest.useFakeTimers()
+    try {
+      beacon.start()
+      await jest.advanceTimersByTimeAsync(7999)
+      expect((await beacon.state(true)).status).toBe('ready')
+      expect(register).toHaveBeenCalledTimes(1)
+      await jest.advanceTimersByTimeAsync(1)
+      expect(await beacon.state(true)).toMatchObject({ status: 'paused', admissionPause: 'keeper-delayed' })
+      expect(await receipts.admissionHeld(descriptor.controlAssetId)).toBe(false)
+      jest.setSystemTime(Date.now() + 600000)
+      await jest.advanceTimersByTimeAsync(2000)
+      expect(register).toHaveBeenCalledTimes(2)
+      expect(execute).toHaveBeenCalledTimes(1)
+      release()
+      await jest.advanceTimersByTimeAsync(0)
+      expect((await beacon.state(true)).status).toBe('ready')
+      expect((await beacon.state()).admissionPause).toBeUndefined()
+    } finally { beacon.stop(); jest.useRealTimers() }
+  })
+
+  it('scans only disjoint refunds during a stalled keeper turn and stops the scan with the keeper', async () => {
+    await pool.beginBootstrap(setup)
+    await pool.finishBootstrap(descriptor)
+    jest.useFakeTimers()
+    let release!: () => void
+    const execute = jest.mocked(executeBeaconStep)
+    const refund = jest.mocked(refundNextBeaconOrder)
+    execute.mockImplementationOnce(async () => {
+      await new Promise<void>(resolve => { release = resolve })
+      return { action: 'waiting' }
+    })
+    refund.mockResolvedValue({ action: 'waiting' })
+    try {
+      beacon.start()
+      await jest.advanceTimersByTimeAsync(1999)
+      expect(execute).toHaveBeenCalledTimes(1)
+      expect(refund).not.toHaveBeenCalled()
+      await jest.advanceTimersByTimeAsync(1)
+      expect(refund).toHaveBeenCalledTimes(1)
+      expect(refund.mock.calls[0][2]).toBe(execute.mock.calls[0][2]?.retries)
+      expect(await beacon.tick()).toBe(false)
+      await jest.advanceTimersByTimeAsync(2000)
+      expect(execute).toHaveBeenCalledTimes(1)
+      expect(refund).toHaveBeenCalledTimes(2)
+      const signal = refund.mock.calls[0][3]
+      beacon.stop()
+      expect(signal?.aborted).toBe(true)
+      await jest.advanceTimersByTimeAsync(5000)
+      expect(refund).toHaveBeenCalledTimes(2)
+      release()
+      await jest.advanceTimersByTimeAsync(0)
+      expect(jest.getTimerCount()).toBe(0)
+    } finally { beacon.stop(); jest.useRealTimers() }
+  })
+
   it('moves on promptly after one failed order while keeping its retry timer separate', async () => {
     await pool.beginBootstrap(setup)
     await pool.finishBootstrap(descriptor)

@@ -30,7 +30,7 @@ export interface TableStatus {
   renewal?: VaultRenewalInfo
   poolEvidence?: PoolEvidence
   available: boolean
-  admissionPause?: 'unsupported-proof' | 'recovery-only'
+  admissionPause?: 'unsupported-proof' | 'recovery-only' | 'keeper-delayed'
   settlementDelayed?: boolean
   draw?: {
     round: number
@@ -117,7 +117,7 @@ export function projectTable(state: PublicState, snapshot = state.snapshot, acco
     }
     return { ...unavailable, pending, reason: 'No Arcade vault is open on this network.' }
   }
-  const admissionPause = state.admissionPause === 'unsupported-proof' ? 'unsupported-proof'
+  const admissionPause = state.admissionPause === 'unsupported-proof' || state.admissionPause === 'keeper-delayed' ? state.admissionPause
     : direct || state.admissionPause === 'recovery-only' || state.status === 'paused' ? 'recovery-only' : undefined
   if (!snapshot) return { ...unavailable, pending, admissionPause, liquidityPending, receiptVault: descriptor, shareAssetId: descriptor.shareAssetId,
     edgeBps: descriptor.minHouseEdgeBps, missingSnapshot: 'indexing', reason: 'Waiting for the indexed vault.' }

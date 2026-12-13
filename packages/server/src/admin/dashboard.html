@@ -322,7 +322,9 @@
       ? 'Recovery only. This vault no longer accepts new wagers. Keep its data and keeper running for settlement, refunds and withdrawals.'
       : state?.admissionPause === 'unsupported-proof'
         ? 'Quicknet verification failed. New wagers are paused. The keeper can still refund expired orders and retry existing orders.'
-        : '')
+        : state?.admissionPause === 'keeper-delayed'
+          ? 'The keeper is waiting for a vault operation. New wagers and deposits pause until it catches up. Expired orders are checked separately.'
+          : '')
     byId('resume-admissions').hidden = !(state?.status === 'paused' && state.admissionPause === 'unsupported-proof' && snapshot?.readyForOperations)
     set('settlement-attempts', fundedRound ? settlementAttemptSummary(state.settlementAttempts, snapshot) : '')
     const resuming = state?.status === 'initializing'

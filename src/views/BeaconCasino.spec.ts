@@ -229,6 +229,18 @@ describe('Beacon casino', () => {
     expect(api.playTable).not.toHaveBeenCalled()
   })
 
+  it('reports a slow keeper separately from a proof rejection and reopens after a fresh scan', async () => {
+    api.readTable.mockResolvedValue({ ...ready, admissionPause: 'keeper-delayed' })
+    const table = await mount(BeaconTableView)
+    await vi.waitFor(() => expect(table.text()).toContain('This pool is catching up.'))
+    expect(table.text()).not.toContain('could not verify')
+    expect(table.button('Live')?.disabled).toBe(true)
+    api.readTable.mockResolvedValue(ready)
+    table.button('Check again')!.click()
+    await vi.waitFor(() => expect(table.button('Live')?.disabled).toBe(false))
+    expect(api.playTable).not.toHaveBeenCalled()
+  })
+
   it('pauses new wagers after a proof rejection while Practice stays open', async () => {
     api.readTable.mockResolvedValue({ ...ready, admissionPause: 'unsupported-proof' })
     const table = await mount(BeaconTableView)
@@ -981,7 +993,7 @@ describe('Beacon casino', () => {
     expect(pool.text()).toContain('510,000')
   })
 
-  it.each(['unsupported-proof', 'recovery-only'] as const)('allows withdrawal from an idle %s pool', async admissionPause => {
+  it.each(['unsupported-proof', 'recovery-only', 'keeper-delayed'] as const)('allows withdrawal from an idle %s pool', async admissionPause => {
     api.readTable.mockResolvedValue({ ...ready, admissionPause })
     api.withdrawTable.mockResolvedValue('withdraw-tx')
     const pool = await mount(BeaconPoolView)

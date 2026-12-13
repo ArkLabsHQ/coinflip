@@ -37,7 +37,9 @@ On `unsupported-proof`, the keeper tries to rebuild the unsigned settlement from
 | `mismatch` | The returned transaction ID differs. Check the outpoint, time and operator logs before drawing conclusions. |
 | `unavailable` | The operator response lacks a usable transaction. A local reconstruction alone cannot identify the rejected transaction. |
 
-The response omits raw PSBTs. This comparison stays in memory and expires with the current attempt, funded output or process. The read-only restart audit reconstructs the candidate independently using the indexed head and a verified relay signature. A match confirms the unsigned transaction ID. It cannot establish the running verifier version, identical witness data or a completed settlement.
+The unsigned transaction commits to the emulator packet in its outputs, including the Arkade script and its initial witness. The same transaction also carries the draw signature in packet 45. The read-only restart audit reconstructs the candidate from the indexed head and a verified relay signature. It compares the compiled settlement program, its single proof argument and packet 45 before reporting the program hash.
+
+When the transaction IDs match, `rejectedSettlement.emulationContext` compares the additional input data in the returned PSBT. A value of `matched` means the previous transaction ID, witness output script and amount, first tapleaf script and version, and control block agree. A conflict gives `mismatch`. Missing or unreadable context gives `unavailable`. The keeper never publishes the raw PSBT. These comparisons expire with the current attempt, funded output or process. They cannot establish the contents of the separate checkpoint PSBT, the serving verifier build or a completed settlement.
 
 | Latest outcome | What to check |
 | --- | --- |
@@ -253,6 +255,14 @@ Exit code 0 means the observed conditions passed at the time of the audit. Exit 
 The keeper treats a failed order separately from a failed draw. If the operator identifies a specific order input that failed script execution before signing, the keeper skips that order for six seconds and scans the remaining queue after 250 ms. Input zero belongs to the vault. A vault error, a rejected proof or an ambiguous network response never identifies an individual player for this purpose. The next scan reads the indexed state again.
 
 A failed refund defers only that order’s refund for 15 seconds. The retry queue holds up to 1,024 entries per keeper and resets on restart. The signed expiry, payout script and amount stay fixed. A malformed indexed transaction is skipped individually so valid orders on the same page can still progress.
+
+If the operator has yet to answer a refund submission, the keeper stops waiting after one second and keeps its input reserved until the original request resolves. Up to four refunds can be in flight per keeper. A slow admission similarly reserves every order in that proposed batch. After a successful submission the keeper ignores those inputs for another 15 seconds to avoid acting on a stale scan.
+
+While a keeper operation is pending, a separate check runs every two seconds for expired orders outside those reservations. It also keeps Executor registrations refreshed. The original vault operation keeps exclusive access to its inputs. This process-local coordination does not cancel payments or replace the index as the source of truth after a restart.
+
+After eight seconds without a completed game scan, the server reports `admissionPause: "keeper-delayed"` unless a proof or recovery hold already applies. The game and pool pages pause new wagers and deposits for that pool. Receipt lookup and otherwise eligible withdrawals remain available. A successful scan clears the temporary pause. Only the original recovery rules can clear a proof hold.
+
+The public state endpoint returns HTTP 503 after four seconds without a result. Activity and receipt requests have six seconds. The underlying shared read can still finish, so a client can retry without resubmitting its wager.
 
 During a vault renewal the keeper continues checking for expired, unadmitted orders to refund. A slow maintenance call keeps the vault reserved until that call finishes and any pending renewal is reconciled. The refund path spends only the separate order output. An admitted player’s stake remains part of the funded batch until settlement.
 

@@ -84,6 +84,7 @@
             <p v-if="status.settlementDelayed && status.draw">All six games in this pool share one vault. Round {{ formatAmount(status.draw.round) }} still needs to settle.</p>
             <p v-if="status.settlementDelayed && status.reason">{{ status.reason }}</p>
             <p v-if="status.admissionPause === 'recovery-only'">This pool stays open for recovery. Unadmitted orders can be refunded after their deadline.</p>
+            <p v-else-if="status.admissionPause === 'keeper-delayed' && !status.settlementDelayed">This pool is catching up. Wagers reopen automatically. You can still check your tickets.</p>
             <p v-else-if="status.admissionPause === 'unsupported-proof' && !status.settlementDelayed">The operator could not verify the Quicknet signature. Unadmitted orders can be refunded after their deadline.</p>
           </div>
           <div v-if="recoveryReview" class="pool-alternative">

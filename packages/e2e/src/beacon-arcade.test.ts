@@ -377,7 +377,7 @@ it('settles six arcade games, isolates a stalled batch and recovers its original
     expect(rejectedId).toMatch(/^[a-f0-9]{64}$/)
     expect(onSettlement).toHaveBeenLastCalledWith({
       ...attempted, issue: 'unsupported-proof', outcome: 'unsupported-proof',
-      rejectedSettlement: { candidateTxid: rejectedId, operatorEvidence: 'matched' },
+      rejectedSettlement: { candidateTxid: rejectedId, operatorEvidence: 'matched', emulationContext: 'matched' },
     })
     expect(refunded.action).toBe('refunded')
     expect((await head(queuedHead.coin)).state).toEqual(queuedHead.state)

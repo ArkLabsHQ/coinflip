@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
-import { arkade, networks, RestIndexerProvider, RestOperatorProvider, Transaction } from '@arkade-os/sdk'
-import { fetchRound } from '@arkade-os/spellbook/quicknet'
+import { createHash } from 'node:crypto'
+import { arkade, Extension, networks, RestIndexerProvider, RestOperatorProvider, Transaction } from '@arkade-os/sdk'
+import { fetchRound, QUICKNET } from '@arkade-os/spellbook/quicknet'
 import { base64, hex } from '@scure/base'
 import { buildBeaconSettlement, recoverBeaconReceipt, verifyFlipReceipt } from 'arkade-coinflip/beacon-vault'
 import { poolRenewalSchedule } from 'arkade-coinflip'
@@ -53,7 +54,22 @@ async function reconstructRejection(client, descriptor, current, signature, repo
   } else if (reported?.operatorEvidence === 'matched' && reported.candidateTxid === candidateTxid) {
     operatorEvidence = 'matched'
   }
-  return { candidateTxid, operatorEvidence }
+  const emulationContext = operatorEvidence === 'matched' && ['matched', 'mismatch'].includes(reported?.emulationContext)
+    ? reported.emulationContext : 'unavailable'
+  const extension = Extension.fromTx(arkTx)
+  const entries = extension.getEmulatorPacket()?.entries
+  const proof = hex.decode(signature)
+  const script = createPoolGameVault(client, descriptor).unlock.settle({ arkadeScript: [proof] }).fn.arkadeScript
+  const program = hex.encode(script)
+  assert(entries?.length === 1 && entries[0].vin === 0 && hex.encode(entries[0].script) === program)
+  assert(program.includes('4c6113' + QUICKNET.publicKey) && proof.length === 48)
+  assert.equal(hex.encode(entries[0].witness), '0130' + signature)
+  assert.equal(hex.encode(extension.getPacketByType(45).serialize()), signature)
+  const settlementProgram = {
+    sha256: createHash('sha256').update(script).digest('hex'),
+    bytes: script.length, proofBytes: proof.length, input: 0,
+  }
+  return { candidateTxid, operatorEvidence, emulationContext, settlementProgram }
 }
 
 /** Indexer times are Unix seconds. A proof fetched now cannot date its first publication. */

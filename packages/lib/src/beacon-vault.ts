@@ -482,16 +482,15 @@ async function sendRefund(client: Client, descriptor: PoolGameDescriptor, order:
 }
 
 async function tryRefund(client: Client, descriptor: PoolGameDescriptor, order: BeaconOrder, retries?: BeaconOrderRetries) {
-  try { return await sendRefund(client, descriptor, order) }
-  catch (error) {
-    retries?.failedRefund(order.coin.txid)
-    throw error
-  }
+  if (!retries) return sendRefund(client, descriptor, order)
+  return await retries.refund(order.coin.txid, () => sendRefund(client, descriptor, order)) ?? { action: 'waiting' }
 }
 
-export async function refundNextBeaconOrder(client: Client, descriptor: PoolGameDescriptor, retries?: BeaconOrderRetries): Promise<Step> {
+export async function refundNextBeaconOrder(client: Client, descriptor: PoolGameDescriptor, retries?: BeaconOrderRetries,
+  signal?: AbortSignal): Promise<Step> {
+  if (signal?.aborted) return { action: 'waiting' }
   const order = await firstRefund(client, descriptor, retries)
-  return order ? tryRefund(client, descriptor, order, retries) : { action: 'waiting' }
+  return order && !signal?.aborted ? tryRefund(client, descriptor, order, retries) : { action: 'waiting' }
 }
 
 export async function refundExpiredBeaconOrder(client: Client, descriptor: PoolGameDescriptor, orderTxid: string): Promise<Step> {
@@ -584,7 +583,10 @@ export async function executeBeaconStep(client: Client, descriptor: PoolGameDesc
       const admission = buildBeaconAdmission(client, descriptor, head, selected, futureRound(clock(), 2))
       let result
       try {
-        result = await admission.send()
+        result = retries
+          ? await retries.admit(selected.map(order => order.coin.txid), () => admission.send())
+          : await admission.send()
+        if (!result) return { action: 'waiting' }
       } catch (error) {
         relayOptions?.signal?.throwIfAborted()
         if (retries?.failedAdmission(error, selected)) throw error

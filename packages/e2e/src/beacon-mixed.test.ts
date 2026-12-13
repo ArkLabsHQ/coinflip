@@ -116,7 +116,16 @@ it('commits LP deposits and withdrawals with wagers, leaves rejected requests re
     expect(onAdmissionProof.mock.calls).toEqual([['rejected']])
     expect((await head(idle.coin)).state).toEqual(idle.state)
     expect(isVtxoSpent(await vtxo(depositId, 0))).toBe(false)
+    // A provider can reject an entire page when one of the source rows is unavailable.
+    // The healthy deposit still participates in this real mixed admission.
+    const sources = keeper.indexer!.getVirtualTxs.bind(keeper.indexer!)
+    const unreadable = (id: string) => jest.spyOn(keeper.indexer!, 'getVirtualTxs').mockImplementation((ids, opts) => {
+      if (ids.includes(id)) return Promise.reject(new Error('Source temporarily unavailable'))
+      return sources(ids, opts)
+    })
+    const blockedDeposit = unreadable(badId)
     const admitted = await executeBeaconStep(keeper, descriptor, { retries, onAdmissionProof })
+      .finally(() => blockedDeposit.mockRestore())
     expect(onAdmissionProof.mock.calls).toEqual([['rejected'], ['accepted']])
     expect(admitted.action).toBe('admitted')
     const admission = { txid: admitted.txid! }
@@ -248,9 +257,12 @@ it('commits LP deposits and withdrawals with wagers, leaves rejected requests re
       await slow
       return [pendingWithdrawal]
     })
-    const firstReturn = await cleanup()
+    const blockedTicket = unreadable(backlog[0])
+    const firstReturn = await cleanup().finally(() => blockedTicket.mockRestore())
     expect(firstReturn.action).toBe('refunded')
     expect((await vtxo(firstReturn.txid!, 0)).value).toBe(500)
+    expect(isVtxoSpent(await vtxo(backlog[0], 0))).toBe(false)
+    expect((await vtxo(backlog[1], 0)).arkTxId).toBe(firstReturn.txid)
     release()
     await sleep(20)
     const returned = await cleanup()

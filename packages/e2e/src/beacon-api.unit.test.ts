@@ -1377,6 +1377,51 @@ describe('Beacon server lifecycle', () => {
     } finally { beacon.stop(); jest.useRealTimers() }
   })
 
+  it('serves expired orders across fast LP fills without resetting the cleanup clock', async () => {
+    await pool.beginBootstrap(setup)
+    const atomic = { ...descriptor, beacon: { ...descriptor.beacon, atomicLiquidity: 1 as const } }
+    await pool.finishBootstrap(atomic)
+    jest.useFakeTimers()
+    const execute = jest.mocked(executeBeaconStep).mockResolvedValue({ action: 'liquidity' })
+    const pending = deferred<void>()
+    const cleanup = jest.mocked(refundNextBeaconOrder).mockResolvedValue({ action: 'waiting' })
+    cleanup.mockImplementationOnce(async () => {
+      await pending.pending
+      return { action: 'refunded' }
+    })
+    try {
+      beacon.start()
+      await jest.advanceTimersByTimeAsync(1999)
+      expect(execute.mock.calls.length).toBeGreaterThan(10)
+      expect(cleanup).not.toHaveBeenCalled()
+      await jest.advanceTimersByTimeAsync(1)
+      expect(cleanup).toHaveBeenCalledTimes(1)
+      const [, vault, retries, signal] = cleanup.mock.calls[0]
+      expect(vault).toEqual(atomic)
+      expect(retries).toBe(execute.mock.calls[0][2]?.retries)
+      const fills = execute.mock.calls.length
+      await jest.advanceTimersByTimeAsync(2100)
+      expect(execute.mock.calls.length).toBeGreaterThan(fills)
+      expect(cleanup).toHaveBeenCalledTimes(1)
+      expect(signal?.aborted).toBe(false)
+      pending.resolve()
+      await jest.advanceTimersByTimeAsync(100)
+      expect(cleanup).toHaveBeenCalledTimes(2)
+      expect(execute.mock.calls.every(([, , options]) => options?.refundOrders === false)).toBe(true)
+      beacon.stop()
+      expect(signal?.aborted).toBe(true)
+      await jest.advanceTimersByTimeAsync(4000)
+      expect(cleanup).toHaveBeenCalledTimes(2)
+      expect(jest.getTimerCount()).toBe(0)
+    } finally {
+      beacon.stop()
+      pending.resolve()
+      cleanup.mockReset()
+      execute.mockReset()
+      jest.useRealTimers()
+    }
+  })
+
   it('scans only disjoint refunds during a stalled keeper turn and stops the scan with the keeper', async () => {
     await pool.beginBootstrap(setup)
     await pool.finishBootstrap(descriptor)

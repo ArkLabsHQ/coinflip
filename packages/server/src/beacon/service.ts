@@ -35,9 +35,10 @@ export interface BeaconPublicState {
 export type { BeaconReceiptState } from './receipt.js'
 
 export class BeaconService {
-  private readonly clients: Partial<Record<'keeper' | 'guest', Promise<arkade.Arkade>>> = {}
+  private readonly clients: Partial<Record<'keeper' | 'refund' | 'guest', Promise<arkade.Arkade>>> = {}
   private readonly connecting = new PoolReads(8000, 4)
   private readonly keeperReads = new PoolReads(8000, 12, 8)
+  private readonly refundReads = new PoolReads(8000, 8, 6)
   private readonly snapshots = new PoolReads(TABLE_RESPONSE_TIMEOUT_MS, 2)
   private readonly batchRecovery = new PoolReads(INDEX_RESPONSE_TIMEOUT_MS, 2)
   private readonly histories = new PoolReads(INDEX_RESPONSE_TIMEOUT_MS, 4)
@@ -54,7 +55,7 @@ export class BeaconService {
   private maintenance?: Promise<void>
   private readonly retries = new BeaconOrderRetries({ waitForRefundMs: 1000, onLateError: error => this.logError(error) })
   private scanningRefunds = false
-  private slowTurn?: AbortController
+  private supervisor?: AbortController
   private lastProgressAt = 0
   private drawAtMs?: number
   private verifiedDraw?: { txid: string; record: QuicknetProofRecord }
@@ -89,12 +90,13 @@ export class BeaconService {
     return descriptor.beacon?.games === 2 ? descriptor : undefined
   }
 
-  private connect(scope: 'keeper' | 'guest' = 'keeper'): Promise<arkade.Arkade> {
+  private connect(scope: 'keeper' | 'refund' | 'guest' = 'keeper'): Promise<arkade.Arkade> {
     // Public history and receipt fan-out cannot exhaust the keeper's recovery reads.
     const provider = this.wallet.indexerProvider
+    const reads = scope === 'refund' ? this.refundReads : this.keeperReads
     const indexer: NonNullable<arkade.Arkade['indexer']> = scope === 'guest' ? provider : {
-      getVtxos: opts => this.keeperReads.run('coins', () => provider.getVtxos(opts)),
-      getVirtualTxs: (ids, opts) => this.keeperReads.run('transactions', () => provider.getVirtualTxs(ids, opts)),
+      getVtxos: opts => reads.run('coins', () => provider.getVtxos(opts)),
+      getVirtualTxs: (ids, opts) => reads.run('transactions', () => provider.getVirtualTxs(ids, opts)),
     }
     this.clients[scope] ??= this.connecting.run(scope, () => arkade.Arkade.connect({
       arkade: this.wallet.arkProvider, indexer, network: this.wallet.network,
@@ -328,6 +330,7 @@ export class BeaconService {
     // Renewal reserves the vault for spending. Indexed payouts and independent refunds can still progress.
     const replay = this.recoverRejectedBatch(descriptor, 'inspect').catch(error => this.logError(error))
     try {
+      if (!this.stopped) return false
       const result = await refundNextBeaconOrder(await this.connect(), descriptor, this.retries)
       return result.action === 'refunded'
     } finally { await replay }
@@ -430,6 +433,8 @@ export class BeaconService {
       const client = await this.connect()
       if (this.retries.spends.draining) return false
       const result = await executeBeaconStep(client, descriptor, {
+        // Manual ticks have no background refund loop.
+        refundOrders: this.stopped,
         recoveryOnly: pause === 'recovery-only' || !!failed,
         onMissingHead: failed ? reconcile : undefined,
         onIdle: failed || pause === 'unsupported-proof' ? reconcile : undefined,
@@ -553,31 +558,53 @@ export class BeaconService {
     }).finally(() => { this.registering = false; this.view = undefined })
   }
 
-  private watchTurn(): AbortController {
-    const turn = new AbortController()
-    const { signal } = turn
-    const timer = setInterval(async () => {
+  // Renewal and expired inputs must get time even when every vault turn completes
+  // before the next timer fires. A slow refund scan must not delay a due draw.
+  private supervise(signal: AbortSignal): void {
+    const renewal = setInterval(async () => {
       if (signal.aborted) return
       try {
         const descriptor = await this.descriptor()
         if (!descriptor || signal.aborted) return
         if (this.executor) this.registerRenewals(descriptor, this.executor)
-        // A missing settlement or refund response must not suppress a due renewal.
-        // Leave the original spend observer running until the index resolves it.
         if (!this.maintenance && Date.now() >= this.nextMaintenance) {
-          void this.renewalBusy(signal).catch(error => this.logError(error))
+          await this.renewalBusy(signal)
         }
-        if (this.scanningRefunds) return
-        this.scanningRefunds = true
-        try { await refundNextBeaconOrder(await this.connect(), descriptor, this.retries, signal) }
-        finally { this.scanningRefunds = false }
       } catch (error) {
         if (!signal.aborted) this.logError(error)
       }
     }, 2000)
-    timer.unref()
-    signal.addEventListener('abort', () => clearInterval(timer), { once: true })
-    return turn
+    renewal.unref()
+
+    let timer: ReturnType<typeof setTimeout>
+    const schedule = (delay: number) => {
+      if (signal.aborted) return
+      timer = setTimeout(async () => {
+        if (signal.aborted) return
+        // A stopped generation may still be returning from the index.
+        if (this.scanningRefunds) return schedule(2000)
+        this.scanningRefunds = true
+        let next = 2000
+        try {
+          const descriptor = await this.descriptor()
+          if (!descriptor || signal.aborted) return
+          const client = await this.connect('refund')
+          const result = await refundNextBeaconOrder(client, descriptor, this.retries, signal)
+          if (result.action === 'refunded') next = 100
+        } catch (error) {
+          if (!signal.aborted) this.logError(error)
+        } finally {
+          this.scanningRefunds = false
+          schedule(next)
+        }
+      }, delay)
+      timer.unref()
+    }
+    schedule(2000)
+    signal.addEventListener('abort', () => {
+      clearInterval(renewal)
+      clearTimeout(timer)
+    }, { once: true })
   }
 
   start(): void {
@@ -585,11 +612,12 @@ export class BeaconService {
     this.stopped = false
     this.retries.spends.setPaused(false)
     if (!this.pendingTick) this.lastProgressAt = Date.now()
+    const lifetime = new AbortController()
+    this.supervisor = lifetime
+    this.supervise(lifetime.signal)
     const scan = async () => {
       let delay = 1000
       const deferrals = this.retries.deferrals
-      const turn = this.watchTurn()
-      this.slowTurn = turn
       // A restart while a submit is unresolved resumes its observer, not a second spend.
       const current = this.pendingTick ?? this.tick()
       try {
@@ -598,12 +626,8 @@ export class BeaconService {
       } catch (error) {
         delay = this.retries.deferrals !== deferrals ? 250 : 3000
         this.logError(error)
-      } finally {
-        turn.abort()
       }
-      if (this.slowTurn !== turn) return
-      this.slowTurn = undefined
-      if (!this.stopped) {
+      if (!lifetime.signal.aborted) {
         this.timer = setTimeout(() => { void scan() }, delay)
         this.timer.unref()
       }
@@ -613,7 +637,7 @@ export class BeaconService {
 
   private stopScheduling() {
     this.stopped = true
-    this.slowTurn?.abort()
+    this.supervisor?.abort()
     if (this.timer) clearTimeout(this.timer)
   }
 

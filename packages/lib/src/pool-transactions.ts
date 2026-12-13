@@ -9,6 +9,43 @@ export function createPoolTransactionReader(indexer: Pick<IndexerProvider, 'getV
   }, tx => tx.id, 24)
 }
 
+/**
+ * Discovery only. A source that the index cannot return stays queued. Never infer
+ * a refund, fill or absence of a spend from this reader's partial results.
+ * Receipt, renewal and settlement verification use the strict reader above.
+ */
+export function createOrderSourceReader(indexer: Pick<IndexerProvider, 'getVirtualTxs'>): TxidBatchReader<Transaction> {
+  const page = async (ids: string[]): Promise<Transaction[]> => {
+    const { txs } = await indexer.getVirtualTxs(ids)
+    const expected = new Set(ids)
+    const rows = new Map<string, Transaction | undefined>()
+    for (const encoded of txs) {
+      try {
+        const tx = Transaction.fromPSBT(base64.decode(encoded)), id = tx.id
+        if (expected.has(id)) rows.set(id, rows.has(id) ? undefined : tx)
+      } catch { continue }
+    }
+    return [...rows.values()].filter((tx): tx is Transaction => !!tx)
+  }
+  return createTxidBatchReader<Transaction>(async ids => {
+    try { return await page(ids) } catch { /* isolate a refused source below */ }
+    const found: Transaction[] = []
+    let failed = ids
+    // Follow at most one failed half. A whole-page outage costs at most two
+    // extra reads, and one bad source costs at most 11 reads for 32 orders.
+    while (failed.length > 1) {
+      const middle = Math.ceil(failed.length / 2)
+      const halves = [failed.slice(0, middle), failed.slice(middle)]
+      const [left, right] = await Promise.allSettled(halves.map(page))
+      if (left.status === 'fulfilled') found.push(...left.value)
+      if (right.status === 'fulfilled') found.push(...right.value)
+      if (left.status === right.status) break
+      failed = halves[left.status === 'rejected' ? 0 : 1]
+    }
+    return found
+  }, tx => tx.id, 32, 2)
+}
+
 type SpendIndex = Pick<IndexerProvider, 'getVtxos' | 'getVirtualTxs'>
 type Build = { arkTx: Transaction; checkpoints: Transaction[] }
 

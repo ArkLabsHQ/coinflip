@@ -19,7 +19,7 @@ import { BeaconOrderRetries, matchesRejectedAdmission, rejectedAdmission, reject
 import { liquidityOrderContract, discoverLiquidityOrders, buildLiquidityRefund, type FundedLiquidityOrder } from './liquidity-input'
 import { encodeLiquidityOrder, quoteLiquidityOrder, LIQUIDITY_ORDER_PACKET } from './liquidity-order'
 import { assertVaultFundingAllowed, isRecoveryOnlyVault, POOL_RESERVE_SATS } from './pool-protocol'
-import { PoolSpendConflict } from './pool-transactions'
+import { createOrderSourceReader, PoolSpendConflict } from './pool-transactions'
 import { betCode, maxBeaconStake, quoteBeaconBet, type Side } from './beacon-games'
 import {
   MAX_BATCH, MIN_STAKE, decodeArcadeTicket, drawFlip, encodeTicket,
@@ -158,23 +158,17 @@ function packet(tx: Transaction, type: number) {
 async function* orderPages(client: Client, descriptor: PoolGameDescriptor, firstPageSize = 32) {
   const script = hex.encode(beaconOrderContract(client, descriptor).pkScript)
   const coins = await getAllNormalizedVtxos(index(client), [script], { spendableOnly: true })
-  const candidates = coins.filter(c => c.vout === 0 && !c.assets?.length && !isVtxoSpent(c) &&
+  const candidates = coins.filter(c => c.vout === 0 && /^[a-f0-9]{64}$/.test(c.txid) && !c.assets?.length && !isVtxoSpent(c) &&
     !c.isSwept && !c.isUnrolled && c.value >= MIN_STAKE && c.value <= 1_000_000)
     .sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime() || a.txid.localeCompare(b.txid))
+  const read = createOrderSourceReader(index(client))
   for (let i = 0; i < candidates.length;) {
     const group = candidates.slice(i, i + (i === 0 ? firstPageSize : 32))
     i += group.length
     const found: BeaconOrder[] = []
-    const { txs } = await index(client).getVirtualTxs(group.map(c => c.txid))
-    const byId = new Map<string, Transaction>()
-    for (const encoded of txs) {
-      try {
-        const tx = Transaction.fromPSBT(base64.decode(encoded))
-        byId.set(tx.id, tx)
-      } catch { continue }
-    }
-    for (const coin of group) {
-      const tx = byId.get(coin.txid)
+    const sources = await Promise.all(group.map(coin => read(coin.txid)))
+    for (const [offset, coin] of group.entries()) {
+      const tx = sources[offset]
       if (!tx) continue
       try {
         const ticket = packet(tx, 44), terms = decodeArcadeTicket(ticket)
@@ -593,30 +587,40 @@ async function tryRefund(client: Client, descriptor: PoolGameDescriptor, order: 
   return await retries.refund(order.coin.txid, () => sendRefund(client, descriptor, order, retries)) ?? { action: 'waiting' }
 }
 
-// A slow LP index must never gate the player queue. Share a pending read across keeper ticks.
-interface LiquidityScan { read: Promise<FundedLiquidityOrder[]>; expires: number }
-const lpScans = new WeakMap<Client, Map<string, LiquidityScan>>()
+// Keep each queue's slow read for a later tick. Only discovery has a deadline.
+// A submitted spend stays fenced until its own observer reconciles it.
+function candidateScan<T>() {
+  type Scan = { read: Promise<{ value: T }>; expires: number }
+  const pending = new WeakMap<Client, Map<string, Scan>>()
+  return async (client: Client, id: string, discover: () => Promise<T>): Promise<T | undefined> => {
+    const scans = pending.get(client) ?? new Map<string, Scan>()
+    pending.set(client, scans)
+    let scan = scans.get(id)
+    if (!scan || Date.now() >= scan.expires) {
+      const next: Scan = { read: discover().then(value => ({ value })), expires: Infinity }
+      void next.read.then(() => { next.expires = Date.now() + 5000 }, () => {
+        if (scans.get(id) === next) scans.delete(id)
+      })
+      scans.set(id, next)
+      scan = next
+    }
+    let timer: ReturnType<typeof setTimeout> | undefined
+    try {
+      const result = await Promise.race([scan.read, new Promise<undefined>(resolve => {
+        timer = setTimeout(() => resolve(undefined), 750)
+      })])
+      if (result && scans.get(id) === scan) scans.delete(id)
+      return result?.value
+    } finally { clearTimeout(timer) }
+  }
+}
+
+const scanLiquidity = candidateScan<FundedLiquidityOrder[]>()
+const scanExpiredWagers = candidateScan<BeaconOrder | undefined>()
+
 async function liquidityCandidates(client: Client, descriptor: PoolGameDescriptor) {
   if (descriptor.beacon.atomicLiquidity !== 1) return []
-  const scans = lpScans.get(client) ?? new Map<string, LiquidityScan>()
-  lpScans.set(client, scans)
-  const id = descriptor.bootstrapTxid
-  let scan = scans.get(id)
-  if (!scan || Date.now() >= scan.expires) {
-    const next: LiquidityScan = { read: discoverLiquidityOrders(client, descriptor).catch(() => []), expires: Infinity }
-    // A result that missed the player deadline must remain observable on the next tick.
-    void next.read.then(() => { next.expires = Date.now() + 5000 })
-    scans.set(id, next)
-    scan = next
-  }
-  let timer: ReturnType<typeof setTimeout> | undefined
-  try {
-    const result = await Promise.race([scan.read, new Promise<undefined>(resolve => {
-      timer = setTimeout(() => resolve(undefined), 750)
-    })])
-    if (result && scans.get(id) === scan) scans.delete(id)
-    return result ?? []
-  } finally { clearTimeout(timer) }
+  return await scanLiquidity(client, descriptor.bootstrapTxid, () => discoverLiquidityOrders(client, descriptor).catch(() => [])) ?? []
 }
 
 function compatibleLiquidity(client: Client, descriptor: PoolGameDescriptor, head: PoolGamePosition,
@@ -661,7 +665,10 @@ async function chooseRefund(client: Client, descriptor: PoolGameDescriptor, wage
 export async function refundNextBeaconOrder(client: Client, descriptor: PoolGameDescriptor, retries?: BeaconOrderRetries,
   signal?: AbortSignal): Promise<Step> {
   if (signal?.aborted) return { action: 'waiting' }
-  const [order, requests] = await Promise.allSettled([firstRefund(client, descriptor, retries), liquidityCandidates(client, descriptor)])
+  const findWager = () => firstRefund(client, descriptor, retries)
+  const wager = descriptor.beacon.atomicLiquidity === 1
+    ? scanExpiredWagers(client, descriptor.bootstrapTxid, findWager) : findWager()
+  const [order, requests] = await Promise.allSettled([wager, liquidityCandidates(client, descriptor)])
   if (signal?.aborted || retries?.spends.draining) return { action: 'waiting' }
   const result = await chooseRefund(client, descriptor, order.status === 'fulfilled' ? order.value : undefined,
     requests.status === 'fulfilled' ? requests.value : [], retries)

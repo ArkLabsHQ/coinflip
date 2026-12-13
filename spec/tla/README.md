@@ -11,7 +11,7 @@ Run `npm run test:models` with Node 22+ and Java 21. It runs the same checks as 
 | [CasinoProgress](CasinoProgress.tla) | 6,786 | Two workers, one outstanding round and a separate vault. Refuse an incompatible scheme before admission, skip a rejected input, refresh stale heads, keep draws fixed, verify before opening. |
 | [OrderRecovery](OrderRecovery.md) | 305,008 | Wallet crash and resume, delayed acknowledgments, stale and incomplete index results, refund or fill, explicit withdrawal collection. |
 | [LiquidityBatch](LiquidityBatch.md) | 56 | One LP and up to two wagers. Check minimum returns, fees, share supply, owner, exposure after the LP change and conservation across settlement. |
-| [RefundScheduling](RefundScheduling.tla) | 60 | An eligible ticket and LP request both get service in recovery, retirement, maintenance and proof failure despite replenished queues. |
+| [RefundScheduling](RefundScheduling.tla) | 162 | An expired wager and an LP request can both progress during continuous LP fills, retirement, maintenance, recovery or a proof failure. |
 | [RenewalWindow](RenewalWindow.tla) | 345 | Executor handoff, unresolved registration, keeper priority and a conflicting renewal under a time-based expiry. |
 | [PoolRenewal](PoolRenewal.tla) | 70 | Journal persistence, sponsor hold and competing claims on the same head. |
 
@@ -53,13 +53,23 @@ The progress check assumes eventual access to each exact proof, eventual operato
 
 **Stale reads.** With refresh disabled, two keepers read the same head, renewal replaces it, and neither can use its old plan. A proven replacement invalidates the plan. A timeout alone cannot release a submitted spend. [The regression](../../packages/e2e/src/beacon-submit.unit.test.ts) exercises two missing replies and a renewal before admitting the still-unspent ticket against a fresh head.
 
-**Independent cleanup.** A previous recovery-only tick checked wagers alone. An expired LP withdrawal stayed queued even without player demand. Always preferring wagers also lets a sustained backlog starve LPs. The [funded regression](../../packages/e2e/src/beacon-mixed.test.ts) delays the LP scan beyond the player deadline, then expects a ticket refund, an LP refund and the other ticket refund on an unchanged vault. The scheduling model assumes front-of-queue requests, finite dropped reads and dispatches that resolve. It checks class fairness on cleanup turns. It makes no bound on arrival rates, funding ambiguities or an indefinitely unavailable index.
+**Independent cleanup.** A previous recovery-only tick checked wagers alone. An expired LP withdrawal stayed queued even without player demand. Always preferring wagers also lets a sustained backlog starve LPs. The [funded regression](../../packages/e2e/src/beacon-mixed.test.ts) delays the LP scan beyond the player deadline, then expects a ticket refund, an LP refund and the other ticket refund on an unchanged vault.
+
+**Why cleanup has its own clock.** The previous server reset its two-second timer after every keeper turn. A continuous stream of shorter standalone LP fills could cancel every timer. Even a timer that fired lost its pending read when the turn ended. In [the service](../../packages/server/src/beacon/service.ts), `start` now owns a supervisor until stop or shutdown. Both paths share reservations. The [scheduler test](../../packages/e2e/src/beacon-api.unit.test.ts) holds a scan across rapid LP fills and checks that the original signal survives. The [retirement test](../../packages/e2e/src/beacon-retirement.test.ts) stalls one player lookup on a fully redeemed vault, observes the LP refund and then releases the original read to recover the player's stake.
+
+| Modeled action or fault | Implementation and limit |
+| --- | --- |
+| `Foreground`, `Pulse`, `Scan` | `BeaconService.start` and `supervise`. A pulse represents one unit of elapsed time. Two pulses allow a check. The model omits the faster follow-up after a successful refund. `Clock` resets the timer on every foreground fill. `Cancel` discards a pending scan. Each can starve an order indefinitely. |
+| `LoseRead` | [Order discovery](../../packages/lib/src/pool-transactions.ts) isolates one unreadable source within a page. `Page` models a rejected neighbour losing the whole page on every scan. The model assumes eventual visibility of the target row and at most two dropped reads. Two failed halves are deferred together. |
+| `Dispatch` | [Refund selection](../../packages/lib/src/beacon-vault.ts) alternates classes when both are eligible. `Fairness` gives wagers every turn. `Recovery` overlooks LPs on a paused or retired vault. |
+
+The schedule assumes a running service, advancing time, eventual timer and dispatch turns, and a working submission path. Each target is at the front of its eligible class. The model does not bound wait times for arbitrary arrivals, multiple permanently unreadable neighbours, unknown spends or an indefinitely unavailable index.
 
 **Renewal.** Executor gets the first window. A clear watch permits fallback ten minutes later. Pending or unknown watches give way after another ten minutes. The keeper must re-read the same outpoint and expiry. The model allows a competing Executor completion between observation and claim. It assumes one final supervisor inspection and a response before cutoff, an available sponsor and a functioning renewal path. The `Late` and `Operator` configurations show expiry when those assumptions fail. A registered watch alone guarantees nothing. [Keeper tests](../../packages/e2e/src/beacon-api.unit.test.ts) exercise unresolved watches, restart and independent maintenance during blocked settlement.
 
 ## Wider checks
 
-With the TLA+ skill runner, use `node <runner> sim spec/tla/<name> --cfg <name>_Sim.cfg --num 20000 --depth 100 --seed <seed>`. Seeds for CasinoProgress, RenewalWindow and RefundScheduling are 34757129, 425 and 46. These runs examined 2,070,230, 389,174 and 159,586 simulation states respectively. For a shortest safety failure use `node <runner> trace spec/tla/CasinoProgress --cfg CasinoProgress_Regress.cfg`. A changed guard should include its counterexample and a matching test against the owning code.
+With the TLA+ skill runner, use `node <runner> sim spec/tla/<name> --cfg <name>_Sim.cfg --num 20000 --depth 100 --seed <seed>`. Seeds for CasinoProgress, RenewalWindow and RefundScheduling are 34757129, 425 and 46. These runs examined 2,070,230, 389,174 and 382,722 simulation states respectively. For a shortest safety failure use `node <runner> trace spec/tla/CasinoProgress --cfg CasinoProgress_Regress.cfg`. A changed guard should include its counterexample and a matching test against the owning code.
 
 ## Durable renewal of the pool head
 

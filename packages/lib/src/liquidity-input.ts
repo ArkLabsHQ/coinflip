@@ -14,7 +14,7 @@ import {
   type PoolBootstrapStage, type PoolGameDescriptor,
 } from './pool-game-vault'
 import { assertVaultFundingAllowed, POOL_RESERVE_SATS } from './pool-protocol'
-import { createPoolTransactionReader, indexedPoolSpendInputs } from './pool-transactions'
+import { createOrderSourceReader, createPoolTransactionReader, indexedPoolSpendInputs } from './pool-transactions'
 
 export { LIQUIDITY_ORDER_PACKET } from './liquidity-order'
 
@@ -204,9 +204,9 @@ export async function discoverLiquidityOrders(client: Client, descriptor: PoolGa
   const script = hex.encode(liquidityOrderContract(client, descriptor).pkScript), indexer = index(client)
   const now = Date.now()
   const coins = (await getAllNormalizedVtxos(indexer, [script], { spendableOnly: true }))
-    .filter(coin => coin.script === script && unlocked(coin, now) && sharesAt(coin, descriptor) !== undefined)
+    .filter(coin => coin.script === script && /^[a-f0-9]{64}$/.test(coin.txid) && unlocked(coin, now) && sharesAt(coin, descriptor) !== undefined)
     .sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime() || a.txid.localeCompare(b.txid) || a.vout - b.vout)
-  const read = createPoolTransactionReader(indexer)
+  const read = createOrderSourceReader(indexer)
   const orders = await Promise.all(coins.map(async coin => fromSource(coin, await read(coin.txid), script, descriptor)))
   return orders.filter((order): order is FundedLiquidityOrder => order !== undefined)
 }

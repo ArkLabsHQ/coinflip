@@ -387,6 +387,63 @@ describe('Beacon server lifecycle', () => {
     await check()
   })
 
+  it('keeps matched rejection evidence across restart and a later transport failure without changing the live issue', async () => {
+    const at = Date.parse('2026-12-12T11:25:51.123Z')
+    const now = jest.spyOn(Date, 'now').mockReturnValue(at)
+    await pool.beginBootstrap(setup)
+    await pool.finishBootstrap(descriptor)
+    const funded = { ...snapshot, phase: 'funded', batch: { round: 34757129, ticketsHex: receipt.ticketHex } }
+    const head = { ...funded.outpoint, round: funded.batch.round }
+    const trace = {
+      candidateTxid: 'ab'.repeat(32), operatorEvidence: 'matched', emulationContext: 'matched',
+      failedCheck: { input: 0, script: 1, position: 425, opcode: 'OP_CHECKSIGFROMSTACK' },
+      attemptWindow: { startMs: at - 90, endMs: at },
+      submission: { arkPsbtSha256: '12'.repeat(32), checkpointPsbtSha256: '23'.repeat(32), operatorEcho: 'identical' },
+    } as const
+    const history = { ...head, count: 1, firstStartMs: at - 90, payloadChanges: 0, echoDifferences: 0, latest: trace }
+    adapter.read.mockResolvedValue(funded)
+    jest.mocked(executeBeaconStep).mockImplementationOnce(async (_client, _descriptor, options) => {
+      options?.onSettlement?.({ ...head, outcome: 'unsupported-proof', issue: 'unsupported-proof', rejectedSettlement: trace })
+      throw new Error('proof rejection')
+    })
+    await expect(beacon.tick()).rejects.toThrow('proof rejection')
+    await beacon.shutdown()
+    serve()
+    await request(publicApi).get('/api/beacon').expect(200).expect(({ body }) => {
+      expect(body.rejectionHistory).toEqual(history)
+      expect(body.settlementIssue).toBe('unsupported-proof')
+      expect(body).not.toHaveProperty('rejectedSettlement')
+    })
+    now.mockReturnValue(at + 2000)
+    jest.mocked(executeBeaconStep).mockImplementationOnce(async (_client, _descriptor, options) => {
+      options?.onSettlement?.({ ...head, outcome: 'submission-failed' })
+      throw new Error('network')
+    })
+    await expect(beacon.tick()).rejects.toThrow('network')
+    for (const [server, path] of [[publicApi, '/api/beacon'], [app, '/api/admin/beacon']] as const) {
+      await request(server).get(path).expect(200).expect(({ body }) => {
+        expect(body.rejectionHistory).toEqual(history)
+        expect(body.rejectedBatch).toEqual({ txid: head.txid, round: head.round })
+        expect(body).not.toHaveProperty('settlementIssue')
+        expect(body).not.toHaveProperty('rejectedSettlement')
+      })
+    }
+    for (const modified of [
+      { ...funded, outpoint: { ...funded.outpoint, txid: '88'.repeat(32) } },
+      { ...funded, outpoint: { ...funded.outpoint, vout: 1 } },
+      { ...funded, batch: { ...funded.batch, round: head.round + 1 } },
+      snapshot,
+    ]) {
+      adapter.read.mockResolvedValue(modified)
+      const state = await beacon.state(true)
+      expect(state.rejectedBatch).toEqual({ txid: head.txid, round: head.round })
+      expect(state).not.toHaveProperty('rejectionHistory')
+    }
+    adapter.read.mockResolvedValue(funded)
+    db.exec('DROP TABLE beacon_rejection_history')
+    await expect(beacon.state(true)).resolves.toMatchObject({ snapshot: funded, rejectedBatch: { txid: head.txid } })
+  })
+
   it('reports a rejected proof for the matching funded output without exposing the operator error', async () => {
     const firstAttemptAt = Date.parse('2026-12-12T11:25:51.123Z')
     const now = jest.spyOn(Date, 'now').mockReturnValue(firstAttemptAt)

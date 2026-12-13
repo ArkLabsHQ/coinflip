@@ -52,7 +52,7 @@
     #notice { overflow-wrap: anywhere }
     #executor-detail:empty { display: none }
     #executor-detail { display: block; margin-top: .2rem; overflow-wrap: anywhere }
-    #admission-issue:empty, #settlement-issue:empty, #proof-recovery:empty, #settlement-attempts:empty { margin: 0 }
+    #admission-issue:empty, #settlement-issue:empty, #proof-recovery:empty, #settlement-attempts:empty, #rejection-history:empty { margin: 0 }
     #settlement-issue { color: #ffb6a4 }
     #notice:not(:empty) { border-left: 2px solid var(--green); padding: .45rem .7rem; margin-top: 1rem; background: var(--panel) }
     #notice[data-error="true"] { border-color: #ffb6a4 }
@@ -95,6 +95,7 @@
       <p class="muted" id="settlement-attempts" role="status"></p>
       <details id="verification-trace" hidden>
         <summary>Locate the rejected transaction in signer logs</summary>
+        <p id="rejection-history" class="muted"></p>
         <p id="verification-step" class="muted"></p>
         <code id="verification-key"></code>
         <div id="submitted-psbts" hidden>
@@ -296,23 +297,59 @@
     set('executor-detail', detail.join(' · '))
   }
 
-  function renderVerificationTrace(rejection) {
+  function isTraceHash(value) {
+    return typeof value === 'string' && value.length === 64 && /^[a-f0-9]{64}$/.test(value)
+  }
+
+  function isMatchedTrace(rejection) {
     const { candidateTxid, failedCheck, operatorEvidence, emulationContext, attemptWindow } = rejection ?? {}
     const { startMs, endMs } = attemptWindow ?? {}
-    const matched = operatorEvidence === 'matched' && emulationContext === 'matched' &&
-      typeof candidateTxid === 'string' && /^[a-f0-9]{64}$/.test(candidateTxid) &&
+    return operatorEvidence === 'matched' && emulationContext === 'matched' && isTraceHash(candidateTxid) &&
       failedCheck?.input === 0 && failedCheck.script === 1 && failedCheck.opcode === 'OP_CHECKSIGFROMSTACK' &&
-      Number.isSafeInteger(failedCheck.position) && failedCheck.position > 0 &&
+      Number.isSafeInteger(failedCheck.position) && failedCheck.position > 0 && failedCheck.position <= 99_999_999 &&
       Number.isSafeInteger(startMs) && Number.isSafeInteger(endMs) && startMs > 0 && startMs <= endMs && endMs <= 8.64e15
-    byId('verification-trace').hidden = !matched
-    set('verification-step', matched
-      ? 'Vault input 0, script 1. Quicknet verification failed at OP_CHECKSIGFROMSTACK, byte ' + failedCheck.position +
+  }
+
+  function hasSubmissionDigests(submission) {
+    const { arkPsbtSha256, checkpointPsbtSha256, operatorEcho } = submission ?? {}
+    return isTraceHash(arkPsbtSha256) && isTraceHash(checkpointPsbtSha256) && ['identical', 'different'].includes(operatorEcho)
+  }
+
+  function checkedRejectionHistory(history, snapshot) {
+    if (!history || snapshot?.phase !== 'funded' || !isTraceHash(history.txid) ||
+        history.txid !== snapshot.outpoint?.txid || history.vout !== snapshot.outpoint?.vout ||
+        history.round !== snapshot.batch?.round ||
+        !Number.isInteger(history.vout) || history.vout < 0 || history.vout > 0xffffffff ||
+        !Number.isInteger(history.round) || history.round < 1 || history.round > 0xffffffff) return
+    const { count, firstStartMs, payloadChanges, echoDifferences, latest } = history
+    if (!isMatchedTrace(latest) || !hasSubmissionDigests(latest.submission) ||
+        !Number.isSafeInteger(count) || count < 1 ||
+        !Number.isSafeInteger(firstStartMs) || firstStartMs < 1 || firstStartMs > latest.attemptWindow.startMs ||
+        !Number.isSafeInteger(payloadChanges) || payloadChanges < 0 || payloadChanges >= count ||
+        !Number.isSafeInteger(echoDifferences) || echoDifferences < 0 || echoDifferences > count ||
+        (latest.submission.operatorEcho === 'different' ? echoDifferences === 0 : echoDifferences === count)) return
+    return history
+  }
+
+  function renderVerificationTrace(current, history) {
+    const live = isMatchedTrace(current)
+    const rejection = live ? current : history?.latest
+    const { candidateTxid, failedCheck, attemptWindow, submission } = rejection ?? {}
+    const { startMs, endMs } = attemptWindow ?? {}
+    byId('verification-trace').hidden = !rejection
+    set('rejection-history', history
+      ? 'Captured matched rejections · ' + history.count.toLocaleString() +
+        ' since ' + new Date(history.firstStartMs).toISOString() + '. Outgoing payload changes · ' +
+        history.payloadChanges.toLocaleString() + '. Different operator echoes · ' + history.echoDifferences.toLocaleString() + '.'
+      : '')
+    set('verification-step', rejection
+      ? (live ? '' : 'Last captured rejection. ') +
+        'Vault input 0, script 1. Quicknet verification failed at OP_CHECKSIGFROMSTACK, byte ' + failedCheck.position +
         '. The keeper sent this request between ' + new Date(startMs).toISOString() + ' and ' + new Date(endMs).toISOString() + '.'
       : '')
-    set('verification-key', matched ? 'ark_txid=' + candidateTxid : '')
-    const { arkPsbtSha256, checkpointPsbtSha256, operatorEcho } = rejection?.submission ?? {}
-    const show = matched && [arkPsbtSha256, checkpointPsbtSha256].every(hash =>
-      typeof hash === 'string' && /^[a-f0-9]{64}$/.test(hash)) && ['identical', 'different'].includes(operatorEcho)
+    set('verification-key', rejection ? 'ark_txid=' + candidateTxid : '')
+    const { arkPsbtSha256, checkpointPsbtSha256, operatorEcho } = submission ?? {}
+    const show = hasSubmissionDigests(submission)
     byId('submitted-psbts').hidden = !show
     set('ark-digest', show ? arkPsbtSha256 : '')
     set('checkpoint-digest', show ? checkpointPsbtSha256 : '')
@@ -359,7 +396,8 @@
     const fundedRound = snapshot?.phase === 'funded' && Number.isSafeInteger(round) && round > 0
     set('settlement-issue', fundedRound && issue
       ? 'Round ' + round.toLocaleString() + ' is pending. ' + issue : '')
-    renderVerificationTrace(fundedRound && state.settlementIssue === 'unsupported-proof' ? state.rejectedSettlement : undefined)
+    renderVerificationTrace(fundedRound && state.settlementIssue === 'unsupported-proof' ? state.rejectedSettlement : undefined,
+      checkedRejectionHistory(state?.rejectionHistory, snapshot))
     set('proof-recovery', fundedRound ? proofRecoveryMessages.get(state?.proofRecovery) ?? '' : '')
     const rejected = state?.rejectedBatch
     const recovering = rejected && Number.isSafeInteger(rejected.round) && rejected.round > 0

@@ -156,6 +156,63 @@ try {
   await refreshStatus()
   assert.equal(await trace.isVisible(), false)
   assert.equal(await issue.innerText(), 'Round 34,757,129 is pending. No relay supplied a verified Quicknet proof yet.')
+  const historySummary = trace.locator('#rejection-history')
+  const savedRejection = {
+    ...rejection, candidateTxid: 'd'.repeat(64), submission: { ...submission, operatorEcho: 'different' },
+    rawPsbt: 'private settlement PSBT',
+  }
+  const history = {
+    ...state.snapshot.outpoint, round: state.snapshot.batch.round, count: 3,
+    firstStartMs: 1797127720000, payloadChanges: 1, echoDifferences: 2, latest: savedRejection,
+    checkpoint: 'private checkpoint PSBT',
+  }
+  delete state.rejectedSettlement
+  state.rejectionHistory = history
+  await refreshStatus()
+  await trace.waitFor()
+  if (!await trace.evaluate(details => details.open)) await trace.locator('summary').click()
+  assert.match(await historySummary.innerText(), /Captured matched rejections · 3 since 2026-12-13T02:08:40.000Z/)
+  assert.match(await historySummary.innerText(), /Outgoing payload changes · 1\. Different operator echoes · 2/)
+  assert.match(await trace.locator('#verification-step').innerText(), /^Last captured rejection\./)
+  assert.equal(await trace.locator('code').innerText(), 'ark_txid=' + savedRejection.candidateTxid)
+  assert.match(await digests.innerText(), /different Ark PSBT/)
+  assert.match(await issue.innerText(), /No relay supplied a verified Quicknet proof/)
+  assert.doesNotMatch(await page.locator('main').textContent(), /private (settlement|checkpoint) PSBT/)
+  assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth))
+
+  delete state.settlementIssue
+  await refreshStatus()
+  assert.equal(await issue.innerText(), '')
+  assert.match(await trace.locator('#verification-step').innerText(), /^Last captured rejection\./)
+  for (const change of [
+    { txid: 'b'.repeat(64) }, { vout: 1 }, { round: history.round + 1 },
+    { count: 0 }, { payloadChanges: history.count }, { echoDifferences: history.count + 1 },
+    { firstStartMs: savedRejection.attemptWindow.endMs },
+    { latest: { ...savedRejection, candidateTxid: savedRejection.candidateTxid + '\n' } },
+    { latest: { ...savedRejection, submission: { ...submission, checkpointPsbtSha256: 'private checkpoint PSBT' } } },
+  ]) {
+    state.rejectionHistory = { ...history, ...change }
+    await refreshStatus()
+    assert.equal(await trace.isVisible(), false)
+    assert.equal(await historySummary.textContent(), '')
+    assert.equal(await trace.locator('code').textContent(), '')
+    assert.equal(await trace.locator('#checkpoint-digest').textContent(), '')
+  }
+
+  state.settlementIssue = 'unsupported-proof'
+  state.rejectedSettlement = { ...rejection, submission }
+  await refreshStatus()
+  assert.equal(await historySummary.textContent(), '', 'Invalid stored history leaves the live trace available')
+  assert.equal(await trace.locator('code').innerText(), 'ark_txid=' + rejection.candidateTxid)
+  state.rejectionHistory = history
+  await refreshStatus()
+  assert.match(await historySummary.innerText(), /Captured matched rejections/)
+  assert.doesNotMatch(await trace.locator('#verification-step').innerText(), /Last captured rejection/)
+  assert.equal(await trace.locator('code').innerText(), 'ark_txid=' + rejection.candidateTxid)
+  assert.match(await digests.innerText(), /identical Ark PSBT/)
+  delete state.rejectedSettlement
+  delete state.settlementIssue
+
   for (const [status, message] of [
     ['saved', 'A rechecked local copy of this round’s Quicknet proof is available. The operator still needs to execute settlement.'],
     ['missing', 'No local Quicknet proof is saved for this round.'],
@@ -186,6 +243,9 @@ try {
   state.snapshot.phase = 'idle'
   await refreshStatus()
   assert.equal(await issue.innerText(), '')
+  assert.equal(await trace.isVisible(), false)
+  assert.equal(await historySummary.textContent(), '')
+  assert.equal(await trace.locator('code').textContent(), '')
   assert.equal(await proofRecovery.innerText(), '')
   assert.equal(await attempts.innerText(), '')
 

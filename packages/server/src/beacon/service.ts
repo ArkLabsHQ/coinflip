@@ -13,6 +13,7 @@ import { TABLE_RESPONSE_TIMEOUT_MS, INDEX_RESPONSE_TIMEOUT_MS, PoolReads } from 
 import type { PoolAdapter } from '../pool/adapter.js'
 import type { SQLitePoolRepository } from '../pool/repository.js'
 import type { PoolRenewalGate } from '../pool/renewal.js'
+import type { RejectionHistory } from './rejection-history.js'
 import type { RejectedBatch, SQLiteBeaconReceipts } from './repository.js'
 import { executorRenewalAttempt } from './renewal.js'
 
@@ -30,6 +31,7 @@ export interface BeaconPublicState {
   admissionRejectedAt?: number
   admissionRecovery?: AdmissionRecovery
   rejectedSettlement?: BeaconSettlementAttempt['rejectedSettlement']
+  rejectionHistory?: RejectionHistory
   error?: string
 }
 
@@ -78,7 +80,7 @@ export class BeaconService {
     private readonly wallet: Wallet,
     private readonly pool: Pick<SQLitePoolRepository, 'bootstrap' | 'activeRenewal'>,
     private readonly reader: Pick<PoolAdapter, 'read'>,
-    private readonly receipts: Pick<SQLiteBeaconReceipts, 'receipt' | 'recent' | 'save'> & Partial<Pick<SQLiteBeaconReceipts, 'proofStore' | 'recordSettlementAttempt' | 'settlementAttempts' | 'setAdmissionHeld' | 'rejectedBatch' | 'admissionHold' | 'clearReplayedAdmission' | 'clearReplayedBatch'>>,
+    private readonly receipts: Pick<SQLiteBeaconReceipts, 'receipt' | 'recent' | 'save'> & Partial<Pick<SQLiteBeaconReceipts, 'proofStore' | 'recordSettlementAttempt' | 'settlementAttempts' | 'rejectionHistory' | 'setAdmissionHeld' | 'rejectedBatch' | 'admissionHold' | 'clearReplayedAdmission' | 'clearReplayedBatch'>>,
     private readonly maintain: (canStart?: PoolRenewalGate) => Promise<void>,
     private readonly executor?: BeaconExecutorConfig & { fetch?: typeof globalThis.fetch },
     private readonly proofGate?: OperatorProofGate,
@@ -220,6 +222,11 @@ export class BeaconService {
         const admissionPause = await this.admissionPause(descriptor)
         // A new observation, including an unclassified error, supersedes any saved issue.
         const saved = this.lastAttempt ? undefined : await this.settlementAttempts(snapshot)
+        // A stored refusal never replaces the live attempt, changes a hold
+        // or follows a renewal onto a different settlement transaction.
+        const history = snapshot.phase === 'funded' && snapshot.batch
+          ? await this.receipts.rejectionHistory?.({ ...snapshot.outpoint, round: snapshot.batch.round }).catch(() => undefined)
+          : undefined
         const attempt = this.lastAttempt
         const latest = attempt ?? saved
         const outcome = latest && snapshot.phase === 'funded' && snapshot.batch?.round === latest.round &&
@@ -232,6 +239,7 @@ export class BeaconService {
         return { status, descriptor, snapshot, recent, drawProof, settlementIssue, admissionPause,
           ...this.admissionEvidence(descriptor),
           rejectedSettlement: outcome ? attempt?.rejectedSettlement : undefined,
+          ...(history && { rejectionHistory: history }),
           renewalWatch: this.renewalWatch(descriptor, snapshot),
           settlementIssueAt: settlementIssue ? attempt?.observedAt ?? saved?.lastAt : undefined }
       }

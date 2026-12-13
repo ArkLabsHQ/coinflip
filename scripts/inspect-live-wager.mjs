@@ -11,7 +11,7 @@ import { createPoolGameVault, verifyPoolBootstrap, readPoolGamePosition, poolGam
 const policy = JSON.parse(readFileSync(new URL('../src/services/mutinynet.json', import.meta.url), 'utf8'))
 const app = 'https://' + policy.site
 const operator = policy.operator
-const validId = id => typeof id === 'string' && /^[a-f0-9]{64}$/.test(id)
+const validId = id => typeof id === 'string' && id.length === 64 && /^[a-f0-9]{64}$/.test(id)
 
 async function publicData(path) {
   const response = await fetch(app + '/api/beacon' + path, { redirect: 'error', signal: AbortSignal.timeout(10000) })
@@ -44,9 +44,7 @@ async function chooseOrder(state, indexer) {
   return hex.encode(checkpoint.getInput(0).txid)
 }
 
-async function reconstructRejection(client, descriptor, current, signature, reported) {
-  const { builder } = buildBeaconSettlement(client, descriptor, current, signature)
-  const { arkTx, checkpoints } = await builder.build()
+function compareRejection(client, descriptor, signature, { arkTx, checkpoints }, reported) {
   const candidateTxid = arkTx.id
   assert(validId(candidateTxid), 'Invalid reconstructed settlement ID')
   let operatorEvidence = 'unavailable'
@@ -103,6 +101,33 @@ async function reconstructRejection(client, descriptor, current, signature, repo
   return { candidateTxid, operatorEvidence, emulationContext, settlementProgram, failedCheck, logLookup, submission }
 }
 
+// The last matched rejection can survive a restart or a different, more
+// recent failure. Check it against the current indexed spend independently.
+// This diagnostic is never the live issue or evidence of settlement.
+function compareStoredHistory(history, head, compare) {
+  if (!history || history.txid !== head.coin.txid || history.vout !== head.coin.vout ||
+      history.round !== head.state.batch?.round) return
+  const { count, firstStartMs, payloadChanges, echoDifferences } = history
+  const latest = compare(history.latest)
+  if (!latest.failedCheck || !latest.submission || !latest.logLookup ||
+      !Number.isSafeInteger(count) || count < 1 ||
+      !Number.isSafeInteger(firstStartMs) || firstStartMs < 1 || firstStartMs > Date.parse(latest.logLookup.from) ||
+      !Number.isSafeInteger(payloadChanges) || payloadChanges < 0 || payloadChanges >= count ||
+      !Number.isSafeInteger(echoDifferences) || echoDifferences < 0 || echoDifferences > count ||
+      (latest.submission.operatorEcho === 'different' ? echoDifferences === 0 : echoDifferences === count)) return
+  return { count, firstStartMs, payloadChanges, echoDifferences, latest }
+}
+
+async function traceSettlement(client, descriptor, head, signature, state, issue) {
+  if (issue !== 'unsupported-proof' && !state.rejectionHistory) return {}
+  const { builder } = buildBeaconSettlement(client, descriptor, head, signature)
+  const built = await builder.build()
+  const compare = reported => compareRejection(client, descriptor, signature, built, reported)
+  const rejection = issue === 'unsupported-proof' ? compare(state.rejectedSettlement) : undefined
+  const rejectionHistory = compareStoredHistory(state.rejectionHistory, head, compare)
+  return { ...(rejection && { rejection }), ...(rejectionHistory && { rejectionHistory }) }
+}
+
 /** Indexer times are Unix seconds. A proof fetched now cannot date its first publication. */
 export async function inspectLiveWager(requested, { traceRejection = false } = {}) {
   const state = await publicData('')
@@ -150,12 +175,12 @@ export async function inspectLiveWager(requested, { traceRejection = false } = {
       }
     }
     const observedAt = Math.floor(Date.now() / 1000)
-    const rejection = traceRejection && settlementIssue === 'unsupported-proof' && verifiedHead && draw
-      ? await reconstructRejection(client, descriptor, verifiedHead, draw.signature, state.rejectedSettlement).catch(() => undefined)
-      : undefined
+    const trace = traceRejection && verifiedHead && draw
+      ? await traceSettlement(client, descriptor, verifiedHead, draw.signature, state, settlementIssue).catch(() => ({}))
+      : {}
     return {
       ...evidence, renewal, status: receipt ? 'settled' : 'pending', proof, observedAt, settlementIssue,
-      ...(rejection ? { rejection } : {}),
+      ...trace,
       ...(receipt ? {} : { pendingSinceDrawSec: observedAt >= drawAt ? observedAt - drawAt : null }),
     }
   } finally { await client.dispose() }

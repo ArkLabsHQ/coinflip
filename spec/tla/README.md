@@ -14,6 +14,7 @@ Run `npm run test:models` with Node 22+ and Java 21. It runs the same checks as 
 | [MixedScheduling](MixedScheduling.tla) | 580 | Two busy vaults or one paused vault. Protect an LP transfer and a displaced wager when a full mixed admission would exceed capacity or exposure. |
 | [RefundScheduling](RefundScheduling.tla) | 162 | An expired wager and an LP request can both progress during continuous LP fills, retirement, maintenance, recovery or a proof failure. |
 | [SourceDiscovery](SourceDiscovery.tla) | 116,736 | Independent queues recover a readable target despite persistent failures in both halves of a 32-row page. |
+| [ProofHistory](ProofHistory.tla) | 694 | Keep matched diagnostic evidence separate from the current attempt, the admission hold and renewal. Recheck the exact funded output after restart. |
 | [RenewalWindow](RenewalWindow.tla) | 345 | Executor handoff, unresolved registration, keeper priority and a conflicting renewal under a time-based expiry. |
 | [PoolRenewal](PoolRenewal.tla) | 70 | Journal persistence, sponsor hold and competing claims on the same head. |
 
@@ -98,6 +99,18 @@ The model has two queues, eight windows and up to two dropped responses. Either 
 This guarantee concerns discovery alone. Admission and refunds still need their own checks. It assumes stable positions, recurring scans of that page and retained per-queue cursors. A restart or eviction from the 256-entry per-indexer cache resets that cursor. Ordering changes and early exits from selection can change which positions a scan reaches. The model abstracts bisection and does not specify a real-time deadline.
 
 **Renewal.** Executor gets the first window. A clear watch permits fallback ten minutes later. Pending or unknown watches give way after another ten minutes. The keeper must re-read the same outpoint and expiry. The model allows a competing Executor completion between observation and claim. It assumes one final supervisor inspection and a response before cutoff, an available sponsor and a functioning renewal path. The `Late` and `Operator` configurations show expiry when those assumptions fail. A registered watch alone guarantees nothing. [Keeper tests](../../packages/e2e/src/beacon-api.unit.test.ts) exercise unresolved watches, restart and independent maintenance during blocked settlement.
+
+### Following a refusal through restart and renewal
+
+[ProofHistory](ProofHistory.tla) covers one funded round, one possible renewal and a process restart. The prior keeper lost the submission hashes and time interval on restart or any later transient failure. The [repository](../../packages/server/src/beacon/rejection-history.ts) now holds one compact trace per lane. [The service](../../packages/server/src/beacon/service.ts) only asks for it on the current funded outpoint and round.
+
+| Model | Evidence in the implementation |
+| --- | --- |
+| `Reject`, `Transient`, `Restart` | [Lane storage](../../packages/e2e/src/lane-storage.unit.test.ts) checks matched attempts, duplicate windows, changed bytes and invalid rows. [The API](../../packages/e2e/src/beacon-api.unit.test.ts) checks restart, a later transport failure and missing diagnostic storage. `CurrentIssue` models the volatile detailed rejection on the latest attempt. The separate persisted attempt summary can restore a UI status without a live trace. |
+| `Renew`, `VisibleAt` | The same round can move to a new transaction. A history lookup must match the queried outpoint and round. The original batch hold survives. The [operator console](../../scripts/test-pool-setup.mjs) tests that moving to a different outpoint or going idle hides the trace. |
+| `Settle`, `IndexReceipt`, `IndexSuccessor`, `Release` | The [funded six-game test](../../packages/e2e/src/beacon-arcade.test.ts) checks a captured refusal against the provider arguments, restores the stored trace on a new keeper and continues on an independent vault. Only verified indexed recovery may clear the failed batch. |
+
+The model assumes durable admission holds, fair renewal when needed, and independent eventual receipt and successor visibility after settlement. It checks renewal even when the verifier never returns. Settlement progress requires verifier recovery. Diagnostic writes can be permanently unavailable. The nine mutations cover wrong-head or idle display, losing evidence, accepting unmatched data, misreporting a saved trace as current, clearing a hold prematurely, and tying progress to a working diagnostic store or verifier. It abstracts the actual signatures, counter arithmetic, wall-clock expiry and availability of renewal inputs.
 
 ## Wider checks
 

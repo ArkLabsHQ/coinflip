@@ -193,6 +193,68 @@ it('keeps only the latest proof in each lane and repairs a corrupt copy of that 
   }
 })
 
+it('retains only matched rejection digests on the same funded output and counts actual changes', async () => {
+  const lane = openLaneDb('rejection-trace')
+  const store = new SQLiteBeaconReceipts(lane.executor)
+  const head = { txid: '23'.repeat(32), vout: 0, round: 97 }
+  const renewed = { ...head, txid: '24'.repeat(32) }
+  const make = (second: number, checkpoint = '45', echo: 'different' | 'identical' = 'identical') => ({
+    ...head, outcome: 'unsupported-proof' as const,
+    rejectedSettlement: {
+      candidateTxid: '34'.repeat(32), operatorEvidence: 'matched', emulationContext: 'matched',
+      failedCheck: { input: 0, script: 1, position: 425, opcode: 'OP_CHECKSIGFROMSTACK' },
+      attemptWindow: { startMs: second * 1000 - 20, endMs: second * 1000 },
+      submission: { arkPsbtSha256: '56'.repeat(32), checkpointPsbtSha256: checkpoint.repeat(32), operatorEcho: echo },
+    } as const,
+  })
+  try {
+    await lane.executor.run("INSERT INTO house_wallet(id,private_key_hex,public_key_hex) VALUES(1,'test','test')")
+    const initial = make(100)
+    for (const change of [
+      { operatorEvidence: 'mismatch' as const }, { emulationContext: 'mismatch' as const },
+      { failedCheck: undefined }, { submission: undefined }, { attemptWindow: { startMs: 1200, endMs: 1100 } },
+      { candidateTxid: initial.rejectedSettlement.candidateTxid + '\n' },
+    ]) {
+      await store.recordSettlementAttempt({ ...initial, rejectedSettlement: { ...initial.rejectedSettlement, ...change } }, 100)
+    }
+    await store.recordSettlementAttempt({ ...initial, outcome: 'submission-failed' }, 100)
+    await store.recordSettlementAttempt(make(101), 100)
+    expect(await store.rejectionHistory(head)).toBeUndefined()
+    const privateData = { ...initial.rejectedSettlement, raw: 'private operator message',
+      submission: { ...initial.rejectedSettlement.submission, psbt: 'private PSBT' } }
+    await store.recordSettlementAttempt({ ...initial, rejectedSettlement: privateData }, 100)
+    await store.recordSettlementAttempt(initial, 100)
+    await store.recordSettlementAttempt(make(102, '45', 'different'), 102)
+    await store.recordSettlementAttempt(make(101, '77'), 101)
+    await store.recordSettlementAttempt(make(103, '67'), 103)
+    await store.recordSettlementAttempt({ ...head, outcome: 'proof-unavailable' }, 104)
+    expect(await store.rejectionHistory(head)).toEqual({
+      ...head, count: 3, firstStartMs: 99980, payloadChanges: 1, echoDifferences: 1,
+      latest: make(103, '67').rejectedSettlement,
+    })
+    expect(JSON.stringify(await lane.executor.all('SELECT * FROM beacon_rejection_history'))).not.toContain('private')
+    expect(await store.rejectionHistory(renewed)).toBeUndefined()
+    expect(await store.rejectionHistory({ ...head, round: head.round + 1 })).toBeUndefined()
+    expect(await store.rejectionHistory({ ...head, vout: 1 })).toBeUndefined()
+  } finally { lane.close() }
+
+  const reopened = openLaneDb('rejection-trace')
+  const durable = new SQLiteBeaconReceipts(reopened.executor)
+  try {
+    expect(await durable.rejectionHistory(head)).toMatchObject({ count: 3, payloadChanges: 1, echoDifferences: 1 })
+    await durable.recordSettlementAttempt({ ...make(105), ...renewed }, 105)
+    await durable.recordSettlementAttempt(make(104), 104)
+    await durable.recordSettlementAttempt({ ...make(106), round: head.round - 1 }, 106)
+    expect(await durable.rejectionHistory(head)).toBeUndefined()
+    expect(await durable.rejectionHistory(renewed)).toMatchObject({ count: 1, firstStartMs: 104980, payloadChanges: 0, echoDifferences: 0 })
+    expect(await reopened.executor.get('SELECT count(*) AS rows FROM beacon_rejection_history')).toEqual({ rows: 1 })
+    await reopened.executor.run("UPDATE beacon_rejection_history SET checkpoint_hash='raw data'")
+    expect(await durable.rejectionHistory(renewed)).toBeUndefined()
+    await reopened.executor.run('UPDATE beacon_rejection_history SET checkpoint_hash=?, changes=count', ['45'.repeat(32)])
+    expect(await durable.rejectionHistory(renewed)).toBeUndefined()
+  } finally { reopened.close() }
+})
+
 it('keeps settlement attempts on the exact current head across lane restarts', async () => {
   const first = openLaneDb('attempt-first')
   const second = openLaneDb('attempt-second')

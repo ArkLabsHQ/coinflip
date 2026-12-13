@@ -1,7 +1,8 @@
 import { createHash } from 'node:crypto'
 import { ArkError, arkade, asset, isVtxoSpent, SingleKey, Transaction, UnknownPacket, type Wallet } from '@arkade-os/sdk'
 import { base64, hex } from '@scure/base'
-import { BeaconService, OperatorProofGate } from 'arkade-coinflip-server'
+import Database from 'better-sqlite3'
+import { BEACON_SCHEMA, BeaconService, OperatorProofGate, SQLiteBeaconReceipts } from 'arkade-coinflip-server'
 import { makePoolAdapter } from 'arkade-coinflip-server/dist/pool/adapter.js'
 import { createQuicknetVerifier, type QuicknetProofRecord } from '@arkade-os/spellbook/quicknet'
 import * as receiptModule from 'arkade-coinflip/dist/beacon-receipt.js'
@@ -65,7 +66,9 @@ it('settles six arcade games, isolates a stalled batch and recovers its original
     await b.send({ recipients: [
       { address: splitAddress, amount: 700 }, { address: await spareFounder.getAddress(), amount: 20_000 },
     ] })
-    await b.send({ recipients: [{ address: splitAddress, amount: 700 }] })
+    // Use a different funded wallet for the second output. Spending b's
+    // change immediately can race publication of the first transaction.
+    await a.send({ recipients: [{ address: splitAddress, amount: 700 }] })
     let journal: PoolBootstrapJournal | undefined
     const { descriptor, snapshot } = await bootstrapPool(founder, {
       name: 'Quicknet arcade regtest', network: 'regtest', operatorUrl: url, initialNavSats: String(initialNav),
@@ -486,12 +489,18 @@ it('settles six arcade games, isolates a stalled batch and recovers its original
     let spareJournal: PoolBootstrapJournal | undefined
     // Check the actual SDK -> provider payload, independently of another builder.build().
     // No bytes from the checkpoint or operator error should reach the public state.
-    const traced = new BeaconService(founder, {
+    const traceDb = new Database(':memory:').exec(BEACON_SCHEMA)
+    const traceStore = new SQLiteBeaconReceipts({
+      run: async (sql: string, values: unknown[] = []) => { traceDb.prepare(sql).run(...values) },
+      get: async <T>(sql: string, values: unknown[] = []) => traceDb.prepare(sql).get(...values) as T | undefined,
+      all: async <T>(sql: string, values: unknown[] = []) => traceDb.prepare(sql).all(...values) as T[],
+    })
+    await traceStore.proofStore.save(JSON.parse(stored!))
+    const restart = () => new BeaconService(founder, {
       bootstrap: async () => ({ status: 'ready', descriptor_json: JSON.stringify(descriptor), request_json: '{}', journal_json: null, error: null }),
       activeRenewal: async () => undefined,
-    }, makePoolAdapter(founder), {
-      receipt: async () => undefined, recent: async () => [], save: async () => {}, proofStore,
-    }, async () => {})
+    }, makePoolAdapter(founder), traceStore, async () => {})
+    const traced = restart()
     const digest = (encoded: string) => createHash('sha256').update(base64.decode(encoded)).digest('hex')
     const rejected = jest.spyOn(founder.arkProvider, 'submitTx').mockImplementationOnce(async tx => {
       throw new ArkError(1, rejection, 'INVALID_ARK_PSBT', { tx })
@@ -509,9 +518,22 @@ it('settles six arcade games, isolates a stalled batch and recovers its original
       expect(JSON.stringify(state)).not.toContain(checkpoints[0])
       expect(state.rejectedSettlement?.candidateTxid).toBe(rejectedId)
       expect(state.snapshot?.outpoint.txid).toBe(queuedHead.coin.txid)
+      expect(state.rejectionHistory).toMatchObject({
+        ...attempted, count: 1, payloadChanges: 0, echoDifferences: 0, latest: state.rejectedSettlement,
+      })
+      await traced.shutdown()
+      const reopened = restart()
+      try {
+        const restored = await reopened.state(true)
+        expect(restored.rejectionHistory).toEqual(state.rejectionHistory)
+        expect(restored.rejectedSettlement).toBeUndefined()
+        expect(restored.rejectedBatch).toEqual({ txid: attempted.txid, round: attempted.round })
+        expect(rejected).toHaveBeenCalledTimes(1)
+      } finally { await reopened.shutdown() }
     } finally {
       rejected.mockRestore()
       await traced.shutdown()
+      traceDb.close()
     }
 
     const { descriptor: spare, snapshot: spareGenesis } = await bootstrapPool(spareFounder, {

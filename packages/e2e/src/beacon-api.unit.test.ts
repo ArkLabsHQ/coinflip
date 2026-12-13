@@ -499,6 +499,104 @@ describe('Beacon server lifecycle', () => {
     expect((await beacon.state()).status).toBe('ready')
   })
 
+  it.each([false, true])('recovers checked admission independently of a refund scan (scanFails=%s)', async scanFails => {
+    const asset = descriptor.controlAssetId
+    const rejectedAt = 100_000
+    const idle = { ...snapshot, outpoint: { txid: receipt.txid, vout: 0 }, readyForOperations: true }
+    await pool.beginBootstrap(setup)
+    await pool.finishBootstrap(descriptor)
+    await receipts.setAdmissionHeld(asset, true, { rejectedAt })
+    adapter.read.mockResolvedValue(idle)
+    expect(await beacon.state(true)).toMatchObject({ admissionPause: 'unsupported-proof', admissionRejectedAt: rejectedAt })
+    expect(await receipts.rejectedBatch(asset)).toBeUndefined()
+
+    const refund = deferred<void>()
+    const refundError = new Error('Unrelated order scan failed')
+    const refunded = jest.fn()
+    const recover = jest.mocked(recoverCheckedAdmission).mockResolvedValueOnce([receipt])
+    const step = jest.mocked(executeBeaconStep).mockImplementationOnce(async (_client, _descriptor, options) => {
+      options?.onIdle?.(idle)
+      await refund.pending
+      if (scanFails) throw refundError
+      refunded()
+      return { action: 'refunded', txid: '41'.repeat(32) }
+    })
+    jest.useFakeTimers()
+    const turn = beacon.tick().catch(error => error)
+    try {
+      await jest.advanceTimersByTimeAsync(0)
+      if (scanFails) {
+        refund.resolve()
+        expect(await turn).toBe(refundError)
+      } else {
+        expect(await beacon.tick()).toBe(false)
+        expect(refunded).not.toHaveBeenCalled()
+      }
+      expect(step).toHaveBeenCalledTimes(1)
+      expect(recover).toHaveBeenCalledWith(expect.anything(), descriptor, idle, rejectedAt)
+      expect(await receipts.receipt(receipt.orderTxid)).toEqual(receipt)
+      expect(await receipts.admissionHeld(asset)).toBe(false)
+      expect((await beacon.state(true)).admissionPause).toBeUndefined()
+      if (!scanFails) {
+        refund.resolve()
+        expect(await turn).toBe(true)
+        expect(refunded).toHaveBeenCalledTimes(1)
+      }
+    } finally {
+      refund.resolve()
+      await turn
+      recover.mockReset()
+      jest.useRealTimers()
+    }
+  })
+
+  it('preserves a newer admission rejection while replaying an older checked settlement', async () => {
+    const asset = descriptor.controlAssetId
+    const rejectedAt = 100_000
+    const nextRejection = 200_001
+    const idle = { ...snapshot, outpoint: { txid: receipt.txid, vout: 0 }, readyForOperations: true }
+    await pool.beginBootstrap(setup)
+    await pool.finishBootstrap(descriptor)
+    await receipts.setAdmissionHeld(asset, true, { rejectedAt })
+    const gate = new OperatorProofGate()
+    serve(undefined, gate)
+    adapter.read.mockResolvedValue(idle)
+    const replay = deferred<FlipReceipt[]>()
+    const submit = deferred<void>()
+    const rejected = deferred<void>()
+    const recover = jest.mocked(recoverCheckedAdmission).mockReturnValueOnce(replay.pending)
+    jest.mocked(executeBeaconStep).mockImplementationOnce(async (_client, _descriptor, options) => {
+      options?.onIdle?.(idle)
+      await submit.pending
+      options?.onAdmissionProof?.('rejected')
+      rejected.resolve()
+      return { action: 'waiting' }
+    })
+    jest.useFakeTimers()
+    jest.setSystemTime(200_000)
+    const turn = beacon.tick().catch(error => error)
+    try {
+      await jest.advanceTimersByTimeAsync(0)
+      expect(recover).toHaveBeenCalledWith(expect.anything(), descriptor, idle, rejectedAt)
+      jest.setSystemTime(nextRejection)
+      submit.resolve()
+      await rejected.pending
+      expect(await receipts.admissionRejectedAt(asset)).toBe(nextRejection)
+      replay.resolve([receipt])
+      expect(await turn).toBe(false)
+      expect(await receipts.admissionHeld(asset)).toBe(true)
+      expect(await receipts.admissionRejectedAt(asset)).toBe(nextRejection)
+      expect(await beacon.state(true)).toMatchObject({ admissionPause: 'unsupported-proof', admissionRejectedAt: nextRejection })
+      expect(gate.status().lastRejectedAtMs).toBe(nextRejection)
+    } finally {
+      submit.resolve()
+      replay.resolve([receipt])
+      await turn
+      recover.mockReset()
+      jest.useRealTimers()
+    }
+  })
+
   it('requires all local histories and a check newer than every operator rejection, even after restart', async () => {
     const clock = jest.spyOn(Date, 'now').mockReturnValue(50_000)
     const proofs = new OperatorProofGate(['primary', 'north'])
@@ -708,6 +806,44 @@ describe('Beacon server lifecycle', () => {
       await turn
       jest.useRealTimers()
     }
+  })
+
+  it('replays a rejected batch after missing the idle interval without clearing the next rejection', async () => {
+    const asset = descriptor.controlAssetId
+    const failed = { txid: '23'.repeat(32), round: receipt.round }
+    const gate = new OperatorProofGate(['primary'])
+    gate.restored('primary', 100_000, asset)
+    await pool.beginBootstrap(setup)
+    await pool.finishBootstrap(descriptor)
+    await receipts.setAdmissionHeld(asset, true, failed)
+    serve(undefined, gate)
+    const recover = jest.mocked(recoverIndexedBeaconBatch)
+    const step = jest.mocked(executeBeaconStep)
+    const observe = (round: number, reject = false) => {
+      const current = { ...snapshot, phase: 'funded' as const, batch: { round, ticketsHex: receipt.ticketHex } }
+      adapter.read.mockResolvedValue(current)
+      step.mockImplementationOnce(async (_client, _descriptor, options) => {
+        options?.onFunded?.(current)
+        if (reject) options?.onSettlement?.({ ...current.outpoint, round, outcome: 'unsupported-proof' })
+        return { action: 'waiting' }
+      })
+      return beacon.tick()
+    }
+    await observe(failed.round)
+    expect(recover).not.toHaveBeenCalled()
+    const replay = deferred<FlipReceipt[]>()
+    recover.mockReturnValueOnce(replay.pending)
+    const later = failed.round + 1
+    const turn = observe(later, true)
+    try {
+      await new Promise(resolve => setImmediate(resolve))
+      expect(recover).toHaveBeenCalledWith(expect.anything(), descriptor,
+        expect.objectContaining({ batch: expect.objectContaining({ round: later }) }), failed)
+    } finally { replay.resolve([receipt]); await turn }
+    const next = { txid: snapshot.outpoint.txid, round: later }
+    expect(await receipts.rejectedBatch(asset)).toEqual(next)
+    expect((await beacon.state(true)).rejectedBatch).toEqual(next)
+    expect(gate.status().rejectedBatches).toBe(1)
   })
 
   it.each([true, false])('does not release a newer stored batch after replaying old receipts (guarded=%s)', async guarded => {

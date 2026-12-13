@@ -17,6 +17,18 @@ export interface PoolRenewalWatch {
 
 type WatchTarget = { outpoint: { txid: string; vout: number }; phase: PoolRenewalWatch['phase'] }
 
+export function canReplayRejectedBatch(snapshot: WatchTarget & { batch?: { round: number } },
+  failed: { txid: string; round: number }) {
+  const validId = (id: string) => typeof id === 'string' && id.length === 64 && /^[a-f0-9]{64}$/.test(id)
+  if (snapshot.outpoint.vout !== 0 || !validId(snapshot.outpoint.txid) || !validId(failed.txid) ||
+      snapshot.outpoint.txid === failed.txid || !Number.isSafeInteger(failed.round) ||
+      failed.round < 1 || failed.round > 0xffffffff) return false
+  if (snapshot.phase === 'idle') return true
+  const round = snapshot.batch?.round
+  return snapshot.phase === 'funded' && round !== undefined && Number.isSafeInteger(round) &&
+    round > failed.round && round <= 0xffffffff
+}
+
 export function reportedPoolWatch(state: { renewalWatch?: PoolRenewalWatch; snapshot: WatchTarget | null },
   snapshot: WatchTarget, now = Date.now()): Pick<PoolRenewalWatch, 'status' | 'checkedAt'> | undefined {
   const watch = state.renewalWatch

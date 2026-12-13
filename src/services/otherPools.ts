@@ -1,4 +1,5 @@
 import { shallowReactive, watch, type InjectionKey, type Ref } from 'vue'
+import { canReplayRejectedBatch } from 'arkade-coinflip/dist/pool-protocol.js'
 import { maxBeaconStake } from 'arkade-coinflip/beacon-market'
 import { poolId, validPool } from './arcadeLane'
 import { acceptsDeployment } from './mutinynet'
@@ -125,7 +126,7 @@ export function observePoolOperator(pools: OtherPools, table: TableStatus) {
   const marker = recovery ? JSON.stringify(recovery) : automatic
   const retryAt = automatic === undefined ? prior.retryAt : prior.autoRetryAt ?? 0
   if (prior.checking && (prior.checking.head !== head || prior.checking.marker !== marker)) cancelRecovery(prior)
-  if (!evidence || snapshot?.phase !== 'idle' || !head || head === batch?.txid ||
+  if (!evidence || !snapshot || !head || (batch ? !canReplayRejectedBatch(snapshot, batch) : snapshot.phase !== 'idle') ||
       prior.checking || Date.now() < retryAt || (!batch && !recovery && automatic === undefined)) return
 
   const checking: NonNullable<Refusal['checking']> = { head, marker }

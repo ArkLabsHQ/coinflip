@@ -1,4 +1,5 @@
 import { arkade, RestOperatorProvider } from '@arkade-os/sdk'
+import { canReplayRejectedBatch } from 'arkade-coinflip/dist/pool-protocol.js'
 import { PoolIndexer } from 'arkade-coinflip/dist/pool-indexer.js'
 import { matchesPoolActivity, PoolHeadChanged, PoolReportMismatch, readPoolActivity, readPoolLotCosts, withCurrentPoolHistory } from 'arkade-coinflip/dist/pool-activity.js'
 import { readIndexedPendingTicket, recoverCheckedAdmission, recoverIndexedBeaconBatch, verifyIndexedBeaconReceipt } from 'arkade-coinflip/beacon-vault'
@@ -13,7 +14,7 @@ async function verify(request: PoolCheckRequest): Promise<PoolCheckResult | Posi
   const { descriptor } = request
   const url = poolIndexTarget(descriptor, self.location.hostname)
   if (!url || descriptor.beacon.games !== 2 || ('snapshot' in request && request.snapshot.outpoint.vout !== 0) ||
-      ('rejectedBatch' in request && request.snapshot.phase !== 'idle') ||
+      ('rejectedBatch' in request && !canReplayRejectedBatch(request.snapshot, request.rejectedBatch)) ||
       (('admissionRecovery' in request || 'checkedAdmissionAfter' in request) &&
         (request.snapshot.phase !== 'idle' || descriptor.beacon.admissionProof !== 1)) ||
       ('checkedAdmissionAfter' in request && (!request.snapshot.readyForOperations ||

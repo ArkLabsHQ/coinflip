@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto'
 import { ArkError, arkade, asset, isVtxoSpent, SingleKey, Transaction, UnknownPacket, type Wallet } from '@arkade-os/sdk'
 import { base64, hex } from '@scure/base'
-import { BeaconService } from 'arkade-coinflip-server'
+import { BeaconService, OperatorProofGate } from 'arkade-coinflip-server'
 import { makePoolAdapter } from 'arkade-coinflip-server/dist/pool/adapter.js'
 import { createQuicknetVerifier, type QuicknetProofRecord } from '@arkade-os/spellbook/quicknet'
 import * as receiptModule from 'arkade-coinflip/dist/beacon-receipt.js'
@@ -397,6 +397,14 @@ it('settles six arcade games, isolates a stalled batch and recovers its original
       .rejects.toBeInstanceOf(PoolHeadChanged)
 
     const queuedRound = queuedHead.state.batch!.round
+    const newer = poolGameSnapshot(queuedHead)
+    expect(queuedRound).toBeGreaterThan(acceptedRound)
+    expect(await recoverIndexedBeaconBatch(bettorB, descriptor, newer, { txid: accepted.txid, round: acceptedRound }))
+      .toEqual(settled.receipts)
+    expect(await recoverIndexedBeaconBatch(bettorB, descriptor, newer, { txid: activeHead, round: acceptedRound }))
+      .toEqual(settled.receipts)
+    expect(await recoverIndexedBeaconBatch(bettorB, descriptor, newer, { txid: accepted.txid, round: queuedRound })).toBeUndefined()
+    expect(await recoverCheckedAdmission(bettorB, descriptor, newer, admittedAtMs - 1)).toBeUndefined()
     // Let this exact draw go overdue. Admission must stop before any more wallet inputs are staged.
     await sleep(Math.max(0, timeOfRound(queuedRound) * 1000 - Date.now() + 12_100))
     const saveBlocked = jest.fn()
@@ -410,6 +418,26 @@ it('settles six arcade games, isolates a stalled batch and recovers its original
     const attempted = { txid: queuedHead.coin.txid, vout: queuedHead.coin.vout, round: queuedRound }
     expect(onSettlement).toHaveBeenLastCalledWith({ ...attempted, issue: 'proof-unavailable', outcome: 'proof-unavailable' })
     const rejection = 'INVALID_ARK_PSBT (1): input 0: failed to execute arkade script: script=1 opcode=OP_CHECKSIGFROMSTACK position=425: unsupported pubkey scheme'
+    const unrelated = jest.spyOn(founder.arkProvider, 'submitTx')
+    try {
+      for (const kind of ['transaction', 'context', 'position', 'ambiguous', 'malformed'] as const) {
+        unrelated.mockImplementationOnce(async tx => {
+          const stale = Transaction.fromPSBT(base64.decode(tx))
+          if (kind === 'transaction') stale.updateOutput(0, { amount: stale.getOutput(0).amount! - 1n }, true)
+          if (kind === 'context') {
+            const witness = stale.getInput(0).witnessUtxo!
+            stale.updateInput(0, { witnessUtxo: { ...witness, amount: witness.amount + 1n } }, true)
+          }
+          const reason = kind === 'position' ? rejection.replace('425', '424')
+            : kind === 'ambiguous' ? rejection + ' script=1 opcode=OP_CHECKSIGFROMSTACK position=424: unsupported pubkey scheme' : rejection
+          throw new ArkError(1, reason, 'INVALID_ARK_PSBT', { tx: kind === 'malformed' ? 'bad' : base64.encode(stale.toPSBT()) })
+        })
+        await expect(executeBeaconStep(keeper, descriptor, { expectedRound: queuedRound, onSettlement }))
+          .rejects.toThrow('unsupported pubkey scheme')
+        expect(onSettlement).toHaveBeenLastCalledWith(expect.objectContaining({ ...attempted, outcome: 'submission-failed' }))
+        expect(onSettlement.mock.calls.at(-1)![0].issue).toBeUndefined()
+      }
+    } finally { unrelated.mockRestore() }
     let rejectedId: string | undefined, operatorAt = 0
     const rejectSettlement = jest.spyOn(founder.arkProvider, 'submitTx').mockImplementationOnce(async tx => {
       operatorAt = Date.now()
@@ -450,6 +478,10 @@ it('settles six arcade games, isolates a stalled batch and recovers its original
     expect(spare.controlAssetId).not.toBe(descriptor.controlAssetId)
     expect(spare.shareAssetId).not.toBe(descriptor.shareAssetId)
 
+    const proofs = new OperatorProofGate(['primary', 'spare'])
+    proofs.restored('primary', operatorAt, descriptor.controlAssetId)
+    proofs.restored('spare', 0)
+    expect(proofs.status()).toMatchObject({ complete: true, rejectedBatches: 1 })
     const spareReceipts = new Map<string, FlipReceipt>()
     const spareService = new BeaconService(spareFounder, {
       bootstrap: async () => ({ status: 'ready', descriptor_json: JSON.stringify(spare), request_json: '{}', journal_json: null, error: null }),
@@ -458,7 +490,7 @@ it('settles six arcade games, isolates a stalled batch and recovers its original
       receipt: async id => spareReceipts.get(id),
       recent: async () => Array.from(spareReceipts.values()),
       save: async receipts => { for (const receipt of receipts) spareReceipts.set(receipt.orderTxid, receipt) },
-    }, async () => {})
+    }, async () => {}, undefined, proofs)
     expect(await spareService.state()).toMatchObject({ status: 'ready', snapshot: { outpoint: spareGenesis.outpoint }, recent: [] })
     const spareStake = 600
     const spareOrder = await stageBeaconOrder(a, bettorA, spare, spareStake, 'heads', async () => {}, 120)
@@ -486,6 +518,7 @@ it('settles six arcade games, isolates a stalled batch and recovers its original
       const { snapshot } = await spareService.state(true)
       return snapshot?.outpoint.txid === spareReceipt.txid ? snapshot : undefined
     })
+    expect(proofs.status().rejectedBatches).toBe(1)
     if (!spareAdmission.admittedAt) throw new Error('Missing indexed independent admission time')
     expect(await recoverCheckedAdmission(bettorA, spare, spareIdle, spareAdmission.admittedAt * 1000 - 1)).toBeUndefined()
     await expect(spareService.receipt(queued)).rejects.toThrow('Not a vault order')
@@ -572,20 +605,29 @@ it('settles six arcade games, isolates a stalled batch and recovers its original
 
     const cache = new Map<string, FlipReceipt>()
     let held = true
-    const returningKeeper = new BeaconService(founder, {
+    const rejectedAt = queuedAdmittedAt * 1000 - 1
+    const replay = (batch: boolean) => new BeaconService(founder, {
       bootstrap: async () => ({ status: 'ready', descriptor_json: JSON.stringify(descriptor), request_json: '{}', journal_json: null, error: null }),
       activeRenewal: async () => undefined,
     }, makePoolAdapter(founder), {
       receipt: async id => cache.get(id), recent: async () => [...cache.values()],
       save: async records => { for (const record of records) cache.set(record.orderTxid, record) },
-      admissionHeld: async () => held, rejectedBatch: async () => attempted,
+      admissionHeld: async () => held,
+      rejectedBatch: async () => batch ? attempted : undefined,
+      admissionRejectedAt: async () => rejectedAt,
+      clearReplayedAdmission: async (asset, cutoff) => {
+        expect(asset).toBe(descriptor.controlAssetId)
+        expect(cutoff).toBe(rejectedAt)
+        held = false
+        return true
+      },
       clearReplayedBatch: async (asset, batch, recoveryOnly) => {
         expect(asset).toBe(descriptor.controlAssetId)
         expect(batch).toEqual(attempted)
         held = recoveryOnly
         return true
       },
-    }, async () => {})
+    }, async () => {}, undefined, proofs)
     const listVtxos = indexer.getVtxos.bind(indexer)
     const refundFailure = new Error('Unrelated order index unavailable')
     const orderReads = jest.spyOn(indexer, 'getVtxos').mockImplementation(async options => {
@@ -593,11 +635,20 @@ it('settles six arcade games, isolates a stalled batch and recovers its original
       return listVtxos(options)
     })
     try {
-      expect(await returningKeeper.state()).toMatchObject({ status: 'paused', recent: [], rejectedBatch: attempted })
-      await expect(returningKeeper.tick()).rejects.toBe(refundFailure)
-      expect(await returningKeeper.state()).toMatchObject({ status: 'ready', recent: [queuedReceipt] })
-      expect(held).toBe(false)
-    } finally { orderReads.mockRestore(); returningKeeper.stop() }
+      for (const batch of [true, false]) {
+        held = true
+        cache.clear()
+        const returningKeeper = replay(batch)
+        try {
+          const marker = batch ? { rejectedBatch: attempted } : { admissionRejectedAt: rejectedAt }
+          expect(await returningKeeper.state()).toMatchObject({ status: 'paused', recent: [], ...marker })
+          await expect(returningKeeper.tick()).rejects.toBe(refundFailure)
+          expect(await returningKeeper.state()).toMatchObject({ status: 'ready', recent: [queuedReceipt] })
+          expect(held).toBe(false)
+          expect(proofs.status().rejectedBatches).toBe(0)
+        } finally { returningKeeper.stop() }
+      }
+    } finally { orderReads.mockRestore() }
 
     const refundOutpoint = { txid: refunded.txid!, vout: 0 }
     const readRefund = () => indexer.getVtxos({ outpoints: [refundOutpoint], spendableOnly: false })

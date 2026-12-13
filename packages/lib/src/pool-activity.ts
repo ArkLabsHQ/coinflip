@@ -1,4 +1,5 @@
 import { asset, Extension, getAllNormalizedVtxos, isVtxoSpent, type arkade } from '@arkade-os/sdk'
+import { canReplayRejectedBatch } from './pool-protocol'
 import { poolInputPolicy } from './fresh-pool-input'
 import { pinVaultLineage, summarizeVaultActivity, traceVaultLineage } from '@arkade-os/spellbook/token-vault'
 import { hex } from '@scure/base'
@@ -37,7 +38,7 @@ export async function withCurrentPoolHistory<T>(client: arkade.Arkade, descripto
 
 export async function settledBatchSources(client: arkade.Arkade, descriptor: PoolGameDescriptor,
   snapshot: PoolGameSnapshot, target: { txid: string; round: number } | { admittedAfter: number }) {
-  if (snapshot.phase !== 'idle') return
+  if ('txid' in target ? !canReplayRejectedBatch(snapshot, target) : snapshot.phase !== 'idle') return
   const { points, chain, read } = await poolHistory(client, descriptor, snapshot, { requireCurrent: true })
   let at = points.length - 1
   if ('txid' in target) at = points.findIndex(p => p.txid === target.txid && p.phase === 'funded' && p.batch?.round === target.round)

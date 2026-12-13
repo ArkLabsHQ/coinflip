@@ -25,8 +25,9 @@ function rejectedInput(error: unknown) {
 
 function schemeFailure(error: unknown) {
   if (rejectedInput(error) !== 0 || !(error instanceof Error)) return
-  const failure = /\bscript=1 opcode=OP_CHECKSIGFROMSTACK position=(0|[1-9]\d{0,7}): unsupported pubkey scheme\b/i.exec(error.message)
-  if (failure) return Number(failure[1])
+  const checks = error.message.matchAll(/\bscript=(\d+) opcode=OP_CHECKSIGFROMSTACK position=(0|[1-9]\d{0,7}): unsupported pubkey scheme\b/gi)
+  const failure = checks.next().value
+  if (failure?.[1] === '1' && checks.next().done) return Number(failure[2])
 }
 
 export function unsupportedQuicknet(error: unknown) {

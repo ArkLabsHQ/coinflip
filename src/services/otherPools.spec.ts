@@ -106,6 +106,26 @@ describe('shared operator recovery', () => {
     expect(operatorRefused(pools, sibling)).toBe(false)
   })
 
+  it('resolves an earlier rejected batch from proof when a later batch is already funded', () => {
+    const pools = { east: table('east') }
+    observePoolOperator(pools, table('main', failed, round))
+    for (const [head, claimedRound] of [
+      [renewed, round - 1], [renewed, round], [failed, round + 1], [renewed, 0x100000000],
+    ] as const) {
+      observePoolOperator(pools, { ...table('main', head, claimedRound), draw: undefined })
+    }
+    expect(check).not.toHaveBeenCalled()
+    const funded = { ...table('main', successor, round + 1), draw: undefined }
+    observePoolOperator(pools, funded)
+    observePoolOperator(pools, funded)
+    expect(check).toHaveBeenCalledExactlyOnceWith(funded.poolEvidence, { txid: failed, round }, expect.any(Function))
+    expect(operatorRefused(pools, pools.east)).toBe(true)
+    expect(admissionCheck).not.toHaveBeenCalled()
+    expect(automaticCheck).not.toHaveBeenCalled()
+    attempts[0].done('verified')
+    expect(operatorRefused(pools, pools.east)).toBe(false)
+  })
+
   it('binds a durable rejection without a snapshot and waits for its removal before checking', () => {
     const pools = { east: table('east') }
     const { descriptor, snapshot } = table('main').poolEvidence!
@@ -166,11 +186,11 @@ describe('shared operator recovery', () => {
     expect(operatorRefused(pools, pools.east)).toBe(false)
   })
 
-  it('cancels a stale check when a new batch is rejected and ignores a late reply', () => {
+  it.each([undefined, round + 1])('cancels a stale check when a new batch is rejected (funded round %s)', fundedRound => {
     const pools = { east: table('east') }
     const idle = table('main')
     observePoolOperator(pools, table('main', failed, round))
-    observePoolOperator(pools, idle)
+    observePoolOperator(pools, { ...table('main', successor, fundedRound), draw: undefined })
     observePoolOperator(pools, table('main', renewed, round + 1))
     expect(attempts[0].cancel).toHaveBeenCalledTimes(1)
     attempts[0].done('verified')

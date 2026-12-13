@@ -3,6 +3,7 @@ import { QUICKNET, verifyStoredQuicknetProof, type QuicknetProofRecord } from '@
 import { assertRecentQuicknetCheck, type AdmissionRecovery } from 'arkade-coinflip/dist/quicknet-check.js'
 import { readPoolActivity } from 'arkade-coinflip/dist/pool-activity.js'
 import { poolKeeperPriorityAt, poolRenewalSchedule, WATCH_REFRESH_MS, type PoolRenewalWatch, type PoolGameDescriptor, type PoolGameSnapshot } from 'arkade-coinflip'
+import { canReplayRejectedBatch } from 'arkade-coinflip/dist/pool-protocol.js'
 import type { OperatorProofGate } from './operator-proof.js'
 import { BeaconOrderRetries, executeBeaconStep, refundNextBeaconOrder, recoverCheckedAdmission, recoverIndexedBeaconBatch, recoverBeaconReceipt, settlementDelayed, type BeaconAdmission, type BeaconReceiptEvidence, type BeaconSettlementAttempt, type FlipReceipt } from 'arkade-coinflip/dist/beacon-vault.js'
 import { registerBeaconRenewals, type BeaconExecutorConfig } from 'arkade-coinflip/dist/beacon-executor.js'
@@ -219,7 +220,7 @@ export class BeaconService {
           ? this.drawProof(snapshot.outpoint.txid, snapshot.batch.round) : undefined
         return { status, descriptor, snapshot, recent, drawProof, settlementIssue, admissionPause,
           ...this.admissionEvidence(descriptor),
-          rejectedSettlement: settlementIssue === 'unsupported-proof' ? attempt?.rejectedSettlement : undefined,
+          rejectedSettlement: outcome ? attempt?.rejectedSettlement : undefined,
           renewalWatch: this.renewalWatch(descriptor, snapshot),
           settlementIssueAt: settlementIssue ? attempt?.observedAt ?? saved?.lastAt : undefined }
       }
@@ -388,16 +389,19 @@ export class BeaconService {
         this.holdAdmissions(descriptor, this.admissionHold.held, this.admissionHold.failed, this.admissionHold.rejectedAt)
       }
       const failed = this.admissionHold?.id === descriptor.controlAssetId && this.admissionHold.failed
-      let idle: PoolGameSnapshot | undefined
       let replay: Promise<void> | undefined
+      const reconcile = (snapshot: PoolGameSnapshot) => {
+        if (replay) return
+        // The next order scan can fail independently of an already indexed payout.
+        replay = failed ? this.recoverRejectedBatch(descriptor, snapshot) : this.recoverAdmission(descriptor, snapshot)
+        void replay.catch(error => this.logError(error))
+      }
       const result = await executeBeaconStep(await this.connect(), descriptor, {
         recoveryOnly: pause === 'recovery-only' || !!failed,
-        onIdle: failed ? snapshot => {
-          // A disjoint refund can hang or fail after this read. Start reconciliation now
-          // and observe errors immediately, then join the same work when the turn ends.
-          replay ??= this.recoverRejectedBatch(descriptor, snapshot)
-          void replay.catch(error => this.logError(error))
-        } : pause === 'unsupported-proof' ? snapshot => { idle = snapshot } : undefined,
+        onIdle: failed || pause === 'unsupported-proof' ? reconcile : undefined,
+        onFunded: failed ? snapshot => {
+          if (canReplayRejectedBatch(snapshot, failed)) reconcile(snapshot)
+        } : undefined,
         retries: this.retries,
         onAdmissionProof: outcome => {
           if (outcome === 'rejected' && descriptor.beacon.admissionProof === 1) {
@@ -422,11 +426,12 @@ export class BeaconService {
           // The local SQLite write runs synchronously. A failed diagnostic must never block a refund or payout.
           void this.receipts.recordSettlementAttempt?.(attempt, observedAt).catch(() => {})
         },
+      }).then(async step => {
+        if (step.receipts?.length) await this.receipts.save(step.receipts)
+        return step
       }).finally(() => replay)
       this.lastProgressAt = Date.now()
       this.drawAtMs = result.drawAtMs
-      if (result.receipts?.length) await this.receipts.save(result.receipts)
-      if (idle && result.action !== 'admitted') await this.recoverAdmission(descriptor, idle)
       if (result.action !== 'waiting' || pause === 'keeper-delayed') this.view = undefined
       this.priorError = undefined
       return result.action !== 'waiting'

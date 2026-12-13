@@ -10,6 +10,7 @@ const mocks = vi.hoisted(() => ({
   inspectIndex: vi.fn(),
   verifyProof: vi.fn(),
   recoverCheckedAdmission: vi.fn(),
+  recoverIndexedBeaconBatch: vi.fn(),
 }))
 vi.mock('@arkade-os/sdk', async original => ({
   ...await original<object>(),
@@ -26,7 +27,10 @@ vi.mock('arkade-coinflip/dist/pool-activity.js', () => ({
   PoolReportMismatch: class extends Error {},
 }))
 vi.mock('arkade-coinflip/dist/quicknet-check.js', () => ({ verifyAdmissionRecovery: mocks.verifyProof }))
-vi.mock('arkade-coinflip/beacon-vault', () => ({ recoverCheckedAdmission: mocks.recoverCheckedAdmission }))
+vi.mock('arkade-coinflip/beacon-vault', () => ({
+  recoverCheckedAdmission: mocks.recoverCheckedAdmission,
+  recoverIndexedBeaconBatch: mocks.recoverIndexedBeaconBatch,
+}))
 vi.mock('arkade-coinflip/beacon-market', () => ({}))
 
 const outpoint = { txid: 'a'.repeat(64), vout: 0 }
@@ -38,6 +42,14 @@ const evidence = {
 const admissionRecovery = { outpoint: outpoint.txid + ':0', rejectedAt: 1000, fundedAt: 2000, resumedAt: 3000 }
 const request = { ...evidence, admissionRecovery }
 const automatic = { ...evidence, checkedAdmissionAfter: admissionRecovery.rejectedAt }
+const rejectedBatch = { txid: 'c'.repeat(64), round: 34_757_129 }
+const fundedEvidence: PoolEvidence = {
+  ...evidence,
+  snapshot: {
+    ...evidence.snapshot, phase: 'funded',
+    batch: { round: rejectedBatch.round + 1, ticketsHex: '' },
+  },
+}
 const client = { dispose: mocks.dispose }
 
 let worker: {
@@ -96,6 +108,37 @@ it('reports a changed vault when the requested head is no longer current', async
   mocks.inspectIndex.mockRejectedValue(new PoolHeadChanged())
   await check(request, 'changed')
   expect(mocks.dispose).toHaveBeenCalledTimes(1)
+})
+
+it('verifies the exact earlier batch against a later funded vault', async () => {
+  mocks.recoverIndexedBeaconBatch.mockResolvedValue([{ txid: 'd'.repeat(64), round: rejectedBatch.round }])
+  await check({ ...fundedEvidence, rejectedBatch }, 'verified')
+  expect(mocks.recoverIndexedBeaconBatch).toHaveBeenCalledExactlyOnceWith(
+    client, evidence.descriptor, fundedEvidence.snapshot, rejectedBatch,
+  )
+  expect(mocks.dispose).toHaveBeenCalledTimes(1)
+})
+
+it.each([[], undefined])('keeps the rejection when the later funded vault lacks verified receipts %#', async receipts => {
+  mocks.recoverIndexedBeaconBatch.mockResolvedValue(receipts)
+  await check({ ...fundedEvidence, rejectedBatch }, 'unavailable')
+})
+
+it('does not verify a stale funded head', async () => {
+  const { PoolHeadChanged } = await import('arkade-coinflip/dist/pool-activity.js')
+  mocks.recoverIndexedBeaconBatch.mockRejectedValue(new PoolHeadChanged())
+  await check({ ...fundedEvidence, rejectedBatch }, 'changed')
+})
+
+it.each([
+  { ...fundedEvidence.snapshot, batch: undefined },
+  { ...fundedEvidence.snapshot, outpoint: { ...outpoint, txid: rejectedBatch.txid } },
+  ...[rejectedBatch.round - 1, rejectedBatch.round, 0x100000000].map(round => ({
+    ...fundedEvidence.snapshot, batch: { round, ticketsHex: '' },
+  })),
+])('rejects a funded head without a distinct later round %#', async snapshot => {
+  await check({ ...fundedEvidence, snapshot, rejectedBatch }, 'mismatch')
+  expect(mocks.getInfo).not.toHaveBeenCalled()
 })
 
 it('requires a verified settled admission after the exact observed cutoff', async () => {

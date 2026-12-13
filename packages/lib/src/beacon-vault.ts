@@ -567,6 +567,7 @@ export async function executeBeaconStep(client: Client, descriptor: PoolGameDesc
     refundOrders?: boolean
     retries?: BeaconOrderRetries
     onIdle?: (snapshot: PoolGameSnapshot) => void
+    onFunded?: (snapshot: PoolGameSnapshot) => void
     onAdmissionProof?: (outcome: 'accepted' | 'rejected') => void
     onSettlement?: (attempt: BeaconSettlementAttempt) => void
     onDrawProof?: (head: { txid: string; vout: number; round: number; signature: string }) => void
@@ -580,6 +581,7 @@ export async function executeBeaconStep(client: Client, descriptor: PoolGameDesc
   const retries = relayOptions?.retries
   const expected = relayOptions?.expectedRound
   if (expected !== undefined && expected !== batch?.round) return { action: 'waiting' }
+  if (head && batch) relayOptions?.onFunded?.(poolGameSnapshot(head))
   const now = Date.now()
   if (head && batch && drawAtMs !== undefined && drawAtMs <= now) {
     let settled
@@ -602,11 +604,11 @@ export async function executeBeaconStep(client: Client, descriptor: PoolGameDesc
       const endMs = Date.now()
       relayOptions?.signal?.throwIfAborted()
       if (error instanceof PoolSpendConflict) return { action: 'waiting' }
-      const issue = failure === 'proof-failed' && error instanceof QuicknetProofUnavailableError && error.round === batch.round ? 'proof-unavailable'
-        : failure === 'submission-failed' && unsupportedQuicknet(error)
-          ? 'unsupported-proof' : undefined
-      const rejection = builder && issue === 'unsupported-proof' && relayOptions?.onSettlement
+      const rejection = builder && failure === 'submission-failed' && relayOptions?.onSettlement
         ? await rejectedSettlement(builder, error).catch(() => undefined) : undefined
+      // Only a matching transaction, emulation context and Quicknet instruction can block other vaults.
+      const issue = failure === 'proof-failed' && error instanceof QuicknetProofUnavailableError && error.round === batch.round ? 'proof-unavailable'
+        : rejection?.failedCheck ? 'unsupported-proof' : undefined
       if (rejection && startMs !== undefined && endMs >= startMs) rejection.attemptWindow = { startMs, endMs }
       relayOptions?.onSettlement?.({ ...attempt, outcome: issue ?? failure, issue, rejectedSettlement: rejection })
       if (expected !== undefined || relayOptions?.refundOrders === false) throw error

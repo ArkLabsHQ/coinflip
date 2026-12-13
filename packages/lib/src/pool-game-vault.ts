@@ -8,7 +8,7 @@ import {
 } from '@arkade-os/sdk'
 import { base64, hex } from '@scure/base'
 import type { TxidBatchReader } from '@arkade-os/spellbook/txid-reader'
-import { createPoolTransactionReader } from './pool-transactions'
+import { createPoolTransactionReader, indexedPoolSpend, PoolSpendConflict, readPoolSource as source } from './pool-transactions'
 import { assertRecentQuicknetCheck } from './quicknet-check'
 import { sha256 } from '@scure/btc-signer/utils.js'
 import arcadeArtifact from './artifact/beacon_arcade.json'
@@ -197,12 +197,6 @@ export function createPoolSourceInspector(contract: Contract, descriptor: PoolGa
 }
 
 export { createPoolTransactionReader }
-
-async function source(txid: string, indexer: Pick<IndexerProvider, 'getVirtualTxs'>): Promise<Transaction> {
-  const txs = (await indexer.getVirtualTxs([txid])).txs.map(encoded => Transaction.fromPSBT(base64.decode(encoded))).filter(tx => tx.id === txid)
-  if (txs.length !== 1) throw new Error('Pool source transaction is unavailable or mismatched')
-  return txs[0]
-}
 
 function assertPosition(contract: Contract, descriptor: PoolGameDescriptor, position: PoolGamePosition): void {
   const inspect = createPoolSourceInspector(contract, descriptor)
@@ -484,23 +478,8 @@ function bootstrapTransactions(stage: PoolBootstrapStage) {
   if (new Set(stage.inputOutpoints.map(value => `${value.txid}:${value.vout}`)).size !== stage.inputOutpoints.length) throw new Error('Duplicate bootstrap input')
   return { arkTx, checkpoints: ordered }
 }
-class PoolWalletStageConflict extends Error {}
 async function bootstrapAccepted(wallet: Wallet, stage: PoolBootstrapStage): Promise<boolean> {
-  const built = bootstrapTransactions(stage)
-  const coins = (await wallet.indexerProvider.getVtxos({ outpoints: stage.inputOutpoints, spendableOnly: false })).vtxos
-  for (const [vin, point] of stage.inputOutpoints.entries()) {
-    const matches = coins.filter(value => value.txid === point.txid && value.vout === point.vout)
-    if (matches.length !== 1) return false
-    const coin = matches[0], checkpoint = built.checkpoints[vin], previous = checkpoint.getInput(0).witnessUtxo
-    if (!previous || coin.value !== Number(previous.amount) || coin.script !== hex.encode(previous.script)) throw new Error('Bootstrap input differs from its indexed source')
-    if (!isVtxoSpent(coin)) return false
-    if (coin.spentBy !== checkpoint.id || coin.arkTxId !== stage.arkTxid) throw new PoolWalletStageConflict('Bootstrap input was consumed by a different transaction; retain its recovery journal')
-  }
-  const first = built.arkTx.getOutput(0)
-  const indexed = (await wallet.indexerProvider.getVtxos({ outpoints: [{ txid: stage.arkTxid, vout: 0 }], spendableOnly: false })).vtxos
-  if (!indexed.some(c => c.txid === stage.arkTxid && c.vout === 0 && BigInt(c.value) === first.amount &&
-    first.script && c.script === hex.encode(first.script))) return false
-  return (await source(stage.arkTxid, wallet.indexerProvider)).id === built.arkTx.id
+  return !!await indexedPoolSpend(wallet.indexerProvider, bootstrapTransactions(stage))
 }
 async function signBootstrapStage(wallet: Wallet, built: ReturnType<typeof buildOffchainTx>): Promise<PoolBootstrapStage> {
   const signed = await wallet.identity.sign(built.arkTx.clone())
@@ -519,7 +498,7 @@ export async function signPoolWalletStage(wallet: Wallet, built: ReturnType<type
 }
 export async function verifyPoolWalletStage(wallet: Wallet, stage: PoolBootstrapStage): Promise<boolean> {
   try { return await bootstrapAccepted(wallet, stage) }
-  catch (error) { if (error instanceof PoolWalletStageConflict) return false; throw error }
+  catch (error) { if (error instanceof PoolSpendConflict) return false; throw error }
 }
 export async function submitPoolWalletStage(wallet: Wallet, stage: PoolBootstrapStage,
   save: (next: PoolBootstrapStage) => Promise<void>): Promise<PoolBootstrapStage> {

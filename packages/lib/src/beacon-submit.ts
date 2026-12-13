@@ -1,0 +1,79 @@
+import type { arkade, IndexerProvider, Transaction, VirtualCoin } from '@arkade-os/sdk'
+import { hex } from '@scure/base'
+import { indexedPoolSpend, PoolSpendConflict, readPoolSource } from './pool-transactions'
+
+type Index = Pick<IndexerProvider, 'getVtxos' | 'getVirtualTxs'>
+type Builder = Pick<arkade.ArkadeTransactionBuilder, 'send' | 'build'>
+type Spend = { txid: string; signedArkTx: string } | { txid: string; indexed: Transaction }
+
+async function replaced(indexer: Index, coin: VirtualCoin, expected: string) {
+  const valid = (id?: string) => !!id && /^[0-9a-f]{64}$/.test(id) && !/^0+$/.test(id)
+  // Renewal consumes this outpoint. Re-read the current head without inferring any payout.
+  if (!coin.arkTxId) return valid(coin.settledBy)
+  if (coin.arkTxId === expected || !valid(coin.arkTxId) || !coin.spentBy || !valid(coin.spentBy)) return false
+  const [checkpoint, spend] = await Promise.all([
+    readPoolSource(coin.spentBy, indexer), readPoolSource(coin.arkTxId, indexer),
+  ])
+  const previous = checkpoint.getInput(0)
+  if (checkpoint.inputsLength !== 1 || previous.index !== coin.vout || !previous.txid ||
+      hex.encode(previous.txid) !== coin.txid) return false
+  for (let i = 0; i < spend.inputsLength; i++) {
+    const input = spend.getInput(i)
+    if (input.index === 0 && input.txid && hex.encode(input.txid) === checkpoint.id) return true
+  }
+  return false
+}
+
+/** Pause index observation without releasing a submitted spend or starting it again. */
+export class KeeperSpendMonitor {
+  private paused = false
+  private readonly changes = new Set<(paused: boolean) => void>()
+
+  setPaused(paused: boolean) {
+    if (paused === this.paused) return
+    this.paused = paused
+    for (const change of this.changes) change(paused)
+  }
+
+  /** One send only. Lost HTTP replies can be overtaken by an indexed spend, never by a timeout. */
+  send(builder: Builder, indexer: Index): Promise<Spend> {
+    let timer: ReturnType<typeof setTimeout> | undefined
+    let done = false, checking = false, delay = 2000
+    const pending = builder.send()
+    let schedule!: (paused: boolean) => void
+    const indexed = new Promise<Spend>((resolve, reject) => {
+      let built: Awaited<ReturnType<Builder['build']>> | undefined
+      const check = async () => {
+        checking = true
+        try {
+          built ??= await builder.build()
+          if (done || this.paused) return
+          const tx = await indexedPoolSpend(indexer, built)
+          if (tx) return resolve({ txid: tx.id, indexed: tx })
+        } catch (error) {
+          if (!done && !this.paused && built && error instanceof PoolSpendConflict &&
+              await replaced(indexer, error.coin, built.arkTx.id).catch(() => false)) return reject(error)
+          // Missing or inconsistent evidence cannot release the operation.
+        } finally {
+          checking = false
+          delay = Math.min(delay * 2, 15000)
+          schedule(this.paused)
+        }
+      }
+      schedule = paused => {
+        clearTimeout(timer)
+        if (!paused && !done && !checking) {
+          timer = setTimeout(check, delay)
+          timer.unref?.()
+        }
+      }
+      this.changes.add(schedule)
+      schedule(this.paused)
+    })
+    return Promise.race([pending, indexed]).finally(() => {
+      done = true
+      clearTimeout(timer)
+      this.changes.delete(schedule)
+    })
+  }
+}

@@ -69,7 +69,12 @@ async function reconstructRejection(client, descriptor, current, signature, repo
     sha256: createHash('sha256').update(script).digest('hex'),
     bytes: script.length, proofBytes: proof.length, input: 0,
   }
-  return { candidateTxid, operatorEvidence, emulationContext, settlementProgram }
+  const { startMs, endMs } = reported?.attemptWindow ?? {}
+  const logLookup = operatorEvidence === 'matched' && Number.isSafeInteger(startMs) && Number.isSafeInteger(endMs) &&
+    startMs > 0 && endMs >= startMs && endMs <= 8.64e15
+    ? { key: 'ark_txid=' + candidateTxid, from: new Date(startMs).toISOString(), to: new Date(endMs).toISOString() }
+    : undefined
+  return { candidateTxid, operatorEvidence, emulationContext, settlementProgram, logLookup }
 }
 
 /** Indexer times are Unix seconds. A proof fetched now cannot date its first publication. */

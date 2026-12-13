@@ -1,0 +1,146 @@
+import { Transaction, type VirtualCoin } from '@arkade-os/sdk'
+import { base64, hex } from '@scure/base'
+import { indexedPoolSpend, PoolSpendConflict } from 'arkade-coinflip/dist/pool-transactions.js'
+import { KeeperSpendMonitor } from 'arkade-coinflip/dist/beacon-submit.js'
+
+const monitor = new KeeperSpendMonitor()
+const sendKeeperSpend = monitor.send.bind(monitor)
+const script = hex.decode('5120' + '99'.repeat(32))
+function spend(ids: string[], amount: bigint) {
+  const tx = new Transaction({ version: 3 })
+  for (const txid of ids) tx.addInput({ txid, index: 0, witnessUtxo: { script, amount: 500n } })
+  tx.addOutput({ script, amount })
+  return tx
+}
+
+function fixture() {
+  const sources = ['11'.repeat(32), '22'.repeat(32)]
+  const checkpoints = sources.map(id => spend([id], 500n))
+  const arkTx = spend(checkpoints.map(tx => tx.id), 1000n)
+  const inputs = sources.map((txid, i) => ({
+    txid, vout: 0, script: hex.encode(script), value: 500, isSpent: true,
+    spentBy: checkpoints[i].id, arkTxId: arkTx.id,
+  } as VirtualCoin))
+  const output = { txid: arkTx.id, vout: 0, script: hex.encode(script), value: 1000 } as VirtualCoin
+  const getVtxos = jest.fn(async ({ outpoints }: any) => ({ vtxos: outpoints.length === 2 ? inputs : [output] }))
+  const getVirtualTxs = jest.fn(async (_ids: string[]) => ({ txs: [base64.encode(arkTx.toPSBT())] }))
+  const built = { arkTx, checkpoints }
+  const reply = { txid: arkTx.id, signedArkTx: base64.encode(arkTx.toPSBT()), signedCheckpointTxs: [] as string[] }
+  let finish!: (value: typeof reply) => void, fail!: (error: Error) => void
+  const held = new Promise<typeof reply>((resolve, reject) => { finish = resolve; fail = reject })
+  const builder = { send: jest.fn(() => held), build: jest.fn(async () => built) }
+  return { builder, built, inputs, output, indexer: { getVtxos, getVirtualTxs }, reply, finish, fail }
+}
+
+it('requires the complete checkpoint set, exact input spends, successor amount, script and transaction', async () => {
+  const { indexer, inputs, output, built } = fixture()
+  const check = () => indexedPoolSpend(indexer, built)
+  expect((await check())?.id).toBe(built.arkTx.id)
+  for (const vtxos of [[inputs[0]], [...inputs, inputs[0]], [inputs[0], { ...inputs[1], isSpent: false, spentBy: '', arkTxId: '' }]]) {
+    indexer.getVtxos.mockResolvedValueOnce({ vtxos })
+    expect(await check()).toBeUndefined()
+  }
+  for (const successor of [{ ...output, value: 999 }, { ...output, script: '51' }]) {
+    indexer.getVtxos.mockResolvedValueOnce({ vtxos: inputs }).mockResolvedValueOnce({ vtxos: [successor] })
+    expect(await check()).toBeUndefined()
+  }
+  indexer.getVirtualTxs.mockResolvedValueOnce({ txs: [base64.encode(built.checkpoints[0].toPSBT())] })
+  await expect(check()).rejects.toThrow('mismatched')
+  await expect(indexedPoolSpend(indexer, { ...built, checkpoints: built.checkpoints.slice().reverse() })).rejects.toThrow('checkpoint')
+  inputs[1].value++
+  await expect(check()).rejects.toThrow('indexed source')
+})
+
+describe('Lost keeper submission reply', () => {
+  beforeEach(() => { jest.useFakeTimers() })
+  afterEach(() => { jest.useRealTimers() })
+
+  it('does no extra work for a normal response and never retries a rejection', async () => {
+    for (const rejected of [false, true]) {
+      const { builder, indexer, reply, finish, fail } = fixture()
+      const result = sendKeeperSpend(builder, indexer)
+      if (rejected) {
+        fail(new Error('operator rejection'))
+        await expect(result).rejects.toThrow('operator rejection')
+      } else {
+        finish(reply)
+        expect(await result).toBe(reply)
+      }
+      await jest.advanceTimersByTimeAsync(5000)
+      expect(builder.build).not.toHaveBeenCalled()
+      expect(builder.send).toHaveBeenCalledTimes(1)
+      expect(indexer.getVtxos).not.toHaveBeenCalled()
+      expect(jest.getTimerCount()).toBe(0)
+    }
+  })
+
+  it('keeps waiting through an offline index and missing inputs, then recovers once', async () => {
+    const { builder, indexer, reply, fail } = fixture()
+    indexer.getVtxos.mockRejectedValueOnce(new Error('offline')).mockResolvedValueOnce({ vtxos: [] })
+    const done = jest.fn()
+    const result = sendKeeperSpend(builder, indexer).then(done)
+    await jest.advanceTimersByTimeAsync(13999)
+    expect(done).not.toHaveBeenCalled()
+    await jest.advanceTimersByTimeAsync(1)
+    await result
+    expect(done.mock.calls[0][0].txid).toBe(reply.txid)
+    expect(done.mock.calls[0][0].indexed.id).toBe(reply.txid)
+    expect(base64.encode(done.mock.calls[0][0].indexed.toPSBT())).toBe(reply.signedArkTx)
+    fail(new Error('late disconnect'))
+    await jest.advanceTimersByTimeAsync(20000)
+    expect(jest.getTimerCount()).toBe(0)
+    expect(done).toHaveBeenCalledTimes(1)
+    expect(builder.send).toHaveBeenCalledTimes(1)
+    expect(builder.build).toHaveBeenCalledTimes(1)
+  })
+
+  it('suspends probes on keeper shutdown and resumes the same submission', async () => {
+    const { builder, indexer, finish, reply } = fixture()
+    const keeper = new KeeperSpendMonitor()
+    const result = keeper.send(builder, indexer)
+    keeper.setPaused(true)
+    await jest.advanceTimersByTimeAsync(60000)
+    expect(indexer.getVtxos).not.toHaveBeenCalled()
+    expect(jest.getTimerCount()).toBe(0)
+    keeper.setPaused(false)
+    await jest.advanceTimersByTimeAsync(2000)
+    expect((await result).txid).toBe(reply.txid)
+    finish(reply)
+    expect(builder.send).toHaveBeenCalledTimes(1)
+    expect(jest.getTimerCount()).toBe(0)
+  })
+
+  it('lets the operator reply win while a single index request is held', async () => {
+    const { builder, indexer, reply, finish } = fixture()
+    let release!: () => void
+    indexer.getVtxos.mockImplementationOnce(() => new Promise(resolve => { release = () => resolve({ vtxos: [] }) }))
+    const result = sendKeeperSpend(builder, indexer)
+    await jest.advanceTimersByTimeAsync(60000)
+    expect(indexer.getVtxos).toHaveBeenCalledTimes(1)
+    finish(reply)
+    expect(await result).toBe(reply)
+    release()
+    await jest.advanceTimersByTimeAsync(20000)
+    expect(indexer.getVtxos).toHaveBeenCalledTimes(1)
+    expect(jest.getTimerCount()).toBe(0)
+  })
+
+  it('distinguishes a proven competing spend from a partial conflict and never reports our payout', async () => {
+    const { inputs, builder, indexer, built, finish, reply } = fixture()
+    const other = spend([built.checkpoints[1].id], 500n)
+    inputs[1].arkTxId = other.id
+    const conflict = jest.fn()
+    const result = sendKeeperSpend(builder, indexer).catch(conflict)
+    await jest.advanceTimersByTimeAsync(2000)
+    expect(conflict).not.toHaveBeenCalled()
+    indexer.getVirtualTxs.mockImplementation(async ids => ({
+      txs: [base64.encode((ids[0] === other.id ? other : built.checkpoints[1]).toPSBT())],
+    }))
+    await jest.advanceTimersByTimeAsync(4000)
+    await result
+    expect(conflict).toHaveBeenCalledWith(expect.any(PoolSpendConflict))
+    finish(reply)
+    expect(builder.send).toHaveBeenCalledTimes(1)
+    expect(jest.getTimerCount()).toBe(0)
+  })
+})

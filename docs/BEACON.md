@@ -250,6 +250,18 @@ For this MutinyNet recovery the audit also checks the original bootstrap, the 50
 
 Exit code 0 means the observed conditions passed at the time of the audit. Exit code 2 includes the outstanding blockers. A failed command without a report gives no readiness verdict. For the isolated regtest preview, set `REGTEST_ENV` and `COINFLIP_BEACON_PORT` and run `node scripts/audit-pools.mjs --regtest`. That mode skips the original MutinyNet ticket and the requirement for a separate compatibility check.
 
+## Correlating a rejected settlement
+
+On a fresh rejection, `rejectedSettlement.attemptWindow` brackets the SDK send call on the keeper's clock, in Unix milliseconds. It includes local transaction assembly and network transit. A matched ID lets the audit print `originalTicket.rejection.logLookup` with that interval in UTC. Allow for clock skew. Search the servicing signer's logs for `emulator rejected the request` and the exact `ark_txid=…` from the audit. The same candidate can be retried many times, so match the interval too. Use the matched process's build metadata and enclave measurement to identify the running verifier.
+
+The inspected arkd implementation attaches its own forwarded transaction to a rejection. The signer sends back only the inner error message. The outer error, including the transaction ID, is logged at the signer. A matching transaction in the response establishes which candidate arkd sent. It cannot identify a signer process or establish what binary it ran.
+
+## Reconciling an interrupted submission
+
+A successful admission, settlement or refund can reach the index before the operator's final HTTP reply reaches CoinFlip. The keeper starts an independent read after two seconds, then backs off to at most one check every 15 seconds per unresolved transaction. It sends nothing extra. It checks every input's outpoint, value, script, spending checkpoint and Ark transaction ID, then the first output and the indexed transaction itself. A settlement still passes draw, payout and order checks before any receipts are recorded.
+
+No timeout releases a reserved input. A confirmed competing spend or renewal makes the old attempt obsolete. The keeper reads fresh state before acting again. Missing inputs, inconsistent source data, or an unreachable index leave the attempt unresolved. The browser continues to look for an indexed result during a slow helper submission. Its refund lock covers just the specific order across tabs, independently of the vault queue.
+
 ## Pending orders
 
 The keeper treats a failed order separately from a failed draw. If the operator identifies a specific order input that failed script execution before signing, the keeper skips that order for six seconds and scans the remaining queue after 250 ms. Input zero belongs to the vault. A vault error, a rejected proof or an ambiguous network response never identifies an individual player for this purpose. The next scan reads the indexed state again.

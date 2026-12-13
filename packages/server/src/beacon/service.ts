@@ -34,6 +34,7 @@ export class BeaconService {
   private client?: Promise<arkade.Arkade>
   private timer?: ReturnType<typeof setTimeout>
   private running = false
+  private pendingTick?: Promise<boolean>
   private stopped = true
   private priorError?: string
   private nextMaintenance = 0
@@ -413,19 +414,25 @@ export class BeaconService {
   start(): void {
     if (!this.stopped) return
     this.stopped = false
-    this.lastProgressAt = Date.now()
+    this.retries.spends.setPaused(false)
+    if (!this.pendingTick) this.lastProgressAt = Date.now()
     const scan = async () => {
       let delay = 1000
       const deferrals = this.retries.deferrals
       const turn = this.watchTurn()
       this.slowTurn = turn
+      // A restart while a submit is unresolved resumes its observer, not a second spend.
+      const current = this.pendingTick ??= this.tick()
       try {
-        if (await this.tick()) delay = 100
+        if (await current) delay = 100
         else if (this.drawAtMs !== undefined) delay = Math.min(delay, Math.max(20, this.drawAtMs - Date.now()))
       } catch (error) {
         delay = this.retries.deferrals !== deferrals ? 250 : 3000
         this.logError(error)
-      } finally { turn.abort() }
+      } finally {
+        if (this.pendingTick === current) this.pendingTick = undefined
+        turn.abort()
+      }
       if (this.slowTurn !== turn) return
       this.slowTurn = undefined
       if (!this.stopped) {
@@ -438,6 +445,7 @@ export class BeaconService {
 
   stop(): void {
     this.stopped = true
+    this.retries.spends.setPaused(true)
     this.slowTurn?.abort()
     if (this.timer) clearTimeout(this.timer)
   }

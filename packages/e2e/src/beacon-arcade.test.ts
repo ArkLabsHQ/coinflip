@@ -360,8 +360,9 @@ it('settles six arcade games, isolates a stalled batch and recovers its original
     const attempted = { txid: queuedHead.coin.txid, vout: queuedHead.coin.vout, round: queuedRound }
     expect(onSettlement).toHaveBeenLastCalledWith({ ...attempted, issue: 'proof-unavailable', outcome: 'proof-unavailable' })
     const rejection = 'INVALID_ARK_PSBT (1): input 0: failed to execute arkade script: script=1 opcode=OP_CHECKSIGFROMSTACK position=425: unsupported pubkey scheme'
-    let rejectedId: string | undefined
+    let rejectedId: string | undefined, operatorAt = 0
     const rejectSettlement = jest.spyOn(founder.arkProvider, 'submitTx').mockImplementationOnce(async tx => {
+      operatorAt = Date.now()
       rejectedId = Transaction.fromPSBT(base64.decode(tx)).id
       throw new ArkError(1, rejection, 'INVALID_ARK_PSBT', { tx })
     })
@@ -377,8 +378,14 @@ it('settles six arcade games, isolates a stalled batch and recovers its original
     expect(rejectedId).toMatch(/^[a-f0-9]{64}$/)
     expect(onSettlement).toHaveBeenLastCalledWith({
       ...attempted, issue: 'unsupported-proof', outcome: 'unsupported-proof',
-      rejectedSettlement: { candidateTxid: rejectedId, operatorEvidence: 'matched', emulationContext: 'matched' },
+      rejectedSettlement: {
+        candidateTxid: rejectedId, operatorEvidence: 'matched', emulationContext: 'matched',
+        attemptWindow: { startMs: expect.any(Number), endMs: expect.any(Number) },
+      },
     })
+    const window = onSettlement.mock.calls.at(-1)![0].rejectedSettlement.attemptWindow
+    expect(window.startMs).toBeLessThanOrEqual(operatorAt)
+    expect(window.endMs).toBeGreaterThanOrEqual(operatorAt)
     expect(refunded.action).toBe('refunded')
     expect((await head(queuedHead.coin)).state).toEqual(queuedHead.state)
 

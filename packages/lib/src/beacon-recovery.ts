@@ -1,11 +1,13 @@
 import { ArkError, Transaction, type arkade } from '@arkade-os/sdk'
 import { base64 } from '@scure/base'
+import { KeeperSpendMonitor } from './beacon-submit'
 import { compareEmulationContext } from './beacon-emulation'
 
 export interface RejectedSettlement {
   candidateTxid: string
   operatorEvidence: 'matched' | 'mismatch' | 'unavailable'
   emulationContext?: ReturnType<typeof compareEmulationContext>
+  attemptWindow?: { startMs: number; endMs: number }
 }
 
 function invalidPSBT(error: unknown): error is Error {
@@ -35,6 +37,7 @@ type RetryKind = 'admit' | 'refund'
 
 // A keeper owns one queue per vault. Expiration never depends on this in-memory scheduling hint.
 export class BeaconOrderRetries {
+  readonly spends = new KeeperSpendMonitor()
   private readonly deferred = new Map<string, number>()
   private revision = 0
   private readonly inFlight = new Set<string>()

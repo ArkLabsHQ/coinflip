@@ -2,6 +2,7 @@ import type { PoolGameDescriptor } from 'arkade-coinflip/dist/pool-game-vault.js
 
 export const BEACON_QUEUE_INTERVAL_MS = 3500
 const scanning = new Set<string>()
+const refunding = new Set<string>()
 
 /** Give the keeper a chance to publish before a wallet tries the same settlement. */
 export function shouldAssistQueue(lastAttempt: number, roundAt: number | undefined, now: number): boolean {
@@ -45,4 +46,20 @@ export async function scanBeaconQueue(
   const locks = globalThis.navigator?.locks
   if (locks) await locks.request(key, { ifAvailable: true }, lock => lock ? run() : undefined)
   else await run()
+}
+
+/** A refund holds only its ticket, including while its operator response is unresolved. */
+export async function scanBeaconRefund<T>(
+  descriptor: Pick<PoolGameDescriptor, 'network' | 'controlAssetId'>,
+  orderTxid: string,
+  refund: () => Promise<T>,
+): Promise<T | undefined> {
+  const key = `coinflip:beacon-refund:${descriptor.network}:${descriptor.controlAssetId}:${orderTxid}`
+  const run = async () => {
+    if (refunding.has(key)) return
+    refunding.add(key)
+    try { return await refund() } finally { refunding.delete(key) }
+  }
+  const locks = globalThis.navigator?.locks
+  return locks ? locks.request(key, { ifAvailable: true }, lock => lock ? run() : undefined) : run()
 }

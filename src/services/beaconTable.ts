@@ -12,7 +12,7 @@ import {
 import {
   depositVaultLiquidity, pendingVaultLiquidity, recoverVaultLiquidity, vaultLiquidityCoins, withdrawVaultLiquidity, type ShareLotOutpoint,
 } from './beaconLiquidity'
-import { nextReceiptCheckMs, scanBeaconQueue, shouldAssistQueue } from './beaconQueue'
+import { nextReceiptCheckMs, scanBeaconQueue, scanBeaconRefund, shouldAssistQueue } from './beaconQueue'
 import { readWagerHistory, rememberWager, wagerHistoryKey } from './wagerHistory'
 import { releaseFundedPoolInput, reserveFundedPoolInputs, type FundedPoolContext } from './fundedPoolJournal'
 import { poolId, validPool } from './arcadeLane'
@@ -202,7 +202,28 @@ async function assistDraw(wallet: Wallet, descriptor: PoolGameDescriptor, expect
     if (signal.aborted) return
     const helper = await connect(wallet)
     try { await executeBeaconStep(helper, descriptor, { expectedRound, signal, onSettlement }) }
-    finally { helper.dispose() }
+    finally { await helper.dispose() }
+  })
+}
+
+async function assistUnadmitted(wallet: Wallet, descriptor: PoolGameDescriptor, orderTxid: string, signal: AbortSignal) {
+  const refund = await scanBeaconRefund(descriptor, orderTxid, async () => {
+    signal.throwIfAborted()
+    const helper = await connect(wallet)
+    try { return await refundExpiredBeaconOrder(helper, descriptor, orderTxid, signal) }
+    finally { await helper.dispose() }
+  })
+  if (signal.aborted || refund?.action !== 'waiting') return
+  await scanBeaconQueue(descriptor, async () => {
+    if (signal.aborted) return
+    const state = await publicState().catch(() => undefined)
+    if (signal.aborted) return
+    const recoveryOnly = state?.descriptor?.controlAssetId === descriptor.controlAssetId
+      ? !!state.admissionPause || state.status === 'paused' || state.status === 'delayed' || state.status === 'unavailable'
+      : descriptor.beacon.admissionProof !== 1
+    const helper = await connect(wallet)
+    try { await executeBeaconStep(helper, descriptor, { recoveryOnly, signal, refundOrders: false }) }
+    finally { await helper.dispose() }
   })
 }
 
@@ -210,6 +231,8 @@ async function observeOrder(wallet: Wallet, client: arkade.Arkade, key: string, 
   progress: (text: string) => void, signal: AbortSignal) {
   const { descriptor, stage } = order
   const start = Date.now()
+  const admitted = new AbortController()
+  const unadmitted = AbortSignal.any([signal, admitted.signal])
   let lastAttempt = start
   let round: number | undefined, assistedRound: number | undefined
   let rejected: BeaconSettlementAttempt | undefined
@@ -220,6 +243,7 @@ async function observeOrder(wallet: Wallet, client: arkade.Arkade, key: string, 
     let headTxid: string | undefined
     const receipt = await recoverBeaconReceipt(client, descriptor, stage.arkTxid, event => {
       round = event.round
+      admitted.abort()
       headTxid = event.headTxid
       progress(event.phase === 'verifying' ? 'Verifying payout…' : drawProgress(event.round, Date.now()))
     })
@@ -244,16 +268,8 @@ async function observeOrder(wallet: Wallet, client: arkade.Arkade, key: string, 
           if (!signal.aborted && attempt.issue === 'unsupported-proof') rejected = attempt
         }).catch(() => {})
       } else {
-        try {
-          if ((await refundExpiredBeaconOrder(client, descriptor, stage.arkTxid)).action === 'waiting') {
-            await scanBeaconQueue(descriptor, async () => {
-              const state = descriptor.beacon.admissionProof === 1 ? undefined : await publicState().catch(() => undefined)
-              const recoveryOnly = descriptor.beacon.admissionProof !== 1 &&
-                (!state || state.descriptor?.controlAssetId !== descriptor.controlAssetId || !!state.admissionPause || state.status === 'paused')
-              return executeBeaconStep(client, descriptor, { recoveryOnly })
-            })
-          }
-        } catch { /* Check the index again if another keeper spent the order first. */ }
+        // A held refund or queue submission must not stop independent receipt reads.
+        void assistUnadmitted(wallet, descriptor, stage.arkTxid, unadmitted).catch(() => {})
       }
     }
     const delay = nextReceiptCheckMs(start, roundAt, Date.now())

@@ -82,6 +82,7 @@ export async function inspectPoolReadiness(client: arkade.Arkade, state: PoolRea
   const renewal = poolRenewalSchedule(current)
   const { blockers } = identity
   if (!identity.checkedAdmission) blockers.unshift('unchecked-admission')
+  if (descriptor.network === 'mutinynet' && descriptor.beacon.atomicLiquidity !== 1) blockers.push('non-atomic-liquidity')
   if (current.phase === 'funded') blockers.push('funded-batch')
   if (state.status !== 'ready' || state.admissionPause || state.settlementIssue || state.rejectedBatch) blockers.push('keeper-not-ready')
   if (!current.readyForOperations || !current.admissionClosesAt || current.admissionClosesAt <= Date.now()) blockers.push('short-lifetime')

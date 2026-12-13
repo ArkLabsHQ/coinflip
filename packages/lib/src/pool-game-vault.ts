@@ -574,6 +574,9 @@ export async function bootstrapPool(wallet: Wallet, options: PoolBootstrapReques
     optionsHash = hex.encode(sha256(new TextEncoder().encode(JSON.stringify({ initialNavSats: String(initialNavSats), descriptor: preview,
       walletPubkey: hex.encode(await wallet.identity.xOnlyPublicKey()), memberScript: hex.encode(script), script: hex.encode(previewContract.pkScript), artifact: beaconVaultArtifact(preview.beacon) }))))
     journal = await persistence.load()
+    if (info.network === 'mutinynet' && !journal?.genesis && preview.beacon.atomicLiquidity !== 1) {
+      throw new Error('New MutinyNet vaults require batched liquidity transfers')
+    }
     if (journal && (journal.version !== 1 || journal.optionsHash !== optionsHash)) throw new Error('Saved pool bootstrap belongs to different options, wallet or compiler artifact')
     if (journal?.descriptor && canonical({ ...journal.descriptor, controlAssetId: preview.controlAssetId, shareAssetId: preview.shareAssetId,
       bootstrapTxid: '', checkpointPsbts: ['', ''] }) !== canonical(preview)) throw new Error('Saved bootstrap descriptor changed its constructor policy')
@@ -603,14 +606,15 @@ export async function bootstrapPool(wallet: Wallet, options: PoolBootstrapReques
       if (!await bootstrapAccepted(wallet, stage)) {
         if (stage.finalizeCheckpointTxs) await wallet.arkProvider.finalizeTx(stage.arkTxid, stage.finalizeCheckpointTxs)
         else {
-          // A saved signature is still uncommitted. Once submitted, always
-          // reconcile that exact transaction even if the verifier later fails.
-          if (name === 'genesis' && stage.submitted === false && !stage.confirmed && !journal!.activation) {
-            if (proofAt === undefined) await checkFunding()
-            assertCurrent()
-          }
+          // 'submitted' is a write-ahead intent. A crash can leave it set without a
+          // network request. Reconcile first, then gate every unconfirmed genesis send.
+          const issuing = name === 'genesis' && !stage.confirmed && !journal!.activation
+          if (issuing && proofAt === undefined) await checkFunding()
+          if (issuing) assertCurrent()
           stage = { ...stage, submitted: true }
           await save({ ...journal!, [name]: stage })
+          // Saving can outlast the check or race a refusal in another vault.
+          if (issuing) assertCurrent()
           const response = await wallet.arkProvider.submitTx(stage.arkTx, stage.checkpointTxs)
           if (response.arkTxid !== stage.arkTxid) throw new Error('Bootstrap submission returned a different transaction ID')
           const built = bootstrapTransactions(stage), matched = matchServerCheckpoints(response.signedCheckpointTxs, built.checkpoints, 'pool bootstrap')

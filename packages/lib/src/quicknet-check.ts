@@ -2,7 +2,7 @@ import { arkade, Extension, isVtxoSpent, UnknownPacket } from '@arkade-os/sdk'
 import { verifyQuicknet } from '@arkade-os/spellbook/quicknet'
 import { hex } from '@scure/base'
 import artifact from './artifact/quicknet_check.json'
-import { createPoolTransactionReader } from './pool-transactions'
+import { createPoolTransactionReader, indexedPoolSpendInputs } from './pool-transactions'
 
 const program = arkade.programFromArtifact(artifact, { singleOperatorKey: true })
 const round = 34757129
@@ -34,7 +34,7 @@ async function input(client: arkade.Arkade, point: Point) {
       coin.value !== amount || output.amount !== BigInt(amount) || !output.script || hex.encode(output.script) !== coin.script) {
     throw new Error('Expected the exact plain Quicknet check output')
   }
-  return { read, coin: { ...coin, sourceTx: tx.toBytes() } }
+  return { read, indexer, coin: { ...coin, sourceTx: tx.toBytes() } }
 }
 
 function matchScript(script: string, contract: { pkScript: Uint8Array }) {
@@ -42,7 +42,7 @@ function matchScript(script: string, contract: { pkScript: Uint8Array }) {
 }
 
 async function inspectReturn(client: arkade.Arkade, point: Point, expected?: string) {
-  const { read, coin } = await input(client, point)
+  const { read, indexer, coin } = await input(client, point)
   if (expected) matchScript(coin.script, destination(client, expected).contract)
   if (!coin.arkTxId) return { status: isVtxoSpent(coin) || coin.isSwept || coin.isUnrolled ? 'unavailable' : 'funded' }
   const [tx] = await read.requireAll([coin.arkTxId])
@@ -59,6 +59,11 @@ async function inspectReturn(client: arkade.Arkade, point: Point, expected?: str
   if (checkpoint.inputsLength !== 1 || !source.txid || hex.encode(source.txid) !== point.txid || source.index !== point.vout ||
       source.witnessUtxo?.amount !== BigInt(amount) || hex.encode(source.witnessUtxo.script) !== coin.script) {
     throw new Error('Unexpected Quicknet return checkpoint')
+  }
+  // An accepted two-step transaction can already expose its packet and spent
+  // input. Only the indexed return proves that the operator finalized it.
+  if (!await indexedPoolSpendInputs(indexer, { arkTx: tx, checkpoints: [checkpoint] })) {
+    return { status: 'pending', txid: tx.id }
   }
   const extension = Extension.fromTx(tx)
   const packet = extension.getPacketByType(45)?.serialize()

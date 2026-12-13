@@ -838,6 +838,72 @@ describe('Beacon server lifecycle', () => {
     expect(await receipts.admissionRecovery(descriptor.controlAssetId)).toBeUndefined()
   })
 
+  it('resumes with a fresh indexed proof funded between keeper restart and the first hold read', async () => {
+    const asset = descriptor.controlAssetId
+    const outpoint = 'aa'.repeat(32) + ':0'
+    const check = jest.mocked(assertRecentQuicknetCheck)
+    const clock = jest.spyOn(Date, 'now').mockReturnValue(130_000)
+    await pool.beginBootstrap(setup)
+    await pool.finishBootstrap(descriptor)
+    await receipts.setAdmissionHeld(asset, true, { rejectedAt: 100_000 })
+    adapter.read.mockResolvedValue({ ...snapshot, readyForOperations: true })
+    const sibling = '22'.repeat(32) + ':0'
+    const gate = new OperatorProofGate(['primary', 'north'])
+    gate.restored('primary', await receipts.lastRejection())
+    gate.restored('north', 0)
+    beacon.stop()
+    serve(undefined, gate)
+    clock.mockReturnValue(200_000)
+
+    const resume = () => request(app).post('/api/admin/beacon/resume').send({ quicknetCheck: outpoint })
+    expect(await beacon.state(true)).toMatchObject({ status: 'paused', admissionRejectedAt: 100_000 })
+    for (const fundedAt of [100_000, 129_999, 130_000]) {
+      check.mockResolvedValueOnce(fundedAt)
+      await resume().expect(409)
+    }
+    gate.restored('north', 135_000, sibling)
+    check.mockResolvedValueOnce(140_000)
+    await resume().expect(409)
+    gate.recovered(sibling)
+    for (const fundedAt of [132_000, 135_000]) {
+      check.mockResolvedValueOnce(fundedAt)
+      await resume().expect(409)
+    }
+    expect(await receipts.admissionHeld(asset)).toBe(true)
+
+    check.mockResolvedValueOnce(140_000)
+    await resume().expect(200, { resumed: true })
+    const recovery = { outpoint, rejectedAt: 100_000, fundedAt: 140_000, resumedAt: 200_000 }
+    expect(await receipts.admissionRecovery(asset)).toEqual(recovery)
+    expect((await beacon.state(true)).admissionRecovery).toEqual(recovery)
+    expect(executeBeaconStep).not.toHaveBeenCalled()
+    clock.mockRestore()
+  })
+
+  it('requires an indexed proof after observing a restored hold with no saved rejection time', async () => {
+    const asset = descriptor.controlAssetId
+    const outpoint = 'aa'.repeat(32) + ':0'
+    const check = jest.mocked(assertRecentQuicknetCheck)
+    const clock = jest.spyOn(Date, 'now').mockReturnValue(200_000)
+    await pool.beginBootstrap(setup)
+    await pool.finishBootstrap(descriptor)
+    await receipts.setAdmissionHeld(asset, true)
+    adapter.read.mockResolvedValue({ ...snapshot, readyForOperations: true })
+    expect(await beacon.state(true)).toMatchObject({ status: 'paused', admissionRejectedAt: 200_000 })
+    clock.mockReturnValue(210_000)
+
+    const resume = () => request(app).post('/api/admin/beacon/resume').send({ quicknetCheck: outpoint })
+    check.mockResolvedValueOnce(199_000)
+    await resume().expect(409)
+    expect(await receipts.admissionHeld(asset)).toBe(true)
+    check.mockResolvedValueOnce(201_000)
+    await resume().expect(200, { resumed: true })
+    expect(await receipts.admissionRecovery(asset)).toEqual({
+      outpoint, rejectedAt: 200_000, fundedAt: 201_000, resumedAt: 210_000,
+    })
+    clock.mockRestore()
+  })
+
   it.each([true, false])('replays another keeper’s exact settlement across restart (guarded=%s)', async guarded => {
     const gate = new OperatorProofGate()
     beacon.stop()
@@ -1201,6 +1267,35 @@ describe('Beacon server lifecycle', () => {
     expect(adapter.bootstrap).not.toHaveBeenCalled()
     expect(arkade.Arkade.connect).not.toHaveBeenCalled()
     expect(maintain).not.toHaveBeenCalled()
+  })
+
+  it.each([true, false])('distinguishes unresolved genesis from a verified setup without disclosing the journal (mixed=%s)', async mixed => {
+    const policy = { ...descriptor.beacon, ...(mixed && { atomicLiquidity: 1 as const }) }
+    await pool.beginBootstrap({ ...setup, beacon: policy })
+    const genesis = { arkTxid: 'ab'.repeat(32), arkTx: 'private-transaction', checkpointTxs: ['private-checkpoint'],
+      inputOutpoints: [{ txid: 'cd'.repeat(32), vout: 0 }], submitted: false }
+    const save = () => pool.saveBootstrapJournal({ version: 1, optionsHash: 'unchanged', genesis })
+    const status = async () => {
+      const { body, text } = await request(app).get('/api/admin/beacon').expect(200)
+      expect(body).toMatchObject({ status: 'initializing', batchedLiquidity: mixed })
+      expect(text).not.toContain('private-')
+      expect(text).not.toContain(genesis.arkTxid)
+      return body
+    }
+    await save()
+    const prepared = await status()
+    expect(prepared.awaitingGenesisCheck).toBe(true)
+    expect(prepared.reconcilingGenesis).toBeUndefined()
+    genesis.submitted = true
+    await save()
+    const interrupted = await status()
+    expect(interrupted.awaitingGenesisCheck).toBeUndefined()
+    expect(interrupted.reconcilingGenesis).toBe(true)
+    await pool.saveBootstrapJournal({ version: 1, optionsHash: 'unchanged',
+      genesis: { ...genesis, finalizeCheckpointTxs: ['private-finalization'] } })
+    const finalizing = await status()
+    expect(finalizing.reconcilingGenesis).toBeUndefined()
+    expect(finalizing.awaitingGenesisCheck).toBeUndefined()
   })
 
   it('passes the proof outpoint to funding without changing the saved plan or requiring it on replay', async () => {

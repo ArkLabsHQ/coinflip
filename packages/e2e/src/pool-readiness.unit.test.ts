@@ -59,7 +59,7 @@ function fixture(sequence: number, equity: number) {
       version: 1, name: 'Arcade ' + sequence, network: 'mutinynet', operatorUrl: 'https://operator.invalid',
       controlAssetId: genesis + ':0', shareAssetId: genesis + ':1', bootstrapTxid: txid(sequence * 10 + 2),
       operatorPubkey: txid(sequence), operatorPayoutPkScript: '5120' + txid(sequence), checkpointPsbts: ['', ''],
-      ...terms, beacon: { games: 2, admissionProof: 1, depositFeeBps: 50, withdrawalFeeBps: 75 },
+      ...terms, beacon: { games: 2, admissionProof: 1, atomicLiquidity: 1, depositFeeBps: 50, withdrawalFeeBps: 75 },
     },
     snapshot: {
       outpoint: { txid: head, vout: 0 }, phase: 'idle', navSats: String(equity), supply, valueSats: String(equity + 330),
@@ -145,13 +145,39 @@ it('reports inspected vaults and requires an exact activation pin per public lan
   expect(summarizePoolReadiness(rows, now).checkedIdle).toEqual(['north', 'south', 'west'])
 })
 
+it('counts only checked MutinyNet vaults with atomic liquidity toward restart readiness', async () => {
+  const first = fixture(1, 160_000)
+  const second = fixture(2, 160_000)
+  const oldVault = (pool: ReturnType<typeof fixture>, network = 'mutinynet') => pool.inspect({
+    ...pool.state, descriptor: { ...pool.state.descriptor, network,
+      beacon: { ...pool.state.descriptor.beacon, atomicLiquidity: undefined } },
+  })
+  const firstLegacy = await oldVault(first)
+  const secondLegacy = await oldVault(second)
+  const mixed = await fixture(3, 100_000).inspect()
+  const report = summarizePoolReadiness([
+    { id: 'legacy-a', indexed: firstLegacy }, { id: 'legacy-b', indexed: secondLegacy }, { id: 'mixed', indexed: mixed },
+  ], now)
+  expect(report.checkedIdle).toEqual(['mixed'])
+  expect(report.coverage.map(({ pools }) => pools)).toEqual([
+    ['mixed'], ['mixed'], ['mixed'], ['mixed'], ['mixed'], [],
+  ])
+  expect(report.pools[0]).toMatchObject({
+    indexed: { checkedAdmission: true, equitySats: '160000', gamePnlSats: '0', blockers: ['non-atomic-liquidity'] },
+  })
+  expect(report.pools[1]).toMatchObject({ indexed: { checkedAdmission: true, blockers: ['non-atomic-liquidity'] } })
+  expect(summarizePoolReadiness([{ id: 'local', indexed: await oldVault(first, 'regtest') }], now).checkedIdle)
+    .toEqual(['local'])
+})
+
 it('preserves original recovery and offline rows while reporting an independent pool for each game', async () => {
   const original = fixture(1, 100_000)
   const primary = await original.inspect({
     ...original.state, status: 'paused', admissionPause: 'recovery-only', settlementIssue: 'unsupported-proof',
-    descriptor: { ...original.state.descriptor, beacon: { ...original.state.descriptor.beacon, admissionProof: undefined } },
+    descriptor: { ...original.state.descriptor, beacon: { ...original.state.descriptor.beacon,
+      admissionProof: undefined, atomicLiquidity: undefined } },
   })
-  expect(primary.blockers).toEqual(['unchecked-admission', 'keeper-not-ready'])
+  expect(primary.blockers).toEqual(['unchecked-admission', 'non-atomic-liquidity', 'keeper-not-ready'])
   const north = await fixture(2, 160_000).inspect()
   const south = await fixture(3, 40_000).inspect()
   const offline = { id: 'east', failure: 'Pool is offline' }

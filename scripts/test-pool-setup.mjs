@@ -71,6 +71,9 @@ try {
   assert.equal(await faucet.isVisible(), false)
   const check = page.locator('#quicknet-check')
   await check.waitFor()
+  const atomic = page.getByLabel('Batch liquidity transfers with wagers')
+  assert.equal(await atomic.isChecked(), true)
+  assert.equal(await atomic.isDisabled(), true)
   await review.click()
   assert.equal(await page.getByRole('dialog').isVisible(), false)
   assert.equal(await check.evaluate(input => input.validity.valueMissing), true)
@@ -78,6 +81,7 @@ try {
   await review.click()
   assert.equal(await page.locator('#review-quicknet').isVisible(), true)
   assert.match(await page.getByRole('dialog').innerText(), /200,000 sats in equity/)
+  assert.match(await page.locator('#review-summary').innerText(), /join wager batches/)
   await page.getByRole('button', { name: 'Go back' }).click()
   state.status = 'initializing'
   wallet.balance.available = 0
@@ -89,7 +93,30 @@ try {
   await refresh()
   assert.equal(await page.locator('#quicknet-check').isVisible(), true)
   assert.equal(await page.locator('#quicknet-check').isEnabled(), true)
+  assert.equal(await check.evaluate(input => input.required), true)
   delete state.awaitingGenesisCheck
+  state.reconcilingGenesis = true
+  state.batchedLiquidity = false
+  await refresh()
+  assert.equal(await atomic.isChecked(), false)
+  assert.equal(await atomic.isDisabled(), true)
+  assert.equal(await check.isVisible(), true)
+  assert.equal(await check.evaluate(input => input.required), false)
+  assert.equal(await page.locator('#reconcile-genesis').isVisible(), true)
+  await review.click()
+  assert.match(await page.locator('#review-summary').innerText(), /require an idle vault/)
+  assert.equal(await page.locator('#review-quicknet').isVisible(), false)
+  await page.getByRole('button', { name: 'Go back' }).click()
+  state.batchedLiquidity = true
+  await refresh()
+  assert.equal(await atomic.isChecked(), true)
+  await check.fill('bb'.repeat(32) + ':1')
+  await review.click()
+  assert.match(await page.locator('#review-summary').innerText(), /join wager batches/)
+  assert.equal(await page.locator('#review-quicknet').isVisible(), true)
+  await page.getByRole('button', { name: 'Go back' }).click()
+  delete state.reconcilingGenesis
+  delete state.batchedLiquidity
   const refreshStatus = async () => {
     const received = page.waitForResponse(origin + '/api/admin/beacon')
     await page.locator('#refresh').click()

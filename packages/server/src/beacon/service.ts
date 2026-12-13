@@ -59,6 +59,7 @@ export class BeaconService {
   private readonly retries = new BeaconOrderRetries({ waitForRefundMs: 1000, onLateError: error => this.logError(error) })
   private readonly scanningRefunds = new Set<RefundQueue>()
   private supervisor?: AbortController
+  private readonly startedAt = Date.now()
   private lastProgressAt = 0
   private drawAtMs?: number
   private verifiedDraw?: { txid: string; record: QuicknetProofRecord }
@@ -137,7 +138,8 @@ export class BeaconService {
         const saved = await this.receipts.admissionHold?.(id)
         if (this.admissionHold?.id !== id) this.admissionHold = {
           id, held: saved?.held ?? false, failed: saved?.failed, recovery: saved?.recovery,
-          rejectedAt: saved?.rejectedAt, dirty: false, since: Date.now(),
+          rejectedAt: saved?.rejectedAt, dirty: false,
+          since: saved?.rejectedAt === undefined ? Date.now() : this.startedAt,
         }
       } catch (error) {
         this.logError(error)

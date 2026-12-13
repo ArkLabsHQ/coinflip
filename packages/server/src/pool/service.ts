@@ -47,11 +47,16 @@ export class PoolService {
     else await this.repo.cancelUnpreparedBootstrap()
   }
 
-  async awaitingGenesisCheck() {
-    const saved = (await this.repo.bootstrap())?.journal_json
-    if (!saved) return false
-    const { genesis, activation } = JSON.parse(saved) as PoolBootstrapJournal
-    return genesis?.submitted === false && !genesis.confirmed && !genesis.finalizeCheckpointTxs && !activation
+  async bootstrapReview() {
+    const saved = await this.repo.bootstrap()
+    if (!saved?.journal_json) return
+    const { genesis, activation } = JSON.parse(saved.journal_json) as PoolBootstrapJournal
+    const { beacon } = JSON.parse(saved.request_json) as PoolBootstrapRequest
+    const unresolved = genesis && !genesis.confirmed && !genesis.finalizeCheckpointTxs && !activation
+    return {
+      batchedLiquidity: beacon.atomicLiquidity === 1,
+      ...(unresolved && (genesis.submitted ? { reconcilingGenesis: true } : { awaitingGenesisCheck: true })),
+    }
   }
 
   async bootstrapStatus() {

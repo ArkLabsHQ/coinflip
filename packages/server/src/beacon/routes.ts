@@ -54,7 +54,7 @@ export function createReceiptRoute(lookup: BeaconService['receipt']): RequestHan
   }
 }
 
-export function createBeaconAdminRoutes(pool: Pick<PoolService, 'bootstrap' | 'bootstrapStatus'> & Partial<Pick<PoolService, 'awaitingGenesisCheck'>>, beacon: Pick<BeaconService, 'state' | 'executorStatus' | 'proofRecovery' | 'settlementAttempts' | 'resumeAdmissions'>,
+export function createBeaconAdminRoutes(pool: Pick<PoolService, 'bootstrap' | 'bootstrapStatus'> & Partial<Pick<PoolService, 'bootstrapReview'>>, beacon: Pick<BeaconService, 'state' | 'executorStatus' | 'proofRecovery' | 'settlementAttempts' | 'resumeAdmissions'>,
   work = new AdminWork()): Router {
   const router = Router()
   router.get('/api/admin/beacon', work.handle(async (_req, res) => {
@@ -66,8 +66,8 @@ export function createBeaconAdminRoutes(pool: Pick<PoolService, 'bootstrap' | 'b
       const [proofRecovery, settlementAttempts] = await Promise.all([
         beacon.proofRecovery(state.snapshot), beacon.settlementAttempts(state.snapshot),
       ])
-      const awaitingGenesisCheck = status === 'initializing' && await pool.awaitingGenesisCheck?.()
-      res.json({ ...state, status, bootstrapStatus, ...(awaitingGenesisCheck && { awaitingGenesisCheck }), executor: beacon.executorStatus(), proofRecovery, settlementAttempts })
+      const review = status === 'initializing' ? await pool.bootstrapReview?.() : undefined
+      res.json({ ...state, status, bootstrapStatus, ...review, executor: beacon.executorStatus(), proofRecovery, settlementAttempts })
     } catch {
       res.status(503).json({ error: 'Beacon setup status is unavailable' })
     }
@@ -77,7 +77,7 @@ export function createBeaconAdminRoutes(pool: Pick<PoolService, 'bootstrap' | 'b
       if (await beacon.resumeAdmissions(req.body?.quicknetCheck)) {
         res.json({ resumed: true })
       } else {
-        res.status(409).json({ error: 'A paused, idle checked vault and a proof funded after its last rejection are required.' })
+        res.status(409).json({ error: 'Use a paused, idle checked vault and a proof funded after the latest rejection and keeper restart.' })
       }
     } catch {
       res.status(503).json({ error: 'Could not verify a recent Quicknet check. Confirm the funding outpoint and indexed proof.' })

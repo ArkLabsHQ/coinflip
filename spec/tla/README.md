@@ -14,6 +14,8 @@ Run `npm run test:models` with Node 22+ and Java 21. It runs the same checks as 
 | [MixedScheduling](MixedScheduling.tla) | 10,860 | Two busy vaults or one paused vault. Protect an LP transfer and a displaced wager when a full mixed admission would exceed capacity or exposure. |
 | [RefundScheduling](RefundScheduling.tla) | 35,016 | Either refund queue can keep working when the other stalls in discovery or submission. Restart preserves indexed priority for a manual turn. |
 | [SourceDiscovery](SourceDiscovery.tla) | 116,736 | Independent queues recover a readable target despite persistent failures in both halves of a 32-row page. |
+| [GenesisGate](GenesisGate.tla) | 366 | Interrupt a journal write, delay the index or invalidate the check. Keep one issuance plan and require a completed check before sending. |
+| [ProofResume](ProofResume.tla) | 581,416 | Separate keeper restart from lazy hold loading. Check freshness and operator history across two vaults before manually resuming. |
 | [ProofHistory](ProofHistory.tla) | 694 | Keep matched diagnostic evidence separate from the current attempt, the admission hold and renewal. Recheck the exact funded output after restart. |
 | [RenewalWindow](RenewalWindow.tla) | 345 | Executor handoff, unresolved registration, keeper priority and a conflicting renewal under a time-based expiry. |
 | [PoolRenewal](PoolRenewal.tla) | 70 | Journal persistence, sponsor hold and competing claims on the same head. |
@@ -115,6 +117,16 @@ This guarantee concerns discovery alone. Admission and refunds still need their 
 | `Settle`, `IndexReceipt`, `IndexSuccessor`, `Release` | The [funded six-game test](../../packages/e2e/src/beacon-arcade.test.ts) checks a captured refusal against the provider arguments, restores the stored trace on a new keeper and continues on an independent vault. Only verified indexed recovery may clear the failed batch. |
 
 The model assumes durable admission holds, fair renewal when needed, and independent eventual receipt and successor visibility after settlement. It checks renewal even when the verifier never returns. Settlement progress requires verifier recovery. Diagnostic writes can be permanently unavailable. The nine mutations cover wrong-head or idle display, losing evidence, accepting unmatched data, misreporting a saved trace as current, clearing a hold prematurely, and tying progress to a working diagnostic store or verifier. It abstracts the actual signatures, counter arithmetic, wall-clock expiry and availability of renewal inputs.
+
+### New vault funding and manual resumption
+
+[GenesisGate](GenesisGate.tla) follows [bootstrapPool](../../packages/lib/src/pool-game-vault.ts) through a saved signature, write-ahead intent, submission, indexing and activation. A refusal can arrive between saving the intent and sending. A crash can also leave a saved intent without any request. Both paths need a current [operator check](../../packages/lib/src/quicknet-check.ts) before sending. An input marked spent with a valid packet still needs its indexed return. The [funded test](../../packages/e2e/src/quicknet-check.test.ts) holds actual finalization and checks both proof and refund results. Five mutations skip the last check, trust intent alone, accept a pending proof, replace the plan or block recovery after funding.
+
+Progress assumes fair retries, eventual acceptance and visibility, with one crash and one proof failure in the exhaustive run. Already indexed issuance and saved finalization checkpoints can progress even if proof support never returns. The model combines two-step acceptance and saving its returned checkpoints in one transition. It does not cover a lost two-step response before the checkpoint write. A missing output alone cannot authorize a duplicate finalization.
+
+[ProofResume](ProofResume.tla) models [manual resumption](../../packages/server/src/beacon/service.ts), [operator history](../../packages/server/src/beacon/operator-proof.ts) and the [SQLite marker](../../packages/server/src/beacon/repository.ts). The lazy-read counterexample restarts at time 2, funds at 3 and reads the saved rejection at 5. Using 5 as the cutoff strands the valid proof. The timed row now uses the later of startup and rejection. An untimed row uses the first observation. [API regressions](../../packages/e2e/src/beacon-api.unit.test.ts) cover both cases and a sibling rejection.
+
+The model considers one check, a fixed idle, renewing or funded vault, and one restart. The 11 mutations cover timestamps, history, unresolved batches, delayed loading, publication and restoration. Progress requires a stable freshness window, eventual history reads, sibling recovery and fair retries. The live keeper checks the gate again after the write. A completed marker survives restart as evidence of its pre-write authorization. SQLite writes are local to each vault. This model does not provide an atomic transaction across databases.
 
 ## Wider checks
 

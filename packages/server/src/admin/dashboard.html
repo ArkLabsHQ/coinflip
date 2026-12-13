@@ -89,7 +89,7 @@
         <label>New Quicknet check funding outpoint
           <input name="quicknetCheck" required maxlength="75" pattern="[0-9A-Fa-f]{64}:(0|[1-9][0-9]{0,9})" placeholder="txid:vout" autocomplete="off">
         </label>
-        <p class="muted">Use an indexed proof funded after the latest rejection and restart, within the last 15 minutes. A refund cannot reopen this pool.</p>
+        <p class="muted">Use an indexed proof funded after the latest rejection and restart, within the last 15 minutes. If the rejection time was unavailable, fund the check after the pause appears. A refund cannot reopen this pool.</p>
         <button id="resume-button" type="submit">Verify and resume wagers</button>
       </form>
       <p class="muted" id="settlement-attempts" role="status"></p>
@@ -131,7 +131,7 @@
         <label>Deposit fee <small>(basis points)</small><input name="depositFeeBps" required type="number" min="0" max="1000" step="1" value="50"></label>
         <label>Withdrawal fee <small>(basis points)</small><input name="withdrawalFeeBps" required type="number" min="0" max="1000" step="1" value="75"></label>
       </div>
-      <p><label><input type="checkbox" name="atomicLiquidity">Batch liquidity transfers with wagers</label></p>
+      <p><label><input type="checkbox" id="atomic-liquidity" name="atomicLiquidity">Batch liquidity transfers with wagers</label></p>
       <p class="muted">Uses a separate vault contract. Each batch can include one deposit or partial withdrawal. Unfilled requests can be refunded after their deadline.</p>
       <div id="quicknet-check-field" hidden>
         <label for="quicknet-check">Quicknet check funding outpoint</label>
@@ -144,6 +144,7 @@
           CoinFlip checks that the indexed spend included a valid Quicknet proof and paid the fixed return address.
           Refunded checks cannot be used.
         </p>
+        <p class="muted" id="reconcile-genesis" hidden>Leave this blank to reconcile an existing transaction. If the original funding is still unconfirmed, a current check is required before sending it again.</p>
       </div>
       <p class="muted" id="funding" role="status"></p>
       <p class="muted" id="capacity"></p>
@@ -417,9 +418,15 @@
     byId('setup').hidden = !state || !['unconfigured', 'initializing'].includes(state.status)
     const needsCheck = needsQuicknetCheck()
     const proof = byId('quicknet-check')
+    const reconciling = resuming && wallet?.network === 'mutinynet' && state.reconcilingGenesis === true
     proof.required = needsCheck
-    proof.disabled = !needsCheck
-    byId('quicknet-check-field').hidden = !needsCheck
+    proof.disabled = !needsCheck && !reconciling
+    byId('quicknet-check-field').hidden = proof.disabled
+    byId('reconcile-genesis').hidden = !reconciling
+    const atomic = byId('atomic-liquidity')
+    const fixed = resuming ? state.batchedLiquidity : wallet?.network === 'mutinynet' ? true : undefined
+    atomic.disabled = typeof fixed === 'boolean'
+    if (atomic.disabled) atomic.checked = fixed
     byId('setup-title').textContent = resuming ? 'Resume vault setup' : 'Create Arcade vault'
     if (resuming) {
       set('setup-detail', 'A setup attempt is pending. To resume an interrupted attempt, submit the original vault name, equity, fees and liquidity setting.')
@@ -532,13 +539,13 @@
     const depositFeeBps = Number(fields.get('depositFeeBps'))
     const withdrawalFeeBps = Number(fields.get('withdrawalFeeBps'))
     let quicknetCheck
-    if (needsQuicknetCheck()) {
-      const outpoint = fields.get('quicknetCheck')?.trim()
+    const outpoint = fields.get('quicknetCheck')?.trim()
+    if (needsQuicknetCheck() || outpoint) {
       const match = /^[0-9a-f]{64}:(0|[1-9][0-9]{0,9})$/i.exec(outpoint || '')
       if (!match || Number(match[1]) > 0xffffffff) return notice('Enter the Quicknet check funding outpoint in txid:vout form.', true)
       quicknetCheck = outpoint.toLowerCase()
     }
-    const atomic = fields.has('atomicLiquidity')
+    const atomic = byId('atomic-liquidity').checked
     reviewedPlan = { name, initialNavSats, beacon: { depositFeeBps, withdrawalFeeBps, games: 2,
       ...(atomic && { admissionProof: 1, atomicLiquidity: 1 }) },
       ...(quicknetCheck && { quicknetCheck }) }

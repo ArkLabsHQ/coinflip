@@ -10,12 +10,12 @@ const copy = <T>(value: T): T => JSON.parse(JSON.stringify(value))
 const options = { name: 'Durable pool', initialNavSats: '10000', network: 'regtest', operatorUrl: 'http://operator.invalid',
   minHouseEdgeBps: 100, maxStakeBps: 2000, beacon: { games: 2 as const, depositFeeBps: 50, withdrawalFeeBps: 75 } }
 
-async function fixture() {
+async function fixture(network = 'regtest') {
   const owner = SingleKey.fromHex('01'.repeat(32)), server = SingleKey.fromHex('02'.repeat(32))
   const ownerKey = await owner.xOnlyPublicKey(), serverKey = await server.xOnlyPublicKey()
   const script = new DefaultVtxo.Script({ pubKey: ownerKey, serverPubKey: serverKey, csvTimelock: { type: 'seconds', value: 512n } })
   const checkpoint = CSVMultisigTapscript.encode({ pubkeys: [serverKey], timelock: { type: 'seconds', value: 512n } })
-  const info = { network: 'regtest', signerPubkey: hex.encode(serverKey), unilateralExitDelay: 512n, checkpointTapscript: hex.encode(checkpoint.script) }
+  const info = { network, signerPubkey: hex.encode(serverKey), unilateralExitDelay: 512n, checkpointTapscript: hex.encode(checkpoint.script) }
   const coins = new Map<string, NormalizedExtendedVirtualCoin>(), transactions = new Map<string, Transaction>()
   const key = (point: { txid: string; vout: number }) => `${point.txid}:${point.vout}`
   const add = (value: Transaction) => {
@@ -109,6 +109,15 @@ async function fixture() {
 }
 
 describe('pool bootstrap durable exact transactions', () => {
+  it('refuses a new MutinyNet vault without mixed liquidity before signing or reserving funds', async () => {
+    const f = await fixture('mutinynet'), owner = f.wallet()
+    await expect(bootstrapPool(owner.value, { ...options, network: 'mutinynet',
+      beacon: { ...options.beacon, admissionProof: 1 } }, f.persistence)).rejects.toThrow('batched liquidity')
+    expect(owner.reserveVtxos).not.toHaveBeenCalled()
+    expect(f.journal()).toBeUndefined()
+    expect(f.submitTx).not.toHaveBeenCalled()
+  })
+
   it.each(['too-short', 'unknown'])('refuses %s funding lifetime before issuing any pool assets', async lifetime => {
     const f = await fixture(), first = f.wallet()
     const coins = await first.value.getSpendableVtxos()

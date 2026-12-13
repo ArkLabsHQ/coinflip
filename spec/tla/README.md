@@ -24,6 +24,10 @@ Run `npm run test:models` with Node 22+ and Java 21. It runs the same checks as 
 | [ReceiptRead](ReceiptRead.tla) | 532 | Preserve verified guest receipt evidence across failed and superseded reads. Return within the retry budget and keep a healthy lookup independent of one stalled order. |
 | [RenewalSponsor](RenewalSponsor.md) | 254 | Bound discovery of a fee-paying coin. Ignore a late read, preserve prepared and newer claims, and let settlement run after an unprepared timeout. |
 | [MaintenanceTurn](MaintenanceTurn.tla) | 3,648 | Give the keeper a turn after slow renewal scans or during a delayed recovery read. Keep renewal supervision independent of a stalled keeper. |
+| [FinalizationCleanup](FinalizationCleanup.tla) | 104 | Reconcile an indexed row while other accepted transactions wait for operator information or finalization. |
+| [PoolAvailability](PoolAvailability.tla) | 86 | Keep receipt lookup available through startup while requiring readiness for writes. |
+| [WalletRecoveryRead](WalletRecoveryRead.tla) | 536 | Keep local recovery visible during wallet scans and reject stale network replies. |
+| [TransferRevision](TransferRevision.tla) | 153 | Bind an LP action to the visible request and stage across a concurrent change or completion. |
 | [WorkerConnect](WorkerConnect.tla) | 36,288 | Give each of four roles a connection retry despite a lost reply. Bound outstanding requests and discard obsolete replies. |
 
 These are separate abstractions. The counts measure each model independently. TLC checks every reachable state at these bounds. It does not execute the VM, a relay, browser storage, the enclave or real-time scheduling. Cryptography, the authoritative index, valid signatures, the funding inputs and the approved bootstrap identity are inputs to these models. The six games share the same admission and settlement machinery. The accounting fixture uses coin and dice tickets, with all subsets of winners. Separate [game tests](../../packages/e2e/src/beacon-games.unit.test.ts) exercise the payout rules.
@@ -390,6 +394,60 @@ read.
 node <tla-model>/scripts/tla.mjs check spec/tla/FinalizationCleanup --coverage
 node <tla-model>/scripts/tla.mjs trace spec/tla/FinalizationCleanup --cfg FinalizationCleanup_OldGuard.cfg
 node <tla-model>/scripts/tla.mjs sim spec/tla/FinalizationCleanup --cfg FinalizationCleanup_Sim.cfg --num 20000 --depth 100 --seed 34757129
+```
+
+## Recover only the displayed transfer
+
+`TransferRevision.tla` follows a click in one tab and bounded changes in
+another. Revision 1 is the shown transfer. Revision 2 represents a later stage
+of that same order, such as a withdrawal ready for collection. Revision 3 is
+a different request. Zero means the wallet read an empty journal. Losing
+contact with the public service does not establish that the journal is empty.
+
+```mermaid
+stateDiagram-v2
+  [*] --> Shown: read wallet journal
+  Shown --> Connecting: click with displayed revision
+  Connecting --> Checking: match wallet, vault and stage
+  Connecting --> Done: changed or cleared
+  Checking --> Done: changed during verification
+  Checking --> Finishing: still current at commit
+  Finishing --> Done: keep a newer displayed request
+  Done --> [*]
+```
+
+With the display check removed, another tab can replace the journal after the
+first tab renders its button. The first tab then reads, locks and acts on the
+replacement. Checking only the order ID also fails when the new stage requires
+a different action. A separate counterexample appears if the journal changes
+during verification. The final UI check prevents a completed action from
+hiding a newer request discovered by the refresh.
+
+| Action | Implementation |
+| --- | --- |
+| Show, Click | `readLiquidityRequest` in `src/services/beaconLiquidity.ts` and `checkTransfer` / `recover` in `BeaconPoolView.vue` |
+| Capture | `withLiquidityRecovery` and `captureLiquidityRequest` compare the digest of the storage key and exact saved stage |
+| Apply | `guardJournal` checks the prior bytes at writes and removals. `submitPoolWalletStage` calls the supplied check before submit and finalize. |
+| Publish | `finishTransfer` callers compare the displayed revision after the operation |
+| Replace, Clear | Independent journal advances or cleanup in another tab |
+
+TLC explored 153 states. Six mutations remove display identity, stage identity,
+the post-read check, the completion check, refresh scheduling or verification
+progress. After the other tab stops changing the journal, convergence assumes
+a visible page, accessible storage, a scheduled refresh and a completed or
+failed verification. The model treats each guarded commit as atomic. Web Locks
+serialize cooperating tabs. Without Web Locks the byte comparisons detect
+observed changes but cannot make separate browser storage operations atomic.
+The model abstracts cryptography and transaction contents. The
+[funded browser tests](../../src/services/beaconQueuedLiquidity.live.spec.ts)
+change a real journal before recovery, during the ownership check and during
+the input index check before finalization. The saved wager path separately
+checks the order ID shown by the player before opening a client.
+
+```text
+node <tla-model>/scripts/tla.mjs check spec/tla/TransferRevision --coverage
+node <tla-model>/scripts/tla.mjs trace spec/tla/TransferRevision --cfg TransferRevision_Display.cfg
+node <tla-model>/scripts/tla.mjs sim spec/tla/TransferRevision --cfg TransferRevision_Sim.cfg --num 20000 --depth 100 --seed 34757129
 ```
 
 ## Wallet recovery during a stalled refresh

@@ -513,14 +513,17 @@ export async function verifyPoolWalletStage(wallet: Wallet, stage: PoolBootstrap
   try { return await bootstrapAccepted(wallet, stage) }
   catch (error) { if (error instanceof PoolSpendConflict) return false; throw error }
 }
+/** A journal owner can recheck its saved stage at both sends, after any
+ * asynchronous index checks. A thrown error leaves the original stage resumable. */
 export async function submitPoolWalletStage(wallet: Wallet, stage: PoolBootstrapStage,
-  save: (next: PoolBootstrapStage) => Promise<void>): Promise<PoolBootstrapStage> {
+  save: (next: PoolBootstrapStage) => Promise<void>, beforeSend?: () => void): Promise<PoolBootstrapStage> {
   let current = stage
   const built = bootstrapTransactions(current)
   if (!await bootstrapAccepted(wallet, current)) {
     if (!current.finalizeCheckpointTxs) {
       current = { ...current, submitted: true }
       await save(current)
+      beforeSend?.()
       const response = await wallet.arkProvider.submitTx(current.arkTx, current.checkpointTxs)
       if (response.arkTxid !== current.arkTxid) throw new Error('Wallet staging submission changed its approved transaction ID')
       const pairs = matchServerCheckpoints(response.signedCheckpointTxs, built.checkpoints, 'pool wallet stage')
@@ -540,7 +543,10 @@ export async function submitPoolWalletStage(wallet: Wallet, stage: PoolBootstrap
         throw new Error('Wallet staging finalization removed an approved owner signature')
       }
     }
-    if (!await bootstrapAccepted(wallet, current)) await wallet.arkProvider.finalizeTx(current.arkTxid, current.finalizeCheckpointTxs!)
+    if (!await bootstrapAccepted(wallet, current)) {
+      beforeSend?.()
+      await wallet.arkProvider.finalizeTx(current.arkTxid, current.finalizeCheckpointTxs!)
+    }
     await waitFor(async () => await bootstrapAccepted(wallet, current) ? true : undefined, 'pool wallet staging exact spend proof')
   }
   current = { ...current, confirmed: true }

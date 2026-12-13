@@ -88,11 +88,13 @@ export function useArcadeTicket(table: ReturnType<typeof useBeaconTable>) {
 
   async function run(selection?: Selection) {
     if (pending.value || !wallet.value || running.value) return
+    const savedOrder = table.status.value?.pending
+    if (!selection && !savedOrder) return
     const active: Ticket = { owner: owner.value, started: performance.now(), selection }
     current.value = active
     const report = (text: string) => { progress.value = text }
     const receipt = await perform((connected, { playTable, resumeTable }) => {
-      if (!selection) return resumeTable(connected, report)
+      if (!selection) return resumeTable(connected, report, savedOrder!)
       const { code, stake } = selection
       return playTable(connected, stake, code === 0 ? 'heads' : code === 1 ? 'tails' : code, report)
     }, selection ? 'Preparing wager…' : 'Recovering wager…')

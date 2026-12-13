@@ -65,7 +65,7 @@ function shareTransfer(descriptor: PoolGameDescriptor, shares: bigint) {
 
 export async function stageLiquidityOrder(wallet: Wallet, client: Client, descriptor: PoolGameDescriptor,
   kind: LiquidityOrder['kind'], amount: bigint, minimum: bigint, save: (stage: PoolBootstrapStage) => Promise<void>,
-  validFor = 120, shareLot?: Point): Promise<string> {
+  validFor = 120, shareLot?: Point, beforeSend?: () => void): Promise<string> {
   const gate = liquidityOrderContract(client, descriptor)
   if (kind === 'deposit') assertVaultFundingAllowed(descriptor, client.network.name, wallet.network.name)
   if (!Number.isInteger(validFor) || validFor < 3 || validFor > 120) throw new Error('Liquidity order lifetime is out of range')
@@ -108,7 +108,7 @@ export async function stageLiquidityOrder(wallet: Wallet, client: Client, descri
   try {
     const stage = await signPoolWalletStage(wallet, buildOffchainTx(inputs, outputs, client.checkpoint))
     await save(stage)
-    return (await submitPoolWalletStage(wallet, stage, save)).arkTxid
+    return (await submitPoolWalletStage(wallet, stage, save, beforeSend)).arkTxid
   } finally { lock.release() }
 }
 
@@ -223,11 +223,12 @@ export function buildLiquidityRefund(client: Client, descriptor: PoolGameDescrip
 }
 
 export async function refundLiquidityOrder(client: Client, descriptor: PoolGameDescriptor, order: string | FundedLiquidityOrder,
-  signal?: AbortSignal): Promise<string | undefined> {
+  signal?: AbortSignal, beforeSend?: () => void): Promise<string | undefined> {
   signal?.throwIfAborted()
   const funded = typeof order === 'string' ? await readLiquidityOrder(client, descriptor, order) : order
   if (!funded || !unlocked(funded.coin, Date.now()) || funded.order.expires > clock()) return
   const tx = buildLiquidityRefund(client, descriptor, funded)
   signal?.throwIfAborted()
+  beforeSend?.()
   return (await tx.send()).txid
 }

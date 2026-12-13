@@ -121,11 +121,14 @@ it('queues liquidity in the browser, verifies mixed fills after reconnect, and r
     const initialFinalizations = stageFinalize.mock.calls.length
     expect(initialFinalizations).toBeLessThanOrEqual(1)
     expect(await readTable(member)).toMatchObject({ liquidityPending: true, liquidityOrder: queued })
-    await expect(checkLiquidity(member)).resolves.toBeUndefined()
+    await expect(checkLiquidity(member, queued.revision)).resolves.toBeUndefined()
     await expect(depositTable(member, 10_000, deposit.mintedShares)).rejects.toThrow()
     expect(stageSubmit).toHaveBeenCalledTimes(1)
     expect(stageFinalize).toHaveBeenCalledTimes(initialFinalizations)
 
+    const requestKey = [...storage.keys()].find(key => key.startsWith('coinflip:beacon-liquidity:'))!
+    const depositJournal = storage.get(requestKey)!
+    expect(depositJournal).toBeTruthy()
     await member.dispose()
     const restored = member = await createTestWallet(memberKey)
     const submitTx = restored.arkProvider.submitTx.bind(restored.arkProvider)
@@ -148,7 +151,7 @@ it('queues liquidity in the browser, verifies mixed fills after reconnect, and r
       expect(early).toHaveBeenCalledWith(expect.objectContaining({
         available: false, liquidityOrder: queued, liquidityPending: true, admissionPause: 'recovery-only',
       }))
-      await expect(checkLiquidity(restored)).resolves.toBeUndefined()
+      await expect(checkLiquidity(restored, queued.revision)).resolves.toBeUndefined()
       await expect(depositTable(restored, 10_000, deposit.mintedShares)).rejects.toThrow()
     } finally {
       release()
@@ -156,7 +159,7 @@ it('queues liquidity in the browser, verifies mixed fills after reconnect, and r
       await reading.catch(() => {})
     }
     expect(await reading).toMatchObject({ available: false, liquidityPending: true, liquidityOrder: queued })
-    await expect(checkLiquidity(restored)).resolves.toBeUndefined()
+    await expect(checkLiquidity(restored, queued.revision)).resolves.toBeUndefined()
     expect(submit).not.toHaveBeenCalled()
     expect(finalize).not.toHaveBeenCalled()
     serving = true
@@ -176,11 +179,11 @@ it('queues liquidity in the browser, verifies mixed fills after reconnect, and r
       }) }
     })
     try {
-      await expect(checkLiquidity(restored)).resolves.toBeUndefined()
+      await expect(checkLiquidity(restored, queued.revision)).resolves.toBeUndefined()
       expect(changed).toBe(true)
     } finally { mismatch.mockRestore() }
     expect((await readTable(restored)).liquidityOrder).toEqual(queued)
-    const firstFill = await waitForIndexedResult('browser deposit fill', () => checkLiquidity(restored))
+    const firstFill = await waitForIndexedResult('browser deposit fill', () => checkLiquidity(restored, queued.revision))
     expect(firstFill).toEqual({ txid: first.coin.txid, refunded: false })
     expect(await readTable(restored)).toMatchObject({ liquidityPending: false, busy: true })
     serving = true
@@ -212,13 +215,56 @@ it('queues liquidity in the browser, verifies mixed fills after reconnect, and r
     expect(saved).toMatchObject({ queued: true, kind: 'withdraw', confirmed: false, amount: String(burn), minimum: String(withdrawal.payoutSats) })
     expect(submit).toHaveBeenCalledTimes(1)
     expect(finalize).toHaveBeenCalledTimes(1)
-    await expect(checkLiquidity(restored)).resolves.toBeUndefined()
+    // Another tab is still showing the previous deposit when this wallet
+    // already has a partially submitted withdrawal. It cannot finalize it.
+    const before = [...storage]
+    await expect(resumeLiquidity(restored, queued.revision)).rejects.toThrow('transfer changed')
+    await expect(checkLiquidity(restored, queued.revision)).rejects.toThrow('transfer changed')
+    expect([...storage]).toEqual(before)
+    // Simulate a tab without Web Locks replacing the journal *inside* the
+    // ownership lookup. This is later than the vault connection and lock.
+    const withdrawalJournal = storage.get(requestKey)!
+    const getAddress = restored.getAddress.bind(restored)
+    const address = vi.spyOn(restored, 'getAddress').mockImplementationOnce(async () => {
+      storage.set(requestKey, depositJournal)
+      return getAddress()
+    })
+    try {
+      await expect(resumeLiquidity(restored, saved!.revision)).rejects.toThrow('transfer changed')
+      expect(address).toHaveBeenCalled()
+      expect(storage.get(requestKey)).toBe(depositJournal)
+    } finally {
+      address.mockRestore()
+      storage.set(requestKey, withdrawalJournal)
+    }
+    // Change the record after submit was accepted, while rechecking the
+    // old input immediately before checkpoint finalization.
+    let replaced = false
+    const lateIndex = vi.spyOn(restored.indexerProvider, 'getVtxos').mockImplementation(async query => {
+      const result = await readOutputs(query)
+      if (query?.outpoints?.some(point => point.txid === lot.txid && point.vout === lot.vout)) {
+        replaced = true
+        storage.set(requestKey, depositJournal)
+      }
+      return result
+    })
+    try {
+      await expect(resumeLiquidity(restored, saved!.revision)).rejects.toThrow('transfer changed')
+      expect(replaced).toBe(true)
+      expect(storage.get(requestKey)).toBe(depositJournal)
+    } finally {
+      lateIndex.mockRestore()
+      storage.set(requestKey, withdrawalJournal)
+    }
+    await expect(checkLiquidity(restored, saved!.revision)).resolves.toBeUndefined()
     expect(submit).toHaveBeenCalledTimes(1)
     expect(finalize).toHaveBeenCalledTimes(1)
-    await expect(resumeLiquidity(restored)).resolves.toBeUndefined()
+    await expect(resumeLiquidity(restored, saved!.revision)).resolves.toBeUndefined()
     expect(submit).toHaveBeenCalledTimes(1)
     expect(finalize).toHaveBeenCalledTimes(2)
-    expect((await readTable(restored)).liquidityOrder).toMatchObject({ orderTxid: saved!.orderTxid, confirmed: true })
+    const confirmed = (await readTable(restored)).liquidityOrder!
+    expect(confirmed).toMatchObject({ orderTxid: saved!.orderTxid, confirmed: true })
+    expect(confirmed.revision).not.toBe(saved!.revision)
     const order = await waitForIndexedResult('resumed withdrawal', () => readLiquidityOrder(house, descriptor, saved!.orderTxid))
     const secondWager = await stageWager()
     const second = await accept()
@@ -228,11 +274,17 @@ it('queues liquidity in the browser, verifies mixed fills after reconnect, and r
       value: order.coin.value + Number(withdrawal.payoutSats),
       assets: [{ assetId: descriptor.shareAssetId, amount: deposit.mintedShares - burn }],
     })
-    await expect(checkLiquidity(restored)).resolves.toBeUndefined()
-    expect(await readTable(restored)).toMatchObject({ liquidityPending: true, liquidityOrder: { cashRelease: true } })
+    await expect(checkLiquidity(restored, confirmed.revision)).resolves.toBeUndefined()
+    const collect = (await readTable(restored)).liquidityOrder!
+    expect(collect).toMatchObject({ orderTxid: confirmed.orderTxid, cashRelease: true })
+    // An old funding button must never sign a newly available cash release.
+    const beforeCollect = [...storage]
+    await expect(resumeLiquidity(restored, saved!.revision)).rejects.toThrow('transfer changed')
+    await expect(resumeLiquidity(restored, confirmed.revision)).rejects.toThrow('transfer changed')
+    expect([...storage]).toEqual(beforeCollect)
     expect(submit).toHaveBeenCalledTimes(1)
     expect(finalize).toHaveBeenCalledTimes(2)
-    await expect(resumeLiquidity(restored)).resolves.toMatchObject({ txid: second.coin.txid, refunded: false })
+    await expect(resumeLiquidity(restored, collect.revision)).resolves.toMatchObject({ txid: second.coin.txid, refunded: false })
     expect(submit).toHaveBeenCalledTimes(2)
     expect(finalize.mock.calls.length).toBeLessThanOrEqual(3)
     const cash = Transaction.fromPSBT(base64.decode(submit.mock.calls[1][0]))
@@ -254,13 +306,13 @@ it('queues liquidity in the browser, verifies mixed fills after reconnect, and r
     expect((await readTable(restored)).liquidityOrder).toMatchObject({ orderTxid: expiring.orderTxid, confirmed: true })
     submit.mockClear()
     finalize.mockClear()
-    await expect(resumeLiquidity(restored)).resolves.toBeUndefined()
+    await expect(resumeLiquidity(restored, expiring.revision)).resolves.toBeUndefined()
     const untilRefund = (expiring.expires + 1) * 1000 - Date.now()
     if (untilRefund > 0) await sleep(untilRefund)
-    await expect(checkLiquidity(restored)).resolves.toBeUndefined()
+    await expect(checkLiquidity(restored, expiring.revision)).resolves.toBeUndefined()
     expect(submit).not.toHaveBeenCalled()
     expect(finalize).not.toHaveBeenCalled()
-    const refund = await resumeLiquidity(restored)
+    const refund = await resumeLiquidity(restored, expiring.revision)
     expect(refund).toMatchObject({ refunded: true })
     expect(submit).toHaveBeenCalledTimes(1)
     expect(await output(refund!.txid, 0)).toMatchObject({

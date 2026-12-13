@@ -66,6 +66,8 @@ export interface TableStatus {
   pending?: string
   liquidityPending?: boolean
   liquidityOrder?: QueuedLiquidity
+  /** A digest for recovery. Null means the wallet journal was read and is empty. */
+  liquidityRevision?: string | null
 }
 export interface PublicState {
   admissionPause?: TableStatus['admissionPause']

@@ -415,6 +415,14 @@ When the signer exports OpenTelemetry logs, inspect the matching warning’s `er
 
 The inspected arkd implementation attaches its own forwarded transaction to a rejection. The signer sends back only the inner error message. The configured v0.9.28 signer logged the outer error with the transaction ID in an isolated replay. Other builds can log less detail. A matching transaction in the response establishes which candidate arkd sent. It cannot identify a signer process or establish what binary it ran.
 
+### Correlate the serving verifier
+
+1. Use the audit's UTC interval and Cloudflare Ray ID, when present, to locate the arkd instance that handled `/ark.v1.ArkService/SubmitTx`. Follow its outgoing `/signer.v1.SignerService/SignOffchainTx` call to the actual peer. Match the signer warning by candidate transaction ID and time, or correlate the signer call through a shared trace. The same candidate can be retried, so retain the request window and destination.
+2. With existing operator access, check the matched instance's logs or traces. Where supported, the enclave supervisor's `enclave log` and `enclave trace` commands can read recent telemetry over AWS Systems Manager. The `--history` option requires CloudWatch export. Verify command availability and log fields on the installed versions. A warning can omit the transaction ID, and a `service.version` field reports the service label.
+3. If the correlated signer uses enclave TLS, verify a fresh Nitro quote from that peer against the AWS certificate chain, challenge nonce and expected release PCR0. Match the attested leaf certificate to the outbound connection. The inspected enclave framework hashes the full DER leaf certificate. Arkd v0.9.28's optional `SIGNER_TLS_KEY_PIN` hashes the leaf's SubjectPublicKeyInfo. Compare each digest to its own evidence from the same certificate.
+
+A Ray ID identifies ingress. A quote verified against the connection's certificate identifies the measured TLS peer. Without the matching outbound request, a quote from a configured hostname leaves the serving verifier unconfirmed. Readiness, public signer keys and service version labels also leave the build unconfirmed. This procedure never submits a transaction or clears a recovery hold.
+
 ## Reconciling an interrupted submission
 
 A successful admission, settlement or refund can reach the index before the operator's final HTTP reply reaches CoinFlip. The keeper starts an independent read after two seconds, then backs off to at most one check every 15 seconds per unresolved transaction. It sends nothing extra. It checks every input's outpoint, value, script, spending checkpoint and Ark transaction ID, then the first output and the indexed transaction itself. A settlement still passes draw, payout and order checks before any receipts are recorded.

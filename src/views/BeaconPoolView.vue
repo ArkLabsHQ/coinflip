@@ -228,7 +228,11 @@ watch(() => status.value?.shareAssetId, asset => {
   if (activeAsset && asset !== activeAsset) resetTransfer()
   activeAsset = asset
 })
-watch(() => status.value?.liquidityOrder, order => {
+watch(status, market => {
+  // A missing public snapshot says nothing about another tab's completion.
+  // Only a wallet read can positively report an empty or direct journal.
+  const order = market?.liquidityOrder
+  if (!order && market?.liquidityRevision !== undefined) savedOrder.value = undefined
   if (!order || !wallet.value || !owner.value || order.orderTxid === finishedOrderId.value) return
   const saved = savedOrder.value
   if (!saved || saved.orderTxid !== order.orderTxid || !saved.confirmed || (order.confirmed && (!saved.cashRelease || order.cashRelease))) {
@@ -484,14 +488,15 @@ async function checkTransfer(manual = false) {
   checkingTransfer.value = check
   if (manual) actionError.value = ''
   try {
-    const result = await walletTable(connected).checkLiquidity(connected)
-    if (result && current() && liquidityOrder.value?.orderTxid === order.orderTxid) {
+    const result = await walletTable(connected).checkLiquidity(connected, order.revision)
+    if (result && current() && liquidityOrder.value?.revision === order.revision) {
       finishTransfer(result, order)
       void refresh()
     }
   } catch (error) {
-    if (manual && current() && liquidityOrder.value?.orderTxid === order.orderTxid) {
+    if (manual && current() && liquidityOrder.value?.revision === order.revision) {
       actionError.value = error instanceof Error ? error.message : 'Couldn’t check the saved transfer.'
+      void refresh()
     }
   } finally {
     if (checkingTransfer.value === check) checkingTransfer.value = undefined
@@ -501,9 +506,14 @@ async function checkTransfer(manual = false) {
 async function recover() {
   const order = liquidityOrder.value
   if (order?.confirmed && !order.cashRelease && order.expires * 1000 > Date.now()) return checkTransfer(true)
+  const revision = order?.revision ?? status.value?.liquidityRevision
+  if (!revision) return refresh()
   const current = currentTransferContext()
-  const result = await perform((connected, api) => api.resumeLiquidity(connected), 'Recovering pool transfer…', true)
-  if (result && current()) finishTransfer(result, order)
+  const result = await perform((connected, api) => api.resumeLiquidity(connected, revision), 'Recovering pool transfer…', true)
+  // perform refreshes before returning. Another tab may already have funded
+  // a replacement. Never dismiss its controls or attribute this fill to it.
+  const latest = liquidityOrder.value?.revision ?? status.value?.liquidityRevision
+  if (result && current() && (!latest || latest === revision)) finishTransfer(result, order)
 }
 
 async function submit() {

@@ -16,7 +16,7 @@ vi.mock('arkade-coinflip/dist/pool-game-vault.js', async original => ({
   ...await original<object>(), ...api, createPoolGameVault: vi.fn(), verifyPoolBootstrap: vi.fn(), readPoolSnapshot: vi.fn(),
 }))
 vi.mock('./beaconLiquidity', () => ({
-  pendingVaultLiquidity: vi.fn(), vaultLiquidityCoins: async () => ({ shareCoins: [], agingShareCoins: [], plainCoins: [], renewable: [] }),
+  readLiquidityRequest: vi.fn(), pendingVaultLiquidity: vi.fn(), vaultLiquidityCoins: async () => ({ shareCoins: [], agingShareCoins: [], plainCoins: [], renewable: [] }),
 }))
 
 const main = 'coinflip:beacon-order:v1:regtest:' + 'aa'.repeat(32)
@@ -120,12 +120,12 @@ it.each(['play', 'resume', 'fallback'])('isolates a held confirmed receipt from 
   const waiting = Promise.withResolvers<void>(), held = Promise.withResolvers<'refunded'>()
   api.recoverBeaconReceipt.mockImplementationOnce(() => { waiting.resolve(); return held.promise })
   if (mode === 'resume') localStorage.setItem(main, JSON.stringify(first))
-  const pending = mode === 'resume' ? resumeTable(a, progress) : playTable(a, 500, 0, progress)
+  const pending = mode === 'resume' ? resumeTable(a, progress, first.stage.arkTxid) : playTable(a, 500, 0, progress)
   const done = pending.catch(error => error.message)
   try {
     await waiting.promise
     expect(localStorage.getItem(main)).toBe(JSON.stringify(first))
-    await expect(resumeTable(tab(), progress)).rejects.toThrow(/another tab|in progress/)
+    await expect(resumeTable(tab(), progress, first.stage.arkTxid)).rejects.toThrow(/another tab|in progress/)
     api.lane = 'east'
     await readTable(b)
     expect(await playTable(b, 500, 0, progress)).toEqual({ orderTxid: second.stage.arkTxid })
@@ -151,7 +151,7 @@ it('keeps new funding serialized while an unconfirmed wager resumes, without blo
     await save(first.stage)
     return first.stage
   })
-  const pending = resumeTable(tab(), progress)
+  const pending = resumeTable(tab(), progress, first.stage.arkTxid)
   try {
     await waiting.promise
     expect(locks.has(main)).toBe(true)
@@ -178,13 +178,22 @@ it('rejects new funding after a tab exits with an unconfirmed order', async () =
   expect(api.stageBeaconOrder).not.toHaveBeenCalled()
 })
 
+it('rejects a resume click on a wager replaced by another tab before connecting', async () => {
+  const replacement = { ...first, stage: { ...second.stage, confirmed: false } }
+  localStorage.setItem(main, JSON.stringify(replacement))
+  await expect(resumeTable(tab(), progress, first.stage.arkTxid)).rejects.toThrow('saved wager changed')
+  expect(arkade.Arkade.connect).not.toHaveBeenCalled()
+  expect(api.submitPoolWalletStage).not.toHaveBeenCalled()
+  expect(localStorage.getItem(main)).toEqual(JSON.stringify(replacement))
+})
+
 it('never deletes a replacement journal when an old foreground read resolves', async () => {
   localStorage.setItem(main, JSON.stringify(first))
   api.recoverBeaconReceipt.mockImplementationOnce(async () => {
     localStorage.setItem(main, JSON.stringify(second))
     return { orderTxid: first.stage.arkTxid }
   })
-  await expect(resumeTable(tab(), progress)).rejects.toThrow(/changed/)
+  await expect(resumeTable(tab(), progress, first.stage.arkTxid)).rejects.toThrow(/changed/)
   expect(localStorage.getItem(main)).toBe(JSON.stringify(second))
   expect(readWagerHistory(main)).toEqual([])
 })

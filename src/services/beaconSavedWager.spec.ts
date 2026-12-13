@@ -132,7 +132,7 @@ describe('saved wager background checks', () => {
     vi.mocked(arkade.Arkade.connect).mockReturnValueOnce(held.promise)
     try {
       const check = mode === 'manual'
-        ? expect(resumeTable(wallet, vi.fn())).rejects.toThrow('Your wager is saved')
+        ? expect(resumeTable(wallet, vi.fn(), orderTxid)).rejects.toThrow('Your wager is saved')
         : expect(checkSavedWager(wallet, publish)).resolves.toBe('pending')
       await vi.advanceTimersByTimeAsync(8_000)
       await check
@@ -189,7 +189,7 @@ describe('saved wager receipt deadlines', () => {
     api.recoverBeaconReceipt.mockReturnValueOnce(held.promise).mockReturnValueOnce(recovered.promise)
 
     const expired = vi.fn(), progress = vi.fn(), retryProgress = vi.fn()
-    const action = resumeTable(wallet, progress).then(expired, expired)
+    const action = resumeTable(wallet, progress, orderTxid).then(expired, expired)
     try {
       const readStart = phase === 'after admission' ? 450 : 0
       await vi.advanceTimersByTimeAsync(readStart + 7_999)
@@ -205,7 +205,7 @@ describe('saved wager receipt deadlines', () => {
       expect(localStorage.getItem(key)).toBe(raw)
 
       const retryOutcome = vi.fn()
-      const retry = resumeTable(wallet, retryProgress).then(retryOutcome, retryOutcome)
+      const retry = resumeTable(wallet, retryProgress, orderTxid).then(retryOutcome, retryOutcome)
       await vi.advanceTimersByTimeAsync(0)
       const progressUpdates = progress.mock.calls.length
       report({ phase: 'verifying', round: admission.round })
@@ -259,7 +259,7 @@ describe('resuming a confirmed wager', () => {
       report({ phase: 'admitted', round, headTxid: attempted && mode === 'renewed' ? '55'.repeat(32) : headTxid, admission })
     })
     const outcome = vi.fn()
-    const run = resumeTable(wallet, vi.fn()).then(outcome, outcome)
+    const run = resumeTable(wallet, vi.fn(), orderTxid).then(outcome, outcome)
     try {
       await vi.advanceTimersByTimeAsync(5600)
       expect(checks).toBe(1)
@@ -302,7 +302,7 @@ describe('resuming a confirmed wager', () => {
       if (api.executeBeaconStep.mock.calls.length) return receipt
     })
     const outcome = vi.fn()
-    const resume = resumeTable(wallet, vi.fn()).then(outcome, outcome)
+    const resume = resumeTable(wallet, vi.fn(), orderTxid).then(outcome, outcome)
     try {
       await vi.advanceTimersByTimeAsync(4500)
       expect(api.executeBeaconStep).toHaveBeenCalledExactlyOnceWith(helper, descriptor, {

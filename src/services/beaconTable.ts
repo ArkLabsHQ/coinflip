@@ -13,8 +13,9 @@ import {
   type PoolBootstrapStage, type PoolGameDescriptor,
 } from 'arkade-coinflip/dist/pool-game-vault.js'
 import {
-  captureLiquidityRequest, checkVaultLiquidity, depositVaultLiquidity, pendingVaultLiquidity, queueVaultLiquidity, savedLiquidityOrder, recoverVaultLiquidity, vaultLiquidityCoins, withdrawVaultLiquidity, type ShareLotOutpoint,
+  captureLiquidityRequest, checkVaultLiquidity, depositVaultLiquidity, pendingVaultLiquidity, queueVaultLiquidity, readLiquidityRequest, recoverVaultLiquidity, vaultLiquidityCoins, withdrawVaultLiquidity, type ShareLotOutpoint,
 } from './beaconLiquidity'
+import { guardJournal } from './guardJournal'
 import { nextReceiptCheckMs, scanBeaconQueue, scanBeaconRefund, shouldAssistQueue } from './beaconQueue'
 import { readWagerHistory, rememberWager, wagerHistoryKey } from './wagerHistory'
 import { releaseFundedPoolInput, reserveFundedPoolInputs, type FundedPoolContext } from './fundedPoolJournal'
@@ -29,6 +30,7 @@ const RECEIPT_READ_TIMEOUT_MS = 8_000
 const WAGER_OBSERVATION_MS = 75_000
 const prefix = 'coinflip:beacon-order:v1:'
 const active = new Set<string>()
+const changedWager = 'The saved wager changed. Refresh before resuming.'
 const table = new WeakMap<Wallet, PoolGameDescriptor>()
 const liquidityPolicy = new WeakMap<Wallet, Pick<TableStatus, 'supply' | 'admissionPause' | 'available'>>()
 async function orderKey(wallet: Wallet) {
@@ -86,13 +88,13 @@ async function connect(wallet: Wallet) {
 // spendable balance. This projection never selects a vault for new funding.
 async function savedRecovery(wallet: Wallet, key: string): Promise<TableStatus | undefined> {
   const descriptor = cachedVault(localStorage.getItem(key + ':vault'))
-  const liquidity = descriptor && descriptor.network === wallet.network.name && await pendingVaultLiquidity(wallet, descriptor)
-    ? descriptor : undefined
-  const liquidityOrder = liquidity ? await savedLiquidityOrder(wallet, liquidity) : undefined
+  const liquidity = descriptor && descriptor.network === wallet.network.name
+    ? await readLiquidityRequest(wallet, descriptor) : undefined
   const pending = saved(key)?.stage.arkTxid
   if (!pending && !liquidity) return
   return {
-    ...unavailable, pending, liquidityPending: !!liquidity, liquidityOrder, admissionPause: 'recovery-only',
+    ...unavailable, pending, liquidityPending: !!liquidity, liquidityOrder: liquidity?.order,
+    liquidityRevision: liquidity?.revision, admissionPause: 'recovery-only',
     missingSnapshot: 'offline', reason: 'Your request is saved. You can check it while the pool reconnects.',
   }
 }
@@ -154,7 +156,7 @@ async function readWalletTable(wallet: Wallet, key: string, current: () => boole
   if (descriptor?.beacon?.games !== 2) return projectTable(state, state.snapshot, { pending })
   let funding: TableStatus['funding']
   const shareLots: TableStatus['shareLots'] = []
-  let snapshot = state.snapshot, liquidityPending = false
+  let snapshot = state.snapshot
   const client = await connect(wallet)
   try {
     if (descriptor.network !== wallet.network.name) throw new Error('Select the vault’s network to play.')
@@ -171,9 +173,10 @@ async function readWalletTable(wallet: Wallet, key: string, current: () => boole
       for (const { txid, vout, assets } of lots) shareLots.push({ txid, vout, shares: assets![0].amount, ready })
     }
     funding = { fresh: coins.plainCoins.map(c => c.value), renewable: coins.renewable.map(c => c.value) }
-    liquidityPending = await pendingVaultLiquidity(wallet, descriptor)
-    const status = projectTable(state, snapshot, { pending: saved(key)?.stage.arkTxid, shareLots, liquidityPending, direct, funding })
-    if (liquidityPending) status.liquidityOrder = await savedLiquidityOrder(wallet, descriptor)
+    const request = await readLiquidityRequest(wallet, descriptor)
+    const status = projectTable(state, snapshot, { pending: saved(key)?.stage.arkTxid, shareLots, liquidityPending: !!request, direct, funding })
+    status.liquidityOrder = request?.order
+    status.liquidityRevision = request?.revision ?? null
     if (!current()) return status
     table.set(wallet, descriptor)
     liquidityPolicy.set(wallet, status)
@@ -388,11 +391,12 @@ export async function playTable(wallet: Wallet, stake: number, side: Side | numb
           localStorage.removeItem(key)
         }
         progress('Funding order…')
+        const record = guardJournal(key, null, changedWager)
         try {
           return await stageBeaconOrder(wallet, client, descriptor, stake, side, async stage => {
-            localStorage.setItem(key, JSON.stringify({ descriptor, stage }))
+            record.save({ descriptor, stage })
             progress(stage.confirmed ? 'Joining a batch…' : 'Submitting wager…')
-          })
+          }, undefined, record.assertCurrent)
         } catch (error) {
           const order = saved(key)
           if (order && order.stage.confirmed !== true) reserveFundedPoolInputs(wallet, key, order.stage.inputOutpoints)
@@ -415,11 +419,12 @@ async function connectSaved(wallet: Wallet) {
   }
 }
 
-export async function resumeTable(wallet: Wallet, progress: (text: string) => void) {
+export async function resumeTable(wallet: Wallet, progress: (text: string) => void, expectedOrder: string) {
   const key = await orderKey(wallet)
   return exclusive(journalLock(key), async () => {
     const raw = localStorage.getItem(key), order = saved(key, raw)
     if (!order) throw new Error('No pending wager for this wallet.')
+    if (order.stage.arkTxid !== expectedOrder) throw new Error(changedWager)
     const { descriptor, stage } = order
     if (descriptor.network !== wallet.network.name) throw new Error('Select the vault’s network to recover your wager.')
     const client = await connectSaved(wallet).catch(error => {
@@ -430,10 +435,11 @@ export async function resumeTable(wallet: Wallet, progress: (text: string) => vo
       await verifySavedVault(wallet, client, descriptor)
       if (stage.confirmed !== true) {
         await exclusive(walletKey(key), async () => {
-          if (localStorage.getItem(key) !== raw) throw new Error('The saved wager changed. Refresh before resuming.')
+          const record = guardJournal(key, raw, changedWager)
+          record.assertCurrent()
           await submitPoolWalletStage(wallet, stage, async next => {
-            localStorage.setItem(key, JSON.stringify({ descriptor, stage: next }))
-          })
+            record.save({ descriptor, stage: next })
+          }, record.assertCurrent)
         })
       }
       return await observeFunded(wallet, client, key, descriptor, stage.arkTxid, progress)
@@ -554,10 +560,6 @@ export async function readWagerPage(wallet: Wallet, ids: string[]): Promise<Wage
   } finally { client.dispose() }
 }
 
-async function liquidity<T>(wallet: Wallet, action: (client: arkade.Arkade, descriptor: PoolGameDescriptor) => Promise<T>) {
-  const client = await connect(wallet)
-  try { return await action(client, selected(wallet)) } finally { client.dispose() }
-}
 export async function depositTable(wallet: Wallet, sats: number, minimum?: bigint) {
   const descriptor = selected(wallet), client = await fundingClient(wallet, descriptor)
   try {
@@ -569,7 +571,11 @@ export async function depositTable(wallet: Wallet, sats: number, minimum?: bigin
 export async function withdrawTable(wallet: Wallet, shares: bigint, minimum: bigint, shareLot: ShareLotOutpoint) {
   const descriptor = selected(wallet), policy = liquidityPolicy.get(wallet)
   if (descriptor.beacon.atomicLiquidity !== 1 || policy?.admissionPause || shares === policy?.supply) {
-    return liquidity(wallet, (client, d) => withdrawVaultLiquidity(wallet, client, d, shares, minimum, shareLot))
+    const client = await connect(wallet)
+    try {
+      if (JSON.stringify(selected(wallet)) !== JSON.stringify(descriptor)) throw new Error('Pool changed. Refresh before withdrawing.')
+      return await withdrawVaultLiquidity(wallet, client, descriptor, shares, minimum, shareLot)
+    } finally { client.dispose() }
   }
   if (!policy?.available) throw new Error('Refresh your withdrawal quote before funding.')
   const client = await fundingClient(wallet, descriptor)
@@ -578,15 +584,14 @@ export async function withdrawTable(wallet: Wallet, shares: bigint, minimum: big
 }
 // A cold reconnect may have no selected table yet. An archived descriptor
 // can only recover its existing journal and must pass independent verification.
-async function withLiquidityRecovery<T>(wallet: Wallet,
+async function withLiquidityRecovery<T>(wallet: Wallet, revision: string,
   action: (client: arkade.Arkade, vault: PoolGameDescriptor, current: () => boolean) => Promise<T>) {
   const key = await orderKey(wallet)
   const cached = cachedVault(localStorage.getItem(key + ':vault'))
   const descriptor = cached && cached.network === wallet.network.name && await pendingVaultLiquidity(wallet, cached)
     ? cached : selected(wallet)
   if (descriptor.network !== wallet.network.name) throw new Error('Select the vault’s network to recover this transfer.')
-  const current = await captureLiquidityRequest(wallet, descriptor)
-  if (!current) return
+  const current = await captureLiquidityRequest(wallet, descriptor, revision)
   const client = await connectSaved(wallet)
   try {
     if (JSON.stringify(table.get(wallet)) !== JSON.stringify(descriptor)) {
@@ -596,12 +601,12 @@ async function withLiquidityRecovery<T>(wallet: Wallet,
   } finally { client.dispose() }
 }
 
-export async function checkLiquidity(wallet: Wallet) {
+export async function checkLiquidity(wallet: Wallet, revision: string) {
   const controller = new AbortController()
-  const check = withLiquidityRecovery(wallet, (client, d, current) => checkVaultLiquidity(wallet, client, d, controller.signal, current))
+  const check = withLiquidityRecovery(wallet, revision, (client, d, current) => checkVaultLiquidity(wallet, client, d, controller.signal, current))
   try { return await withTimeout(check, RECEIPT_READ_TIMEOUT_MS, 'Checking liquidity') }
   finally { controller.abort() }
 }
-export function resumeLiquidity(wallet: Wallet) {
-  return withLiquidityRecovery(wallet, (client, d, current) => recoverVaultLiquidity(wallet, client, d, current))
+export function resumeLiquidity(wallet: Wallet, revision: string) {
+  return withLiquidityRecovery(wallet, revision, (client, d, current) => recoverVaultLiquidity(wallet, client, d, current))
 }

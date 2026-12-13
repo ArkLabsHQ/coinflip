@@ -84,7 +84,7 @@ function atomicPool(busy = false): TableStatus {
 }
 function queuedTransfer(kind: 'deposit' | 'withdraw' = 'deposit', seconds = 120) {
   return {
-    queued: true as const, kind, confirmed: true, orderTxid: 'b'.repeat(64), expires: Math.floor(Date.now() / 1000) + seconds,
+    queued: true as const, kind, revision: 'shown-revision', confirmed: true, orderTxid: 'b'.repeat(64), expires: Math.floor(Date.now() / 1000) + seconds,
     amount: kind === 'deposit' ? '10000' : '10000000000', minimum: kind === 'deposit' ? '9950000000' : '9925',
   }
 }
@@ -856,7 +856,7 @@ describe('Beacon casino', () => {
     const table = await mount(BeaconTableView)
     await vi.waitFor(() => expect(table.text()).toContain('Wager in progress'))
     await table.submit('Resume pending wager')
-    expect(api.resumeTable).toHaveBeenCalledExactlyOnceWith(wallet, expect.any(Function))
+    expect(api.resumeTable).toHaveBeenCalledExactlyOnceWith(wallet, expect.any(Function), 'waiting-order')
     await vi.waitFor(() => expect(table.text()).toContain('Stake returned to your wallet.'))
   })
 
@@ -1392,7 +1392,7 @@ describe('Beacon casino', () => {
   })
 
   it('distinguishes a verified final withdrawal from an index outage and keeps saved transfers recoverable', async () => {
-    const market = { ...guestPool('primary'), available: false, missingSnapshot: 'indexing', liquidityPending: true }
+    const market = { ...guestPool('primary'), available: false, missingSnapshot: 'indexing', liquidityPending: true, liquidityRevision: 'direct-revision' }
     api.readTable.mockResolvedValue(market)
     retirementCheck.mockImplementationOnce((_, done) => { done(undefined); return vi.fn() })
     const pool = await mount(BeaconPoolView, true, '/pool', { west: guestPool('west') })
@@ -1416,7 +1416,7 @@ describe('Beacon casino', () => {
     api.resumeLiquidity.mockResolvedValue({ refunded: true, txid: 'refund-tx' })
     await pool.submit('Resume pool transfer')
     await vi.waitFor(() => expect(pool.text()).toContain('Pool transfer refunded'))
-    expect(api.resumeLiquidity).toHaveBeenCalledExactlyOnceWith(wallet)
+    expect(api.resumeLiquidity).toHaveBeenCalledExactlyOnceWith(wallet, 'direct-revision')
     expect(retirementCheck).toHaveBeenCalledTimes(2)
   })
 
@@ -1446,14 +1446,14 @@ describe('Beacon casino', () => {
 
   it('keeps recovery accessible while the vault snapshot is missing', async () => {
     api.readTable.mockResolvedValue({ ...ready, available: false, missingSnapshot: 'indexing',
-      liquidityPending: true, reason: 'Waiting for the indexed vault.' })
+      liquidityPending: true, liquidityRevision: 'direct-revision', reason: 'Waiting for the indexed vault.' })
     api.resumeLiquidity.mockResolvedValue({ refunded: true, txid: 'refund-tx' })
     const pool = await mount(BeaconPoolView)
     await vi.waitFor(() => expect(pool.text()).toContain('Waiting for the indexed vault.'))
     expect(pool.view.querySelector('#pool-amount')).toBeNull()
     await pool.submit('Resume pool transfer')
     await vi.waitFor(() => expect(pool.text()).toContain('Pool transfer refunded'))
-    expect(api.resumeLiquidity).toHaveBeenCalledExactlyOnceWith(wallet)
+    expect(api.resumeLiquidity).toHaveBeenCalledExactlyOnceWith(wallet, 'direct-revision')
   })
 
   it('requires review and passes the minimum share amount to deposit', async () => {
@@ -1501,7 +1501,7 @@ describe('Beacon casino', () => {
       expect(pool.view.querySelector('form.casino-form')).toBeNull()
 
       await vi.advanceTimersByTimeAsync(7_000)
-      expect(api.checkLiquidity).toHaveBeenCalledExactlyOnceWith(wallet)
+      expect(api.checkLiquidity).toHaveBeenCalledExactlyOnceWith(wallet, order.revision)
       expect(api.resumeLiquidity).not.toHaveBeenCalled()
       expect(pool.button('Check transfer')?.disabled).toBe(true)
       evidence.resolve({ txid: 'checked-fill', refunded: false })
@@ -1536,7 +1536,7 @@ describe('Beacon casino', () => {
       api.readTable.mockResolvedValue(market)
       pool.button('Recover expired transfer')!.click()
       await vi.advanceTimersByTimeAsync(0)
-      expect(api.resumeLiquidity).toHaveBeenCalledExactlyOnceWith(wallet)
+      expect(api.resumeLiquidity).toHaveBeenCalledExactlyOnceWith(wallet, order.revision)
       expect(pool.text()).toContain('Pool transfer refunded')
       expect(pool.text()).toContain('checked-refund')
       pool.unmount()
@@ -1579,7 +1579,7 @@ describe('Beacon casino', () => {
     await pool.submit('Collect sats')
     await vi.waitFor(() => expect(pool.text()).toContain('Withdrawal complete'))
     expect(pool.text()).toContain('checked-withdrawal')
-    expect(api.resumeLiquidity).toHaveBeenCalledExactlyOnceWith(wallet)
+    expect(api.resumeLiquidity).toHaveBeenCalledExactlyOnceWith(wallet, order.revision)
   })
 
   it('only resumes unconfirmed transfer funding after the LP requests it', async () => {
@@ -1601,13 +1601,41 @@ describe('Beacon casino', () => {
       pool.button('Resume funding')!.click()
       await vi.advanceTimersByTimeAsync(0)
       expect(pool.text()).toContain('Deposit queued')
-      expect(api.resumeLiquidity).toHaveBeenCalledExactlyOnceWith(wallet)
+      expect(api.resumeLiquidity).toHaveBeenCalledExactlyOnceWith(wallet, order.revision)
       expect(pool.text()).not.toContain('Deposit complete')
       pool.unmount()
     } finally {
       visibility.mockRestore()
       vi.useRealTimers()
     }
+  })
+
+  it('keeps the next tab’s order when the previous refund finishes after a refresh', async () => {
+    const market = atomicPool()
+    const old = queuedTransfer('withdraw', 0)
+    const replacement = { ...queuedTransfer(), orderTxid: 'c'.repeat(64), revision: 'new-revision' }
+    api.readTable.mockResolvedValueOnce({ ...market, liquidityPending: true, liquidityOrder: old })
+      .mockResolvedValue({ ...market, liquidityPending: true, liquidityOrder: replacement })
+    api.resumeLiquidity.mockResolvedValue({ txid: 'old-refund', refunded: true })
+    const pool = await mount(BeaconPoolView)
+    await pool.submit('Recover expired transfer')
+    await vi.waitFor(() => expect(pool.text()).toContain('Deposit queued'))
+    expect(api.resumeLiquidity).toHaveBeenCalledExactlyOnceWith(wallet, old.revision)
+    expect(pool.text()).not.toContain('old-refund')
+    await pool.submit('Check transfer')
+    expect(api.checkLiquidity).toHaveBeenCalledExactlyOnceWith(wallet, replacement.revision)
+  })
+
+  it('clears a transfer completed by another tab only after reading an empty journal', async () => {
+    const market = atomicPool(), order = queuedTransfer('withdraw', 0)
+    api.readTable.mockResolvedValueOnce({ ...market, liquidityPending: true, liquidityOrder: order })
+      .mockResolvedValue({ ...market, liquidityPending: false, liquidityRevision: null })
+    api.resumeLiquidity.mockRejectedValue(new Error('The saved transfer changed.'))
+    const pool = await mount(BeaconPoolView)
+    await pool.submit('Recover expired transfer')
+    await vi.waitFor(() => expect(pool.text()).toContain('The saved transfer changed.'))
+    expect(pool.button('Recover expired transfer')).toBeUndefined()
+    expect(pool.view.querySelector('#pool-amount')).not.toBeNull()
   })
 
   it('discards a transfer read from the previous wallet owner', async () => {
@@ -1618,7 +1646,7 @@ describe('Beacon casino', () => {
     api.checkLiquidity.mockReturnValue(evidence.promise)
     const pool = await mount(BeaconPoolView)
     await pool.submit('Check transfer')
-    expect(api.checkLiquidity).toHaveBeenCalledExactlyOnceWith(wallet)
+    expect(api.checkLiquidity).toHaveBeenCalledExactlyOnceWith(wallet, order.revision)
     api.readTable.mockResolvedValue(market)
     pool.store.state.wallet.publicKey = 'another-owner'
     await vi.waitFor(() => expect(pool.text()).not.toContain('Deposit queued'))

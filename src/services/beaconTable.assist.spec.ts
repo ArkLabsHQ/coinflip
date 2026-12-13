@@ -64,7 +64,7 @@ describe('Browser wager recovery during stalled assistance', () => {
   it('keeps polling for an indexed refund while the exact refund RPC is held', async () => {
     const request = Promise.withResolvers<{ action: 'waiting' }>()
     mocks.refund.mockReturnValue(request.promise)
-    const action = resumeTable(wallet, vi.fn())
+    const action = resumeTable(wallet, vi.fn(), orderTxid)
     await vi.advanceTimersByTimeAsync(10_000)
     expect(mocks.refund).toHaveBeenCalledOnce()
     const signal = mocks.refund.mock.calls[0][3] as AbortSignal
@@ -90,7 +90,7 @@ describe('Browser wager recovery during stalled assistance', () => {
   it('shows a verified indexed payout while the vault submit is held', async () => {
     const request = Promise.withResolvers<{ action: 'admitted' }>()
     mocks.step.mockReturnValue(request.promise)
-    const action = resumeTable(wallet, vi.fn())
+    const action = resumeTable(wallet, vi.fn(), orderTxid)
     await vi.advanceTimersByTimeAsync(5_000)
     expect(mocks.step).toHaveBeenCalledExactlyOnceWith(vaultRunner, descriptor, expect.objectContaining({
       recoveryOnly: false, refundOrders: false, signal: expect.any(AbortSignal),
@@ -117,7 +117,7 @@ describe('Browser wager recovery during stalled assistance', () => {
     const request = Promise.withResolvers<{ action: 'waiting' }>()
     mocks.refund.mockReturnValue(request.promise)
     const progress = vi.fn()
-    const action = resumeTable(wallet, progress)
+    const action = resumeTable(wallet, progress, orderTxid)
     await vi.advanceTimersByTimeAsync(5_000)
     const signal = mocks.refund.mock.calls[0][3] as AbortSignal
     const round = futureRound(Math.floor(Date.now() / 1000), 10)
@@ -143,7 +143,7 @@ describe('Browser wager recovery during stalled assistance', () => {
   it.each(['keeper-delayed', 'unsupported-proof', 'recovery-only'] as const)(
     'honors the %s funding hold during browser assistance', async admissionPause => {
       vi.stubGlobal('fetch', vi.fn(async () => Response.json({ ...state, admissionPause })))
-      const action = resumeTable(wallet, vi.fn())
+      const action = resumeTable(wallet, vi.fn(), orderTxid)
       await vi.advanceTimersByTimeAsync(5_000)
       expect(mocks.step).toHaveBeenCalledExactlyOnceWith(vaultRunner, descriptor, expect.objectContaining({
         recoveryOnly: true, refundOrders: false,

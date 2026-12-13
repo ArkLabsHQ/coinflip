@@ -115,7 +115,7 @@ async function chooseOrders(client: Client, descriptor: PoolGameDescriptor, navS
 }
 
 export async function stageBeaconOrder(wallet: Wallet, client: Client, descriptor: PoolGameDescriptor, stake: number, side: Side | number,
-  save: (stage: PoolBootstrapStage) => Promise<void>, validFor = 45): Promise<string> {
+  save: (stage: PoolBootstrapStage) => Promise<void>, validFor = 45, beforeSend?: () => void): Promise<string> {
   assertVaultFundingAllowed(descriptor, client.network?.name, wallet.network?.name)
   const code = betCode(side)
   const contract = createPoolGameVault(client, descriptor)
@@ -148,7 +148,7 @@ export async function stageBeaconOrder(wallet: Wallet, client: Client, descripto
     const built = buildOffchainTx(inputs, outputs, client.checkpoint)
     const stage = await signPoolWalletStage(wallet, built)
     await save(stage)
-    return (await submitPoolWalletStage(wallet, stage, save)).arkTxid
+    return (await submitPoolWalletStage(wallet, stage, save, beforeSend)).arkTxid
   } finally { lock.release() }
 }
 

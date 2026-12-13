@@ -1,4 +1,4 @@
-import type { PoolGamePosition } from 'arkade-coinflip/dist/pool-game-vault'
+import type { PoolGamePosition } from 'arkade-coinflip/dist/pool-game-vault.js'
 import { sleep } from '../helpers'
 
 export async function waitForIndexedResult<T>(description: string, read: () => Promise<T | undefined>): Promise<T> {

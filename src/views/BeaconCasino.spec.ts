@@ -7,7 +7,7 @@ import { createMemoryHistory, createRouter } from 'vue-router'
 import { createStore } from 'vuex'
 import BeaconTableView from './BeaconTableView.vue'
 import BeaconPoolView from './BeaconPoolView.vue'
-import { otherPoolsKey, type OtherPools } from '@/services/otherPools'
+import { observePoolOperator, otherPoolsKey, type OtherPools } from '@/services/otherPools'
 import type { TableStatus } from '@/services/beaconTable'
 
 const api = vi.hoisted(() => ({
@@ -524,6 +524,56 @@ describe('Beacon casino', () => {
     expect(api.playTable).toHaveBeenCalledExactlyOnceWith(wallet, 750, code, expect.any(Function))
   })
 
+  it.each([false, true])('offers a checked pool for a Lottery stake the current pool cannot cover (wallet connected %s)', async initialized => {
+    api.readTable.mockResolvedValue(guestPool('primary', 40_000))
+    const east = guestPool('east', 160_000)
+    const pools = shallowReactive<OtherPools>({ east })
+    const table = await mount(BeaconTableView, initialized, '/?game=lottery', pools)
+    const link = () => table.view.querySelector<HTMLAnchorElement>('.stake-capacity a[href^="/lanes/"]')
+    await table.submit('Live')
+    expect(table.button('Above pool limit')?.disabled).toBe(true)
+    expect(link()?.getAttribute('href')).toBe('/lanes/east/?game=lottery')
+
+    table.amount('beacon-wager', '514')
+    await nextTick()
+    expect(link()).toBeNull()
+    table.amount('beacon-wager', '499')
+    await nextTick()
+    expect(link()).toBeNull()
+    table.amount('beacon-wager', '505')
+    await nextTick()
+    expect(link()?.textContent?.trim()).toBe('Review east pool →')
+    expect(table.router.currentRoute.value.fullPath).toBe('/?game=lottery')
+    expect(api.playTable).not.toHaveBeenCalled()
+    expect(api.resumeTable).not.toHaveBeenCalled()
+  })
+
+  it('excludes unavailable, unchecked and incompatible pools from the Lottery capacity review', async () => {
+    const main = guestPool('primary', 40_000)
+    const east = guestPool('east', 160_000)
+    api.readTable.mockResolvedValue(main)
+    const pools = shallowReactive<OtherPools>({ east })
+    const table = await mount(BeaconTableView, false, '/?game=lottery', pools)
+    const link = () => table.view.querySelector('.stake-capacity a[href^="/lanes/"]')
+    await table.submit('Live')
+    expect(link()).not.toBeNull()
+    for (const change of [
+      { available: false }, { busy: true }, { admissionPause: 'unsupported-proof' }, { edgeBps: 200 },
+      { receiptVault: { ...east.receiptVault, network: 'mutinynet' } },
+      { receiptVault: { ...east.receiptVault, shareAssetId: main.receiptVault.controlAssetId } },
+      { receiptVault: { ...east.receiptVault, beacon: { ...east.receiptVault.beacon, admissionProof: undefined } } },
+    ] satisfies Partial<TableStatus>[]) {
+      pools.east = { ...east, ...change }
+      await nextTick()
+      expect(link()).toBeNull()
+    }
+    pools.east = east
+    observePoolOperator(pools, { ...east, admissionPause: 'unsupported-proof' })
+    await nextTick()
+    expect(link()).toBeNull()
+    expect(api.playTable).not.toHaveBeenCalled()
+  })
+
   it('shows when the vault has too little remaining capacity for the minimum Lottery stake', async () => {
     api.readTable.mockResolvedValue({ ...arcade, navSats: 999_700 })
     const table = await mount(BeaconTableView, false, '/?game=lottery')
@@ -536,8 +586,8 @@ describe('Beacon casino', () => {
   })
 
   it('keeps recovery ahead of an unavailable Lottery stake', async () => {
-    api.readTable.mockResolvedValue({ ...arcade, navSats: 100_000, pending: 'saved' })
-    const table = await mount(BeaconTableView, true, '/?game=lottery')
+    api.readTable.mockResolvedValue({ ...guestPool('primary'), pending: 'saved' })
+    const table = await mount(BeaconTableView, true, '/?game=lottery', { east: guestPool('east', 160_000) })
     await vi.waitFor(() => expect(table.button('Wager in progress')?.disabled).toBe(true))
     expect(table.view.querySelector('#wager-capacity')).toBeNull()
     await table.submit('Resume pending wager')

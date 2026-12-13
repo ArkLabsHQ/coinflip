@@ -166,6 +166,9 @@
               <button v-if="capacityNotice.wins !== undefined" type="button" class="casino-text-button"
                 @click="chances = capacityNotice.wins">{{ 'Use ' + formatRate(multiplier(capacityNotice.wins)) }}</button>
               <RouterLink v-else-if="capacityNotice.poolLink" class="casino-link" to="/pool">View liquidity pool</RouterLink>
+              <a v-if="capacityReview" class="casino-link" :href="poolLink(capacityReview.id, '/', game)">
+                Review {{ capacityReview.id === 'primary' ? 'Main' : capacityReview.id }} pool →
+              </a>
             </div>
           </div>
           <dl class="wager-summary">
@@ -431,13 +434,22 @@ const renewalMinimum = computed(() => {
 const locked = computed(() => flipping.value || (!practice.value && pending.value) || renewing.value)
 const pools = inject(otherPoolsKey, {})
 const reviewPool = usePoolReview(pools, status)
+const reviewConflict = computed(() => locked.value || pending.value || ticket.value || status.value?.pending ||
+  status.value?.liquidityPending || lookupBusy.value || lookupInput.value.trim() || lastReceipt.value ||
+  actionError.value || recovered.value || showDuel.value || router.currentRoute.value.hash)
 const recoveryReview = computed(() => {
   const market = status.value
-  if (poolId !== 'primary' || initialized.value || wallet.value || locked.value || pending.value ||
-      ticket.value || market?.pending || market?.liquidityPending || lookupBusy.value || lookupInput.value.trim() ||
-      lastReceipt.value || actionError.value || recovered.value || showDuel.value || router.currentRoute.value.hash) return
+  if (poolId !== 'primary' || initialized.value || wallet.value || reviewConflict.value) return
   return statusError.value || market?.missingSnapshot === 'offline' || market?.admissionPause === 'recovery-only'
     ? reviewPool({ code: code.value, stake: validStake.value }) : undefined
+})
+const capacityReview = computed(() => {
+  const market = status.value
+  const wager = validStake.value
+  const cap = maximum.value
+  if (practice.value || !liveReady.value || !market?.receiptVault || market.busy || reviewConflict.value ||
+      wager === undefined || wager < minimum.value || cap === undefined || wager <= cap) return
+  return reviewPool({ code: code.value, stake: wager })
 })
 const alternative = computed(() => status.value && status.value.admissionPause !== 'recovery-only' &&
   !locked.value && !pending.value && !statusError.value

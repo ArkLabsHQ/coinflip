@@ -72,7 +72,7 @@ function completeWager(key: string, order: SavedOrder) {
 export function restoreBeaconOrder(wallet: Wallet, context: FundedPoolContext) {
   for (const key of journalKeys(prefix + context.network + ':' + context.publicKey)) {
     const order = saved(key)
-    if (order && !order.stage.confirmed) reserveFundedPoolInputs(wallet, key, order.stage.inputOutpoints)
+    if (order && order.stage.confirmed !== true) reserveFundedPoolInputs(wallet, key, order.stage.inputOutpoints)
   }
 }
 async function connect(wallet: Wallet) {
@@ -134,9 +134,11 @@ export async function readTable(wallet?: Wallet): Promise<TableStatus> {
   return projectTable(state, snapshot, { pending, shareLots, liquidityPending, direct, funding })
 }
 
-async function exclusive<T>(journal: string, operation: () => Promise<T>) {
-  // Journals and receipt history are per pool. Serialize spending across tabs for the entire wallet.
-  const key = walletKey(journal)
+function journalLock(key: string) {
+  return key + ':journal'
+}
+
+async function exclusive<T>(key: string, operation: () => Promise<T>) {
   const run = async () => {
     if (active.has(key)) throw new Error('A wager is already in progress.')
     active.add(key)
@@ -194,23 +196,17 @@ function verifySavedVault(wallet: Wallet, client: arkade.Arkade, descriptor: Poo
     RECEIPT_READ_TIMEOUT_MS, 'Saved vault verification')
 }
 
-async function finish(wallet: Wallet, client: arkade.Arkade, key: string, progress: (text: string) => void, verified?: PoolGameDescriptor) {
-  const order = saved(key)
-  if (!order) throw new Error('No pending wager for this wallet.')
-  const { descriptor, stage } = order
-  // A fresh order already verified this descriptor before it signed. Recheck every resumed or changed journal.
-  if (!verified || JSON.stringify(verified) !== JSON.stringify(descriptor)) {
-    await verifySavedVault(wallet, client, descriptor)
-  }
-  if (!stage.confirmed) {
-    await submitPoolWalletStage(wallet, stage, next => {
-      localStorage.setItem(key, JSON.stringify({ descriptor, stage: next }))
-      return Promise.resolve()
-    })
+async function observeFunded(wallet: Wallet, client: arkade.Arkade, key: string, descriptor: PoolGameDescriptor,
+  orderTxid: string, progress: (text: string) => void) {
+  const raw = localStorage.getItem(key)
+  const order = saved(key, raw)
+  if (!raw || order?.stage.confirmed !== true || order.stage.arkTxid !== orderTxid ||
+      JSON.stringify(order.descriptor) !== JSON.stringify(descriptor)) {
+    throw new Error('The saved wager changed. Check the original receipt before continuing.')
   }
   releaseFundedPoolInput(wallet, key)
   const assist = new AbortController()
-  try { return await observeOrder(wallet, client, key, order, progress, assist.signal) }
+  try { return await observeOrder(wallet, client, key, order, raw, progress, assist.signal) }
   finally { assist.abort() }
 }
 
@@ -245,7 +241,7 @@ async function assistUnadmitted(wallet: Wallet, descriptor: PoolGameDescriptor, 
   })
 }
 
-async function observeOrder(wallet: Wallet, client: arkade.Arkade, key: string, order: SavedOrder,
+async function observeOrder(wallet: Wallet, client: arkade.Arkade, key: string, order: SavedOrder, raw: string,
   progress: (text: string) => void, signal: AbortSignal) {
   const { descriptor, stage } = order
   const start = Date.now()
@@ -272,7 +268,10 @@ async function observeOrder(wallet: Wallet, client: arkade.Arkade, key: string, 
       throw error
     })
     if (receipt) {
-      if (receipt !== 'refunded' && !verifyFlipReceipt(receipt)) throw new Error('The indexed draw could not be verified.')
+      if (receipt !== 'refunded' && (receipt.orderTxid !== stage.arkTxid || !verifyFlipReceipt(receipt))) {
+        throw new Error('The indexed draw could not be verified.')
+      }
+      if (localStorage.getItem(key) !== raw) throw new Error('The saved wager changed. Check the original receipt before continuing.')
       completeWager(key, order)
       return receipt === 'refunded' ? undefined : receipt
     }
@@ -306,34 +305,40 @@ async function observeOrder(wallet: Wallet, client: arkade.Arkade, key: string, 
 }
 export async function playTable(wallet: Wallet, stake: number, side: Side | number, progress: (text: string) => void): Promise<FlipReceipt> {
   const key = await orderKey(wallet)
-  return exclusive(key, async () => {
+  return exclusive(journalLock(key), async () => {
     if (saved(key)) throw new Error('Resume your previous wager first.')
-    for (const other of journalKeys(walletKey(key))) {
-      if (other === key) continue
-      const prior = saved(other)
-      if (prior && !prior.stage.confirmed) {
-        throw new Error('Resume the unconfirmed wager in ' + (other.split(':lane:')[1] || 'Main') + ' first.')
-      }
-    }
     const descriptor = selected(wallet), client = await fundingClient(wallet, descriptor)
     try {
-      const retired = localStorage.getItem(key)
-      if (retired) {
-        localStorage.setItem(`${key}:retired:${crypto.randomUUID()}`, retired)
-        localStorage.removeItem(key)
-      }
-      progress('Funding order…')
-      await stageBeaconOrder(wallet, client, descriptor, stake, side, async stage => {
-        localStorage.setItem(key, JSON.stringify({ descriptor, stage }))
-        progress(stage.confirmed ? 'Joining a batch…' : 'Submitting wager…')
+      // Only wallet funding requires serialization across pools. Each journal stays locked through observation.
+      const orderTxid = await exclusive(walletKey(key), async () => {
+        if (saved(key)) throw new Error('Resume your previous wager first.')
+        for (const other of journalKeys(walletKey(key))) {
+          if (other === key) continue
+          const prior = saved(other)
+          if (prior && prior.stage.confirmed !== true) {
+            throw new Error('Resume the unconfirmed wager in ' + (other.split(':lane:')[1] || 'Main') + ' first.')
+          }
+        }
+        const retired = localStorage.getItem(key)
+        if (retired) {
+          localStorage.setItem(`${key}:retired:${crypto.randomUUID()}`, retired)
+          localStorage.removeItem(key)
+        }
+        progress('Funding order…')
+        try {
+          return await stageBeaconOrder(wallet, client, descriptor, stake, side, async stage => {
+            localStorage.setItem(key, JSON.stringify({ descriptor, stage }))
+            progress(stage.confirmed ? 'Joining a batch…' : 'Submitting wager…')
+          })
+        } catch (error) {
+          const order = saved(key)
+          if (order && order.stage.confirmed !== true) reserveFundedPoolInputs(wallet, key, order.stage.inputOutpoints)
+          throw error
+        }
       })
-      const receipt = await finish(wallet, client, key, progress, descriptor)
+      const receipt = await observeFunded(wallet, client, key, descriptor, orderTxid, progress)
       if (!receipt) throw new Error('No batch accepted this wager. Your stake was returned.')
       return receipt
-    } catch (error) {
-      const order = saved(key)
-      if (order && !order.stage.confirmed) reserveFundedPoolInputs(wallet, key, order.stage.inputOutpoints)
-      throw error
     } finally { client.dispose() }
   })
 }
@@ -349,12 +354,27 @@ async function connectSaved(wallet: Wallet) {
 
 export async function resumeTable(wallet: Wallet, progress: (text: string) => void) {
   const key = await orderKey(wallet)
-  return exclusive(key, async () => {
+  return exclusive(journalLock(key), async () => {
+    const raw = localStorage.getItem(key), order = saved(key, raw)
+    if (!order) throw new Error('No pending wager for this wallet.')
+    const { descriptor, stage } = order
+    if (descriptor.network !== wallet.network.name) throw new Error('Select the vault’s network to recover your wager.')
     const client = await connectSaved(wallet).catch(error => {
       if (error instanceof TimeoutError) throw new Error('Arkade is taking too long to connect. Your wager is saved. Check again without paying twice.')
       throw error
     })
-    try { return await finish(wallet, client, key, progress) } finally { client.dispose() }
+    try {
+      await verifySavedVault(wallet, client, descriptor)
+      if (stage.confirmed !== true) {
+        await exclusive(walletKey(key), async () => {
+          if (localStorage.getItem(key) !== raw) throw new Error('The saved wager changed. Refresh before resuming.')
+          await submitPoolWalletStage(wallet, stage, async next => {
+            localStorage.setItem(key, JSON.stringify({ descriptor, stage: next }))
+          })
+        })
+      }
+      return await observeFunded(wallet, client, key, descriptor, stage.arkTxid, progress)
+    } finally { client.dispose() }
   })
 }
 export type SavedWagerOutcome = { orderTxid: string; receipt?: FlipReceipt }
@@ -387,7 +407,7 @@ export async function checkSavedWager(wallet: Wallet, publish: (result: SavedWag
     }
     await verifySavedVault(wallet, client, descriptor)
     // Slow reads must never lock out a manual resume. Only lock the final journal comparison.
-    return await exclusive(key, async () => {
+    return await exclusive(journalLock(key), async () => {
       if (localStorage.getItem(key) !== raw) return 'none' as const
       if (!publish({ orderTxid, receipt: result === 'refunded' ? undefined : result })) return 'pending' as const
       completeWager(key, order)

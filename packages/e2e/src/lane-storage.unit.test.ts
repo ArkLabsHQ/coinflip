@@ -1,5 +1,5 @@
 import Database from 'better-sqlite3'
-import { existsSync, mkdirSync, mkdtempSync, rmSync, unlinkSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -20,8 +20,9 @@ afterAll(() => {
 })
 
 it('preserves independent lane wallet and receipt data across reopen', async () => {
-  // Native SQLite errors can originate outside the Jest VM's Error realm.
-  await expect(openPrimaryDb()).rejects.toMatchObject({ code: 'SQLITE_CANTOPEN' })
+  await expect(openPrimaryDb()).rejects.toMatchObject({
+    code: 'SQLITE_CANTOPEN', message: expect.stringContaining('REQUIRE_EXISTING_WALLET=1'),
+  })
   expect(existsSync(join(directory, 'coinflip.db'))).toBe(false)
   expect(listLaneIds()).toEqual([])
   const first = openLaneDb('first')
@@ -131,7 +132,9 @@ it('preserves both stages of finalization records from before the scope migratio
 it('will not replace a missing primary wallet or create a missing discovered lane on restart', async () => {
   delete process.env.REQUIRE_EXISTING_WALLET
   try {
-    await expect(openPrimaryDb(true)).rejects.toMatchObject({ code: 'SQLITE_CANTOPEN' })
+    await expect(openPrimaryDb(true)).rejects.toMatchObject({
+      code: 'SQLITE_CANTOPEN', message: expect.stringContaining('existing pool data'),
+    })
     expect(existsSync(join(directory, 'coinflip.db'))).toBe(false)
     expect(() => openLaneDb('missing', false)).toThrow()
     expect(existsSync(join(directory, 'lanes', 'lane-missing'))).toBe(false)
@@ -139,6 +142,29 @@ it('will not replace a missing primary wallet or create a missing discovered lan
     primary.close()
     await expect(openPrimaryDb()).rejects.toThrow('Existing operator wallet required')
   } finally { process.env.REQUIRE_EXISTING_WALLET = '1' }
+})
+
+it.each(['-wal', '-shm', '-journal'])('preserves an orphan SQLite %s file on first boot', async suffix => {
+  const testDir = mkdtempSync(join(tmpdir(), 'arcade-sidecar-'))
+  try {
+    process.env.DATA_DIR = testDir
+    process.env.REQUIRE_EXISTING_WALLET = '0'
+    let reopen!: typeof openPrimaryDb
+    jest.isolateModules(() => {
+      reopen = (require('arkade-coinflip-server/dist/db.js') as typeof import('arkade-coinflip-server/dist/db.js')).openPrimaryDb
+    })
+    const orphan = join(testDir, 'coinflip.db' + suffix)
+    writeFileSync(orphan, 'prior wallet data')
+    await expect(reopen()).rejects.toMatchObject({
+      code: 'SQLITE_CANTOPEN', message: expect.stringContaining('SQLite sidecar files remain'),
+    })
+    expect(existsSync(join(testDir, 'coinflip.db'))).toBe(false)
+    expect(readFileSync(orphan, 'utf8')).toBe('prior wallet data')
+  } finally {
+    process.env.DATA_DIR = directory
+    process.env.REQUIRE_EXISTING_WALLET = '1'
+    rmSync(testDir, { recursive: true, force: true })
+  }
 })
 
 it('discovers but refuses an existing lane whose database or wallet is missing', () => {

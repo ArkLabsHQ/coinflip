@@ -1325,6 +1325,46 @@ describe('Beacon casino', () => {
     expect(pool.view.querySelector<HTMLButtonElement>('.casino-primary')?.disabled).toBe(true)
   })
 
+  it('keeps the previous indexed vault separate when the current server has no pool', async () => {
+    api.readTable.mockResolvedValue({
+      ...ready, savedVault: 'unconfigured', admissionPause: 'recovery-only', settlementDelayed: true, busy: true,
+      draw: { round: 34757129, delayed: true },
+      renewal: { txid: 'f'.repeat(64), funded: true, schedule: { kind: 'unknown' } },
+    })
+    const pool = await mount(BeaconPoolView)
+    await vi.waitFor(() => expect(pool.text()).toContain('Waiting for pool funding'))
+    expect(pool.text()).not.toContain('500,000')
+    expect(pool.text()).not.toContain('Settlement delayed')
+    expect(pool.view.querySelector('#pool-amount')).toBeNull()
+    await pool.submit('View saved vault')
+    expect(pool.text()).toContain('Saved vault equity')
+    expect(pool.text()).toContain('500,000')
+    expect(pool.text()).toContain('Executor watch unconfirmed')
+    expect(pool.text()).not.toContain('Schedule reported by the pool')
+    expect(pool.text()).not.toContain('Stake ceiling')
+    expect(pool.text()).toContain('Saved draw')
+    expect(pool.button('Deposit')?.disabled).toBe(true)
+    await pool.submit('← Back to current pool')
+    expect(pool.text()).toContain('Waiting for pool funding')
+    expect(pool.text()).not.toContain('500,000')
+    const table = await mount(BeaconTableView)
+    await vi.waitFor(() => expect(table.text()).toContain('Waiting for pool funding'))
+    expect(table.text()).toContain('saved vault on Arkade')
+    expect(table.text()).not.toContain('All six games in this pool')
+    expect(table.button('Live')?.disabled).toBe(true)
+  })
+
+  it('keeps a saved transfer accessible during fresh setup', async () => {
+    api.readTable.mockResolvedValue({
+      ...ready, savedVault: 'unconfigured', admissionPause: 'recovery-only', liquidityPending: true,
+      liquidityOrder: queuedTransfer('deposit', -5),
+    })
+    const pool = await mount(BeaconPoolView)
+    await vi.waitFor(() => expect(pool.text()).toContain('Waiting for pool funding'))
+    expect(pool.button('Recover expired transfer')?.disabled).toBe(false)
+    expect(pool.view.querySelector('#pool-amount')).toBeNull()
+  })
+
   it('shows waiting for funding without fake metrics and opens on the next poll', async () => {
     api.readTable.mockResolvedValue({ ...ready, available: false, shareAssetId: '', missingSnapshot: 'unconfigured',
       navSats: 0, supply: 0n, edgeBps: 0, maxStakeSats: 0, shareLots: [] })

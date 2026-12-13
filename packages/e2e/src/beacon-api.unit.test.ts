@@ -1761,6 +1761,19 @@ describe('Beacon server lifecycle', () => {
     expect(recoverBeaconReceipt).not.toHaveBeenCalled()
   })
 
+  it('keeps polling an empty lane while the operator reviews setup', async () => {
+    jest.useFakeTimers()
+    try {
+      beacon.start()
+      await jest.advanceTimersByTimeAsync(12_000)
+      expect((await beacon.state(true)).status).toBe('unconfigured')
+      await pool.beginBootstrap(setup)
+      await pool.finishBootstrap(descriptor)
+      expect((await beacon.state(true)).status).toBe('ready')
+      expect(executeBeaconStep).not.toHaveBeenCalled()
+    } finally { beacon.stop(); jest.useRealTimers() }
+  })
+
   it('pauses only the stalled lane and renews watches while its original operation is unresolved', async () => {
     await pool.beginBootstrap(setup)
     await pool.finishBootstrap(descriptor)

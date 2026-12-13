@@ -67,9 +67,11 @@ it('preserves LP fee accounting and replays the approved native transaction afte
     const vault = createPoolGameVault(client, descriptor)
     const network = globalThis.fetch
     let serving = true
+    let reset = false
     let admissionPause: 'unsupported-proof' | 'recovery-only' | undefined
     vi.stubGlobal('fetch', (input: RequestInfo | URL, init?: RequestInit) => {
       if (!String(input).endsWith('/api/beacon')) return network(input, init)
+      if (reset) return Promise.resolve(Response.json({ status: 'unconfigured', descriptor: null, snapshot: null, recent: [] }))
       return Promise.resolve(serving ? Response.json({ descriptor, snapshot, recent: [], admissionPause }) : new Response(null, { status: 503 }))
     })
     expect((await readTable(member)).shareAssetId).toBe(descriptor.shareAssetId)
@@ -111,6 +113,13 @@ it('preserves LP fee accounting and replays the approved native transaction afte
     expect(await pendingVaultLiquidity(memberWallet, descriptor)).toBe(true)
     serving = false
     const offline = await readTable(memberWallet)
+    expect(offline.savedVault).toBe('offline')
+    reset = true
+    expect(await readTable(memberWallet)).toMatchObject({
+      savedVault: 'unconfigured', admissionPause: 'recovery-only', liquidityPending: true,
+      shareAssetId: descriptor.shareAssetId, liquidityRevision: offline.liquidityRevision,
+    })
+    reset = false
     expect(offline.liquidityPending).toBe(true)
     expect(offline.admissionPause).toBe('recovery-only')
     expect(offline.liquidityRevision).toMatch(/^[a-f0-9]{64}$/)

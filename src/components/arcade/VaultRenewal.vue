@@ -4,7 +4,7 @@
       Vault output and renewal
       <span v-if="renewal.funded && renewal.watch?.status !== 'registered'" class="renewal-warning">{{ watchLabel }}</span>
     </summary>
-    <p>Schedule reported by the pool.</p>
+    <p>{{ saved ? 'Schedule calculated from the saved vault’s indexed output.' : 'Schedule reported by the pool.' }}</p>
     <dl>
       <div>
         <dt>Vault outpoint</dt>
@@ -23,13 +23,14 @@
     </dl>
     <dl class="watch-status">
       <div>
-        <dt>Watch status reported by the pool</dt>
+        <dt>{{ saved ? 'Saved vault watch' : 'Watch status reported by the pool' }}</dt>
         <dd>{{ watchLabel }}</dd>
         <dd v-if="checkedAt">Last successful registration check at {{ checkedAt }}</dd>
       </div>
     </dl>
     <p>A registered watch can attempt renewal. Confirmation requires an indexed replacement output.</p>
-    <p v-if="times.length && renewal.watch?.status !== 'keeper-only'">
+    <p v-if="saved">The index cannot confirm whether a keeper is monitoring this vault.</p>
+    <p v-else-if="times.length && renewal.watch?.status !== 'keeper-only'">
       If Executor stops responding, the keeper can try after the priority change. It first checks that the original output is still current.
     </p>
     <p v-if="renewal.funded">Renewal carries the same draw round and stakes into a replacement output. Settlement follows its own timeline.</p>
@@ -41,7 +42,7 @@ import { computed } from 'vue'
 import { poolKeeperPriorityAt } from 'arkade-coinflip'
 import type { VaultRenewalInfo } from '@/services/beaconMarket'
 
-const props = defineProps<{ renewal: VaultRenewalInfo }>()
+const props = defineProps<{ renewal: VaultRenewalInfo; saved?: boolean }>()
 const height = new Intl.NumberFormat()
 const utc = new Intl.DateTimeFormat(undefined, {
   year: 'numeric', month: 'short', day: 'numeric',

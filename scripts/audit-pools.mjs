@@ -5,12 +5,15 @@ import { arkade, RestIndexerProvider, RestOperatorProvider } from '@arkade-os/sd
 import { PoolHeadChanged } from 'arkade-coinflip/dist/pool-activity.js'
 import { inspectPoolReadiness, inspectRetiredPool, reportedProofRejection, summarizePoolReadiness } from 'arkade-coinflip/dist/pool-readiness.js'
 import { assertRecentQuicknetCheck } from 'arkade-coinflip/dist/quicknet-check.js'
-import { inspectLiveWager } from './inspect-live-wager.mjs'
+import { inspectLiveWager, originalWager, readArchivedPrimary } from './inspect-live-wager.mjs'
 import { auditProofHistory, poolAuditRegistry } from './pool-audit-history.mjs'
 
-const original = '16c317b3ad1e2a27c5927a7353aa24338572c2eb1c834da0648861d7fd67ae1f'
 const mutinynet = JSON.parse(readFileSync(new URL('../src/services/mutinynet.json', import.meta.url), 'utf8'))
-const { values } = parseArgs({ options: { regtest: { type: 'boolean' }, check: { type: 'string' } } })
+const { values } = parseArgs({
+  options: { regtest: { type: 'boolean' }, check: { type: 'string' }, archive: { type: 'string' } },
+})
+assert(!(values.regtest && values.archive !== undefined), '--archive requires the MutinyNet audit')
+const archivedPrimary = values.archive === undefined ? undefined : readArchivedPrimary(values.archive)
 const network = values.regtest ? 'regtest' : 'mutinynet'
 let app = 'https://' + mutinynet.site
 let operator = mutinynet.operator
@@ -92,7 +95,8 @@ async function registry() {
 const initialRegistry = await registry()
 const { lanes } = initialRegistry
 assert(lanes, 'Invalid public pool registry')
-const originalTicket = values.regtest ? undefined : inspectLiveWager(original, { traceRejection: true }).catch(() => undefined)
+const originalTicket = values.regtest ? undefined :
+  inspectLiveWager(originalWager, { traceRejection: true, archivedPrimary }).catch(() => undefined)
 const [rows, ticket, proofAt] = await Promise.all([
   Promise.all(lanes.map(id => inspect(id, originalTicket).catch(() => ({ id, failure: 'unavailable' })))),
   originalTicket,
@@ -105,7 +109,11 @@ blockers.push(...(history?.blockers ?? []))
 const { indexed: primary, retired } = summary.pools.find(row => row.id === 'primary')
 if (!values.regtest) {
   if (ticket?.status === 'pending') blockers.push('original-settlement-pending')
-  if ((!primary && !retired) || !ticket || ticket.orderTxid !== original || ticket.round !== 34757129 || ticket.stakeSats !== 500 ||
+  if (ticket?.descriptorSource === 'archive' && !blockers.includes('operator-history-unconfirmed')) {
+    blockers.push('operator-history-unconfirmed')
+  }
+  if ((!primary && !retired) || !ticket || ticket.descriptorSource === 'archive' ||
+      ticket.orderTxid !== originalWager || ticket.round !== 34757129 || ticket.stakeSats !== 500 ||
       (ticket.status === 'pending' && (ticket.proof !== 'verified-from-relay' || ticket.headTxid !== primary?.head || ticket.round !== primary?.round)) ||
       (ticket.status === 'settled' && ticket.proof !== 'verified-in-settlement') ||
       !['settled', 'pending'].includes(ticket.status)) blockers.push('original-ticket-unconfirmed')

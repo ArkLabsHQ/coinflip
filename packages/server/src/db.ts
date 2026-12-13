@@ -17,12 +17,26 @@ export interface PoolStorage {
   close(): void
 }
 
+export class PrimaryDatabaseMissing extends Error {
+  readonly code = 'SQLITE_CANTOPEN'
+}
+
 export async function openPrimaryDb(previousPools = false): Promise<PoolStorage> {
   fs.mkdirSync(DATA_DIR, { recursive: true })
   const info = fs.lstatSync(DB_PATH, { throwIfNoEntry: false })
   if (info && (!info.isFile() || !info.size)) throw new Error('Existing operator database required')
-  const existing = !!info || previousPools || process.env.REQUIRE_EXISTING_WALLET === '1'
-  const storage = openDatabase(DB_PATH, existing, 'Existing operator wallet required. Check the data volume before starting.')
+  if (!info) {
+    if (['-wal', '-shm', '-journal'].some(suffix => fs.lstatSync(DB_PATH + suffix, { throwIfNoEntry: false }))) {
+      throw new PrimaryDatabaseMissing('coinflip.db is missing but SQLite sidecar files remain. Restore the original database from backup or use a separate empty volume.')
+    }
+    if (previousPools) {
+      throw new PrimaryDatabaseMissing('coinflip.db is required because existing pool data may be present. Check the volume and restore the original primary database.')
+    }
+    if (process.env.REQUIRE_EXISTING_WALLET === '1') {
+      throw new PrimaryDatabaseMissing('coinflip.db is missing and REQUIRE_EXISTING_WALLET=1. Restore the data volume. For an intentional fresh setup, use an empty volume with REQUIRE_EXISTING_WALLET=0 for the first boot.')
+    }
+  }
+  const storage = openDatabase(DB_PATH, !!info, 'Existing operator wallet required. Check the data volume before starting.')
   try {
     await migrateArcadePool(storage.executor)
     return storage

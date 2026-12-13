@@ -7,6 +7,12 @@ import { REJECTION_HISTORY_SCHEMA, readRejections, saveRejection } from './rejec
 
 export const BEACON_SCHEMA = `
 ${FINALIZATION_SCHEMA}
+CREATE TABLE IF NOT EXISTS beacon_operator_check (
+  slot INTEGER PRIMARY KEY CHECK (slot = 1),
+  id TEXT NOT NULL,
+  address TEXT NOT NULL,
+  stage TEXT NOT NULL CHECK (json_valid(stage))
+);
 CREATE TABLE IF NOT EXISTS beacon_receipts (
   order_txid TEXT PRIMARY KEY,
   txid TEXT NOT NULL,

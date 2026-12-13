@@ -80,10 +80,11 @@
         </div>
         <div v-if="status && livePaused" class="live-pause">
           <div role="status">
-            <strong>Live wagers paused</strong>
-            <p v-if="status.settlementDelayed && status.draw">All six games in this pool share one vault. Round {{ formatAmount(status.draw.round) }} still needs to settle.</p>
-            <p v-if="status.settlementDelayed && status.reason">{{ status.reason }}</p>
-            <p v-if="status.admissionPause === 'recovery-only'">This pool stays open for recovery. Unadmitted orders can be refunded after their deadline.</p>
+            <strong>{{ status.savedVault === 'unconfigured' ? 'Waiting for pool funding' : 'Live wagers paused' }}</strong>
+            <p v-if="status.savedVault">Your wallet can still check earlier wagers in the saved vault on Arkade.<template v-if="status.draw"> Round {{ formatAmount(status.draw.round) }} belongs to that vault.</template></p>
+            <p v-else-if="status.settlementDelayed && status.draw">All six games in this pool share one vault. Round {{ formatAmount(status.draw.round) }} still needs to settle.</p>
+            <p v-if="!status.savedVault && status.settlementDelayed && status.reason">{{ status.reason }}</p>
+            <p v-if="!status.savedVault && status.admissionPause === 'recovery-only'">This pool stays open for recovery. Unadmitted orders can be refunded after their deadline.</p>
             <p v-else-if="status.admissionPause === 'keeper-delayed' && !status.settlementDelayed">This pool is catching up. Wagers reopen automatically. You can still check your tickets.</p>
             <p v-else-if="status.admissionPause === 'unsupported-proof' && !status.settlementDelayed">The operator could not verify the Quicknet signature. Unadmitted orders can be refunded after their deadline.</p>
           </div>
@@ -355,7 +356,7 @@ const current = computed(() => games[game.value])
 const preferredPractice = ref<boolean>()
 const livePaused = computed(() => !!(status.value?.settlementDelayed || status.value?.admissionPause))
 const liveReady = computed(() => !!status.value?.available && !livePaused.value && !statusError.value)
-const canViewLive = computed(() => liveReady.value || !!(status.value?.settlementDelayed || status.value?.pending || ticket.value || lastReceipt.value || recovered.value || actionError.value))
+const canViewLive = computed(() => liveReady.value || !!((status.value?.settlementDelayed && !status.value.savedVault) || status.value?.pending || ticket.value || lastReceipt.value || recovered.value || actionError.value))
 const practice = computed({
   get: () => !canViewLive.value || (preferredPractice.value ?? !(status.value?.pending || ticket.value)),
   set: (value: boolean) => { preferredPractice.value = value },

@@ -207,7 +207,8 @@ it('preserves a fresh database if stopped before the first wallet connects', asy
   const runtime = await server.bootstrap()
   await runtime.stop()
   expect(create).not.toHaveBeenCalled()
-  const reopened = await storage.openPrimaryDb(true)
+  process.env.REQUIRE_EXISTING_WALLET = '1'
+  const reopened = await storage.openPrimaryDb()
   try {
     expect(await reopened.executor.get('SELECT count(*) AS wallets FROM house_wallet')).toEqual({ wallets: 1 })
   } finally { reopened.close() }
@@ -439,6 +440,25 @@ it.each([
   } finally { await runtime.stop() }
 })
 
+it('keeps vault recovery online when a saved operator check cannot be restored', async () => {
+  await seedShutdownLanes()
+  const main = await storage.openPrimaryDb()
+  try {
+    await main.executor.run("INSERT INTO beacon_operator_check VALUES(1, 'incomplete', 'check', '{}')")
+  } finally { main.close() }
+  const warning = jest.spyOn(console, 'warn').mockImplementation(() => {})
+  const runtime = await server.bootstrap()
+  try {
+    expect((await readWhenReady(runtime.api, '/api/beacon')).status).toBe(200)
+    expect(await readWhenReady(runtime.api, green + '/api/network')).toMatchObject({ status: 200, body: network })
+    expect(warning).toHaveBeenCalledWith(expect.stringContaining('Cannot restore Quicknet check'))
+    await request(runtime.admin).get('/api/admin/quicknet').expect(401)
+    await request(runtime.admin).post('/api/admin/quicknet').send({}).expect(401)
+    await request(runtime.admin).get('/api/admin/quicknet').auth(adminUser, adminPassword).expect(503)
+    await request(runtime.api).post('/api/admin/quicknet').send({}).expect(404)
+  } finally { await runtime.stop() }
+})
+
 it('retries a transient proof history read while both lanes serve their wallets', async () => {
   process.env.REQUIRE_EXISTING_WALLET = '0'
   const primary = await storage.openPrimaryDb()
@@ -560,6 +580,10 @@ it('returns unavailable health when no pool can start without creating a replace
     await request(runtime.api).get('/live').expect(204)
     await request(runtime.api).get('/health').expect(503, { status: 'unavailable' })
     await request(runtime.api).get('/api/lanes').expect(200, { lanes: ['primary'] })
+    await request(runtime.api).get('/api/beacon').expect(503, { error: 'Pool is offline' })
+    await request(runtime.admin).get('/api/admin/beacon').expect(401)
+    const admin = await request(runtime.admin).get('/api/admin/beacon').auth(adminUser, adminPassword).expect(503)
+    expect(admin.body).toEqual({ code: 'SQLITE_CANTOPEN', error: expect.stringContaining('REQUIRE_EXISTING_WALLET=1') })
     expect(existsSync(join(directory, 'coinflip.db'))).toBe(false)
     expect(opened).not.toHaveBeenCalled()
   } finally { await runtime.stop() }

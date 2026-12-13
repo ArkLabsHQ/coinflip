@@ -190,6 +190,13 @@ export class BeaconService {
     if (write) this.trackWrite(write)
   }
 
+  get checkProvider() { return this.finalizer?.provider ?? this.wallet.arkProvider }
+
+  get checkCutoff() {
+    const hold = this.admissionHold
+    return Math.max(this.proofGate?.status().lastRejectedAtMs ?? 0, hold?.held ? hold.since : 0, hold?.rejectedAt ?? 0)
+  }
+
   async resumeAdmissions(outpoint: string): Promise<boolean> {
     const { descriptor, admissionPause } = await this.state(true)
     const hold = this.admissionHold
@@ -450,7 +457,13 @@ export class BeaconService {
     this.drawAtMs = undefined
     try {
       const descriptor = await this.descriptor()
-      if (!descriptor || this.retries.spends.draining) return false
+      if (this.retries.spends.draining) return false
+      // An empty lane completes healthy polls while the operator funds a vault.
+      // Avoid showing a keeper outage on the first read after activation.
+      if (!descriptor) {
+        this.lastProgressAt = Date.now()
+        return false
+      }
       const pause = await this.admissionPause(descriptor)
       if (this.retries.spends.draining) return false
       if (this.admissionHold?.retryWrite && this.admissionHold.id === descriptor.controlAssetId) this.persistHold(this.admissionHold)

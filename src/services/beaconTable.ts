@@ -136,7 +136,7 @@ async function readWalletTable(wallet: Wallet, key: string, current: () => boole
   const pending = saved(key)?.stage.arkTxid
   const cached = localStorage.getItem(key + ':vault')
   const known = cachedVault(cached)
-  let state: PublicState, direct = false
+  let state: PublicState, savedVault: TableStatus['savedVault']
   try { state = await publicState() } catch (error) {
     if (!known) throw error
     state = { descriptor: null, snapshot: null, recent: [] }
@@ -147,8 +147,8 @@ async function readWalletTable(wallet: Wallet, key: string, current: () => boole
       (unapproved || offered?.beacon?.games !== 2 || (offered.controlAssetId !== known.controlAssetId &&
         (await pendingVaultLiquidity(wallet, known) || (await wallet.getVtxos()).some(coin =>
           coin.assets?.some(asset => asset.assetId === known.shareAssetId)))))) {
+    savedVault = offered ? 'different' : state.status === 'unconfigured' ? 'unconfigured' : 'offline'
     state = { descriptor: known, snapshot: null, recent: [] }
-    direct = true
   } else if (unapproved) {
     if (current()) table.delete(wallet)
     return projectTable(state, state.snapshot, { pending })
@@ -175,7 +175,8 @@ async function readWalletTable(wallet: Wallet, key: string, current: () => boole
     }
     funding = { fresh: coins.plainCoins.map(c => c.value), renewable: coins.renewable.map(c => c.value) }
     const request = await readLiquidityRequest(wallet, descriptor)
-    const status = projectTable(state, snapshot, { pending: saved(key)?.stage.arkTxid, shareLots, liquidityPending: !!request, direct, funding })
+    const status = projectTable(state, snapshot, { pending: saved(key)?.stage.arkTxid, shareLots, liquidityPending: !!request, direct: !!savedVault, funding })
+    if (savedVault) status.savedVault = savedVault
     status.liquidityOrder = request?.order
     status.liquidityRevision = request?.revision ?? null
     if (!current()) return status

@@ -26,6 +26,8 @@ function renewalInfo(snapshot: PoolGameSnapshot, state: PublicState): VaultRenew
 
 type ShareLot = ShareLotOutpoint & { shares: bigint; ready: boolean }
 export interface TableStatus {
+  /** The wallet reconstructed this vault from Arkade independently of the current pool. */
+  savedVault?: 'unconfigured' | 'different' | 'offline'
   receiptVault?: PoolGameDescriptor
   poolHead?: string
   renewal?: VaultRenewalInfo

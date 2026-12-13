@@ -13,9 +13,28 @@ import { describeSpend } from './signer-input.mjs'
 const policy = JSON.parse(readFileSync(new URL('../src/services/mutinynet.json', import.meta.url), 'utf8'))
 const app = 'https://' + policy.site
 const operator = policy.operator
+export const originalWager = '16c317b3ad1e2a27c5927a7353aa24338572c2eb1c834da0648861d7fd67ae1f'
 const validId = id => typeof id === 'string' && id.length === 64 && /^[a-f0-9]{64}$/.test(id)
 
 const publicData = path => readPublicJson(app + '/api/beacon' + path)
+
+function assertPinnedPrimary(descriptor) {
+  assert(descriptor?.network === 'mutinynet' &&
+    descriptor.bootstrapTxid === policy.activations.primary &&
+    typeof descriptor.operatorUrl === 'string' &&
+    descriptor.operatorUrl.replace(/\/$/, '') === operator, 'Expected the pinned MutinyNet primary vault descriptor')
+}
+
+export function readArchivedPrimary(path) {
+  let descriptor
+  try { descriptor = JSON.parse(readFileSync(path, 'utf8')) }
+  catch { throw new Error('Cannot read the archived vault descriptor JSON') }
+  assertPinnedPrimary(descriptor)
+  assert(descriptor.version === 1 && descriptor.beacon?.games === 2 &&
+    Array.isArray(descriptor.checkpointPsbts) && descriptor.checkpointPsbts.length === 2,
+  'Expected a vault descriptor with both bootstrap checkpoints')
+  return descriptor
+}
 
 async function transaction(indexer, id) {
   assert(validId(id))
@@ -134,12 +153,19 @@ async function traceSettlement(client, descriptor, head, signature, state, issue
 }
 
 /** Indexer times are Unix seconds. A proof fetched now cannot date its first publication. */
-export async function inspectLiveWager(requested, { traceRejection = false } = {}) {
-  const state = await publicData('')
-  const { descriptor } = state
-  assert.equal(descriptor?.network, 'mutinynet')
-  assert.equal(descriptor.bootstrapTxid, policy.activations.primary)
-  assert.equal(descriptor.operatorUrl.replace(/\/$/, ''), operator)
+export async function inspectLiveWager(requested, { traceRejection = false, archivedPrimary } = {}) {
+  if (archivedPrimary !== undefined) {
+    assert.equal(requested, originalWager, 'Archived inspection requires the original MutinyNet order')
+    assertPinnedPrimary(archivedPrimary)
+  }
+  let state = await publicData('').catch(error => {
+    if (archivedPrimary === undefined) throw error
+  })
+  const archived = archivedPrimary !== undefined && state?.descriptor?.bootstrapTxid !== policy.activations.primary
+  if (archived) state = { descriptor: archivedPrimary }
+  const descriptor = state?.descriptor
+  assertPinnedPrimary(descriptor)
+  const source = archived ? { descriptorSource: 'archive' } : {}
   const indexer = new RestIndexerProvider(operator)
   const orderTxid = requested?.trim().toLowerCase() || await chooseOrder(state, indexer)
   if (!orderTxid) return
@@ -150,7 +176,7 @@ export async function inspectLiveWager(requested, { traceRejection = false } = {
     await verifyPoolBootstrap(vault, descriptor, indexer)
     let evidence
     const receipt = await recoverBeaconReceipt(client, descriptor, orderTxid, undefined, observed => { evidence = observed })
-    if (receipt === 'refunded') return { orderTxid, status: 'refunded', settledAt: null }
+    if (receipt === 'refunded') return { ...source, orderTxid, status: 'refunded', settledAt: null }
     if (receipt) assert(receipt.orderTxid === orderTxid && verifyFlipReceipt(receipt), 'Invalid indexed settlement')
     // An order may still be unindexed, unadmitted or between renewal outputs.
     // Do not fabricate pending times or use the API response as proof.
@@ -161,14 +187,15 @@ export async function inspectLiveWager(requested, { traceRejection = false } = {
     const sameHead = !receipt && headTxid === state.snapshot?.outpoint.txid
     const settlementIssue = sameHead && state.snapshot.batch?.round === round ? state.settlementIssue : undefined
     let renewal, verifiedHead
-    if (sameHead) {
+    if (sameHead || (archived && !receipt)) {
       const current = await readPoolGamePosition(vault, descriptor, indexer, { includeExpired: true })
       if (current?.coin.txid === headTxid && current.coin.vout === 0 && current.state.batch?.round === round) {
         renewal = poolRenewalSchedule(poolGameSnapshot(current))
-        assert.deepEqual(poolRenewalSchedule(state.snapshot), renewal, 'Pool reported a different renewal window')
+        if (sameHead) assert.deepEqual(poolRenewalSchedule(state.snapshot), renewal, 'Pool reported a different renewal window')
         verifiedHead = current
       }
     }
+    if (archived && !receipt) assert(verifiedHead, 'Archived wager no longer matches the funded vault head')
     let draw
     let proof = receipt ? 'verified-in-settlement' : 'scheduled'
     if (!receipt && Date.now() >= drawAt * 1000) {
@@ -184,7 +211,8 @@ export async function inspectLiveWager(requested, { traceRejection = false } = {
       ? await traceSettlement(client, descriptor, verifiedHead, draw.signature, state, settlementIssue).catch(() => ({}))
       : {}
     return {
-      ...evidence, renewal, status: receipt ? 'settled' : 'pending', proof, observedAt, settlementIssue,
+      ...evidence, ...source, ...(archived && verifiedHead && { indexedEquitySats: String(verifiedHead.state.navSats) }),
+      renewal, status: receipt ? 'settled' : 'pending', proof, observedAt, settlementIssue,
       ...trace,
       ...(receipt ? {} : { pendingSinceDrawSec: observedAt >= drawAt ? observedAt - drawAt : null }),
     }

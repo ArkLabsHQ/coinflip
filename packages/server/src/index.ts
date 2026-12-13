@@ -3,8 +3,9 @@ import express from 'express'
 import cors from 'cors'
 import path from 'node:path'
 import { randomUUID } from 'node:crypto'
-import { openPrimaryDb, type PoolStorage, isLaneId, listLaneIds, openLaneDb, type SQLExecutor } from './db.js'
+import { openPrimaryDb, PrimaryDatabaseMissing, type PoolStorage, isLaneId, listLaneIds, openLaneDb, type SQLExecutor } from './db.js'
 import { openWallet, operatorUrl } from './wallet.js'
+import { createQuicknetRoutes, restoreCheckHold } from './admin/quicknet.js'
 import { adminAccess } from './admin/access.js'
 import { createAdminRoutes, dashboard } from './admin/routes.js'
 import { SQLitePoolRepository } from './pool/repository.js'
@@ -60,6 +61,7 @@ async function openPool(db: SQLExecutor, close: () => void, id: string, proofs: 
     const adapter = makePoolAdapter(wallet)
     const pool = new PoolService(repo, adapter, proofs)
     await pool.restoreStartupHolds()
+    await restoreCheckHold(wallet, db)
     const publicUrl = process.env.BEACON_EXECUTOR_URL?.trim()
     const adminUrl = process.env.BEACON_EXECUTOR_ADMIN_URL?.trim()
     if (!!publicUrl !== !!adminUrl) console.warn('Configure both Executor endpoints to delegate renewals.')
@@ -146,6 +148,7 @@ export async function bootstrap() {
     const primary = id === 'primary'
     const base = primary ? '' : '/lanes/' + id
     const web = express.Router(), ops = express.Router()
+    let startupError: PrimaryDatabaseMissing | undefined
     const ready: express.RequestHandler = (_req, res, next) => {
       if (!lifetime.signal.aborted && running.has(id)) next()
       else offline(res)
@@ -164,7 +167,11 @@ export async function bootstrap() {
     api.use(base + '/api', ready)
     api.use(base || '/', web)
     admin.get(base + '/', dashboard)
-    admin.use(base + '/api', ready)
+    admin.use(base + '/api', (req, res, next) => {
+      if (startupError && !lifetime.signal.aborted) {
+        res.status(503).set('Cache-Control', 'no-store').json({ error: startupError.message, code: startupError.code })
+      } else ready(req, res, next)
+    })
     admin.use(base || '/', ops)
     let allowNew = !discoveryFailed && !discovered.includes(id)
     let delay = 5000
@@ -178,6 +185,7 @@ export async function bootstrap() {
         opening.get(id)?.close()
         opening.delete(id)
         const storage = primary ? await openPrimaryDb(!allowNew || discovered.length > 0) : openLaneDb(id, allowNew)
+        startupError = undefined
         opening.set(id, storage)
         allowNew = false
         const lane = await openPool(storage.executor, storage.close, id, proofs, lifetime.signal)
@@ -189,6 +197,7 @@ export async function bootstrap() {
         if (!primary) web.get('/api/network', (_req, res) => { res.json(network(lane)) })
         web.use(createBeaconRoutes(lane.beacon))
         ops.use(createAdminRoutes(lane.wallet, lane.adminWork))
+        ops.use(createQuicknetRoutes(lane.wallet, storage.executor, lane.adminWork, lane.beacon))
         ops.use(createBeaconAdminRoutes(lane.pool, lane.beacon, lane.adminWork))
         running.set(id, lane)
         if (started) lane.beacon.start()
@@ -196,6 +205,7 @@ export async function bootstrap() {
         if (primary) for (const launch of newPools) launch()
       } catch (error) {
         if (lifetime.signal.aborted) return
+        startupError = error instanceof PrimaryDatabaseMissing ? error : undefined
         console.error('Pool initialization failed for', id, error)
         retries.set(id, setTimeout(() => {
           retries.delete(id)

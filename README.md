@@ -71,6 +71,10 @@ For delegated renewal, set both `BEACON_EXECUTOR_URL` and `BEACON_EXECUTOR_ADMIN
 
 Mount a dedicated persistent volume at `/app/data` to retain the vault wallet and database. Stop the previous service before running the new service against that volume. Keep the network pointed at the same Arkade operator. Startup imports active Arcade state into the current tables and keeps pre-existing database rows on disk. A configured vault keeps its original rules and share series.
 
+If `coinflip.db` disappears, check the authenticated operator console and container logs for the startup cause. Restore the original volume to reopen a funded pool with its wallet and journals. For an intentional fresh setup, mount an empty volume, set `REQUIRE_EXISTING_WALLET=0` and reload the application. Once the new unfunded wallet starts, set `REQUIRE_EXISTING_WALLET=1` and reload again to verify persistence. A missing database with existing lane directories or leftover SQLite sidecar files blocks initialization. The old vault and wagers can remain visible through Arkade even after a local reset.
+
+On the Liquidity pool page, connect the original browser wallet and select **View saved vault** to check earlier wagers and shares against the Arkade index. The page labels this vault separately from the current pool. Keep the browser wallet intact. Restore the original server volume to recover the operator key and renewal records.
+
 The [standalone receipt verifier](docs/ARCADE.md#verify-draws-without-a-wallet) checks a Quicknet draw and quoted payout in a worker. For a wager's actual settlement, use a connected wallet to replay the indexed transactions.
 
 Open **Recent plays → Your wagers** with the same wallet and browser to recheck recent settlements or refunds. The browser keeps up to 12 completed wager IDs per wallet, network and pool. The history view verifies each payment directly against Arkade and can work while the table API is offline.
@@ -81,6 +85,8 @@ The public API serves network configuration at `GET /api/network`, vault state a
 | --- | --- |
 | `GET /api/admin/beacon` | Inspect bootstrap status and vault state |
 | `POST /api/admin/beacon/bootstrap` | Create or resume an Arcade vault with the reviewed terms |
+| `GET /api/admin/quicknet` | Read the saved compatibility check and its indexed status |
+| `POST /api/admin/quicknet` | Run, retry or refund the compatibility check |
 | `GET /api/wallet` | Read the seed wallet's addresses and balance |
 | `POST /api/wallet/settle` | Settle a confirmed seed wallet deposit |
 
@@ -103,7 +109,8 @@ For a local test set `BEACON_LANES=north` when running `scripts/beacon-local.mjs
 
 1. In the private operator console, check the network and choose the initial equity. Keep at least 660 additional sats for the vault and share outputs. Starting with 155,900 to 999,500 sats of equity allows a 500-sat ticket in all six games at the fixed 20% exposure cap. The default 600,000 sats leaves room for 1,000-sat tickets.
 2. Send fresh, asset-free coins to the operator wallet. On MutinyNet, **Request test sats** sends only the wallet’s receive address and the shortfall to the test faucet. Refresh the balance before retrying a request. If you used the boarding address, wait for confirmation and select **Settle confirmed deposit**.
-3. Select **Review terms** and check the fees before selecting **Fund vault**. Bootstrap locks the asset IDs, exposure limit and payout terms for the lifetime of the vault. An interrupted setup must resume with the original terms. Never fund a replacement wallet to resume an existing vault.
-4. Confirm the console shows the expected equity and four registered Executor watches. The public pool opens automatically when the vault is ready. A healthy server alone does not mean a vault exists.
+3. On MutinyNet, select **Run Quicknet check** and confirm the 1,000-sat test from the operator wallet. After the indexed return, the console automatically uses the verified check. [Quicknet check recovery](docs/BEACON.md#mutinynet-compatibility-check)
+4. Select **Review terms** and check the fees before selecting **Fund vault**. Bootstrap locks the asset IDs, exposure limit and payout terms for the lifetime of the vault. An interrupted setup must resume with the original terms. Never fund a replacement wallet to resume an existing vault.
+5. Confirm the console shows the expected equity and four registered Executor watches. The public pool opens automatically when the vault is ready. A healthy server alone does not mean a vault exists.
 
 Run `npm run test:pool-setup` to check the operator flow in Chrome with an intercepted faucet. [Bootstrap request and liquidity terms](docs/TOKEN_VAULT.md)

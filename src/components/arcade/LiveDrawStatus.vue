@@ -1,7 +1,7 @@
 <template>
-  <section class="live-draw casino-panel" aria-label="Live draw">
+  <section class="live-draw casino-panel" :aria-label="saved ? 'Saved draw' : 'Live draw'">
     <header class="draw-header">
-      <h2>Live draw <span>Round {{ number.format(draw.round) }}</span></h2>
+      <h2>{{ saved ? 'Saved draw' : 'Live draw' }} <span>Round {{ number.format(draw.round) }}</span></h2>
       <dl class="draw-times">
         <div v-if="admission">
           <dt>Admitted</dt>
@@ -74,6 +74,7 @@ import GameIcon from './GameIcon.vue'
 import { games, menu } from './games'
 
 const props = defineProps<{
+  saved?: boolean
   draw: NonNullable<TableStatus['draw']>
   snapshot?: Pick<PoolGameSnapshot, 'phase' | 'batch' | 'navSats' | 'valueSats'>
 }>()

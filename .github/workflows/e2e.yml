@@ -65,7 +65,7 @@ jobs:
       - run: npm run contracts:check
       - run: npm run build:server
       - run: npm run test:packages:unit
-      - run: node --test scripts/test-public-read.mjs scripts/test-signer-input.mjs
+      - run: node --test scripts/test-archive-audit.mjs scripts/test-public-read.mjs scripts/test-signer-input.mjs
       - name: Discover every integration and frontend live file
         id: suites
         shell: bash

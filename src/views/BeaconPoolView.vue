@@ -2,9 +2,12 @@
   <main class="casino-content">
     <header class="casino-page-heading">
       <div>
-        <h1>Liquidity pool</h1>
+        <h1>{{ viewingSaved ? 'Saved vault' : 'Liquidity pool' }}</h1>
         <p v-if="retirement">All shares have been redeemed. You can still check receipts and recover saved transfers.</p>
+        <p v-else-if="viewingSaved">Your wallet found this vault on Arkade using its saved details. New deposits and wagers are closed.</p>
+        <p v-else-if="setupPending">The current pool has no funding yet.</p>
         <p v-else>Provide Bitcoin for live wagers and own a share of the pool.</p>
+        <button v-if="viewingSaved && setupPending" type="button" class="casino-text-button saved-return" :disabled="pending || renewing" @click="showSaved = false">← Back to current pool</button>
       </div>
       <span class="casino-tag">
         <span class="casino-dot" :class="{ 'is-live': !poolNotice && status?.available && !status.busy && !status.admissionPause }"></span>
@@ -18,18 +21,23 @@
           <h2>{{ poolNotice.title }}</h2>
           <p>{{ poolNotice.detail }}</p>
         </div>
-        <RouterLink v-if="status?.missingSnapshot === 'unconfigured' && !statusError" class="casino-link" to="/">Play practice games</RouterLink>
+        <div v-if="setupPending && status?.savedVault && !viewingSaved && !statusError" class="saved-access">
+          <h3>Previous vault</h3>
+          <p>Your wallet has a saved vault. Check its wagers and shares directly on Arkade.</p>
+          <button type="button" class="casino-secondary" @click="showSaved = true">View saved vault</button>
+        </div>
+        <RouterLink v-if="setupPending && !viewingSaved && !statusError" class="casino-link" to="/">Play practice games</RouterLink>
         <button v-else-if="poolNotice.retry" type="button" class="casino-secondary" @click="retryPool">Retry</button>
         <a v-if="recoveryReview" class="casino-link" :href="poolLink(recoveryReview.id, '/pool')">Review {{ recoveryReview.id === 'primary' ? 'Main' : recoveryReview.id }} pool →</a>
       </section>
       <div v-else-if="status" class="casino-pool-overview">
         <div class="casino-pool-hero">
-          <h2>Pool equity</h2>
+          <h2>{{ viewingSaved ? 'Saved vault equity' : 'Pool equity' }}</h2>
           <p>{{ formatAmount(status.navSats) }} <small>sats</small></p>
           <dl class="casino-board-meta">
             <div><dt>Shares issued</dt><dd>{{ formatShares(status.supply) }}</dd></div>
             <div><dt>House edge</dt><dd>{{ percentage(status.edgeBps) }}</dd></div>
-            <div><dt>Stake ceiling</dt><dd>{{ formatAmount(status.maxStakeSats) }} sats</dd></div>
+            <div v-if="!viewingSaved"><dt>Stake ceiling</dt><dd>{{ formatAmount(status.maxStakeSats) }} sats</dd></div>
           </dl>
         </div>
 
@@ -37,7 +45,7 @@
           <h2>Your position</h2>
           <p v-if="!wallet">Open your wallet to see the shares available to redeem.</p>
           <PoolPosition v-else :market="status" :format-shares="formatShares" />
-          <VaultRenewal v-if="status.renewal" :renewal="status.renewal" />
+          <VaultRenewal v-if="status.renewal" :renewal="status.renewal" :saved="viewingSaved" />
           <details class="casino-asset">
             <summary>Share token</summary>
             <div>
@@ -145,8 +153,8 @@
       </section>
     </div>
 
-    <LiveDrawStatus v-if="status?.draw && !poolNotice" :draw="status.draw" :snapshot="status.poolEvidence?.snapshot" />
-    <PoolActivity v-if="retirement || !status || status.poolHead" :retired="retirement" :head="status?.poolHead" :evidence="status?.poolEvidence" :nav-sats="status?.navSats" :supply="status?.supply" />
+    <LiveDrawStatus v-if="status?.draw && !poolNotice" :saved="viewingSaved" :draw="status.draw" :snapshot="status.poolEvidence?.snapshot" />
+    <PoolActivity v-if="!status?.savedVault && (retirement || !status || status.poolHead)" :retired="retirement" :head="status?.poolHead" :evidence="status?.poolEvidence" :nav-sats="status?.navSats" :supply="status?.supply" />
 
     <section v-if="!retirement" class="casino-ledger" aria-labelledby="pool-rules-heading">
       <div class="casino-section-heading">
@@ -302,6 +310,13 @@ const recoveryReview = computed(() => {
   if (canReviewRecovery(status.value, !!statusError.value, initialized.value, !!wallet.value)) return reviewPool()
   return undefined
 })
+const showSaved = ref(false)
+const setupPending = computed(() => status.value?.missingSnapshot === 'unconfigured' || status.value?.savedVault === 'unconfigured')
+const viewingSaved = computed(() => !!status.value?.savedVault && (!setupPending.value || showSaved.value))
+watch([owner, wallet, () => status.value?.shareAssetId, () => status.value?.savedVault], () => {
+  showSaved.value = false
+  if (review.value) setAction(!!status.value?.admissionPause)
+})
 const poolNotice = computed(() => {
   const market = status.value
   if (market?.missingSnapshot === 'recovering') {
@@ -313,8 +328,8 @@ const poolNotice = computed(() => {
   if (!market) {
     return { label: 'Connecting', title: 'Checking pool', detail: 'Reading the latest pool state.' }
   }
-  if (market.missingSnapshot === 'unconfigured') {
-    return { label: 'Setup pending', title: 'Waiting for pool funding', detail: 'Deposits and live wagers open after the first pool funding is confirmed.' }
+  if (setupPending.value && !viewingSaved.value) {
+    return { label: 'Setup pending', title: 'Waiting for pool funding', detail: 'The operator needs to verify a draw and fund the pool.' }
   }
   if (retirement.value) {
     const shares = formatShares(BigInt(retirement.value.sharesBurned))
@@ -570,6 +585,9 @@ async function submit() {
 
 <style scoped>
 .casino-controls:empty { display: none; }
+.saved-access { width: 100%; padding-top: 16px; border-top: 1px solid var(--line); }
+.saved-access h3 { font-weight: 650; }
+.saved-access button, .saved-return { margin-top: 12px; }
 .casino-pool-waiting { display: grid; align-content: start; justify-items: start; gap: 14px; }
 .casino-pool-waiting.is-full-width { grid-column: 1 / -1; }
 .casino-pool-waiting h2 { font-size: 1.23rem; font-weight: 650; letter-spacing: -.034em; }

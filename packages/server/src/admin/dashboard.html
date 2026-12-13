@@ -41,7 +41,7 @@
     .badge { border: 1px solid var(--line); border-radius: 2rem; padding: .25rem .6rem; font-size: .75rem; white-space: nowrap }
     code, samp { min-width: 0; overflow-wrap: anywhere; color: var(--muted); font-size: .78rem }
     .copy-row { margin: .25rem 0 .75rem }
-    .field-grid { display: grid; gap: .85rem; grid-template-columns: repeat(2, minmax(0, 1fr)); margin: 1rem 0 }
+    .field-grid { display: grid; align-items: end; gap: .85rem; grid-template-columns: repeat(2, minmax(0, 1fr)); margin: 1rem 0 }
     label { display: block; font-size: .9rem }
     input[type=checkbox] { width: auto; margin: 0 .4rem 0 0; accent-color: var(--accent) }
     input { width: 100%; margin-top: .3rem; padding: .55rem; background: #111713; border: 1px solid var(--line); color: inherit; border-radius: .35rem; font: inherit }
@@ -52,6 +52,12 @@
     #notice { overflow-wrap: anywhere }
     #executor-detail:empty { display: none }
     #executor-detail { display: block; margin-top: .2rem; overflow-wrap: anywhere }
+    .quicknet { margin: 1rem 0; padding: .8rem; border: 1px solid var(--line); border-radius: .55rem; background: #111713 }
+    .quicknet h3 { margin: 0; font-size: .95rem }
+    .quicknet-actions { display: flex; flex-wrap: wrap; gap: .45rem; margin-top: .65rem }
+    .quicknet details { margin-top: .75rem; font-size: .85rem }
+    .quicknet summary { color: var(--muted); cursor: pointer }
+    .quicknet[data-verified="true"] #quicknet-status { color: var(--green) }
     #admission-issue:empty, #settlement-issue:empty, #proof-recovery:empty, #settlement-attempts:empty, #rejection-history:empty { margin: 0 }
     #settlement-issue { color: #ffb6a4 }
     #notice:not(:empty) { border-left: 2px solid var(--green); padding: .45rem .7rem; margin-top: 1rem; background: var(--panel) }
@@ -82,14 +88,17 @@
         <div><dt>Beacon round</dt><dd id="round">—</dd></div>
       </dl>
       <p class="muted" id="vault-detail"></p>
+      <details id="activation" hidden>
+        <summary>Vault activation</summary>
+        <p class="muted">Public play requires this activation transaction to match the one approved in the website build.</p>
+        <code id="activation-tx"></code>
+      </details>
       <p id="settlement-issue" role="status"></p>
       <p class="muted" id="proof-recovery" role="status"></p>
       <p class="muted" id="admission-issue" role="status"></p>
       <form id="resume-admissions" hidden>
-        <label>New Quicknet check funding outpoint
-          <input name="quicknetCheck" required maxlength="75" pattern="[0-9A-Fa-f]{64}:(0|[1-9][0-9]{0,9})" placeholder="txid:vout" autocomplete="off">
-        </label>
-        <p class="muted">Use an indexed proof funded after the latest rejection and restart, within the last 15 minutes. If the rejection time was unavailable, fund the check after the pause appears. A refund cannot reopen this pool.</p>
+        <div id="resume-quicknet"></div>
+        <p class="muted">A successful check must be funded after the latest rejection and keeper restart.</p>
         <button id="resume-button" type="submit">Verify and resume wagers</button>
       </form>
       <p class="muted" id="settlement-attempts" role="status"></p>
@@ -135,18 +144,34 @@
       </div>
       <p><label><input type="checkbox" id="atomic-liquidity" name="atomicLiquidity">Batch liquidity transfers with wagers</label></p>
       <p class="muted">Uses a separate vault contract. Each batch can include one deposit or partial withdrawal. Unfilled requests can be refunded after their deadline.</p>
-      <div id="quicknet-check-field" hidden>
-        <label for="quicknet-check">Quicknet check funding outpoint</label>
-        <input id="quicknet-check" name="quicknetCheck" placeholder="txid:vout" maxlength="75"
-          pattern="[0-9A-Fa-f]{64}:(0|[1-9][0-9]{0,9})" aria-describedby="quicknet-check-help"
-          autocomplete="off" spellcheck="false" disabled>
-        <p class="muted" id="quicknet-check-help">
-          Get the dedicated test address from <code>scripts/check-quicknet-operator.mjs</code>.
-          Enter the outpoint that funded the test within the last 15 minutes.
-          CoinFlip checks that the indexed spend included a valid Quicknet proof and paid the fixed return address.
-          Refunded checks cannot be used.
-        </p>
-        <p class="muted" id="reconcile-genesis" hidden>Leave this blank to reconcile an existing transaction. If the original funding is still unconfirmed, a current check is required before sending it again.</p>
+      <div id="setup-quicknet">
+        <div id="quicknet-check-field" class="quicknet" role="region" aria-labelledby="quicknet-title" hidden>
+          <h3 id="quicknet-title">Quicknet compatibility</h3>
+          <p id="quicknet-status" role="status" aria-live="polite">Checking status…</p>
+          <p class="muted" id="quicknet-detail">The check returns 1,000 sats to the operator wallet after the signer verifies a Quicknet draw.</p>
+          <div class="quicknet-actions">
+            <button type="button" class="primary" id="quicknet-run" hidden>Run Quicknet check</button>
+            <button type="button" id="quicknet-retry" hidden>Retry check</button>
+            <button type="button" id="quicknet-refund" hidden>Refund check</button>
+            <button type="button" id="quicknet-refresh">Refresh check</button>
+          </div>
+          <details id="quicknet-receipt" hidden>
+            <summary>Check transactions</summary>
+            <p class="muted">Funding output</p>
+            <code id="quicknet-funding"></code>
+            <p class="muted" id="quicknet-return-label">Return transaction</p>
+            <code id="quicknet-return"></code>
+          </details>
+          <details id="quicknet-advanced">
+            <summary>Use an existing check</summary>
+            <label for="quicknet-check">Quicknet check funding outpoint</label>
+            <input id="quicknet-check" name="quicknetCheck" placeholder="txid:vout" maxlength="75"
+              pattern="[0-9A-Fa-f]{64}:(0|[1-9][0-9]{0,9})" aria-describedby="quicknet-check-help"
+              autocomplete="off" spellcheck="false" disabled>
+            <p class="muted" id="quicknet-check-help">Enter an outpoint funded within the last 15 minutes. CoinFlip verifies the indexed proof and its return address. Refunded checks are ineligible.</p>
+          </details>
+          <p class="muted" id="reconcile-genesis" hidden>Reconciliation can continue without another check. If the original funding must be resubmitted, a current check is required.</p>
+        </div>
       </div>
       <p class="muted" id="funding" role="status"></p>
       <p class="muted" id="capacity"></p>
@@ -158,11 +183,28 @@
 <dialog id="confirm" aria-labelledby="confirm-title">
   <h2 id="confirm-title">Confirm immutable terms</h2>
   <p id="review-summary"></p>
-  <p class="muted" id="review-quicknet" hidden>CoinFlip will verify the indexed Quicknet check before funding the vault.</p>
+  <p class="muted" id="review-quicknet" hidden>CoinFlip will verify the indexed Quicknet check before funding the vault. Public play on MutinyNet requires the new activation to be approved in the website build.</p>
   <p>Funding commits the game rules and liquidity fees. This vault’s terms cannot be edited.</p>
   <form method="dialog" class="actions">
     <button value="cancel" autofocus>Go back</button>
     <button value="approve" class="primary">Fund vault</button>
+  </form>
+</dialog>
+<dialog id="quicknet-confirm" aria-labelledby="quicknet-confirm-title">
+  <h2 id="quicknet-confirm-title">Run the Quicknet check?</h2>
+  <p>This sends 1,000 sats from the operator wallet to the test contract. A successful check returns the sats to this wallet.</p>
+  <p class="muted">If the signer rejects the proof, the funded check can be retried or refunded when its output is available.</p>
+  <form method="dialog" class="actions">
+    <button value="cancel" autofocus>Go back</button>
+    <button value="approve" class="primary">Send 1,000 sats for check</button>
+  </form>
+</dialog>
+<dialog id="quicknet-refund-confirm" aria-labelledby="quicknet-refund-title">
+  <h2 id="quicknet-refund-title">Refund the Quicknet check?</h2>
+  <p>This returns the check output to the operator wallet. Run another check to verify Quicknet before funding the vault or resuming wagers.</p>
+  <form method="dialog" class="actions">
+    <button value="cancel" autofocus>Go back</button>
+    <button value="approve" class="primary">Return sats to wallet</button>
   </form>
 </dialog>
 <script>
@@ -201,15 +243,158 @@
     disabled: 'Disabled', waiting: 'Waiting for vault setup', registering: 'Registering watches',
     registered: 'Watches registered', retrying: 'Retrying registration',
   }
+  const checkMessages = new Map([
+    ['ready', 'Ready to check the operator signer.'],
+    ['funding', 'Waiting for the check funding to appear in the index.'],
+    ['funded', 'Check funded. Retry the proof or return the sats to your wallet.'],
+    ['pending', 'Waiting for the indexed return.'],
+    ['verified', 'Quicknet verified. The indexed return is ready to use.'],
+    ['expired', 'This proof is too old for setup or recovery. Start a new check.'],
+    ['refunded', 'Check refunded. Start a new check to verify Quicknet.'],
+    ['unavailable', 'Check status is unavailable. Refresh before continuing.'],
+  ])
+  const newCheckStatuses = ['ready', 'expired', 'refunded']
+  const checkProgress = { run: 'Funding the Quicknet check…', retry: 'Retrying the funded check…', refund: 'Refunding the funded check…' }
   let state
   let wallet
   let busy = false
   let refreshing = false
   let reviewedPlan
+  let quicknet
+  let quicknetIdentity
+  let quicknetOperation
+  let readingQuicknet = false
+  let quicknetError
+  let quicknetTimer
 
   function needsQuicknetCheck() {
     return wallet?.network === 'mutinynet' && (state?.status === 'unconfigured' ||
       (state?.status === 'initializing' && state.awaitingGenesisCheck))
+  }
+
+  function quicknetContext() {
+    if (!byId('resume-admissions').hidden) return 'resume'
+    if (needsQuicknetCheck() || (wallet?.network === 'mutinynet' &&
+        state?.status === 'initializing' && state.reconcilingGenesis)) return 'setup'
+  }
+
+  function checkedOutpoint(value) {
+    const match = /^[0-9a-f]{64}:(0|[1-9][0-9]{0,9})$/i.exec(value ?? '')
+    if (match && Number(match[1]) <= 0xffffffff) return value.toLowerCase()
+  }
+
+  function verifiedOutpoint() {
+    if (quicknet?.status === 'verified' && (quicknet.expiresAt == null || quicknet.expiresAt > Date.now())) {
+      return checkedOutpoint(quicknet.outpoint)
+    }
+  }
+
+  function selectedCheck() {
+    const input = byId('quicknet-check')
+    if (!input.disabled && input.value.trim()) return checkedOutpoint(input.value.trim())
+    return verifiedOutpoint()
+  }
+
+  function renderQuicknet() {
+    const context = quicknetContext()
+    const panel = byId('quicknet-check-field')
+    const host = byId(context === 'resume' ? 'resume-quicknet' : 'setup-quicknet')
+    if (panel.parentElement !== host) host.append(panel)
+    panel.hidden = !context
+    const manual = byId('quicknet-check')
+    const advanced = byId('quicknet-advanced')
+    const identity = context && wallet?.address && context + '/' + wallet.address
+    if (identity !== quicknetIdentity) {
+      quicknetIdentity = identity
+      quicknet = undefined
+      quicknetError = undefined
+      manual.value = ''
+      advanced.open = false
+      clearTimeout(quicknetTimer)
+    }
+    panel.dataset.verified = !!verifiedOutpoint()
+    manual.disabled = !identity || !advanced.open
+    manual.required = !manual.disabled && !verifiedOutpoint() && (context === 'resume' || needsQuicknetCheck())
+    const status = quicknet?.status === 'verified' && !verifiedOutpoint() ? 'expired' : quicknet?.status
+    set('quicknet-status', checkProgress[quicknetOperation] ??
+      (readingQuicknet && !quicknet ? 'Checking status…' : checkMessages.get(status) ?? checkMessages.get('unavailable')))
+    const canRun = newCheckStatuses.includes(quicknet?.status)
+    const enough = Number.isSafeInteger(wallet?.balance.available) && wallet.balance.available >= quicknet?.amount
+    const disabled = busy || refreshing || readingQuicknet
+    const run = byId('quicknet-run')
+    run.hidden = !canRun
+    run.disabled = disabled || !enough
+    const retry = byId('quicknet-retry')
+    retry.hidden = !['funded', 'funding'].includes(quicknet?.status)
+    retry.disabled = disabled
+    const refund = byId('quicknet-refund')
+    refund.hidden = quicknet?.status !== 'funded'
+    refund.disabled = disabled
+    byId('quicknet-refresh').disabled = disabled
+    let detail = 'The check returns 1,000 sats to the operator wallet after the signer verifies a Quicknet draw.'
+    if (canRun && !enough) detail = 'Add at least 1,000 available sats to the operator wallet to run the check.'
+    if (status === 'verified' && Number.isSafeInteger(quicknet.expiresAt)) {
+      detail = '1,000 sats returned to the operator wallet. Use this check by ' +
+        new Date(quicknet.expiresAt).toLocaleTimeString() + ' local time.'
+    } else if (status === 'funded' || status === 'funding') {
+      detail = 'Retry uses the original funding transaction. It will not start a second check.'
+    }
+    set('quicknet-detail', quicknetError || quicknet?.issue || detail)
+    byId('quicknet-receipt').hidden = !checkedOutpoint(quicknet?.outpoint)
+    set('quicknet-funding', quicknet?.outpoint)
+    byId('quicknet-return-label').hidden = byId('quicknet-return').hidden = !quicknet?.txid
+    set('quicknet-return', quicknet?.txid)
+  }
+
+  function readCheck(observed) {
+    if (!checkMessages.has(observed.status) || observed.amount !== 1000 || typeof observed.revision !== 'string') {
+      throw new Error('The server returned an invalid Quicknet status.')
+    }
+    if (observed.status === 'funded' && observed.outpoint === quicknet?.outpoint && !observed.issue && quicknet?.issue) {
+      observed.issue = quicknet.issue
+    }
+    quicknet = observed
+    quicknetError = undefined
+  }
+
+  async function refreshQuicknet() {
+    if (!quicknetContext() || !wallet || readingQuicknet || busy) return
+    const identity = quicknetIdentity
+    clearTimeout(quicknetTimer)
+    readingQuicknet = true
+    updateButtons()
+    try {
+      const observed = await request('/api/admin/quicknet')
+      if (identity !== quicknetIdentity) return
+      const returned = ['verified', 'refunded', 'expired'].includes(observed.status) &&
+        ['funding', 'funded', 'pending'].includes(quicknet?.status)
+      readCheck(observed)
+      if (returned) {
+        // The wallet balance may still exclude the check while the index catches up.
+        const current = await request('/api/wallet').catch(() => undefined)
+        if (identity === quicknetIdentity && current && current.address === wallet?.address) {
+          wallet = current
+          set('available', sats(wallet.balance.available))
+        }
+      }
+    } catch (error) {
+      if (identity === quicknetIdentity) {
+        quicknet = undefined
+        quicknetError = error.message
+      }
+    } finally {
+      readingQuicknet = false
+      updateButtons()
+      if (identity !== quicknetIdentity) {
+        void refreshQuicknet()
+      } else if (quicknetContext() && ['funding', 'pending'].includes(quicknet?.status)) {
+        quicknetTimer = setTimeout(() => {
+          if (!document.hidden) void refreshQuicknet()
+        }, 5000)
+      } else if (quicknetContext() && verifiedOutpoint() && Number.isSafeInteger(quicknet.expiresAt)) {
+        quicknetTimer = setTimeout(() => { void refreshQuicknet() }, Math.min(900000, Math.max(1000, quicknet.expiresAt - Date.now())))
+      }
+    }
   }
 
   function fundingGap() {
@@ -256,13 +441,15 @@
   }
 
   function updateButtons() {
-    byId('resume-button').disabled = refreshing || busy
+    renderQuicknet()
+    byId('resume-button').disabled = refreshing || busy || !selectedCheck()
     byId('refresh').disabled = refreshing
     set('refresh', refreshing ? 'Refreshing…' : 'Refresh status')
     byId('settle').disabled = busy || refreshing || !wallet?.balance.boarding.confirmed
     const gap = fundingGap()
     const creating = state?.status === 'unconfigured'
-    byId('review').disabled = busy || refreshing || !state || (creating && gap !== 0)
+    byId('review').disabled = busy || refreshing || !state || (creating && gap !== 0) ||
+      (needsQuicknetCheck() && !selectedCheck())
     const faucet = byId('faucet')
     faucet.hidden = true
     set('funding', '')
@@ -389,6 +576,8 @@
     const snapshot = state?.snapshot
     set('vault-status', statusNames[state?.status] || 'Unavailable')
     set('vault-name', descriptor?.name)
+    byId('activation').hidden = wallet?.network !== 'mutinynet' || !/^[0-9a-f]{64}$/.test(descriptor?.bootstrapTxid)
+    set('activation-tx', descriptor?.bootstrapTxid)
     set('nav', sats(snapshot?.navSats))
     set('supply', snapshot ? (Number(snapshot.supply) / 1000000).toLocaleString(undefined, { maximumFractionDigits: 6 }) : null)
     renderExecutor(state?.executor)
@@ -423,12 +612,7 @@
     set('settlement-attempts', fundedRound ? settlementAttemptSummary(state.settlementAttempts, snapshot) : '')
     const resuming = state?.status === 'initializing'
     byId('setup').hidden = !state || !['unconfigured', 'initializing'].includes(state.status)
-    const needsCheck = needsQuicknetCheck()
-    const proof = byId('quicknet-check')
     const reconciling = resuming && wallet?.network === 'mutinynet' && state.reconcilingGenesis === true
-    proof.required = needsCheck
-    proof.disabled = !needsCheck && !reconciling
-    byId('quicknet-check-field').hidden = proof.disabled
     byId('reconcile-genesis').hidden = !reconciling
     const atomic = byId('atomic-liquidity')
     const fixed = resuming ? state.batchedLiquidity : wallet?.network === 'mutinynet' ? true : undefined
@@ -468,6 +652,7 @@
     } finally {
       refreshing = false
       render()
+      void refreshQuicknet()
     }
   }
 
@@ -486,13 +671,62 @@
       }
       busy = false
       updateButtons()
+      void refreshQuicknet()
     }
   }
+
+  function runQuicknet(operation, revision) {
+    if (busy || refreshing || readingQuicknet || !quicknetContext() || !revision || revision !== quicknet?.revision) return
+    const identity = quicknetIdentity
+    void action(async () => {
+      quicknetOperation = operation
+      quicknetError = undefined
+      renderQuicknet()
+      try {
+        const observed = await request('/api/admin/quicknet', { action: operation, revision })
+        if (identity === quicknetIdentity) readCheck(observed)
+        return ''
+      } catch (error) {
+        if (identity === quicknetIdentity) {
+          quicknet = undefined
+          quicknetError = error.message
+        }
+        throw error
+      } finally {
+        quicknetOperation = undefined
+        renderQuicknet()
+      }
+    })
+  }
+
+  for (const [operation, dialogId] of [['run', 'quicknet-confirm'], ['refund', 'quicknet-refund-confirm']]) {
+    const dialog = byId(dialogId)
+    let revision
+    byId('quicknet-' + operation).addEventListener('click', event => {
+      if (event.currentTarget.disabled || event.currentTarget.hidden) return
+      revision = quicknet?.revision
+      dialog.returnValue = 'cancel'
+      dialog.showModal()
+    })
+    dialog.addEventListener('close', () => {
+      if (dialog.returnValue === 'approve') runQuicknet(operation, revision)
+    })
+  }
+  byId('quicknet-retry').addEventListener('click', event => {
+    if (!event.currentTarget.disabled && !event.currentTarget.hidden) runQuicknet('retry', quicknet?.revision)
+  })
+  byId('quicknet-refresh').addEventListener('click', () => { void refreshQuicknet() })
+  byId('quicknet-advanced').addEventListener('toggle', updateButtons)
+  byId('quicknet-check').addEventListener('input', updateButtons)
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden && ['funding', 'pending'].includes(quicknet?.status)) void refreshQuicknet()
+  })
 
   byId('resume-admissions').addEventListener('submit', event => {
     event.preventDefault()
     if (busy || refreshing || event.currentTarget.hidden) return
-    const quicknetCheck = new FormData(event.currentTarget).get('quicknetCheck').toLowerCase()
+    const quicknetCheck = selectedCheck()
+    if (!quicknetCheck) return notice('Verify a recent Quicknet check before resuming wagers.', true)
     void action(async () => {
       await request('/api/admin/beacon/resume', { quicknetCheck })
       byId('resume-admissions').reset()
@@ -539,19 +773,15 @@
   }
   byId('plan').addEventListener('submit', event => {
     event.preventDefault()
+    if (busy || refreshing || byId('review').disabled) return
     const fields = new FormData(event.currentTarget)
     const name = fields.get('name').trim()
     if (!name) return notice('Enter a vault name.', true)
     const initialNavSats = String(Number(fields.get('initialNavSats')))
     const depositFeeBps = Number(fields.get('depositFeeBps'))
     const withdrawalFeeBps = Number(fields.get('withdrawalFeeBps'))
-    let quicknetCheck
-    const outpoint = fields.get('quicknetCheck')?.trim()
-    if (needsQuicknetCheck() || outpoint) {
-      const match = /^[0-9a-f]{64}:(0|[1-9][0-9]{0,9})$/i.exec(outpoint || '')
-      if (!match || Number(match[1]) > 0xffffffff) return notice('Enter the Quicknet check funding outpoint in txid:vout form.', true)
-      quicknetCheck = outpoint.toLowerCase()
-    }
+    const quicknetCheck = quicknetContext() === 'setup' ? selectedCheck() : undefined
+    if (needsQuicknetCheck() && !quicknetCheck) return notice('Verify a recent Quicknet check before reviewing the vault terms.', true)
     const atomic = byId('atomic-liquidity').checked
     reviewedPlan = { name, initialNavSats, beacon: { depositFeeBps, withdrawalFeeBps, games: 2,
       ...(atomic && { admissionProof: 1, atomicLiquidity: 1 }) },
@@ -565,6 +795,9 @@
   })
   byId('confirm').addEventListener('close', event => {
     if (event.currentTarget.returnValue === 'approve') {
+      if (reviewedPlan.quicknetCheck && reviewedPlan.quicknetCheck !== selectedCheck()) {
+        return notice('The Quicknet check changed. Refresh its status and review the vault terms again.', true)
+      }
       void action(async () => {
         notice('Submitting vault setup…')
         const result = await request('/api/admin/beacon/bootstrap', reviewedPlan)

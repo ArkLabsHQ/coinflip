@@ -1,0 +1,173 @@
+import { Router } from 'express'
+import { createHash } from 'node:crypto'
+import { arkade, ArkAddress, buildOffchainTx, isVtxoSpent, Transaction, type Wallet } from '@arkade-os/sdk'
+import { base64, hex } from '@scure/base'
+import { selectBeaconFunding } from 'arkade-coinflip/beacon-market'
+import { quicknetCheck } from 'arkade-coinflip/dist/quicknet-check.js'
+import {
+  poolInputPolicy, signPoolWalletStage, submitPoolWalletStage, verifyPoolWalletStage, type PoolBootstrapStage,
+} from 'arkade-coinflip/dist/pool-game-vault.js'
+import type { SQLExecutor } from '../db.js'
+import type { AdminWork } from '../shutdown.js'
+import type { BeaconService } from '../beacon/service.js'
+
+type Check = ReturnType<typeof quicknetCheck>
+type Saved = { id: string; address: string; stage: string }
+type Action = 'run' | 'retry' | 'refund'
+class CheckError extends Error {}
+
+const holds = new WeakMap<Wallet, Awaited<ReturnType<Wallet['reserveVtxos']>>>()
+function reserve(wallet: Wallet, points: PoolBootstrapStage['inputOutpoints']) {
+  const previous = holds.get(wallet)
+  if (!previous) {
+    holds.set(wallet, wallet.reserveVtxos(points))
+    return
+  }
+  if (previous.outpoints.length !== points.length || previous.outpoints.some(({ txid, vout }, i) =>
+    txid !== points[i].txid || vout !== points[i].vout)) {
+    throw new CheckError('The check funding inputs changed. Check the original volume.')
+  }
+}
+function release(wallet: Wallet) {
+  holds.get(wallet)?.release()
+  holds.delete(wallet)
+}
+function load(db: SQLExecutor) {
+  return db.get<Saved>('SELECT id, address, stage FROM beacon_operator_check WHERE slot=1')
+}
+
+export async function restoreCheckHold(wallet: Wallet, db: SQLExecutor) {
+  try {
+    const saved = await load(db)
+    if (!saved) return
+    const stage = JSON.parse(saved.stage) as PoolBootstrapStage
+    if (!stage.confirmed) reserve(wallet, stage.inputOutpoints)
+  } catch {
+    // Keep an unrelated vault's renewal and settlement running. The check
+    // must reload its saved stage and reserve the exact inputs before sending.
+    console.warn('Cannot restore Quicknet check reservations. Inspect the check in the operator console.')
+  }
+}
+
+async function prepare(wallet: Wallet, client: arkade.Arkade, check: Check, recipient: Uint8Array) {
+  const coins = await wallet.getSpendableVtxos({ requireSynced: true, withRecoverable: false, genericallySpendableOnly: true })
+  const expiry = Date.now() + (poolInputPolicy(client).minTTL + 120) * 1000
+  const inputs = selectBeaconFunding(coins.filter(c => !c.assets?.length && !isVtxoSpent(c) && !c.isSwept && !c.isUnrolled &&
+    c.expiresAtHeight === undefined && c.expiresAt && c.expiresAt.getTime() >= expiry), check.amount)
+  if (!inputs.length) throw new CheckError('The check needs 1,000 fresh, asset-free sats and spendable change. Refresh the operator wallet.')
+  const change = inputs.reduce((sum, coin) => sum + coin.value, 0) - check.amount
+  const outputs = [{ script: ArkAddress.decode(check.address).pkScript, amount: BigInt(check.amount) }]
+  if (change) outputs.push({ script: recipient, amount: BigInt(change) })
+  const built = buildOffchainTx(inputs.map(({ txid, vout, value, tapTree, forfeitTapLeafScript }) =>
+    ({ txid, vout, value, tapTree, tapLeafScript: forfeitTapLeafScript })), outputs, client.checkpoint)
+  reserve(wallet, inputs.map(({ txid, vout }) => ({ txid, vout })))
+  return signPoolWalletStage(wallet, built)
+}
+
+async function inspect(wallet: Wallet, check: Check, saved: Saved | undefined, cutoff: number) {
+  const { address, amount, round } = check
+  const view = (status: string, txid?: string, fundedAt?: number) => ({
+    address, amount, round, status, txid, fundedAt, expiresAt: fundedAt && fundedAt + 900_000,
+    outpoint: saved && saved.id + ':0',
+    revision: createHash('sha256').update(JSON.stringify([address, saved?.id, status])).digest('hex'),
+  })
+  if (!saved) return view('ready')
+  const stage = JSON.parse(saved.stage) as PoolBootstrapStage
+  const tx = Transaction.fromPSBT(base64.decode(stage.arkTx))
+  if (saved.address !== address || tx.id !== saved.id || tx.id !== stage.arkTxid ||
+      tx.getOutput(0).amount !== BigInt(amount) ||
+      hex.encode(tx.getOutput(0).script!) !== hex.encode(ArkAddress.decode(address).pkScript)) {
+    throw new CheckError('The saved check does not match this wallet and operator. Check the original volume.')
+  }
+  if (!stage.confirmed && !await verifyPoolWalletStage(wallet, stage)) return view('funding')
+  const result = await check.inspect({ txid: saved.id, vout: 0 })
+  const at = result.fundedAt
+  if (result.status === 'verified') {
+    if (at === undefined || !Number.isSafeInteger(at) || at > Date.now()) return view('pending', result.txid)
+    if (at <= cutoff || Date.now() - at > 900_000) return view('expired', result.txid, at)
+  }
+  return view(result.status, result.txid, at)
+}
+
+export function createQuicknetRoutes(wallet: Wallet, db: SQLExecutor, work: AdminWork,
+  beacon: Pick<BeaconService, 'checkProvider' | 'checkCutoff'>) {
+  const router = Router()
+  let busy = false
+  async function run(action?: Action, revision?: string) {
+    if (!['mutinynet', 'regtest'].includes(wallet.network.name ?? '')) throw new CheckError('Only MutinyNet and regtest support this check.')
+    const provider = beacon.checkProvider
+    const info = await provider.getInfo()
+    if (info.network !== wallet.network.name) throw new CheckError('Wallet and operator networks differ.')
+    const client = await arkade.Arkade.connect({ arkade: { getInfo: async () => info,
+      submitTx: provider.submitTx.bind(provider), finalizeTx: provider.finalizeTx.bind(provider) },
+      indexer: wallet.indexerProvider, network: wallet.network })
+    try {
+      const recipient = ArkAddress.decode(await wallet.getAddress()).pkScript
+      const check = quicknetCheck(client, hex.encode(recipient))
+      let saved = await load(db)
+      const read = () => inspect(wallet, check, saved, beacon.checkCutoff)
+      const current = await read()
+      if (!action) return current
+      if (current.revision !== revision) throw new CheckError('This check has changed. Refresh before confirming.')
+      if (action === 'run') {
+        if (!['ready', 'expired', 'refunded'].includes(current.status)) throw new CheckError('Finish the existing check first.')
+        if (holds.has(wallet)) throw new CheckError('The previous check still has reserved inputs. Refresh its status.')
+        try {
+          const stage = await prepare(wallet, client, check, recipient)
+          const next = await db.get<Saved>(`INSERT INTO beacon_operator_check(slot,id,address,stage) VALUES (1,?,?,?)
+            ON CONFLICT(slot) DO UPDATE SET id=excluded.id, address=excluded.address, stage=excluded.stage
+            WHERE beacon_operator_check.id=? RETURNING id,address,stage`,
+          [stage.arkTxid, check.address, JSON.stringify(stage), saved?.id ?? null])
+          if (!next) throw new CheckError('Another check was started. Refresh status.')
+          saved = next
+        } catch (error) { release(wallet); throw error }
+      } else if (current.status !== 'funded' && !(action === 'retry' && current.status === 'funding')) {
+        throw new CheckError('Refresh and wait for an unspent check output.')
+      }
+      if (!saved) throw new CheckError('No check funding to resume.')
+      const { id } = saved
+      const stage = JSON.parse(saved.stage) as PoolBootstrapStage
+      if (!stage.confirmed) {
+        reserve(wallet, stage.inputOutpoints)
+        await submitPoolWalletStage(wallet, stage, async next => {
+          const updated = await db.get<Saved>('UPDATE beacon_operator_check SET stage=? WHERE slot=1 AND id=? RETURNING id,address,stage',
+            [JSON.stringify(next), id])
+          if (!updated) throw new CheckError('The saved funding changed. Refresh the check.')
+          saved = updated
+        })
+      }
+      release(wallet)
+      let issue: string | undefined
+      try {
+        await check.submit({ txid: id, vout: 0 }, action === 'refund' ? 'refund' : 'check')
+      } catch {
+        issue = action === 'refund' ? 'Refund not confirmed. Refresh to check the original output.'
+          : 'The operator did not confirm the proof. Retry this check or refund the same 1,000 sats.'
+      }
+      const result = await read()
+      return result.status === 'funded' && issue ? { ...result, issue } : result
+    } finally { await client.dispose() }
+  }
+
+  const endpoint = '/api/admin/quicknet'
+  router.get(endpoint, work.handle(async (_req, res) => {
+    res.set('Cache-Control', 'no-store')
+    try { res.json(await run()) }
+    catch (error) { res.status(503).json({ error: error instanceof CheckError ? error.message : 'Cannot verify the check status. Refresh shortly.' }) }
+  }))
+  router.post(endpoint, work.handle(async (req, res) => {
+    res.set('Cache-Control', 'no-store')
+    if (!req.is('application/json')) { res.status(415).json({ error: 'JSON required.' }); return }
+    const { action, revision } = req.body ?? {}
+    if (!['run', 'retry', 'refund'].includes(action) || typeof revision !== 'string' || !/^[a-f0-9]{64}$/.test(revision) ||
+        Object.keys(req.body).length !== 2) { res.status(400).json({ error: 'Invalid check request.' }); return }
+    if (busy) { res.status(409).json({ error: 'A check is already in progress.' }); return }
+    busy = true
+    try { res.json(await run(action, revision)) }
+    catch (error) {
+      if (error instanceof CheckError) res.status(409).json({ error: error.message })
+      else res.status(503).json({ error: 'Check incomplete. Refresh to recover the original funding before retrying.' })
+    } finally { busy = false }
+  }))
+  return router
+}

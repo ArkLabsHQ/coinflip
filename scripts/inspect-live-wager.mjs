@@ -46,7 +46,7 @@ async function chooseOrder(state, indexer) {
 
 async function reconstructRejection(client, descriptor, current, signature, reported) {
   const { builder } = buildBeaconSettlement(client, descriptor, current, signature)
-  const { arkTx } = await builder.build()
+  const { arkTx, checkpoints } = await builder.build()
   const candidateTxid = arkTx.id
   assert(validId(candidateTxid), 'Invalid reconstructed settlement ID')
   let operatorEvidence = 'unavailable'
@@ -84,7 +84,23 @@ async function reconstructRejection(client, descriptor, current, signature, repo
     startMs > 0 && endMs >= startMs && endMs <= 8.64e15
     ? { key: 'ark_txid=' + candidateTxid, from: new Date(startMs).toISOString(), to: new Date(endMs).toISOString() }
     : undefined
-  return { candidateTxid, operatorEvidence, emulationContext, settlementProgram, failedCheck, logLookup }
+  // Compare reconstructed PSBTs with the actual submitTx arguments. The
+  // operator's reply covers only the Ark PSBT, never a signer-side checkpoint.
+  const sent = reported?.submission
+  let submission
+  if (failedCheck && checkpoints.length === 1 && validId(sent?.arkPsbtSha256) &&
+      validId(sent?.checkpointPsbtSha256) && ['identical', 'different'].includes(sent?.operatorEcho)) {
+    const compare = (tx, observed) => {
+      const rebuilt = createHash('sha256').update(tx.toPSBT()).digest('hex')
+      return { rebuilt, observed, identical: rebuilt === observed }
+    }
+    submission = {
+      ark: compare(arkTx, sent.arkPsbtSha256),
+      checkpoint: compare(checkpoints[0], sent.checkpointPsbtSha256),
+      operatorEcho: sent.operatorEcho,
+    }
+  }
+  return { candidateTxid, operatorEvidence, emulationContext, settlementProgram, failedCheck, logLookup, submission }
 }
 
 /** Indexer times are Unix seconds. A proof fetched now cannot date its first publication. */

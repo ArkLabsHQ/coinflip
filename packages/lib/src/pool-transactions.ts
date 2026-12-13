@@ -9,12 +9,31 @@ export function createPoolTransactionReader(indexer: Pick<IndexerProvider, 'getV
   }, tx => tx.id, 24)
 }
 
+const orderPageSize = 32
+const recoveryWindowSize = 4
+type OrderIndexer = Pick<IndexerProvider, 'getVirtualTxs'>
+const recoveryPhases = new WeakMap<OrderIndexer, Map<string, number>>()
+
+function nextRecoveryWindow(indexer: OrderIndexer, queue: string) {
+  let phases = recoveryPhases.get(indexer)
+  if (!phases) recoveryPhases.set(indexer, phases = new Map())
+  const start = phases.get(queue) ?? 0
+  // Bound memory if a long-lived indexer sees many temporary pools.
+  phases.delete(queue)
+  if (phases.size >= 256) phases.delete(phases.keys().next().value!)
+  phases.set(queue, (start + recoveryWindowSize) % orderPageSize)
+  return start
+}
+
 /**
  * Discovery only. A source that the index cannot return stays queued. Never infer
  * a refund, fill or absence of a spend from this reader's partial results.
  * Receipt, renewal and settlement verification use the strict reader above.
  */
-export function createOrderSourceReader(indexer: Pick<IndexerProvider, 'getVirtualTxs'>): TxidBatchReader<Transaction> {
+export function createOrderSourceReader(indexer: OrderIndexer, queue: string): TxidBatchReader<Transaction> {
+  // Stable positions are covered in eight scans. Every page within the scan
+  // uses the same window, regardless of which requests complete first.
+  const window = nextRecoveryWindow(indexer, queue)
   const page = async (ids: string[]): Promise<Transaction[]> => {
     const { txs } = await indexer.getVirtualTxs(ids)
     const expected = new Set(ids)
@@ -31,19 +50,31 @@ export function createOrderSourceReader(indexer: Pick<IndexerProvider, 'getVirtu
     try { return await page(ids) } catch { /* isolate a refused source below */ }
     const found: Transaction[] = []
     let failed = ids
-    // Follow at most one failed half. A whole-page outage costs at most two
-    // extra reads, and one bad source costs at most 11 reads for 32 orders.
+    // A single refused source still costs at most 11 reads per full page.
     while (failed.length > 1) {
       const middle = Math.ceil(failed.length / 2)
       const halves = [failed.slice(0, middle), failed.slice(middle)]
       const [left, right] = await Promise.allSettled(halves.map(page))
       if (left.status === 'fulfilled') found.push(...left.value)
       if (right.status === 'fulfilled') found.push(...right.value)
-      if (left.status === right.status) break
+      if (left.status === 'fulfilled' && right.status === 'fulfilled') break
+      if (left.status === 'rejected' && right.status === 'rejected') {
+        // Retry only unresolved IDs in this window. A refused singleton
+        // has already been tested and needs no second request.
+        const unresolved = new Set(halves.filter(half => half.length > 1).flat())
+        // Wrap a short final page without wasting turns on nonexistent slots.
+        const start = window % (Math.ceil(ids.length / recoveryWindowSize) * recoveryWindowSize)
+        const retry = ids.slice(start, start + recoveryWindowSize).filter(id => unresolved.has(id))
+        for (let i = 0; i < retry.length; i += 2) {
+          const rows = await Promise.allSettled(retry.slice(i, i + 2).map(id => page([id])))
+          for (const row of rows) if (row.status === 'fulfilled') found.push(...row.value)
+        }
+        break
+      }
       failed = halves[left.status === 'rejected' ? 0 : 1]
     }
     return found
-  }, tx => tx.id, 32, 2)
+  }, tx => tx.id, orderPageSize, 2)
 }
 
 type SpendIndex = Pick<IndexerProvider, 'getVtxos' | 'getVirtualTxs'>

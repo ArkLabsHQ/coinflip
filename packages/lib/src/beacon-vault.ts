@@ -86,7 +86,7 @@ async function chooseOrders(client: Client, descriptor: PoolGameDescriptor, navS
   let expired: BeaconOrder | undefined
   async function* pages() {
     const seen = new Set<string>()
-    for await (const orders of orderPages(client, descriptor, MAX_BATCH)) {
+    for await (const orders of orderPages(client, descriptor, 'admission', MAX_BATCH)) {
       expired ??= orders.find(order => refundable(order, retries))
       yield wagerCandidates(orders, descriptor, minTTL, seen, retries)
     }
@@ -155,13 +155,14 @@ function packet(tx: Transaction, type: number) {
 }
 // Fetch the ordered coin metadata once. Source transactions are substantially larger
 // and are only needed for the pages the caller actually inspects.
-async function* orderPages(client: Client, descriptor: PoolGameDescriptor, firstPageSize = 32) {
+async function* orderPages(client: Client, descriptor: PoolGameDescriptor,
+  purpose: 'admission' | 'discovery' | 'refund', firstPageSize = 32) {
   const script = hex.encode(beaconOrderContract(client, descriptor).pkScript)
   const coins = await getAllNormalizedVtxos(index(client), [script], { spendableOnly: true })
   const candidates = coins.filter(c => c.vout === 0 && /^[a-f0-9]{64}$/.test(c.txid) && !c.assets?.length && !isVtxoSpent(c) &&
     !c.isSwept && !c.isUnrolled && c.value >= MIN_STAKE && c.value <= 1_000_000)
     .sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime() || a.txid.localeCompare(b.txid))
-  const read = createOrderSourceReader(index(client))
+  const read = createOrderSourceReader(index(client), `wager-${purpose}:${script}`)
   for (let i = 0; i < candidates.length;) {
     const group = candidates.slice(i, i + (i === 0 ? firstPageSize : 32))
     i += group.length
@@ -183,12 +184,12 @@ async function* orderPages(client: Client, descriptor: PoolGameDescriptor, first
 
 export async function discoverBeaconOrders(client: Client, descriptor: PoolGameDescriptor): Promise<BeaconOrder[]> {
   const found: BeaconOrder[] = []
-  for await (const orders of orderPages(client, descriptor)) found.push(...orders)
+  for await (const orders of orderPages(client, descriptor, 'discovery')) found.push(...orders)
   return found
 }
 
 async function firstRefund(client: Client, descriptor: PoolGameDescriptor, retries?: BeaconOrderRetries) {
-  for await (const orders of orderPages(client, descriptor)) {
+  for await (const orders of orderPages(client, descriptor, 'refund')) {
     const expired = orders.find(order => refundable(order, retries))
     if (expired) return expired
   }

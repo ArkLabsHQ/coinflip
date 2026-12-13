@@ -7,6 +7,7 @@ import { isRecoveryOnlyVault, poolKeeperPriorityAt, poolRenewalSchedule, WATCH_R
 import { canReplayRejectedBatch } from 'arkade-coinflip/dist/pool-protocol.js'
 import type { OperatorProofGate } from './operator-proof.js'
 import { BeaconOrderRetries, executeBeaconStep, refundNextBeaconOrder, recoverCheckedAdmission, recoverIndexedBeaconBatch, recoverRetiredBeaconBatch, settlementDelayed, type BeaconSettlementAttempt, type FlipReceipt } from 'arkade-coinflip/dist/beacon-vault.js'
+import { observeKeeperSubmissions } from 'arkade-coinflip/dist/beacon-recovery.js'
 import { registerBeaconRenewals, type BeaconExecutorConfig } from 'arkade-coinflip/dist/beacon-executor.js'
 import { TABLE_RESPONSE_TIMEOUT_MS, INDEX_RESPONSE_TIMEOUT_MS, PoolReads } from '../pool/reads.js'
 import type { PoolAdapter } from '../pool/adapter.js'
@@ -99,7 +100,8 @@ export class BeaconService {
       getVirtualTxs: (ids, opts) => reads.run('transactions', () => provider.getVirtualTxs(ids, opts)),
     }
     this.clients[scope] ??= this.connecting.run(scope, () => arkade.Arkade.connect({
-      arkade: this.wallet.arkProvider, indexer, network: this.wallet.network,
+      arkade: scope === 'keeper' ? observeKeeperSubmissions(this.wallet.arkProvider) : this.wallet.arkProvider,
+      indexer, network: this.wallet.network,
     })).catch(error => {
       delete this.clients[scope]
       throw error

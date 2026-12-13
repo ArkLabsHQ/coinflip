@@ -1,10 +1,61 @@
-import { ArkError, Extension, Transaction, type arkade } from '@arkade-os/sdk'
+import { ArkError, Extension, Transaction, type Wallet, type arkade } from '@arkade-os/sdk'
+import { sha256 } from '@scure/btc-signer/utils.js'
 import { base64, hex } from '@scure/base'
 import { QUICKNET } from '@arkade-os/spellbook/quicknet'
 import { KeeperSpendMonitor } from './beacon-submit'
 import { compareEmulationContext } from './beacon-emulation'
 
+export interface SubmissionDigests {
+  arkPsbtSha256: string
+  checkpointPsbtSha256: string
+  operatorEcho: 'identical' | 'different'
+}
+
+type KeeperProvider = Pick<Wallet['arkProvider'], 'getInfo' | 'submitTx' | 'finalizeTx'>
+type Observed = { candidateTxid: string; digests: SubmissionDigests }
+const observed = new WeakMap<ArkError, Observed | null>()
+
+function recordSubmission(error: unknown, tx: string, checkpoint?: string) {
+  if (!(error instanceof ArkError) || error.name !== 'INVALID_ARK_PSBT' || !unsupportedQuicknet(error)) return
+  // The rejection object must identify one request, even with concurrent keepers.
+  const ambiguous = observed.has(error)
+  observed.set(error, null)
+  const reply = error.metadata?.tx
+  if (ambiguous || !checkpoint || typeof reply !== 'string' || !reply.length ||
+      tx.length > 262144 || checkpoint.length > 262144 || reply.length > 262144) return
+  const bytes = base64.decode(tx), previous = base64.decode(checkpoint)
+  const ark = Transaction.fromPSBT(bytes), source = Transaction.fromPSBT(previous)
+  if (ark.inputsLength !== 1 || source.inputsLength !== 1) return
+  const input = ark.getInput(0)
+  if (input.index !== 0 || !input.txid || hex.encode(input.txid) !== source.id) return
+  const arkPsbtSha256 = hex.encode(sha256(bytes))
+  observed.set(error, { candidateTxid: ark.id, digests: {
+    arkPsbtSha256, checkpointPsbtSha256: hex.encode(sha256(previous)),
+    operatorEcho: hex.encode(sha256(base64.decode(reply))) === arkPsbtSha256 ? 'identical' : 'different',
+  } })
+}
+
+/** Observe exactly what the SDK hands the keeper's provider. It can add witness
+ * fields after build(). No interception of wallet requests or second submission. */
+export function observeKeeperSubmissions(provider: KeeperProvider): KeeperProvider {
+  return {
+    getInfo: (...args) => provider.getInfo(...args),
+    finalizeTx: (...args) => provider.finalizeTx(...args),
+    async submitTx(tx, checkpoints) {
+      const checkpoint = checkpoints.length === 1 ? checkpoints[0] : undefined
+      try {
+        return await provider.submitTx(tx, checkpoints)
+      } catch (error) {
+        try { recordSubmission(error, tx, checkpoint) }
+        catch { /* Diagnostic failures must preserve the original rejection. */ }
+        throw error
+      }
+    },
+  }
+}
+
 export interface RejectedSettlement {
+  submission?: SubmissionDigests
   candidateTxid: string
   operatorEvidence: 'matched' | 'mismatch' | 'unavailable'
   emulationContext?: ReturnType<typeof compareEmulationContext>
@@ -74,6 +125,8 @@ export async function rejectedSettlement(builder: Pick<arkade.ArkadeTransactionB
       const matched: RejectedSettlement = { candidateTxid, operatorEvidence: 'matched', emulationContext }
       const entry = emulationContext === 'matched' && Extension.fromTx(arkTx).getEmulatorPacket()?.entries[0]
       if (entry && entry.vin === 0 && quicknetCheckAt(entry.script, position, 'settle')) {
+        const sent = error instanceof ArkError ? observed.get(error) : undefined
+        if (sent?.candidateTxid === candidateTxid) matched.submission = sent.digests
         matched.failedCheck = { input: 0, script: 1, position, opcode: 'OP_CHECKSIGFROMSTACK' }
       }
       return matched

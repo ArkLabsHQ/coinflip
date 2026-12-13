@@ -484,6 +484,36 @@ it('settles six arcade games, isolates a stalled batch and recovers its original
     expect((await head(queuedHead.coin)).state).toEqual(queuedHead.state)
 
     let spareJournal: PoolBootstrapJournal | undefined
+    // Check the actual SDK -> provider payload, independently of another builder.build().
+    // No bytes from the checkpoint or operator error should reach the public state.
+    const traced = new BeaconService(founder, {
+      bootstrap: async () => ({ status: 'ready', descriptor_json: JSON.stringify(descriptor), request_json: '{}', journal_json: null, error: null }),
+      activeRenewal: async () => undefined,
+    }, makePoolAdapter(founder), {
+      receipt: async () => undefined, recent: async () => [], save: async () => {}, proofStore,
+    }, async () => {})
+    const digest = (encoded: string) => createHash('sha256').update(base64.decode(encoded)).digest('hex')
+    const rejected = jest.spyOn(founder.arkProvider, 'submitTx').mockImplementationOnce(async tx => {
+      throw new ArkError(1, rejection, 'INVALID_ARK_PSBT', { tx })
+    })
+    try {
+      await expect(traced.tick()).rejects.toThrow('unsupported pubkey scheme')
+      expect(rejected).toHaveBeenCalledTimes(1)
+      const [sent, checkpoints] = rejected.mock.calls[0]
+      expect(checkpoints).toHaveLength(1)
+      const state = await traced.state(true)
+      expect(state.rejectedSettlement?.submission).toEqual({
+        arkPsbtSha256: digest(sent), checkpointPsbtSha256: digest(checkpoints[0]), operatorEcho: 'identical',
+      })
+      expect(JSON.stringify(state)).not.toContain(sent)
+      expect(JSON.stringify(state)).not.toContain(checkpoints[0])
+      expect(state.rejectedSettlement?.candidateTxid).toBe(rejectedId)
+      expect(state.snapshot?.outpoint.txid).toBe(queuedHead.coin.txid)
+    } finally {
+      rejected.mockRestore()
+      await traced.shutdown()
+    }
+
     const { descriptor: spare, snapshot: spareGenesis } = await bootstrapPool(spareFounder, {
       name: 'Independent arcade regtest vault', network: 'regtest', operatorUrl: url, initialNavSats: String(spareNav),
       operatorFeeBps: 0, minHouseEdgeBps: edgeBps, maxStakeBps: exposureBps,

@@ -39,7 +39,7 @@
     dd { margin: .25rem 0 0; overflow-wrap: anywhere; font-variant-numeric: tabular-nums }
     .amount { color: var(--green); font-weight: 700 }
     .badge { border: 1px solid var(--line); border-radius: 2rem; padding: .25rem .6rem; font-size: .75rem; white-space: nowrap }
-    code { min-width: 0; overflow-wrap: anywhere; color: var(--muted); font-size: .78rem }
+    code, samp { min-width: 0; overflow-wrap: anywhere; color: var(--muted); font-size: .78rem }
     .copy-row { margin: .25rem 0 .75rem }
     .field-grid { display: grid; gap: .85rem; grid-template-columns: repeat(2, minmax(0, 1fr)); margin: 1rem 0 }
     label { display: block; font-size: .9rem }
@@ -97,6 +97,12 @@
         <summary>Locate the rejected transaction in signer logs</summary>
         <p id="verification-step" class="muted"></p>
         <code id="verification-key"></code>
+        <div id="submitted-psbts" hidden>
+          <p class="muted" id="operator-echo"></p>
+          <p>Submitted Ark PSBT · SHA-256<br><samp id="ark-digest"></samp></p>
+          <p>Submitted checkpoint · SHA-256<br><samp id="checkpoint-digest"></samp></p>
+          <p class="muted">These hashes cover the keeper’s outgoing request. Compare them with the signer’s input for the same attempt.</p>
+        </div>
       </details>
     </section>
     <section aria-labelledby="wallet-title">
@@ -304,6 +310,15 @@
         '. The keeper sent this request between ' + new Date(startMs).toISOString() + ' and ' + new Date(endMs).toISOString() + '.'
       : '')
     set('verification-key', matched ? 'ark_txid=' + candidateTxid : '')
+    const { arkPsbtSha256, checkpointPsbtSha256, operatorEcho } = rejection?.submission ?? {}
+    const show = matched && [arkPsbtSha256, checkpointPsbtSha256].every(hash =>
+      typeof hash === 'string' && /^[a-f0-9]{64}$/.test(hash)) && ['identical', 'different'].includes(operatorEcho)
+    byId('submitted-psbts').hidden = !show
+    set('ark-digest', show ? arkPsbtSha256 : '')
+    set('checkpoint-digest', show ? checkpointPsbtSha256 : '')
+    set('operator-echo', !show ? '' : operatorEcho === 'identical'
+      ? 'The operator returned the identical Ark PSBT.'
+      : 'The operator returned a different Ark PSBT for the same transaction. Compare the PSBT fields.')
   }
 
   function settlementAttemptSummary(attempts, snapshot) {

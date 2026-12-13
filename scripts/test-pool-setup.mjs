@@ -125,9 +125,28 @@ try {
   assert.match(await trace.innerText(), /OP_CHECKSIGFROMSTACK, byte 425/)
   assert.match(await trace.innerText(), /2026-12-13T02:08:49.247Z/)
   assert.equal(await trace.locator('code').innerText(), 'ark_txid=' + rejection.candidateTxid)
+  const digests = trace.locator('#submitted-psbts')
+  assert.equal(await digests.isVisible(), false)
+  const submission = { arkPsbtSha256: 'a'.repeat(64), checkpointPsbtSha256: 'b'.repeat(64), operatorEcho: 'identical' }
+  state.rejectedSettlement = { ...rejection, submission }
+  await refreshStatus()
+  assert.match(await digests.innerText(), /identical Ark PSBT/)
+  assert.equal(await trace.locator('#ark-digest').innerText(), submission.arkPsbtSha256)
+  assert.equal(await trace.locator('#checkpoint-digest').innerText(), submission.checkpointPsbtSha256)
+  assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth))
+  state.rejectedSettlement.submission = { ...submission, operatorEcho: 'different' }
+  await refreshStatus()
+  assert.match(await digests.innerText(), /different Ark PSBT/)
+  for (const change of [{ operatorEcho: 'na' }, { arkPsbtSha256: 'untrusted' }, { checkpointPsbtSha256: null }]) {
+    state.rejectedSettlement.submission = { ...submission, ...change }
+    await refreshStatus()
+    assert.equal(await digests.isVisible(), false)
+    assert.equal(await trace.locator('#ark-digest').textContent(), '')
+    assert.equal(await trace.locator('#checkpoint-digest').textContent(), '')
+  }
   for (const change of [{ operatorEvidence: 'mismatch' }, { emulationContext: 'unavailable' },
     { failedCheck: { ...rejection.failedCheck, input: 1 } }, { attemptWindow: { startMs: 10, endMs: 3 } }]) {
-    state.rejectedSettlement = { ...rejection, ...change }
+    state.rejectedSettlement = { ...rejection, submission, ...change }
     await refreshStatus()
     assert.equal(await trace.isVisible(), false)
     assert.equal(await trace.locator('code').textContent(), '')

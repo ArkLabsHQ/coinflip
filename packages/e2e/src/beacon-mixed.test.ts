@@ -119,8 +119,8 @@ it('commits LP deposits and withdrawals with wagers, leaves rejected requests re
     // A provider can reject an entire page when one of the source rows is unavailable.
     // The healthy deposit still participates in this real mixed admission.
     const sources = keeper.indexer!.getVirtualTxs.bind(keeper.indexer!)
-    const unreadable = (id: string) => jest.spyOn(keeper.indexer!, 'getVirtualTxs').mockImplementation((ids, opts) => {
-      if (ids.includes(id)) return Promise.reject(new Error('Source temporarily unavailable'))
+    const unreadable = (...missing: string[]) => jest.spyOn(keeper.indexer!, 'getVirtualTxs').mockImplementation((ids, opts) => {
+      if (missing.some(id => ids.includes(id))) return Promise.reject(new Error('Source temporarily unavailable'))
       return sources(ids, opts)
     })
     const blockedDeposit = unreadable(badId)
@@ -244,7 +244,7 @@ it('commits LP deposits and withdrawals with wagers, leaves rejected requests re
     expect(wagerOnly.state.navSats).toBe(lpOnly.state.navSats)
     const lastIdle = await settle(wagerOnly, [singlePlayer])
     const backlog = []
-    for (const side of ['heads', 'tails'] as const) {
+    for (const side of ['heads', 'tails', 'heads'] as const) {
       backlog.push(await stageBeaconOrder(player, playerClient, descriptor, 500, side, async () => {}, 4))
     }
     const tickets = await Promise.all(backlog.map(order))
@@ -257,12 +257,15 @@ it('commits LP deposits and withdrawals with wagers, leaves rejected requests re
       await slow
       return [pendingWithdrawal]
     })
-    const blockedTicket = unreadable(backlog[0])
+    const ordered = (await discoverBeaconOrders(keeper, descriptor)).map(item => item.coin.txid)
+    expect(ordered.slice().sort()).toEqual(backlog.slice().sort())
+    // Both halves of this page fail. Only the middle request is readable.
+    const blockedTicket = unreadable(ordered[0], ordered[2])
     const firstReturn = await cleanup().finally(() => blockedTicket.mockRestore())
     expect(firstReturn.action).toBe('refunded')
     expect((await vtxo(firstReturn.txid!, 0)).value).toBe(500)
-    expect(isVtxoSpent(await vtxo(backlog[0], 0))).toBe(false)
-    expect((await vtxo(backlog[1], 0)).arkTxId).toBe(firstReturn.txid)
+    for (const id of [ordered[0], ordered[2]]) expect(isVtxoSpent(await vtxo(id, 0))).toBe(false)
+    expect((await vtxo(ordered[1], 0)).arkTxId).toBe(firstReturn.txid)
     release()
     await sleep(20)
     const returned = await cleanup()
@@ -275,7 +278,9 @@ it('commits LP deposits and withdrawals with wagers, leaves rejected requests re
     expect(back.value).toBe(paid.value)
     const secondReturn = await cleanup()
     expect(secondReturn.action).toBe('refunded')
-    expect(new Set([firstReturn.txid, returned.txid, secondReturn.txid]).size).toBe(3)
+    const lastReturn = await cleanup()
+    expect(lastReturn.action).toBe('refunded')
+    expect(new Set([firstReturn.txid, returned.txid, secondReturn.txid, lastReturn.txid]).size).toBe(4)
     for (const ticket of backlog) expect(await recoverBeaconReceipt(playerClient, descriptor, ticket)).toBe('refunded')
     expect((await head(lastIdle.coin)).state).toEqual(lastIdle.state)
     expect(await recoverLiquidityOutcome(keeper, descriptor, queued)).toMatchObject({

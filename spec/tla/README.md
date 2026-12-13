@@ -12,6 +12,7 @@ Run `npm run test:models` with Node 22+ and Java 21. It runs the same checks as 
 | [OrderRecovery](OrderRecovery.md) | 305,008 | Wallet crash and resume, delayed acknowledgments, stale and incomplete index results, refund or fill, explicit withdrawal collection. |
 | [LiquidityBatch](LiquidityBatch.md) | 56 | One LP and up to two wagers. Check minimum returns, fees, share supply, owner, exposure after the LP change and conservation across settlement. |
 | [RefundScheduling](RefundScheduling.tla) | 162 | An expired wager and an LP request can both progress during continuous LP fills, retirement, maintenance, recovery or a proof failure. |
+| [SourceDiscovery](SourceDiscovery.tla) | 116,736 | Independent queues recover a readable target despite persistent failures in both halves of a 32-row page. |
 | [RenewalWindow](RenewalWindow.tla) | 345 | Executor handoff, unresolved registration, keeper priority and a conflicting renewal under a time-based expiry. |
 | [PoolRenewal](PoolRenewal.tla) | 70 | Journal persistence, sponsor hold and competing claims on the same head. |
 
@@ -60,16 +61,32 @@ The progress check assumes eventual access to each exact proof, eventual operato
 | Modeled action or fault | Implementation and limit |
 | --- | --- |
 | `Foreground`, `Pulse`, `Scan` | `BeaconService.start` and `supervise`. A pulse represents one unit of elapsed time. Two pulses allow a check. The model omits the faster follow-up after a successful refund. `Clock` resets the timer on every foreground fill. `Cancel` discards a pending scan. Each can starve an order indefinitely. |
-| `LoseRead` | [Order discovery](../../packages/lib/src/pool-transactions.ts) isolates one unreadable source within a page. `Page` models a rejected neighbour losing the whole page on every scan. The model assumes eventual visibility of the target row and at most two dropped reads. Two failed halves are deferred together. |
+| `LoseRead` | [Order discovery](../../packages/lib/src/pool-transactions.ts) isolates one unreadable source within a page. `Page` models a rejected neighbour losing the whole page on every scan. The model assumes eventual visibility of the target row and at most two dropped reads. The separate source discovery model checks progress when both halves fail. |
 | `Dispatch` | [Refund selection](../../packages/lib/src/beacon-vault.ts) alternates classes when both are eligible. `Fairness` gives wagers every turn. `Recovery` overlooks LPs on a paused or retired vault. |
 
 The schedule assumes a running service, advancing time, eventual timer and dispatch turns, and a working submission path. Each target is at the front of its eligible class. The model does not bound wait times for arbitrary arrivals, multiple permanently unreadable neighbours, unknown spends or an indefinitely unavailable index.
+
+### When more than one source is unavailable
+
+[Discovery](../../packages/lib/src/pool-transactions.ts) reads an ordinary page once. A failed page splits in half. If both halves fail, following only one side can hide a readable order forever. The reader reserves a different four-position window on each scan and retries only unresolved IDs in that window. It avoids retrying failed singletons. The [two-page test](../../packages/e2e/src/order-sources.unit.test.ts) covers concurrent reads, phase wrap and full outages. A [funded regression](../../packages/e2e/src/beacon-mixed.test.ts) refunds the middle of three tickets while the provider refuses both neighbours. Both remaining tickets recover once their sources are available again.
+
+```mermaid
+stateDiagram-v2
+  Idle --> ScanReserved: BeginScan reserves one window per queue
+  ScanReserved --> Idle: ReadCleanPage returns readable sources
+  ScanReserved --> Idle: ReadSplitPage checks up to four positions
+  ScanReserved --> Idle: DropRead leaves the order pending
+```
+
+The model has two queues, eight windows and up to two dropped responses. Either the page is clean or rows 1 and 17 stay unavailable. The target ranges across the readable positions. With fair scans and completed responses, both queues eventually discover the target. Sharing a cursor lets one queue repeatedly consume the other queue’s window. Disabling rotation or fallback also breaks progress. The other mutations check the probe budget, false acceptance and permanent loss of the index.
+
+This guarantee concerns discovery alone. Admission and refunds still need their own checks. It assumes stable positions, recurring scans of that page and retained per-queue cursors. A restart or eviction from the 256-entry per-indexer cache resets that cursor. Ordering changes and early exits from selection can change which positions a scan reaches. The model abstracts bisection and does not specify a real-time deadline.
 
 **Renewal.** Executor gets the first window. A clear watch permits fallback ten minutes later. Pending or unknown watches give way after another ten minutes. The keeper must re-read the same outpoint and expiry. The model allows a competing Executor completion between observation and claim. It assumes one final supervisor inspection and a response before cutoff, an available sponsor and a functioning renewal path. The `Late` and `Operator` configurations show expiry when those assumptions fail. A registered watch alone guarantees nothing. [Keeper tests](../../packages/e2e/src/beacon-api.unit.test.ts) exercise unresolved watches, restart and independent maintenance during blocked settlement.
 
 ## Wider checks
 
-With the TLA+ skill runner, use `node <runner> sim spec/tla/<name> --cfg <name>_Sim.cfg --num 20000 --depth 100 --seed <seed>`. Seeds for CasinoProgress, RenewalWindow and RefundScheduling are 34757129, 425 and 46. These runs examined 2,070,230, 389,174 and 382,722 simulation states respectively. For a shortest safety failure use `node <runner> trace spec/tla/CasinoProgress --cfg CasinoProgress_Regress.cfg`. A changed guard should include its counterexample and a matching test against the owning code.
+With the TLA+ skill runner, use `node <runner> sim spec/tla/<name> --cfg <name>_Sim.cfg --num 20000 --depth 100 --seed <seed>`. Seeds for CasinoProgress, RenewalWindow, RefundScheduling and SourceDiscovery are 34757129, 425, 46 and 425. These runs examined 2,070,230, 389,174, 382,722 and 2,000,062 simulation states respectively. For a shortest safety failure use `node <runner> trace spec/tla/CasinoProgress --cfg CasinoProgress_Regress.cfg`. A changed guard should include its counterexample and a matching test against the owning code.
 
 ## Durable renewal of the pool head
 

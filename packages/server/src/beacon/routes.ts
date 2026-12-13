@@ -1,4 +1,4 @@
-import { Router } from 'express'
+import { Router, type RequestHandler } from 'express'
 import { AdminWork } from '../shutdown.js'
 import { createDuelRoutes } from './duels.js'
 import { PoolError, type PoolService } from '../pool/service.js'
@@ -34,7 +34,12 @@ export function createBeaconRoutes(beacon: Pick<BeaconService, 'state' | 'receip
       res.status(503).json({ error: 'Pool retirement has not been verified' })
     }
   })
-  router.get('/api/beacon/receipts/:orderTxid', async (req, res) => {
+  router.get('/api/beacon/receipts/:orderTxid', createReceiptRoute(id => beacon.receipt(id)))
+  return router
+}
+
+export function createReceiptRoute(lookup: BeaconService['receipt']): RequestHandler<{ orderTxid: string }> {
+  return async (req, res) => {
     res.set('Cache-Control', 'no-store')
     const orderTxid = req.params.orderTxid
     if (!/^[\da-f]{64}$/i.test(orderTxid)) {
@@ -42,12 +47,11 @@ export function createBeaconRoutes(beacon: Pick<BeaconService, 'state' | 'receip
       return
     }
     try {
-      res.json(await waitForRead(beacon.receipt(orderTxid.toLowerCase()), INDEX_RESPONSE_TIMEOUT_MS))
+      res.json(await waitForRead(lookup(orderTxid.toLowerCase()), INDEX_RESPONSE_TIMEOUT_MS))
     } catch {
       res.status(503).json({ error: 'Receipt lookup is unavailable' })
     }
-  })
-  return router
+  }
 }
 
 export function createBeaconAdminRoutes(pool: Pick<PoolService, 'bootstrap' | 'bootstrapStatus'> & Partial<Pick<PoolService, 'awaitingGenesisCheck'>>, beacon: Pick<BeaconService, 'state' | 'executorStatus' | 'proofRecovery' | 'settlementAttempts' | 'resumeAdmissions'>,

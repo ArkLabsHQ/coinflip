@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { effectScope, nextTick, shallowRef } from 'vue'
 import type { BeaconReceiptEvidence, FlipReceipt } from 'arkade-coinflip/beacon-vault'
 import type { TableStatus } from '@/services/beaconMarket'
+import type { SettledReceiptLookup } from '@/services/beaconReceiptLookup'
 import { requestSettlementCheck } from '@/services/poolCheck'
 import { useSettlementCheck } from './useSettlementCheck'
 
@@ -20,6 +21,25 @@ const start = () => {
 afterEach(() => vi.resetAllMocks())
 
 describe('Guest settlement replay', () => {
+  it('uses the saved vault only for the looked-up receipt while table metadata is absent', async () => {
+    const scope = effectScope()
+    const vault = { controlAssetId: 'c'.repeat(68) } as NonNullable<TableStatus['receiptVault']>
+    const lookup = shallowRef<SettledReceiptLookup>({ status: 'settled', receipt, receiptVault: vault })
+    const status = shallowRef<TableStatus>()
+    const { verifyProof, proofResult } = scope.run(() => useSettlementCheck(shallowRef(null), status, lookup))!
+    await verifyProof({ ...receipt })
+    expect(run).not.toHaveBeenCalled()
+    expect(proofResult.value?.label).toContain('unavailable')
+    await verifyProof(receipt)
+    expect(run).toHaveBeenLastCalledWith(vault, receipt, expect.any(Function))
+    const active = { ...vault, controlAssetId: 'e'.repeat(68) }
+    status.value = { receiptVault: active } as TableStatus
+    await nextTick()
+    await verifyProof(receipt)
+    expect(run).toHaveBeenLastCalledWith(active, receipt, expect.any(Function))
+    scope.stop()
+  })
+
   it('keeps the replay across head updates but cancels it on a vault change', async () => {
     const stop = vi.fn()
     run.mockReturnValue(stop)

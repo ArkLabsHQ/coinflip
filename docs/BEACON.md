@@ -16,6 +16,14 @@ CoinFlip treats a MutinyNet vault without checked admission as recovery only, ev
 
 To check which CoinFlip build is serving a request, compare the `X-CoinFlip-Build` header from `GET /health` with `node packages/server/scripts/build-fingerprint.cjs --print` after building the repository. The digest covers compiled server and library code, the operator dashboard and contract artifacts. It identifies the application build only. The operator’s signer requires separate evidence.
 
+## Checking a receipt while the pool wallet is offline
+
+Use the original pool’s `GET /api/beacon/receipts/:orderTxid` link during startup or between wallet retries. Once that pool’s database opens, the server can check a saved receipt against the order ID, settlement ID, round, slot, house edge, Quicknet signature and payout rules. A saved receipt includes the public vault descriptor in `receiptVault`. A guest can select **Verify settlement** to check the indexed transaction and its outputs. The displayed draw payout alone does not establish payment.
+
+For a missing receipt the server can read the configured Arkade index without a wallet. It verifies the vault activation and replays the original order, including any renewals. A pending response requires indexed admission evidence. The server attaches a saved draw proof only when it verifies for that round. If the record is invalid or the index cannot establish a result, the lookup returns HTTP 503. Keep the original order ID and retry.
+
+The fallback cannot fund, sign, settle, refund or update the database. It leaves the pool offline for play, liquidity and administration. During shutdown the fallback also closes.
+
 ## Keeping a draw through a restart
 
 During a planned shutdown the server stops accepting new work. Each keeper has up to five seconds to finish work already in progress, including a submitted settlement, its indexed result and pending receipt or rejection writes. Keepers do this in parallel. The server waits for HTTP shutdown and tracks operator requests through completion even if the browser disconnects.

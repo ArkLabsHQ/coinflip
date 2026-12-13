@@ -9,6 +9,7 @@ import BeaconTableView from './BeaconTableView.vue'
 import BeaconPoolView from './BeaconPoolView.vue'
 import { observePoolOperator, otherPoolsKey, type OtherPools } from '@/services/otherPools'
 import type { TableStatus } from '@/services/beaconTable'
+import mutinynet from '@/services/mutinynet.json'
 
 const api = vi.hoisted(() => ({
   readTable: vi.fn(),
@@ -23,8 +24,10 @@ const api = vi.hoisted(() => ({
   resumeLiquidity: vi.fn(),
 }))
 const retirementCheck = vi.hoisted(() => vi.fn())
+const settlementCheck = vi.hoisted(() => vi.fn())
 vi.mock('@/services/poolCheck', async importOriginal => ({
   ...await importOriginal<typeof import('@/services/poolCheck')>(), requestRetiredPoolCheck: retirementCheck,
+  requestSettlementCheck: settlementCheck,
 }))
 const retiredPool = {
   initialSupply: '100000000000', initialSats: '100000', depositsSats: '0', withdrawalsSats: '99510', feesSats: '0',
@@ -66,6 +69,12 @@ function guestPool(id: string, navSats = 100_000, operatorUrl = 'http://operator
       beacon: { games: 2, admissionProof: 1, depositFeeBps: 50, withdrawalFeeBps: 75 },
     },
   } satisfies TableStatus
+}
+const offlineReceiptVault = {
+  ...guestPool('primary').receiptVault, network: 'mutinynet', operatorUrl: mutinynet.operator,
+  bootstrapTxid: mutinynet.activations.primary, operatorPubkey: 'e'.repeat(64),
+  operatorPayoutPkScript: '5120' + 'f'.repeat(64), controlAssetId: 'aa'.repeat(32) + '0000',
+  shareAssetId: 'aa'.repeat(32) + '0100', checkpointPsbts: ['cHNidP8=', 'cHNidP9='],
 }
 let ownerId = 0
 let cleanups: (() => void)[] = []
@@ -737,6 +746,45 @@ describe('Beacon casino', () => {
     await table.submit('Verify settlement')
     await vi.waitFor(() => expect(table.text()).toContain('does not match an indexed settlement'))
   })
+
+  it('lets a guest verify the exact saved receipt while the table is unavailable', async () => {
+    api.readTable.mockRejectedValue(new Error('The beacon table is offline.'))
+    const receipt = verifiedDraw
+    const fetch = vi.fn(async () => Response.json({ status: 'settled', receipt, receiptVault: offlineReceiptVault }))
+    vi.stubGlobal('fetch', fetch)
+    settlementCheck.mockReturnValue(vi.fn())
+    const table = await mount(BeaconTableView, false, '/#receipt/' + receipt.orderTxid)
+    await vi.waitFor(() => expect(table.text()).toContain('Draw verified. Open the receipt to check settlement.'))
+    expect(table.text()).toContain('Live table unavailable')
+    expect(table.view.querySelector('.casino-receipt-payout small')?.textContent).toBe('Draw payout')
+    expect(table.text()).not.toContain('Verified the signature, ticket, draw and settlement outputs.')
+    await table.submit('Verify settlement')
+    expect(settlementCheck).toHaveBeenCalledExactlyOnceWith(offlineReceiptVault, receipt, expect.any(Function))
+    const done = settlementCheck.mock.calls[0][2]
+    done({ orderTxid: receipt.orderTxid, settlementTxid: receipt.txid })
+    await nextTick()
+    expect(table.text()).toContain('Verified the signature, ticket, draw and settlement outputs.')
+    expect(table.view.querySelector('.casino-receipt-payout small')?.textContent).toBe('Payout')
+    await table.router.push('/#receipt/' + 'a'.repeat(64))
+    await vi.waitFor(() => expect(table.text()).not.toContain('Verified the signature, ticket, draw and settlement outputs.'))
+    done({ orderTxid: receipt.orderTxid, settlementTxid: receipt.txid })
+    await nextTick()
+    expect(table.text()).not.toContain('Verified the signature, ticket, draw and settlement outputs.')
+    expect(api.playTable).not.toHaveBeenCalled()
+  })
+
+  it.each([{ bootstrapTxid: 'd'.repeat(64) }, { operatorUrl: 'https://other.invalid' }, { minHouseEdgeBps: 0 }])(
+    'keeps the draw when an offline receipt supplies incompatible vault metadata %j', async patch => {
+      api.readTable.mockRejectedValue(new Error('The beacon table is offline.'))
+      const receipt = verifiedDraw
+      vi.stubGlobal('fetch', async () => Response.json({ status: 'settled', receipt, receiptVault: { ...offlineReceiptVault, ...patch } }))
+      const table = await mount(BeaconTableView, false, '/#receipt/' + receipt.orderTxid)
+      await vi.waitFor(() => expect(table.text()).toContain('Draw verified. Open the receipt to check settlement.'))
+      await table.submit('Verify settlement')
+      expect(settlementCheck).not.toHaveBeenCalled()
+      expect(table.text()).toContain('Settlement verification is unavailable.')
+    },
+  )
 
   it('resumes a pending wager and keeps new purchases disabled until the order clears', async () => {
     api.readTable.mockResolvedValue({ ...ready, pending: 'waiting-order' })

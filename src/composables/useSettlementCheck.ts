@@ -2,7 +2,7 @@ import { onScopeDispose, shallowRef, watch, type Ref } from 'vue'
 import type { Wallet } from '@arkade-os/sdk'
 import { sameFlipReceipt, type FlipReceipt } from 'arkade-coinflip/beacon-market'
 import type { BeaconReceiptEvidence } from 'arkade-coinflip/beacon-vault'
-import { lookupBeaconReceipt } from '@/services/beaconReceiptLookup'
+import { lookupBeaconReceipt, type SettledReceiptLookup } from '@/services/beaconReceiptLookup'
 import { requestSettlementCheck } from '@/services/poolCheck'
 import type { TableStatus } from '@/services/beaconMarket'
 
@@ -17,7 +17,7 @@ const verified = 'Verified the signature, ticket, draw and settlement outputs.'
 const mismatch = 'The receipt does not match an indexed settlement.'
 const unavailable = 'The draw matches. Settlement verification is unavailable. Try again.'
 
-export function useSettlementCheck(wallet: Ref<Wallet | null>, status: Ref<TableStatus | undefined>) {
+export function useSettlementCheck(wallet: Ref<Wallet | null>, status: Ref<TableStatus | undefined>, lookup?: Ref<SettledReceiptLookup | undefined>) {
   const proofResult = shallowRef<Check>()
   let cancel: (() => void) | undefined
   function resetProof() {
@@ -42,7 +42,8 @@ export function useSettlementCheck(wallet: Ref<Wallet | null>, status: Ref<Table
     }
     const connected = wallet.value
     if (!connected) {
-      const descriptor = status.value?.receiptVault
+      const saved = lookup?.value
+      const descriptor = status.value?.receiptVault ?? (saved?.receipt === receipt ? saved.receiptVault : undefined)
       if (!descriptor) return finish(unavailable)
       cancel = requestSettlementCheck(descriptor, receipt, result => {
         if (result === 'unavailable') finish(unavailable)

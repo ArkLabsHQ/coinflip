@@ -1,3 +1,4 @@
+import { readIndexedReceipt, type BeaconReceiptState } from './receipt.js'
 import { arkade, type Wallet } from '@arkade-os/sdk'
 import { QUICKNET, verifyStoredQuicknetProof, type QuicknetProofRecord } from '@arkade-os/spellbook/quicknet'
 import { assertRecentQuicknetCheck, type AdmissionRecovery } from 'arkade-coinflip/dist/quicknet-check.js'
@@ -5,7 +6,7 @@ import { readPoolActivity, readRetiredPoolActivity } from 'arkade-coinflip/dist/
 import { isRecoveryOnlyVault, poolKeeperPriorityAt, poolRenewalSchedule, WATCH_REFRESH_MS, type PoolRenewalWatch, type PoolGameDescriptor, type PoolGameSnapshot } from 'arkade-coinflip'
 import { canReplayRejectedBatch } from 'arkade-coinflip/dist/pool-protocol.js'
 import type { OperatorProofGate } from './operator-proof.js'
-import { BeaconOrderRetries, executeBeaconStep, refundNextBeaconOrder, recoverCheckedAdmission, recoverIndexedBeaconBatch, recoverRetiredBeaconBatch, recoverBeaconReceipt, settlementDelayed, type BeaconAdmission, type BeaconReceiptEvidence, type BeaconSettlementAttempt, type FlipReceipt } from 'arkade-coinflip/dist/beacon-vault.js'
+import { BeaconOrderRetries, executeBeaconStep, refundNextBeaconOrder, recoverCheckedAdmission, recoverIndexedBeaconBatch, recoverRetiredBeaconBatch, settlementDelayed, type BeaconSettlementAttempt, type FlipReceipt } from 'arkade-coinflip/dist/beacon-vault.js'
 import { registerBeaconRenewals, type BeaconExecutorConfig } from 'arkade-coinflip/dist/beacon-executor.js'
 import { TABLE_RESPONSE_TIMEOUT_MS, INDEX_RESPONSE_TIMEOUT_MS, PoolReads } from '../pool/reads.js'
 import type { PoolAdapter } from '../pool/adapter.js'
@@ -31,10 +32,7 @@ export interface BeaconPublicState {
   error?: string
 }
 
-export type BeaconReceiptState =
-  | { status: 'settled'; receipt: FlipReceipt }
-  | { status: 'pending'; admission?: BeaconAdmission; timeline?: Pick<BeaconReceiptEvidence, 'orderedAt' | 'admittedAt' | 'headTxid'> & { drawProof?: QuicknetProofRecord } }
-  | { status: 'refunded' }
+export type { BeaconReceiptState } from './receipt.js'
 
 export class BeaconService {
   private readonly clients: Partial<Record<'keeper' | 'guest', Promise<arkade.Arkade>>> = {}
@@ -295,22 +293,7 @@ export class BeaconService {
   private async recoverReceipt(orderTxid: string): Promise<BeaconReceiptState> {
     const descriptor = await this.descriptor()
     if (!descriptor) return { status: 'pending' }
-    let admission: BeaconAdmission | undefined
-    let evidence: BeaconReceiptEvidence | undefined
-    const recovered = await recoverBeaconReceipt(await this.connect('guest'), descriptor, orderTxid, event => {
-      if (event.admission?.orderTxid === orderTxid) admission = event.admission
-    }, observed => {
-      if (observed.orderTxid === orderTxid && !observed.settlementTxid) evidence = observed
-    })
-    if (!recovered) {
-      if (evidence && admission && evidence.round === admission.round && evidence.slot === admission.slot) {
-        const { orderedAt, admittedAt, headTxid } = evidence
-        return { status: 'pending', admission, timeline: { orderedAt, admittedAt, headTxid, drawProof: this.drawProof(headTxid, admission.round) } }
-      }
-      return { status: 'pending', admission }
-    }
-    if (recovered === 'refunded') return { status: 'refunded' }
-    return { status: 'settled', receipt: recovered }
+    return readIndexedReceipt(await this.connect('guest'), descriptor, orderTxid, (id, round) => this.drawProof(id, round))
   }
 
   private async renewalBusy(observer?: AbortSignal): Promise<boolean> {

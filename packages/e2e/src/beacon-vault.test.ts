@@ -1,13 +1,17 @@
+import Database from 'better-sqlite3'
+import { BEACON_SCHEMA, POOL_SCHEMA } from 'arkade-coinflip-server'
+import { OfflineReceipts } from 'arkade-coinflip-server/dist/beacon/offline-receipts.js'
 import { arkade, SingleKey, type Wallet } from '@arkade-os/sdk'
 import { bootstrapPool, createPoolGameVault, readPoolGamePosition, renewPool, type PoolBootstrapJournal, type PoolRenewalJournal } from 'arkade-coinflip/dist/pool-game-vault'
 import { buildBeaconAdmission, buildBeaconSettlement, discoverBeaconOrders, executeBeaconStep, recoverBeaconReceipt, refundExpiredBeaconOrder, stageBeaconOrder, verifyFlipReceipt } from 'arkade-coinflip/dist/beacon-vault'
-import { futureRound, timeOfRound } from 'arkade-coinflip/dist/beacon'
+import { QUICKNET, fetchRound, futureRound, timeOfRound } from 'arkade-coinflip/dist/beacon'
 import { waitForIndexedResult, waitForVaultHead } from './test-helpers/await-beacon-index'
 import { createTestWallet, fundWallet, regtest, sleep } from './helpers'
 
 it('settles independent funded tickets with one Quicknet proof, replays receipts and refunds an unfilled order', async () => {
   const url = regtest.ark
   expect(['localhost', '127.0.0.1', '[::1]']).toContain(new URL(url).hostname)
+  const store = new Database(':memory:')
   const wallets: Wallet[] = []
   const clients: arkade.Arkade[] = []
   try {
@@ -25,6 +29,12 @@ it('settles independent funded tickets with one Quicknet proof, replays receipts
       name: 'Quicknet regtest', network: 'regtest', operatorUrl: url, initialNavSats: '100000',
       operatorFeeBps: 0, minHouseEdgeBps: 100, maxStakeBps: 2000, beacon: { games: 2, depositFeeBps: 25, withdrawalFeeBps: 25 },
     }, { load: async () => journal, save: async j => { journal = structuredClone(j) } })
+    store.exec(POOL_SCHEMA).exec(BEACON_SCHEMA)
+    store.prepare("INSERT INTO arcade_bootstrap(id, status, descriptor_json, request_json, created_at) VALUES(1, 'ready', ?, '{}', 0)").run(JSON.stringify(descriptor))
+    const history = new OfflineReceipts(url)
+    const offline = (order: string) => history.lookup({
+      get: async <T>(sql: string, params: unknown[] = []) => store.prepare(sql).get(...params) as T | undefined,
+    }, order)
     const vault = createPoolGameVault(keeper, descriptor)
     const head = (expected: { txid: string; vout: number }) =>
       waitForVaultHead(() => readPoolGamePosition(vault, descriptor, founder.indexerProvider), expected)
@@ -70,6 +80,16 @@ it('settles independent funded tickets with one Quicknet proof, replays receipts
     expect((await executeBeaconStep(keeper, recovery, unavailable)).action).toBe('refunded')
     expect(await receiptFor(keeper, queued)).toBe('refunded')
     expect((await head(fundedOutpoint)).state.batch).toEqual(accepted.state.batch)
+    const round = accepted.state.batch!.round
+    const { signature } = await fetchRound(round, { retryNotFound: true })
+    const saveProof = store.prepare('INSERT OR REPLACE INTO beacon_proof VALUES(1,1,?,?,?)')
+    saveProof.run(QUICKNET.chainHash, round, '00'.repeat(48))
+    const pending = await offline(ids[0])
+    expect(pending.status === 'pending' && pending.timeline?.drawProof).toBeUndefined()
+    saveProof.run(QUICKNET.chainHash, round, signature)
+    await expect(offline(ids[0])).resolves.toMatchObject({ status: 'pending',
+      admission: { orderTxid: ids[0], round }, timeline: { headTxid: fundedOutpoint.txid,
+        drawProof: { version: 1, chainHash: QUICKNET.chainHash, round, signature } } })
     await expect(executeBeaconStep(keeper, descriptor, unavailable)).rejects.toThrow(/No verified Quicknet proof/)
     const result = await executeBeaconStep(keeper, recovery)
     expect(result.action).toBe('settled')
@@ -104,6 +124,7 @@ it('settles independent funded tickets with one Quicknet proof, replays receipts
       } finally { spy.mockRestore() }
     }
     const current = await head({ txid: result.txid!, vout: 0 })
+    await expect(offline(ids[0])).resolves.toEqual({ status: 'settled', receipt: result.receipts!.find(r => r.orderTxid === ids[0]), receiptVault: descriptor })
     expect(current.state.navSats).toBe(108500n - result.receipts!.reduce((n, r) => n + BigInt(r.payoutSats), 0n))
     expect(current.state.supply).toBe(idle.state.supply)
     const unfilled = await stageBeaconOrder(a, clients[1], descriptor, 1000, 'heads', async () => {}, 4)
@@ -111,8 +132,11 @@ it('settles independent funded tickets with one Quicknet proof, replays receipts
     await sleep(5000)
     expect((await executeBeaconStep(keeper, recovery)).action).toBe('refunded')
     expect(await receiptFor(keeper, unfilled)).toBe('refunded')
+    await expect(offline(unfilled)).resolves.toEqual({ status: 'refunded' })
+    expect(store.prepare('SELECT * FROM beacon_receipts').all()).toEqual([])
     expect((await head(current.coin)).coin.txid).toBe(current.coin.txid)
   } finally {
+    store.close()
     for (const client of clients) client.dispose()
     for (const wallet of wallets) await wallet.dispose()
   }

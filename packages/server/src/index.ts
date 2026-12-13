@@ -12,7 +12,8 @@ import { makePoolAdapter } from './pool/adapter.js'
 import { SQLiteBeaconReceipts } from './beacon/repository.js'
 import { OperatorProofGate } from './beacon/operator-proof.js'
 import { BeaconService } from './beacon/service.js'
-import { createBeaconRoutes, createBeaconAdminRoutes } from './beacon/routes.js'
+import { OfflineReceipts } from './beacon/offline-receipts.js'
+import { createBeaconRoutes, createBeaconAdminRoutes, createReceiptRoute } from './beacon/routes.js'
 import { AdminWork, createProcessShutdown } from './shutdown.js'
 import { buildFingerprint } from './build-fingerprint.js'
 
@@ -88,6 +89,7 @@ export async function bootstrap() {
   const ids = ['primary', ...new Set([...discovered, ...requested].sort())]
   const proofs = new OperatorProofGate(ids, discoveryFailed)
   const running = new Map<string, Lane>()
+  const opening = new Map<string, PoolStorage>()
   const pending = new Set<Promise<void>>()
   const retries = new Map<string, NodeJS.Timeout>()
   const lifetime = new AbortController()
@@ -136,6 +138,17 @@ export async function bootstrap() {
       if (!lifetime.signal.aborted && running.has(id)) next()
       else offline(res)
     }
+    const history = new OfflineReceipts(operatorUrl)
+    const lookup = createReceiptRoute(async orderTxid => {
+      const storage = opening.get(id)
+      if (!storage) throw new Error('Pool is offline')
+      return history.lookup(storage.executor, orderTxid)
+    })
+    api.get<{ orderTxid: string }>(base + '/api/beacon/receipts/:orderTxid', (req, res, next) => {
+      if (lifetime.signal.aborted) return offline(res)
+      if (running.has(id)) return next()
+      return lookup(req, res, next)
+    })
     api.use(base + '/api', ready)
     api.use(base || '/', web)
     admin.get(base + '/', dashboard)
@@ -149,11 +162,14 @@ export async function bootstrap() {
       void job.finally(() => pending.delete(job))
     }
     const initialize = async () => {
-      let storage: PoolStorage | undefined
       try {
-        storage = primary ? await openPrimaryDb(!allowNew || discovered.length > 0) : openLaneDb(id, allowNew)
+        opening.get(id)?.close()
+        opening.delete(id)
+        const storage = primary ? await openPrimaryDb(!allowNew || discovered.length > 0) : openLaneDb(id, allowNew)
+        opening.set(id, storage)
         allowNew = false
         const lane = await openPool(storage.executor, storage.close, id, proofs, lifetime.signal)
+        opening.delete(id)
         if (lifetime.signal.aborted) {
           await dispose(lane)
           return
@@ -167,7 +183,6 @@ export async function bootstrap() {
         console.log('Pool online', id, lane.wallet.network.name)
         if (primary) for (const launch of newPools) launch()
       } catch (error) {
-        storage?.close()
         if (lifetime.signal.aborted) return
         console.error('Pool initialization failed for', id, error)
         retries.set(id, setTimeout(() => {
@@ -204,6 +219,8 @@ export async function bootstrap() {
         await dispose(lane)
       })
       return shutdown = Promise.allSettled([...pending, ...lanes, requestsClosed]).then(results => {
+        for (const storage of opening.values()) storage.close()
+        opening.clear()
         const failed = results.find(result => result.status === 'rejected')
         if (failed) throw failed.reason
       })

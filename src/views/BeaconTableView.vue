@@ -220,7 +220,10 @@
             <GameIcon :game="iconOf(item)" />
             <span><strong>{{ games[iconOf(item)].label }} <span class="receipt-outcome">{{ outcomeLabel(item.code, item.roll) }}</span></strong><small>Round {{ formatAmount(item.round) }}</small></span>
             <span class="casino-receipt-stake"><small>Stake</small>{{ formatAmount(item.stakeSats) }} sats</span>
-            <span class="casino-receipt-payout"><small>Payout</small>{{ formatAmount(item.payoutSats) }} sats</span>
+            <span class="casino-receipt-payout">
+              <small>{{ item === lookedUp && !wallet && (proofResult?.receipt !== item || !proofResult.evidence) ? 'Draw payout' : 'Payout' }}</small>
+              {{ formatAmount(item.payoutSats) }} sats
+            </span>
           </summary>
           <dl class="casino-proof">
             <div><dt>Selection</dt><dd>{{ wagerLabel(item.code) }}</dd></div>
@@ -296,7 +299,7 @@ import type { BeaconAdmission, FlipReceipt } from '@/services/beaconTable'
 import RoundClock from '@/components/arcade/RoundClock.vue'
 import { useSettlementCheck } from '@/composables/useSettlementCheck'
 import SettlementTimeline from '@/components/arcade/SettlementTimeline.vue'
-import { lookupBeaconReceipt, ReceiptLookupUnavailable, type WagerTimelineData } from '@/services/beaconReceiptLookup'
+import { lookupBeaconReceipt, ReceiptLookupUnavailable, type SettledReceiptLookup, type WagerTimelineData } from '@/services/beaconReceiptLookup'
 import { usePracticeDraw } from '@/composables/usePracticeDraw'
 import { useWagerProof } from '@/composables/useWagerProof'
 import PendingIndexCheck from '@/components/arcade/PendingIndexCheck.vue'
@@ -369,9 +372,10 @@ async function checkLive() {
   checkingLive.value = true
   try { await refresh() } finally { checkingLive.value = false }
 }
-const { proofResult, verifyProof, resetProof, showSettlement } = useSettlementCheck(wallet, status)
+const lookedUpReport = shallowRef<SettledReceiptLookup>()
+const lookedUp = computed(() => lookedUpReport.value?.receipt)
+const { proofResult, verifyProof, resetProof, showSettlement } = useSettlementCheck(wallet, status, lookedUpReport)
 const receiptList = ref<HTMLElement>()
-const lookedUp = shallowRef<FlipReceipt>()
 const lookupInput = ref('')
 const lookupBusy = ref(false)
 const lookupMessage = ref('')
@@ -639,7 +643,7 @@ watch([() => status.value?.poolHead, inspecting], ([head, open]) => {
 function clearLookupEvidence() {
   if (lookedUp.value) {
     if (proofResult.value?.receipt === lookedUp.value) resetProof()
-    lookedUp.value = undefined
+    lookedUpReport.value = undefined
   }
   pendingAdmission.value = undefined
   timeline.value = undefined
@@ -782,7 +786,7 @@ async function lookup(attempt = 0) {
     if (result.status === 'settled') {
       if (!agrees(result.receipt)) throw new Error('The receipt conflicts with the earlier wager details.')
       clearLookupEvidence()
-      lookedUp.value = result.receipt
+      lookedUpReport.value = result
       if (connected) showSettlement(result.receipt, result.evidence)
       lookupMessage.value = connected ? 'Indexed settlement verified.' : 'Draw verified. Open the receipt to check settlement.'
     } else if (result.status === 'pending') {

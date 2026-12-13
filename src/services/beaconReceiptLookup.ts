@@ -1,15 +1,24 @@
-import { arcadeApi } from './arcadeLane'
+import { arcadeApi, poolId } from './arcadeLane'
 import { drawProofFor } from './drawProof'
 import { guestRequest } from './guestRequest'
+import { acceptsDeployment } from './mutinynet'
+import { poolIndexTarget } from './poolIndexTarget'
 import type { Wallet } from '@arkade-os/sdk'
 import type { BeaconAdmission, BeaconReceiptEvidence } from 'arkade-coinflip/beacon-vault'
+import type { PoolGameDescriptor } from 'arkade-coinflip/dist/pool-game-vault.js'
 import { timeOfRound } from '@arkade-os/spellbook/quicknet-clock'
 import { gameForBet, MAX_BATCH, MIN_STAKE, type FlipReceipt } from 'arkade-coinflip/beacon-market'
 
 type Observations = Pick<BeaconReceiptEvidence, 'headTxid' | 'orderedAt' | 'admittedAt'> & { drawProof?: unknown }
 export type WagerTimelineData = Observations & { round: number; drawAt: number; drawProof?: ReturnType<typeof drawProofFor> }
+export type SettledReceiptLookup = {
+  status: 'settled'
+  receipt: FlipReceipt
+  evidence?: BeaconReceiptEvidence
+  receiptVault?: PoolGameDescriptor
+}
 type ReceiptStatus = { status: 'pending'; admission?: BeaconAdmission; timeline?: WagerTimelineData } |
-  { status: 'refunded' } | { status: 'settled'; receipt: FlipReceipt; evidence?: BeaconReceiptEvidence }
+  { status: 'refunded' } | SettledReceiptLookup
 
 export class ReceiptLookupUnavailable extends Error {
   constructor() { super('Receipt lookup is unavailable. Try again shortly.') }
@@ -39,6 +48,21 @@ function pending(orderTxid: string, details?: BeaconAdmission, observations?: Ob
 export async function checkReceiptDraw(receipt: FlipReceipt) {
   const { verifyFlipReceipt } = await import('arkade-coinflip/beacon-receipt')
   return verifyFlipReceipt(receipt)
+}
+
+function receiptVaultFor(vault: PoolGameDescriptor | undefined, receipt: FlipReceipt) {
+  if (!vault || vault.version !== 1 || vault.beacon?.games !== 2 ||
+      typeof vault.operatorUrl !== 'string' || typeof vault.bootstrapTxid !== 'string' ||
+      !/^[a-f0-9]{64}$/.test(vault.bootstrapTxid) ||
+      typeof vault.controlAssetId !== 'string' || !/^[a-f0-9]{68}$/.test(vault.controlAssetId) ||
+      typeof vault.shareAssetId !== 'string' || !/^[a-f0-9]{68}$/.test(vault.shareAssetId) ||
+      vault.controlAssetId === vault.shareAssetId ||
+      !Array.isArray(vault.checkpointPsbts) || vault.checkpointPsbts.length !== 2 ||
+      !vault.checkpointPsbts.every(psbt => typeof psbt === 'string' && psbt.startsWith('cHNidP') && psbt.length <= 65_536) ||
+      vault.minHouseEdgeBps !== receipt.edgeBps) return
+  try {
+    if (acceptsDeployment(vault, poolId) && poolIndexTarget(vault, globalThis.location?.hostname ?? '')) return vault
+  } catch { return }
 }
 
 export async function lookupBeaconReceipt(input: string, wallet?: Wallet | null, signal?: AbortSignal): Promise<ReceiptStatus> {
@@ -78,7 +102,9 @@ export async function lookupBeaconReceipt(input: string, wallet?: Wallet | null,
   if (result?.status === 'refunded') return { status: 'refunded' }
   if (result?.status === 'settled' && result.receipt?.orderTxid === orderTxid &&
       /^[\da-f]{64}$/.test(result.receipt.txid) && await checkReceiptDraw(result.receipt)) {
-    return { status: 'settled', receipt: result.receipt }
+    signal?.throwIfAborted()
+    const receiptVault = receiptVaultFor(result.receiptVault, result.receipt)
+    return { status: 'settled', receipt: result.receipt, ...(receiptVault && { receiptVault }) }
   }
   throw new Error('The receipt could not be verified.')
 }

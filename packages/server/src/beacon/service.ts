@@ -5,6 +5,7 @@ import { readPoolActivity } from 'arkade-coinflip/dist/pool-activity.js'
 import { poolRenewalSchedule, WATCH_REFRESH_MS, type PoolRenewalWatch, type PoolGameDescriptor, type PoolGameSnapshot } from 'arkade-coinflip'
 import { BeaconOrderRetries, executeBeaconStep, refundNextBeaconOrder, recoverBeaconReceipt, settlementDelayed, type BeaconAdmission, type BeaconReceiptEvidence, type BeaconSettlementAttempt, type FlipReceipt } from 'arkade-coinflip/dist/beacon-vault.js'
 import { registerBeaconRenewals, type BeaconExecutorConfig } from 'arkade-coinflip/dist/beacon-executor.js'
+import { TABLE_RESPONSE_TIMEOUT_MS, INDEX_RESPONSE_TIMEOUT_MS, PoolReads } from '../pool/reads.js'
 import type { PoolAdapter } from '../pool/adapter.js'
 import type { SQLitePoolRepository } from '../pool/repository.js'
 import type { PoolRenewalGate } from '../pool/renewal.js'
@@ -31,7 +32,12 @@ export type BeaconReceiptState =
   | { status: 'refunded' }
 
 export class BeaconService {
-  private client?: Promise<arkade.Arkade>
+  private readonly clients: Partial<Record<'keeper' | 'guest', Promise<arkade.Arkade>>> = {}
+  private readonly connecting = new PoolReads(8000, 4)
+  private readonly keeperReads = new PoolReads(8000, 12, 8)
+  private readonly snapshots = new PoolReads(TABLE_RESPONSE_TIMEOUT_MS, 2)
+  private readonly histories = new PoolReads(INDEX_RESPONSE_TIMEOUT_MS, 4)
+  private readonly tickets = new PoolReads(INDEX_RESPONSE_TIMEOUT_MS, 24)
   private timer?: ReturnType<typeof setTimeout>
   private running = false
   private pendingTick?: Promise<boolean>
@@ -75,21 +81,31 @@ export class BeaconService {
     return descriptor.beacon?.games === 2 ? descriptor : undefined
   }
 
-  private connect(): Promise<arkade.Arkade> {
-    this.client ??= arkade.Arkade.connect({
-      arkade: this.wallet.arkProvider,
-      indexer: this.wallet.indexerProvider,
-      network: this.wallet.network,
-    }).catch(error => {
-      this.client = undefined
+  private connect(scope: 'keeper' | 'guest' = 'keeper'): Promise<arkade.Arkade> {
+    // Public history and receipt fan-out cannot exhaust the keeper's recovery reads.
+    const provider = this.wallet.indexerProvider
+    const indexer: NonNullable<arkade.Arkade['indexer']> = scope === 'guest' ? provider : {
+      getVtxos: opts => this.keeperReads.run('coins', () => provider.getVtxos(opts)),
+      getVirtualTxs: (ids, opts) => this.keeperReads.run('transactions', () => provider.getVirtualTxs(ids, opts)),
+    }
+    this.clients[scope] ??= this.connecting.run(scope, () => arkade.Arkade.connect({
+      arkade: this.wallet.arkProvider, indexer, network: this.wallet.network,
+    })).catch(error => {
+      delete this.clients[scope]
       throw error
     })
-    return this.client
+    return this.clients[scope]
   }
 
   state(refresh = false): Promise<BeaconPublicState> {
     if (!refresh && this.view && Date.now() < this.view.expires) return this.view.result
-    const view = { expires: Infinity, result: this.readState().finally(() => { view.expires = Date.now() + 300 }) }
+    const view = { expires: Infinity, result: this.snapshots.run('snapshot', () => this.readState()).then(state => {
+      view.expires = Date.now() + 300
+      return state
+    }, error => {
+      if (this.view === view) this.view = undefined
+      throw error
+    }) }
     this.view = view
     return view.result
   }
@@ -184,7 +200,7 @@ export class BeaconService {
     if (!descriptor || !snapshot) throw new Error('Pool snapshot unavailable')
     const head = snapshot.outpoint.txid
     if (this.ledger?.head === head) return this.ledger.result
-    const result = this.connect().then(client => readPoolActivity(client, descriptor, snapshot))
+    const result = this.histories.run(head, async () => readPoolActivity(await this.connect('guest'), descriptor, snapshot))
     this.ledger = { head, result }
     try { return await result } catch (error) {
       if (this.ledger?.result === result) this.ledger = undefined
@@ -197,8 +213,10 @@ export class BeaconService {
     if (cached) return { status: 'settled', receipt: cached }
     const existing = this.recovering.get(orderTxid)
     if (existing) return existing
-    if (this.recovering.size >= 24) throw new Error('Receipt lookups are busy')
-    const pending = this.recoverReceipt(orderTxid).finally(() => { this.recovering.delete(orderTxid) })
+    const pending = this.tickets.run(orderTxid, () => this.recoverReceipt(orderTxid)).then(async result => {
+      if (result.status === 'settled') await this.receipts.save([result.receipt])
+      return result
+    }).finally(() => { this.recovering.delete(orderTxid) })
     this.recovering.set(orderTxid, pending)
     return pending
   }
@@ -208,7 +226,7 @@ export class BeaconService {
     if (!descriptor) return { status: 'pending' }
     let admission: BeaconAdmission | undefined
     let evidence: BeaconReceiptEvidence | undefined
-    const recovered = await recoverBeaconReceipt(await this.connect(), descriptor, orderTxid, event => {
+    const recovered = await recoverBeaconReceipt(await this.connect('guest'), descriptor, orderTxid, event => {
       if (event.admission?.orderTxid === orderTxid) admission = event.admission
     }, observed => {
       if (observed.orderTxid === orderTxid && !observed.settlementTxid) evidence = observed
@@ -221,7 +239,6 @@ export class BeaconService {
       return { status: 'pending', admission }
     }
     if (recovered === 'refunded') return { status: 'refunded' }
-    await this.receipts.save([recovered])
     return { status: 'settled', receipt: recovered }
   }
 

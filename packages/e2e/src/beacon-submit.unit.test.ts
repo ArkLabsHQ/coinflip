@@ -110,18 +110,40 @@ describe('Lost keeper submission reply', () => {
     expect(jest.getTimerCount()).toBe(0)
   })
 
-  it('lets the operator reply win while a single index request is held', async () => {
-    const { builder, indexer, reply, finish } = fixture()
+  it('recovers the exact spend through a second read if both replies are stalled', async () => {
+    const { builder, indexer, inputs, reply, fail } = fixture()
     let release!: () => void
-    indexer.getVtxos.mockImplementationOnce(() => new Promise(resolve => { release = () => resolve({ vtxos: [] }) }))
+    indexer.getVtxos.mockImplementationOnce(() => new Promise(resolve => { release = () => resolve({ vtxos: inputs }) }))
+    const result = sendKeeperSpend(builder, indexer)
+    await jest.advanceTimersByTimeAsync(5999)
+    expect(indexer.getVtxos).toHaveBeenCalledTimes(1)
+    await jest.advanceTimersByTimeAsync(1)
+    expect((await result).txid).toBe(reply.txid)
+    expect(indexer.getVtxos).toHaveBeenCalledTimes(3)
+    expect(indexer.getVirtualTxs).toHaveBeenCalledTimes(1)
+    release()
+    fail(new Error('late disconnect'))
+    await jest.advanceTimersByTimeAsync(60000)
+    expect(indexer.getVtxos).toHaveBeenCalledTimes(3)
+    expect(indexer.getVirtualTxs).toHaveBeenCalledTimes(1)
+    expect(builder.send).toHaveBeenCalledTimes(1)
+    expect(jest.getTimerCount()).toBe(0)
+  })
+
+  it('caps concurrent probes when the operator reply and every read are held', async () => {
+    const { builder, indexer, reply, finish } = fixture()
+    const release: Array<() => void> = []
+    indexer.getVtxos.mockImplementation(() => new Promise(resolve => { release.push(() => resolve({ vtxos: [] })) }))
     const result = sendKeeperSpend(builder, indexer)
     await jest.advanceTimersByTimeAsync(60000)
-    expect(indexer.getVtxos).toHaveBeenCalledTimes(1)
+    expect(indexer.getVtxos).toHaveBeenCalledTimes(2)
+    expect(jest.getTimerCount()).toBe(0)
+    expect(builder.send).toHaveBeenCalledTimes(1)
     finish(reply)
     expect(await result).toBe(reply)
-    release()
+    for (const resolve of release) resolve()
     await jest.advanceTimersByTimeAsync(20000)
-    expect(indexer.getVtxos).toHaveBeenCalledTimes(1)
+    expect(indexer.getVtxos).toHaveBeenCalledTimes(2)
     expect(jest.getTimerCount()).toBe(0)
   })
 

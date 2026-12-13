@@ -2,21 +2,7 @@ import { Router } from 'express'
 import { createDuelRoutes } from './duels.js'
 import { PoolError, type PoolService } from '../pool/service.js'
 import type { BeaconService } from './service.js'
-
-const TABLE_RESPONSE_TIMEOUT_MS = 4000
-const INDEX_RESPONSE_TIMEOUT_MS = 6000
-
-async function waitForRead<T>(read: Promise<T>, timeoutMs: number): Promise<T> {
-  let timer: ReturnType<typeof setTimeout> | undefined
-  const deadline = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => reject(new Error('Beacon read response deadline exceeded')), timeoutMs)
-  })
-  try {
-    return await Promise.race([read, deadline])
-  } finally {
-    clearTimeout(timer)
-  }
-}
+import { TABLE_RESPONSE_TIMEOUT_MS, INDEX_RESPONSE_TIMEOUT_MS, waitForRead } from '../pool/reads.js'
 
 export function createBeaconRoutes(beacon: Pick<BeaconService, 'state' | 'receipt' | 'activity'>): Router {
   const router = Router()

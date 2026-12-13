@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto'
+import { PoolReads } from './reads.js'
 import { Transaction } from '@arkade-os/sdk'
 import { base64 } from '@scure/base'
 import type { PoolGameDescriptor, PoolGameSnapshot } from 'arkade-coinflip'
@@ -11,6 +12,7 @@ export type PoolRenewalGate = (head: PoolGameSnapshot) => Promise<boolean>
 
 export class PoolRenewalSupervisor {
   private running = false
+  private readonly headReads = new PoolReads(8000, 2)
   private readonly sponsorHolds = new Map<string, PoolInputReservation>()
   constructor(private readonly repo: SQLitePoolRepository, private readonly adapter: PoolAdapter) {}
 
@@ -31,7 +33,7 @@ export class PoolRenewalSupervisor {
       const descriptor = JSON.parse(bootstrap.descriptor_json) as PoolGameDescriptor
       claimed = await this.repo.activeRenewal()
       if (!claimed) {
-        const head = await this.adapter.read(descriptor)
+        const head = await this.headReads.run(descriptor.controlAssetId, () => this.adapter.read(descriptor))
         const lead = head ? head.requiredLifetimeSeconds + 600 : Infinity
         if (!head || head.expiresAtHeight !== null || head.expiresAt === null || !Number.isFinite(lead) ||
             head.expiresAt > Date.now() + lead * 1000) return

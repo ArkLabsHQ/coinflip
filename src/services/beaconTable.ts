@@ -1,6 +1,7 @@
 import { arkade, ArkAddress, DefaultContractHandler, DelegateContractHandler, ExecutorContractHandler, type Wallet } from '@arkade-os/sdk'
 import { hex } from '@scure/base'
 import { timeOfRound } from '@arkade-os/spellbook/quicknet'
+import { TimeoutError, withTimeout } from '@/utils/withTimeout'
 import {
   beaconOrderContract, createBeaconReceiptReader, executeBeaconStep, MAX_BEACON_FUNDING_INPUTS, recoverBeaconReceipt, refundExpiredBeaconOrder, settlementDelayed, stageBeaconOrder, verifyFlipReceipt,
   type BeaconAdmission, type BeaconReceiptEvidence, type BeaconSettlementAttempt, type FlipReceipt, type Side,
@@ -21,6 +22,8 @@ import { publicState, projectTable, readGuestTable, unavailable, type PublicStat
 export type { BeaconAdmission, FlipReceipt }
 export type { TableStatus } from './beaconMarket'
 interface SavedOrder { descriptor: PoolGameDescriptor; stage: PoolBootstrapStage }
+const RECEIPT_READ_TIMEOUT_MS = 8_000
+const WAGER_OBSERVATION_MS = 75_000
 const prefix = 'coinflip:beacon-order:v1:'
 const active = new Set<string>()
 const table = new WeakMap<Wallet, PoolGameDescriptor>()
@@ -176,13 +179,28 @@ export function drawProgress(round: number, now: number) {
   return 'Awaiting draw ' + round.toLocaleString() + '…'
 }
 
+async function readSavedReceipt(client: arkade.Arkade, descriptor: PoolGameDescriptor, orderTxid: string,
+  report: Parameters<typeof recoverBeaconReceipt>[3], timeoutMs = RECEIPT_READ_TIMEOUT_MS) {
+  let reading = true
+  try {
+    return await withTimeout(recoverBeaconReceipt(client, descriptor, orderTxid, report ? event => {
+      if (reading) report(event)
+    } : undefined), timeoutMs, 'Wager lookup')
+  } finally { reading = false }
+}
+
+function verifySavedVault(wallet: Wallet, client: arkade.Arkade, descriptor: PoolGameDescriptor) {
+  return withTimeout(verifyPoolBootstrap(createPoolGameVault(client, descriptor), descriptor, wallet.indexerProvider),
+    RECEIPT_READ_TIMEOUT_MS, 'Saved vault verification')
+}
+
 async function finish(wallet: Wallet, client: arkade.Arkade, key: string, progress: (text: string) => void, verified?: PoolGameDescriptor) {
   const order = saved(key)
   if (!order) throw new Error('No pending wager for this wallet.')
   const { descriptor, stage } = order
   // A fresh order already verified this descriptor before it signed. Recheck every resumed or changed journal.
   if (!verified || JSON.stringify(verified) !== JSON.stringify(descriptor)) {
-    await verifyPoolBootstrap(createPoolGameVault(client, descriptor), descriptor, wallet.indexerProvider)
+    await verifySavedVault(wallet, client, descriptor)
   }
   if (!stage.confirmed) {
     await submitPoolWalletStage(wallet, stage, next => {
@@ -231,21 +249,27 @@ async function observeOrder(wallet: Wallet, client: arkade.Arkade, key: string, 
   progress: (text: string) => void, signal: AbortSignal) {
   const { descriptor, stage } = order
   const start = Date.now()
+  const deadline = start + WAGER_OBSERVATION_MS
   const admitted = new AbortController()
   const unadmitted = AbortSignal.any([signal, admitted.signal])
   let lastAttempt = start
   let round: number | undefined, assistedRound: number | undefined
   let rejected: BeaconSettlementAttempt | undefined
   progress('Joining a batch…')
-  while (Date.now() - start < 75000) {
+  while (Date.now() < deadline) {
     // A racing keeper could still settle. Check the index *after* our own rejection.
     const failure = rejected
     let headTxid: string | undefined
-    const receipt = await recoverBeaconReceipt(client, descriptor, stage.arkTxid, event => {
+    const receipt = await readSavedReceipt(client, descriptor, stage.arkTxid, event => {
       round = event.round
       admitted.abort()
       headTxid = event.headTxid
       progress(event.phase === 'verifying' ? 'Verifying payout…' : drawProgress(event.round, Date.now()))
+    }, Math.min(RECEIPT_READ_TIMEOUT_MS, deadline - Date.now())).catch(error => {
+      if (error instanceof TimeoutError) {
+        throw new Error('The Arkade index is taking too long. Your wager is saved. Check again without paying twice.')
+      }
+      throw error
     })
     if (receipt) {
       if (receipt !== 'refunded' && !verifyFlipReceipt(receipt)) throw new Error('The indexed draw could not be verified.')
@@ -272,8 +296,9 @@ async function observeOrder(wallet: Wallet, client: arkade.Arkade, key: string, 
         void assistUnadmitted(wallet, descriptor, stage.arkTxid, unadmitted).catch(() => {})
       }
     }
-    const delay = nextReceiptCheckMs(start, roundAt, Date.now())
-    await new Promise(resolve => setTimeout(resolve, delay))
+    const now = Date.now()
+    const delay = Math.min(nextReceiptCheckMs(start, roundAt, now), deadline - now)
+    if (delay > 0) await new Promise(resolve => setTimeout(resolve, delay))
   }
   throw new Error(round === undefined
     ? 'Your order is saved. Resume to check the indexed outcome or return the unfilled stake.'
@@ -312,10 +337,23 @@ export async function playTable(wallet: Wallet, stake: number, side: Side | numb
     } finally { client.dispose() }
   })
 }
+async function connectSaved(wallet: Wallet) {
+  const pending = connect(wallet)
+  try {
+    return await withTimeout(pending, RECEIPT_READ_TIMEOUT_MS, 'Saved wager connection')
+  } catch (error) {
+    if (error instanceof TimeoutError) void pending.then(client => client.dispose()).catch(() => {})
+    throw error
+  }
+}
+
 export async function resumeTable(wallet: Wallet, progress: (text: string) => void) {
   const key = await orderKey(wallet)
   return exclusive(key, async () => {
-    const client = await connect(wallet)
+    const client = await connectSaved(wallet).catch(error => {
+      if (error instanceof TimeoutError) throw new Error('Arkade is taking too long to connect. Your wager is saved. Check again without paying twice.')
+      throw error
+    })
     try { return await finish(wallet, client, key, progress) } finally { client.dispose() }
   })
 }
@@ -329,15 +367,16 @@ export async function checkSavedWager(wallet: Wallet, publish: (result: SavedWag
   if (!order || order.stage.confirmed !== true) return 'none'
   const { descriptor, stage: { arkTxid: orderTxid } } = order
   if (descriptor.network !== wallet.network.name) throw new Error('Select the vault’s network to recover your wager.')
-  const client = await connect(wallet)
+  let client: arkade.Arkade | undefined
   try {
+    client = await connectSaved(wallet)
     let admission: BeaconAdmission | undefined
-    const result = await recoverBeaconReceipt(client, descriptor, orderTxid, onAdmission ? event => {
+    const result = await readSavedReceipt(client, descriptor, orderTxid, onAdmission ? event => {
       admission = event.admission
     } : undefined)
     if (!result) {
       if (admission && admission.orderTxid === orderTxid && onAdmission) {
-        await verifyPoolBootstrap(createPoolGameVault(client, descriptor), descriptor, wallet.indexerProvider)
+        await verifySavedVault(wallet, client, descriptor)
         if (localStorage.getItem(key) !== raw) return 'none'
         onAdmission(admission)
       }
@@ -346,7 +385,7 @@ export async function checkSavedWager(wallet: Wallet, publish: (result: SavedWag
     if (result !== 'refunded' && (result.orderTxid !== orderTxid || !verifyFlipReceipt(result))) {
       throw new Error('The saved wager could not be verified.')
     }
-    await verifyPoolBootstrap(createPoolGameVault(client, descriptor), descriptor, wallet.indexerProvider)
+    await verifySavedVault(wallet, client, descriptor)
     // Slow reads must never lock out a manual resume. Only lock the final journal comparison.
     return await exclusive(key, async () => {
       if (localStorage.getItem(key) !== raw) return 'none' as const
@@ -354,7 +393,10 @@ export async function checkSavedWager(wallet: Wallet, publish: (result: SavedWag
       completeWager(key, order)
       return 'done' as const
     })
-  } finally { client.dispose() }
+  } catch (error) {
+    if (error instanceof TimeoutError) return localStorage.getItem(key) === raw ? 'pending' : 'none'
+    throw error
+  } finally { client?.dispose() }
 }
 async function ownedPayoutScripts(wallet: Wallet) {
   const scripts = new Set([wallet.defaultContractScript, hex.encode(ArkAddress.decode(await wallet.getAddress()).pkScript)])

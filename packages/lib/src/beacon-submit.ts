@@ -27,6 +27,7 @@ async function replaced(indexer: Index, coin: VirtualCoin, expected: string) {
 /** Pause index observation without releasing a submitted spend or starting it again. */
 export class KeeperSpendMonitor {
   private paused = false
+  private outstanding = 0
   private readonly changes = new Set<(paused: boolean) => void>()
 
   setPaused(paused: boolean) {
@@ -38,31 +39,48 @@ export class KeeperSpendMonitor {
   /** One send only. Lost HTTP replies can be overtaken by an indexed spend, never by a timeout. */
   send(builder: Builder, indexer: Index): Promise<Spend> {
     let timer: ReturnType<typeof setTimeout> | undefined
-    let done = false, checking = false, delay = 2000
+    let done = false, active = 0, delay = 2000
     const pending = builder.send()
     let schedule!: (paused: boolean) => void
     const indexed = new Promise<Spend>((resolve, reject) => {
+      // The SDK cannot abort a dispatched read. Keep at most two probes per spend, and
+      // stop stale probes before they can issue another request or advance the keeper.
+      const current = () => {
+        if (done || this.paused) throw new Error('Keeper read no longer active')
+        return indexer
+      }
+      const reads: Index = {
+        getVtxos: opts => current().getVtxos(opts),
+        getVirtualTxs: (ids, opts) => current().getVirtualTxs(ids, opts),
+      }
       let built: Awaited<ReturnType<Builder['build']>> | undefined
       const check = async () => {
-        checking = true
+        timer = undefined
+        if (done || this.paused) return
+        delay = Math.min(delay * 2, 15000)
+        if (this.outstanding >= 10) return schedule(false)
+        active++
+        this.outstanding++
+        schedule(false)
         try {
           built ??= await builder.build()
-          if (done || this.paused) return
-          const tx = await indexedPoolSpend(indexer, built)
-          if (tx) return resolve({ txid: tx.id, indexed: tx })
+          const tx = await indexedPoolSpend(reads, built)
+          if (tx && !done) resolve({ txid: tx.id, indexed: tx })
         } catch (error) {
           if (!done && !this.paused && built && error instanceof PoolSpendConflict &&
-              await replaced(indexer, error.coin, built.arkTx.id).catch(() => false)) return reject(error)
+              await replaced(reads, error.coin, built.arkTx.id).catch(() => false)) reject(error)
           // Missing or inconsistent evidence cannot release the operation.
         } finally {
-          checking = false
-          delay = Math.min(delay * 2, 15000)
+          active--
+          this.outstanding--
           schedule(this.paused)
         }
       }
       schedule = paused => {
-        clearTimeout(timer)
-        if (!paused && !done && !checking) {
+        if (paused) {
+          clearTimeout(timer)
+          timer = undefined
+        } else if (!done && !timer && active < 2) {
           timer = setTimeout(check, delay)
           timer.unref?.()
         }

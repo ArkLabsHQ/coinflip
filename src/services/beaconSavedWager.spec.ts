@@ -125,6 +125,115 @@ describe('saved wager background checks', () => {
     expect(readWagerHistory(key)).toEqual([orderTxid])
     expect(localStorage.getItem(key)).toBeNull()
   })
+
+  it.each(['background', 'manual'])('releases %s recovery and disposes a late connection', async mode => {
+    vi.useFakeTimers()
+    const held = Promise.withResolvers<arkade.Arkade>()
+    vi.mocked(arkade.Arkade.connect).mockReturnValueOnce(held.promise)
+    try {
+      const check = mode === 'manual'
+        ? expect(resumeTable(wallet, vi.fn())).rejects.toThrow('Your wager is saved')
+        : expect(checkSavedWager(wallet, publish)).resolves.toBe('pending')
+      await vi.advanceTimersByTimeAsync(8_000)
+      await check
+      held.resolve(client as unknown as arkade.Arkade)
+      await vi.advanceTimersByTimeAsync(0)
+      expect(client.dispose).toHaveBeenCalledOnce()
+      expect(localStorage.getItem(key)).toBe(raw)
+      expect(publish).not.toHaveBeenCalled()
+      expect(api.recoverBeaconReceipt).not.toHaveBeenCalled()
+      expect(await checkSavedWager(wallet, publish)).toBe('done')
+    } finally { vi.useRealTimers() }
+  })
+
+  it('keeps the background observer retryable after a receipt read stalls', async () => {
+    vi.useFakeTimers()
+    const held = Promise.withResolvers<'refunded'>()
+    api.recoverBeaconReceipt.mockReturnValueOnce(held.promise)
+    const show = vi.fn()
+    const check = checkSavedWager(wallet, publish, show)
+    try {
+      await vi.advanceTimersByTimeAsync(8_000)
+      expect(await check).toBe('pending')
+      expect(localStorage.getItem(key)).toBe(raw)
+      expect(client.dispose).toHaveBeenCalledOnce()
+
+      api.recoverBeaconReceipt.mock.calls[0][3]({ phase: 'admitted', round: admission.round, admission })
+      held.resolve('refunded')
+      await vi.advanceTimersByTimeAsync(0)
+      expect(show).not.toHaveBeenCalled()
+      expect(publish).not.toHaveBeenCalled()
+      expect(localStorage.getItem(key)).toBe(raw)
+
+      expect(await checkSavedWager(wallet, publish, show)).toBe('done')
+      expect(publish).toHaveBeenCalledExactlyOnceWith({ orderTxid, receipt: { orderTxid } })
+    } finally { held.resolve('refunded'); vi.useRealTimers() }
+  })
+})
+
+describe('saved wager receipt deadlines', () => {
+  it.each(['first read', 'after admission'] as const)('ends a stalled %s and permits another lookup', async phase => {
+    vi.resetAllMocks()
+    vi.useFakeTimers({ now: timeOfRound(admission.round) * 1000 + 1_500 })
+    localStorage.setItem(key, raw)
+    vi.spyOn(arkade.Arkade, 'connect').mockResolvedValue(client as unknown as arkade.Arkade)
+    api.verifyFlipReceipt.mockReturnValue(true)
+
+    const held = Promise.withResolvers<'refunded'>()
+    const recovered = Promise.withResolvers<{ orderTxid: string }>()
+    if (phase === 'after admission') {
+      api.recoverBeaconReceipt.mockImplementationOnce(async (_client, _descriptor, _order, report) => {
+        report({ phase: 'admitted', round: admission.round, admission })
+      })
+    }
+    api.recoverBeaconReceipt.mockReturnValueOnce(held.promise).mockReturnValueOnce(recovered.promise)
+
+    const expired = vi.fn(), progress = vi.fn(), retryProgress = vi.fn()
+    const action = resumeTable(wallet, progress).then(expired, expired)
+    try {
+      const readStart = phase === 'after admission' ? 450 : 0
+      await vi.advanceTimersByTimeAsync(readStart + 7_999)
+      expect(expired).not.toHaveBeenCalled()
+      expect(progress).toHaveBeenLastCalledWith(phase === 'after admission' ? 'Waiting for settlement…' : 'Joining a batch…')
+      const report = api.recoverBeaconReceipt.mock.calls.at(-1)?.[3]
+      expect(report).toBeTypeOf('function')
+
+      await vi.advanceTimersByTimeAsync(1)
+      await action
+      expect(expired).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ message: expect.stringMatching(/Your wager is saved/) }))
+      expect(client.dispose).toHaveBeenCalledOnce()
+      expect(localStorage.getItem(key)).toBe(raw)
+
+      const retryOutcome = vi.fn()
+      const retry = resumeTable(wallet, retryProgress).then(retryOutcome, retryOutcome)
+      await vi.advanceTimersByTimeAsync(0)
+      const progressUpdates = progress.mock.calls.length
+      report({ phase: 'verifying', round: admission.round })
+      held.resolve('refunded')
+      await vi.advanceTimersByTimeAsync(0)
+      expect(progress).toHaveBeenCalledTimes(progressUpdates)
+      expect(retryProgress.mock.calls).toEqual([['Joining a batch…']])
+      expect(retryOutcome).not.toHaveBeenCalled()
+      expect(localStorage.getItem(key)).toBe(raw)
+      expect(readWagerHistory(key)).toEqual([])
+
+      recovered.resolve({ orderTxid })
+      await retry
+      expect(retryOutcome).toHaveBeenCalledExactlyOnceWith({ orderTxid })
+      expect(api.verifyFlipReceipt).toHaveBeenCalledExactlyOnceWith({ orderTxid })
+      expect(api.submitPoolWalletStage).not.toHaveBeenCalled()
+      expect(api.refundExpiredBeaconOrder).not.toHaveBeenCalled()
+      expect(localStorage.getItem(key)).toBeNull()
+      expect(readWagerHistory(key)).toEqual([orderTxid])
+    } finally {
+      held.resolve('refunded')
+      recovered.resolve({ orderTxid })
+      await vi.runAllTimersAsync()
+      vi.useRealTimers()
+      vi.restoreAllMocks()
+      localStorage.clear()
+    }
+  })
 })
 
 describe('resuming a confirmed wager', () => {

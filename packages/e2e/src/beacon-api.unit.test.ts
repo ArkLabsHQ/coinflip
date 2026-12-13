@@ -40,6 +40,12 @@ const receipt: FlipReceipt = {
   side: 'tails', result: 'tails', code: 1, roll: 63, ticketHex: '10'.repeat(58), edgeBps: 100,
 }
 
+function deferred<T>() {
+  let resolve!: (value: T) => void
+  const pending = new Promise<T>(done => { resolve = done })
+  return { pending, resolve }
+}
+
 describe('Beacon server lifecycle', () => {
   let db: Database.Database
   let pool: SQLitePoolRepository
@@ -81,6 +87,134 @@ describe('Beacon server lifecycle', () => {
     beacon.stop()
     jest.restoreAllMocks()
     db.close()
+  })
+
+  it('lets a state lookup recover after four seconds without accepting the old head', async () => {
+    await pool.beginBootstrap(setup)
+    await pool.finishBootstrap(descriptor)
+    const old = deferred<PoolGameSnapshot>()
+    const current = { ...snapshot, outpoint: { ...snapshot.outpoint, txid: '13'.repeat(32) }, navSats: '101000' }
+    adapter.read.mockReturnValueOnce(old.pending).mockResolvedValue(current)
+
+    jest.useFakeTimers()
+    try {
+      const observed = jest.fn()
+      const stale = expect(beacon.state().catch(error => {
+        observed()
+        throw error
+      })).rejects.toThrow()
+      await jest.advanceTimersByTimeAsync(3999)
+      expect(adapter.read).toHaveBeenCalledTimes(1)
+      expect(observed).not.toHaveBeenCalled()
+      await jest.advanceTimersByTimeAsync(1)
+      await stale
+
+      expect(await beacon.state()).toMatchObject({ status: 'ready', snapshot: current })
+      old.resolve(snapshot)
+      await jest.advanceTimersByTimeAsync(0)
+      expect(await beacon.state()).toMatchObject({ status: 'ready', snapshot: current })
+      expect(adapter.read).toHaveBeenCalledTimes(2)
+    } finally { jest.useRealTimers() }
+  })
+
+  it('retries stalled history reads without allowing the old read to replace the current report', async () => {
+    await pool.beginBootstrap(setup)
+    await pool.finishBootstrap(descriptor)
+    const report = { head: snapshot.outpoint.txid, events: [], initialSupply: '100000000000', supply: '100000000000',
+      initialSats: '100000', depositsSats: '0', withdrawalsSats: '0', stakedSats: '0', paidSats: '0', feesSats: '0',
+      gamePnlSats: '0', lockedStakeSats: '0' }
+    const old = deferred<typeof report>()
+    const read = jest.mocked(readPoolActivity)
+      .mockReturnValueOnce(old.pending)
+      .mockResolvedValueOnce(report)
+
+    jest.useFakeTimers()
+    try {
+      const timedOut = expect(beacon.activity()).rejects.toThrow()
+      await jest.advanceTimersByTimeAsync(6000)
+      await timedOut
+      expect(read).toHaveBeenCalledTimes(1)
+
+      expect(await beacon.activity()).toEqual(report)
+      old.resolve({ ...report, gamePnlSats: '1000' })
+      await jest.advanceTimersByTimeAsync(0)
+      expect(await beacon.activity()).toEqual(report)
+      expect(read).toHaveBeenCalledTimes(2)
+    } finally { jest.useRealTimers() }
+  })
+
+  it('shares each receipt lookup and retries expired reads without persisting late results', async () => {
+    await pool.beginBootstrap(setup)
+    await pool.finishBootstrap(descriptor)
+    const old = deferred<FlipReceipt>()
+    const fresh = deferred<'refunded'>()
+    const id = receipt.orderTxid
+    const otherId = 'ab'.repeat(32)
+    const recover = jest.mocked(recoverBeaconReceipt)
+      .mockReturnValueOnce(old.pending)
+      .mockReturnValueOnce(fresh.pending)
+      .mockResolvedValueOnce(undefined)
+
+    jest.useFakeTimers()
+    try {
+      const observed = jest.fn()
+      const first = expect(beacon.receipt(id).catch(error => {
+        observed()
+        throw error
+      })).rejects.toThrow()
+      const peer = expect(beacon.receipt(id)).rejects.toThrow()
+      await jest.advanceTimersByTimeAsync(5999)
+      expect(recover).toHaveBeenCalledTimes(1)
+      expect(observed).not.toHaveBeenCalled()
+      await jest.advanceTimersByTimeAsync(1)
+      await Promise.all([first, peer])
+
+      const retry = beacon.receipt(id)
+      await jest.advanceTimersByTimeAsync(0)
+      expect(await beacon.receipt(otherId)).toEqual({ status: 'pending', admission: undefined })
+      old.resolve(receipt)
+      await jest.advanceTimersByTimeAsync(0)
+      const joined = beacon.receipt(id)
+      await jest.advanceTimersByTimeAsync(0)
+      expect(recover.mock.calls.map(([, , order]) => order)).toEqual([id, id, otherId])
+      expect(await receipts.receipt(id)).toBeUndefined()
+      fresh.resolve('refunded')
+      await expect(Promise.all([retry, joined])).resolves.toEqual([{ status: 'refunded' }, { status: 'refunded' }])
+    } finally { jest.useRealTimers() }
+  })
+
+  it('bounds outstanding reads to two per receipt without blocking another order', async () => {
+    await pool.beginBootstrap(setup)
+    await pool.finishBootstrap(descriptor)
+    const first = deferred<undefined>()
+    const second = deferred<undefined>()
+    const id = receipt.orderTxid
+    const otherId = 'ab'.repeat(32)
+    const recover = jest.mocked(recoverBeaconReceipt)
+      .mockReturnValueOnce(first.pending)
+      .mockReturnValueOnce(second.pending)
+      .mockResolvedValueOnce('refunded')
+      .mockResolvedValueOnce('refunded')
+
+    jest.useFakeTimers()
+    try {
+      const stale = expect(beacon.receipt(id)).rejects.toThrow()
+      await jest.advanceTimersByTimeAsync(6000)
+      await stale
+      const stalledRetry = expect(beacon.receipt(id)).rejects.toThrow()
+      await jest.advanceTimersByTimeAsync(6000)
+      await stalledRetry
+
+      await expect(beacon.receipt(id)).rejects.toThrow(/busy/i)
+      expect(recover).toHaveBeenCalledTimes(2)
+      expect(await beacon.receipt(otherId)).toEqual({ status: 'refunded' })
+      first.resolve(undefined)
+      await jest.advanceTimersByTimeAsync(0)
+      expect(await beacon.receipt(id)).toEqual({ status: 'refunded' })
+      expect(recover.mock.calls.map(([, , order]) => order)).toEqual([id, id, otherId, id])
+      second.resolve(undefined)
+      await jest.advanceTimersByTimeAsync(0)
+    } finally { jest.useRealTimers() }
   })
 
   it('shares indexed history by vault head and retries incomplete reads without leaking index errors', async () => {

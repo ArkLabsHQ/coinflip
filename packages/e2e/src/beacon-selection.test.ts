@@ -14,13 +14,14 @@ async function recoverWithHeldFinalizeReply(
   provider: Wallet['arkProvider'],
   operation: 'admission' | 'settlement' | 'refund',
   run: () => ReturnType<typeof executeBeaconStep>,
+  spentHead?: { indexer: NonNullable<arkade.Arkade['indexer']>; txid: string; vout: number },
 ) {
   const finalize = provider.finalizeTx.bind(provider), submit = jest.spyOn(provider, 'submitTx')
   let release!: () => void
   const gate = new Promise<void>(resolve => { release = resolve })
   let finalizedTxid: string | undefined
   let replied = false
-  const response: { held?: Promise<void> } = {}
+  const response: { held?: Promise<void>; heldIndex?: Promise<unknown> } = {}
   const finalizing = jest.spyOn(provider, 'finalizeTx').mockImplementationOnce((...args) => {
     response.held = (async () => {
       await finalize(...args)
@@ -30,6 +31,27 @@ async function recoverWithHeldFinalizeReply(
     })()
     return response.held
   })
+  let exactReads = 0, indexReplyHeld = false, indexReplied = false
+  const getVtxos = spentHead?.indexer.getVtxos.bind(spentHead.indexer)
+  const indexReads = spentHead && getVtxos && jest.spyOn(spentHead.indexer, 'getVtxos').mockImplementation(async opts => {
+    const point = opts?.outpoints?.[0]
+    if (!finalizedTxid || opts?.outpoints?.length !== 1 || point?.txid !== spentHead.txid || point.vout !== spentHead.vout) {
+      return getVtxos(opts)
+    }
+    if (++exactReads !== 1) return getVtxos(opts)
+
+    // Capture a real reply after finalization, then leave it waiting behind the first probe.
+    const held = (async () => {
+      const page = await getVtxos(opts)
+      indexReplyHeld = true
+      await gate
+      indexReplied = true
+      return page
+    })()
+    response.heldIndex = held
+    return held
+  })
+  const transactionReads = spentHead && jest.spyOn(spentHead.indexer, 'getVirtualTxs')
   let timer: ReturnType<typeof setTimeout> | undefined
   try {
     const result = await Promise.race([
@@ -43,11 +65,29 @@ async function recoverWithHeldFinalizeReply(
     expect(replied).toBe(false)
     expect(submit).toHaveBeenCalledTimes(1)
     expect(finalizing).toHaveBeenCalledTimes(1)
+    if (indexReads && transactionReads) {
+      expect(exactReads).toBeGreaterThanOrEqual(2)
+      expect(indexReplyHeld).toBe(true)
+      expect(indexReplied).toBe(false)
+      const outputReadCount = indexReads.mock.calls.length
+      const transactionReadCount = transactionReads.mock.calls.length
+      release()
+      await Promise.all([response.held, response.heldIndex])
+      await sleep(0)
+      expect(indexReplied).toBe(true)
+      expect(indexReads).toHaveBeenCalledTimes(outputReadCount)
+      expect(transactionReads).toHaveBeenCalledTimes(transactionReadCount)
+      expect(submit).toHaveBeenCalledTimes(1)
+      expect(finalizing).toHaveBeenCalledTimes(1)
+    }
     return result
   } finally {
     clearTimeout(timer)
     release()
     if (finalizedTxid) await response.held
+    if (indexReplyHeld) await response.heldIndex
+    transactionReads?.mockRestore()
+    indexReads?.mockRestore()
     finalizing.mockRestore()
     submit.mockRestore()
   }
@@ -183,13 +223,15 @@ it('skips a rejected refund during guarded recovery, then settles the eligible b
     await sleep(Math.max(0, timeOfRound(admitted.state.batch!.round) * 1000 - Date.now() + 1400))
 
     const settlementRecovery = new BeaconOrderRetries()
-    const settle = await recoverWithHeldFinalizeReply(founder.arkProvider, 'settlement',
-      () => executeBeaconStep(keeper, descriptor, { retries: settlementRecovery }))
-    expect(settle.action).toBe('settled')
-    expect(settle.receipts?.map(r => r.orderTxid)).toEqual(coins.map(o => o.coin.txid))
-    expect(settle.receipts?.every(verifyFlipReceipt)).toBe(true)
-    expect(await waitForIndexedResult('settlement receipt', () => recoverBeaconReceipt(player, descriptor, oldest)))
-      .toEqual(settle.receipts?.[0])
+    const settle = await recoverWithHeldFinalizeReply(founder.arkProvider, 'settlement', async () => {
+      const result = await executeBeaconStep(keeper, descriptor, { retries: settlementRecovery })
+      expect(result.action).toBe('settled')
+      expect(result.receipts?.map(r => r.orderTxid)).toEqual(coins.map(o => o.coin.txid))
+      expect(result.receipts?.every(verifyFlipReceipt)).toBe(true)
+      expect(await waitForIndexedResult('settlement receipt', () => recoverBeaconReceipt(player, descriptor, oldest)))
+        .toEqual(result.receipts?.[0])
+      return result
+    }, { indexer: keeper.indexer!, txid: admitted.coin.txid, vout: admitted.coin.vout })
     const idle = await head(settle.txid!)
     expect(idle.state.phase).toBe('idle')
     expect(idle.state.navSats * BigInt(exposureBps) / 10_000n).toBeGreaterThanOrEqual(BigInt(lotteryExposure))

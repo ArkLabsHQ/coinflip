@@ -260,6 +260,10 @@ The inspected arkd implementation attaches its own forwarded transaction to a re
 
 A successful admission, settlement or refund can reach the index before the operator's final HTTP reply reaches CoinFlip. The keeper starts an independent read after two seconds, then backs off to at most one check every 15 seconds per unresolved transaction. It sends nothing extra. It checks every input's outpoint, value, script, spending checkpoint and Ark transaction ID, then the first output and the indexed transaction itself. A settlement still passes draw, payout and order checks before any receipts are recorded.
 
+If the first index lookup itself hangs, a second read can start at six seconds. At most two checks run for that transaction and ten across the keeper. A late reply cannot start new checks after resolution. The browser gives each saved wager connection, receipt lookup and vault check up to eight seconds. A timeout preserves the journal so the next check can try again.
+
+Public snapshots, activity, receipt lookups and keeper reads have separate limits in each pool. A late read loses its place in the shared response cache but still counts against its work limit until it finishes. One ticket can occupy at most two of the 24 receipt slots. A saturated reader returns an error. It cannot consume the keeper’s own read slots.
+
 No timeout releases a reserved input. A confirmed competing spend or renewal makes the old attempt obsolete. The keeper reads fresh state before acting again. Missing inputs, inconsistent source data, or an unreachable index leave the attempt unresolved. The browser continues to look for an indexed result during a slow helper submission. Its refund lock covers just the specific order across tabs, independently of the vault queue.
 
 ## Pending orders

@@ -11,6 +11,7 @@ Run `npm run test:models` with Node 22+ and Java 21. It runs the same checks as 
 | [CasinoProgress](CasinoProgress.tla) | 6,786 | Two workers, one outstanding round and a separate vault. Refuse an incompatible scheme before admission, skip a rejected input, refresh stale heads, keep draws fixed, verify before opening. |
 | [OrderRecovery](OrderRecovery.md) | 305,008 | Wallet crash and resume, delayed acknowledgments, stale and incomplete index results, refund or fill, explicit withdrawal collection. |
 | [LiquidityBatch](LiquidityBatch.md) | 56 | One LP and up to two wagers. Check minimum returns, fees, share supply, owner, exposure after the LP change and conservation across settlement. |
+| [MixedScheduling](MixedScheduling.tla) | 580 | Two busy vaults or one paused vault. Protect an LP transfer and a displaced wager when a full mixed admission would exceed capacity or exposure. |
 | [RefundScheduling](RefundScheduling.tla) | 162 | An expired wager and an LP request can both progress during continuous LP fills, retirement, maintenance, recovery or a proof failure. |
 | [SourceDiscovery](SourceDiscovery.tla) | 116,736 | Independent queues recover a readable target despite persistent failures in both halves of a 32-row page. |
 | [RenewalWindow](RenewalWindow.tla) | 345 | Executor handoff, unresolved registration, keeper priority and a conflicting renewal under a time-based expiry. |
@@ -53,6 +54,20 @@ stateDiagram-v2
 The progress check assumes eventual access to each exact proof, eventual operator compatibility and a responsive index. A continuously enabled settlement and refresh must eventually run. A worker able to submit repeatedly must eventually get a turn. A healthy request represents continuing eligible demand, not a guarantee of inclusion for every finite-lived order. A failed pool's reconciliation gates new genesis and manual resumption. It cannot consume a sibling's control output. A recent compatibility check only covers the tested operation at its observed time.
 
 **Stale reads.** With refresh disabled, two keepers read the same head, renewal replaces it, and neither can use its old plan. A proven replacement invalidates the plan. A timeout alone cannot release a submitted spend. [The regression](../../packages/e2e/src/beacon-submit.unit.test.ts) exercises two missing replies and a renewal before admitting the still-unspent ticket against a fresh head.
+
+### When a full wager batch would exclude an LP
+
+[MixedScheduling](MixedScheduling.tla) compares the original wager selection with the selection after repricing the first eligible transfer. A withdrawal can reduce the exposure budget. A deposit can use the space below the vault ceiling. In either case, always choosing the original full batch can starve the LP. Giving the LP every turn can starve a displaced player.
+
+| Model | Keeper behavior |
+| --- | --- |
+| `Plan` | [Order discovery](../../packages/lib/src/beacon-vault.ts) retains at most the first 16 timely candidates and up to six later winners from the paged selection. [The scheduler](../../packages/lib/src/beacon-scheduling.ts) uses Spellbook to select at both equity levels. The mixed batch can shrink, grow or execute the LP transfer alone. |
+| `Invalidate`, `Reject` | Recheck time, current head limits and reservations. The builder checks the LP quote and ticket budget. The operator must enforce the committed inputs and transaction. Failed proposals and held reads cannot advance the turn. |
+| `Commit` | A successful transfer displacing any eligible baseline ticket gives the next conflicting turn to wagers on this vault. A successful wager batch without displacement clears that preference. An empty scan or unrelated vault cannot consume it. |
+
+The five [matching test cases](../../packages/e2e/src/beacon-scheduling.unit.test.ts) scale the model’s 100 units to the 1,000,000-sat ceiling. They cover both limits, the LP-only case, a compatible transfer and an expanded batch. The [funded test](../../packages/e2e/src/beacon-mixed.test.ts) saturates exposure, verifies the withdrawal and first stake in one transaction, checks the other ticket remains unspent and follows both settlements. It also holds one queue read while a standalone LP transfer proceeds.
+
+The liveness check represents two visible tickets and one LP request under recurring demand. It assumes stable eligibility and budgets on ready turns, a running keeper that retains its preference, fair planning and completion, and at most one failed proposal per vault. One other vault can remain blocked forever. Six mutations cover favoring either class forever, coupling the vaults, ignoring the new limits, advancing on rejection and committing a stale plan. The model does not bound queueing time, model an arbitrary arrival stream or promise a fill before a deadline. An order outside the retained window may need another scan. The separate recovery and cleanup models address unfilled orders.
 
 **Independent cleanup.** A previous recovery-only tick checked wagers alone. An expired LP withdrawal stayed queued even without player demand. Always preferring wagers also lets a sustained backlog starve LPs. The [funded regression](../../packages/e2e/src/beacon-mixed.test.ts) delays the LP scan beyond the player deadline, then expects a ticket refund, an LP refund and the other ticket refund on an unchanged vault.
 

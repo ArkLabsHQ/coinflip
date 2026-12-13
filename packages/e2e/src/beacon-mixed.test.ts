@@ -28,7 +28,7 @@ it('commits LP deposits and withdrawals with wagers, leaves rejected requests re
   const wallets: Wallet[] = []
   const clients: arkade.Arkade[] = []
   try {
-    for (const sats of [200_000, 65_000, 30_000]) {
+    for (const sats of [200_000, 65_000, 45_000]) {
       const wallet = await createTestWallet(SingleKey.fromRandomBytes())
       wallets.push(wallet)
       expect((await wallet.getArkadeInfo({ requireLive: true })).network).toBe('regtest')
@@ -196,29 +196,65 @@ it('commits LP deposits and withdrawals with wagers, leaves rejected requests re
     expect(redemption.feeSats).toBeGreaterThan(0n)
     const withdrawalId = await stageLiquidityOrder(member, memberClient, descriptor, 'withdraw', burn,
       redemption.payoutSats, async () => {}, 120, { txid: admission.txid, vout: 1 })
-    const finalWager = await stageBeaconOrder(player, playerClient, descriptor, 1_000, 'heads', async () => {}, 120)
-    const [withdrawal, last] = await Promise.all([intent(withdrawalId), order(finalWager)])
+    // Saturate the current cap. Each wager fits after redemption, but the pair does not.
+    const half = Number(afterDeposit.state.navSats / 10n)
+    expect(2 * half).toBeGreaterThan(Number(redemption.nextNavSats / 5n))
+    expect(half).toBeLessThanOrEqual(Number(redemption.nextNavSats / 5n))
+    const a = await stageBeaconOrder(player, playerClient, descriptor, half, 'heads', async () => {}, 120)
+    const b = await stageBeaconOrder(player, playerClient, descriptor, half, 'tails', async () => {}, 120)
+    const [withdrawal] = await Promise.all([intent(withdrawalId), order(a), order(b)])
+    const sorted = (await discoverBeaconOrders(keeper, descriptor)).map(item => item.coin.txid)
+    expect(sorted.slice().sort()).toEqual([a, b].sort())
+    const [firstFit, deferred] = sorted
     const next = { txid: (await executeBeaconStep(keeper, descriptor, { retries })).txid! }
     const withdrawalHead = await head({ txid: next.txid, vout: 0 })
     expect(withdrawalHead.state).toMatchObject({
       phase: 'funded', navSats: redemption.nextNavSats, supply: redemption.nextSupply,
     })
-    expect(BigInt(withdrawalHead.coin.value)).toBe(redemption.nextNavSats + 330n + BigInt(last.coin.value))
+    expect(BigInt(withdrawalHead.coin.value)).toBe(redemption.nextNavSats + 330n + BigInt(half))
+    expect((await vtxo(firstFit, 0)).arkTxId).toBe(next.txid)
+    expect(isVtxoSpent(await vtxo(deferred, 0))).toBe(false)
     const paid = await vtxo(next.txid, 1)
     expect(paid.script).toBe(ownerScript(withdrawal.order.payout))
     expect(BigInt(paid.value)).toBe(BigInt(withdrawal.coin.value) + redemption.payoutSats)
     expect(paid.assets).toEqual([{ assetId: descriptor.shareAssetId, amount: quote.mintedShares - burn }])
-    const final = await settle(withdrawalHead, [finalWager])
+    await settle(withdrawalHead, [firstFit])
+    const followup = await executeBeaconStep(keeper, descriptor, { retries })
+    expect(followup.action).toBe('admitted')
+    const deferredHead = await head({ txid: followup.txid!, vout: 0 })
+    expect(deferredHead.state.supply).toBe(redemption.nextSupply)
+    const final = await settle(deferredHead, [deferred])
     const history = await readPoolActivity(keeper, descriptor, poolGameSnapshot(final), { requireCurrent: true })
     const netGames = final.state.navSats - idle.state.navSats - depositSats + redemption.payoutSats
     expect(history).toMatchObject({
       depositsSats: '10000', withdrawalsSats: String(redemption.payoutSats), feesSats: String(quote.feeSats + redemption.feeSats),
-      stakedSats: '2750', lockedStakeSats: '0', gamePnlSats: String(netGames),
+      stakedSats: String(1750 + 2 * half), lockedStakeSats: '0', gamePnlSats: String(netGames),
     })
     const single = await stageLiquidityOrder(member, memberClient, descriptor, 'deposit', 2_500n, 1n, async () => {})
     await intent(single)
-    const applied = await executeBeaconStep(keeper, descriptor, { retries })
-    expect(applied.action).toBe('liquidity')
+    // A held wager read must not hold an unrelated LP fill. Resume the
+    // same discovery on the new head without losing the player's order.
+    const singlePlayer = await stageBeaconOrder(player, playerClient, descriptor, 500, 'heads', async () => {})
+    await order(singlePlayer)
+    let unblock!: () => void, heldReads = 0
+    const blocked = new Promise<void>(resolve => { unblock = resolve })
+    const held = jest.spyOn(keeper.indexer!, 'getVirtualTxs').mockImplementation(async (ids, opts) => {
+      if (ids.includes(singlePlayer)) {
+        heldReads++
+        await blocked
+      }
+      return sources(ids, opts)
+    })
+    let applied: Awaited<ReturnType<typeof executeBeaconStep>>
+    try {
+      applied = await executeBeaconStep(keeper, descriptor, { retries })
+      expect(heldReads).toBe(1)
+      expect(applied.action).toBe('liquidity')
+      expect(isVtxoSpent(await vtxo(singlePlayer, 0))).toBe(false)
+    } finally {
+      unblock()
+      held.mockRestore()
+    }
     const lpOnly = await head({ txid: applied.txid!, vout: 0 })
     expect(lpOnly.state.phase).toBe('idle')
     expect(await recoverLiquidityOutcome(keeper, descriptor, single)).toMatchObject({ txid: applied.txid, refunded: false })
@@ -228,8 +264,6 @@ it('commits LP deposits and withdrawals with wagers, leaves rejected requests re
     const queued = await stageLiquidityOrder(member, memberClient, descriptor, 'withdraw', 500_000_000n,
       1n, async () => {}, 8, { txid: next.txid, vout: 1 })
     const pendingWithdrawal = await intent(queued)
-    const singlePlayer = await stageBeaconOrder(player, playerClient, descriptor, 500, 'heads', async () => {})
-    await order(singlePlayer)
     const error = new Error('INVALID_ARK_PSBT (1): input 2: failed to execute arkade script: rejected LP')
     const rejectLP = jest.spyOn(founder.arkProvider, 'submitTx').mockRejectedValueOnce(error)
     try {

@@ -114,9 +114,10 @@ async function connectWallet({ commit, state, rootState, dispatch }: ArkCtx) {
     commit('SET_STATUS', 'connecting')
     commit('SET_BALANCE_SYNCED', false)
     await releaseWallet()
-    const [config, { Wallet, SingleKey, RestArkProvider, RestIndexerProvider, EsploraProvider }, table] = await Promise.all([
+    const [config, { Wallet, SingleKey, RestArkProvider, EsploraProvider }, { PoolIndexer }, table] = await Promise.all([
       getWalletNetwork(publicKey, state.server),
       import('@arkade-os/sdk'),
+      import('arkade-coinflip/dist/pool-indexer.js'),
       import('@/services/beaconTable'),
     ])
     if (!current()) return null
@@ -125,7 +126,7 @@ async function connectWallet({ commit, state, rootState, dispatch }: ArkCtx) {
     const wallet = await Wallet.create({
       identity: SingleKey.fromHex(privateKey),
       operatorProvider: new RestArkProvider(operatorUrl),
-      indexerProvider: new RestIndexerProvider(operatorUrl),
+      indexerProvider: new PoolIndexer(operatorUrl),
       ...(esploraUrl ? { onchainProvider: new EsploraProvider(esploraUrl) } : {}),
       // Only confirmed boarding outputs are auto-settled by the app.
       settlementConfig: false,

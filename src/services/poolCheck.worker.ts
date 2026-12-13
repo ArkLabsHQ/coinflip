@@ -1,4 +1,5 @@
-import { arkade, RestIndexerProvider, RestOperatorProvider } from '@arkade-os/sdk'
+import { arkade, RestOperatorProvider } from '@arkade-os/sdk'
+import { PoolIndexer } from 'arkade-coinflip/dist/pool-indexer.js'
 import { matchesPoolActivity, PoolHeadChanged, PoolReportMismatch, readPoolActivity, readPoolLotCosts } from 'arkade-coinflip/dist/pool-activity.js'
 import { readIndexedPendingTicket, verifyIndexedBeaconReceipt } from 'arkade-coinflip/beacon-vault'
 import { matchesPendingTicket } from './pendingTicket'
@@ -6,7 +7,7 @@ import { fundedBeaconExposure } from 'arkade-coinflip/beacon-market'
 import type { PoolCheckRequest, PoolCheckResult, PositionCosts, SettlementCheck } from './poolCheck'
 import { poolIndexTarget } from './poolIndexTarget'
 
-let provider: { url: string; indexer: RestIndexerProvider } | undefined
+let provider: { url: string; indexer: PoolIndexer } | undefined
 
 async function verify(request: PoolCheckRequest): Promise<PoolCheckResult | PositionCosts | SettlementCheck> {
   const { descriptor } = request
@@ -15,7 +16,7 @@ async function verify(request: PoolCheckRequest): Promise<PoolCheckResult | Posi
       ('activity' in request && request.activity.head !== request.snapshot.outpoint.txid)) return 'mismatch'
   const info = await new RestOperatorProvider(url).getInfo()
   if (info.network !== descriptor.network) return 'mismatch'
-  if (provider?.url !== url) provider = { url, indexer: new RestIndexerProvider(url) }
+  if (provider?.url !== url) provider = { url, indexer: new PoolIndexer(url) }
   const client = await arkade.Arkade.connect({
     arkade: { getInfo: async () => info }, indexer: provider.indexer,
   })

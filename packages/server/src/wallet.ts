@@ -1,4 +1,5 @@
-import { SingleKey, Wallet, RestOperatorProvider, RestIndexerProvider, EsploraProvider } from '@arkade-os/sdk'
+import { SingleKey, Wallet, RestOperatorProvider, EsploraProvider } from '@arkade-os/sdk'
+import { PoolIndexer } from 'arkade-coinflip/dist/pool-indexer.js'
 import { SQLiteContractRepository, SQLiteWalletRepository, type SQLExecutor } from '@arkade-os/sdk/repositories/sqlite'
 
 export const operatorUrl = process.env.ARK_SERVER_URL || 'https://mutinynet.arkade.sh'
@@ -16,11 +17,9 @@ export async function openWallet(db: SQLExecutor) {
   return Wallet.create({
     identity: SingleKey.fromHex(row.private_key_hex),
     concurrentSpending: true,
-    ...(process.env.ESPLORA_URL ? {
-      operatorProvider: new RestOperatorProvider(operatorUrl),
-      indexerProvider: new RestIndexerProvider(operatorUrl),
-      onchainProvider: new EsploraProvider(process.env.ESPLORA_URL),
-    } : { service: { operatorUrl } }),
+    operatorProvider: new RestOperatorProvider(operatorUrl),
+    indexerProvider: new PoolIndexer(operatorUrl),
+    ...(process.env.ESPLORA_URL ? { onchainProvider: new EsploraProvider(process.env.ESPLORA_URL) } : {}),
     storage: {
       walletRepository: new SQLiteWalletRepository(db),
       contractRepository: new SQLiteContractRepository(db),

@@ -1,5 +1,6 @@
 import { arkade, SingleKey, type Wallet } from '@arkade-os/sdk'
 import { hex } from '@scure/base'
+import { PoolIndexer } from 'arkade-coinflip/dist/pool-indexer.js'
 import {
   BeaconOrderRetries, discoverBeaconOrders, executeBeaconStep, quoteBeaconBet, recoverBeaconReceipt, refundNextBeaconOrder, stageBeaconOrder, verifyFlipReceipt,
 } from 'arkade-coinflip/dist/beacon-vault'
@@ -32,24 +33,24 @@ async function recoverWithHeldFinalizeReply(
     return response.held
   })
   let exactReads = 0, indexReplyHeld = false, indexReplied = false
-  const getVtxos = spentHead?.indexer.getVtxos.bind(spentHead.indexer)
-  const indexReads = spentHead && getVtxos && jest.spyOn(spentHead.indexer, 'getVtxos').mockImplementation(async opts => {
-    const point = opts?.outpoints?.[0]
-    if (!finalizedTxid || opts?.outpoints?.length !== 1 || point?.txid !== spentHead.txid || point.vout !== spentHead.vout) {
-      return getVtxos(opts)
-    }
-    if (++exactReads !== 1) return getVtxos(opts)
-
-    // Capture a real reply after finalization, then leave it waiting behind the first probe.
-    const held = (async () => {
-      const page = await getVtxos(opts)
+  const indexReads = spentHead && jest.spyOn(spentHead.indexer, 'getVtxos')
+  const fetch = globalThis.fetch
+  const http = spentHead && jest.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+    const url = new URL(typeof input === 'string' || input instanceof URL ? input : input.url)
+    const points = url.searchParams.getAll('outpoints')
+    const match = finalizedTxid && url.origin === new URL(regtest.ark).origin && url.pathname === '/v1/indexer/vtxos' &&
+      points.length === 1 && points[0] === spentHead.txid + ':' + spentHead.vout
+    if (!match || ++exactReads !== 1) return fetch(input, init)
+    const res = await fetch(input, init)
+    const json = res.json.bind(res)
+    // Keep the SDK's shared VTXO promise unresolved until a second HTTP request proves the spend.
+    jest.spyOn(res, 'json').mockImplementationOnce(() => response.heldIndex = (async () => {
       indexReplyHeld = true
       await gate
       indexReplied = true
-      return page
-    })()
-    response.heldIndex = held
-    return held
+      return json()
+    })())
+    return res
   })
   const transactionReads = spentHead && jest.spyOn(spentHead.indexer, 'getVirtualTxs')
   let timer: ReturnType<typeof setTimeout> | undefined
@@ -87,6 +88,7 @@ async function recoverWithHeldFinalizeReply(
     if (finalizedTxid) await response.held
     if (indexReplyHeld) await response.heldIndex
     transactionReads?.mockRestore()
+    http?.mockRestore()
     indexReads?.mockRestore()
     finalizing.mockRestore()
     submit.mockRestore()
@@ -105,7 +107,8 @@ it('skips a rejected refund during guarded recovery, then settles the eligible b
       wallets.push(wallet)
       expect((await wallet.getArkadeInfo({ requireLive: true })).network).toBe('regtest')
       await fundWallet(wallet, sats)
-      clients.push(await arkade.Arkade.connect({ arkade: wallet.arkProvider, indexer: wallet.indexerProvider, network: wallet.network }))
+      const indexer = clients.length ? wallet.indexerProvider : new PoolIndexer(url)
+      clients.push(await arkade.Arkade.connect({ arkade: wallet.arkProvider, indexer, network: wallet.network }))
     }
     const [founder, bettor] = wallets
     const [keeper, player] = clients

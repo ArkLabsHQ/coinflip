@@ -221,6 +221,8 @@ A batch spends one shared vault output. Until that batch settles, its vault cann
 
 The keeper records `admissionPause` by control asset in SQLite across restarts. On an original vault without an admission check, an unsupported proof puts it in `recovery-only` even after settlement. Keep its descriptor, keys, receipts, data volume, executor and keeper available. The app stops new wagers and deposits. The keeper retries the original settlement and returns expired, unadmitted orders. LPs can withdraw once the vault is idle and eligible. The pause cannot rewrite a deployed contract.
 
+The vault is input zero. A rejection that identifies one of the selected ticket inputs defers just that order, even when the error also mentions an unsupported signature scheme. The player retains the refund path. The keeper ignores ambiguous input numbers and checks the transaction ID against the admission it built whenever the operator returns a PSBT. A proof failure during checked admission must identify the Quicknet instruction in the vault program before it can pause the pool.
+
 A settlement rejection also records `rejectedBatch` with the funded transaction ID and draw round in the same SQLite row as the admission hold. This persists through a restart, renewal or later network error. The latest attempt can change while the rejected batch remains unresolved. The restart audit counts the unresolved batch even if the latest error was a timeout.
 
 If another keeper or a player settles the batch, this keeper can see an idle vault without having received the settlement. It checks the current indexed history from activation, locates that exact funded output, follows any renewals and verifies the admitted tickets, original Quicknet proof, payouts and vault continuation. It saves the receipts before clearing the batch record. Only a vault with checked admission can resume games. A standalone compatibility check cannot clear a rejected batch. Missing history, a changed head or an invalid signature leaves recovery pending.
@@ -228,6 +230,10 @@ If another keeper or a player settles the batch, this keeper can see an idle vau
 A browser that saw the rejection independently repeats the history check before recommending a pool on the same operator and network. Each affected vault must recover separately. Disappearing from the pool list or returning a different error cannot lift the warning.
 
 On a checked vault, an unsupported proof during admission leaves the tickets outside the vault. New funding pauses. The keeper can retry existing eligible tickets and process expired refunds even when a full batch fails. A successful checked admission or settlement clears this hold. When no eligible tickets remain, the admin console can verify a fresh check and resume that pool. The check must have been funded after the most recent rejection and after the keeper restored the hold. The server rechecks the idle vault, remaining lifetime, pending renewals and hold before resuming. This cannot reopen an original recovery-only vault.
+
+For a manual resumption, the server replaces the admission hold with an `admissionRecovery` record in the same SQLite row. It includes the public compatibility check outpoint, the rejection cutoff, the indexed funding time and the resumption time in milliseconds. A new rejection replaces this record. The update cannot clear a row that identifies a rejected batch.
+
+An open browser that saw `admissionRejectedAt` can verify this recovery without reloading. Its worker checks the same guarded vault's idle head and reads the exact check, checkpoint, return script, verification program, witness and signature from the pinned indexer. A refund or an older check cannot lift the warning. The 15-minute window applies at resumption, so a returning tab can verify a completed resumption later. Rejected batches still need their own verified settlements.
 
 ### MutinyNet compatibility check
 
@@ -265,6 +271,8 @@ For this MutinyNet recovery the audit also checks the original bootstrap, the 50
 Exit code 0 means the observed conditions passed at the time of the audit. Exit code 2 includes the outstanding blockers. A failed command without a report gives no readiness verdict. For the isolated regtest preview, set `REGTEST_ENV` and `COINFLIP_BEACON_PORT` and run `node scripts/audit-pools.mjs --regtest`. That mode skips the original MutinyNet ticket and the requirement for a separate compatibility check.
 
 ## Correlating a rejected settlement
+
+When the returned transaction and input context match, `rejectedSettlement.failedCheck` can identify the vault input, script, byte offset and opcode. The keeper compares the offset to the compiled Quicknet key and instructions. The audit repeats the comparison against the independently rebuilt settlement. For the original pending round this is input zero, script one, byte 425. The admin console shows the matching transaction and UTC time window under **Locate the rejected transaction in signer logs**. These details identify an attempted verification. The signer build still needs separate confirmation.
 
 On a fresh rejection, `rejectedSettlement.attemptWindow` brackets the SDK send call on the keeper's clock, in Unix milliseconds. It includes local transaction assembly and network transit. A matched ID lets the audit print `originalTicket.rejection.logLookup` with that interval in UTC. Allow for clock skew. Search the servicing signer's logs for `emulator rejected the request` and the exact `ark_txid=…` from the audit. The same candidate can be retried many times, so match the interval too. Use the matched process's build metadata and enclave measurement to identify the running verifier.
 

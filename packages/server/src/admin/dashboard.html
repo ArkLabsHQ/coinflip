@@ -91,6 +91,11 @@
         <button id="resume-button" type="submit">Verify and resume wagers</button>
       </form>
       <p class="muted" id="settlement-attempts" role="status"></p>
+      <details id="verification-trace" hidden>
+        <summary>Locate the rejected transaction in signer logs</summary>
+        <p id="verification-step" class="muted"></p>
+        <code id="verification-key"></code>
+      </details>
     </section>
     <section aria-labelledby="wallet-title">
       <div class="section-head"><h2 id="wallet-title">Operator wallet</h2><span class="badge" id="network">Loading</span></div>
@@ -281,6 +286,22 @@
     set('executor-detail', detail.join(' · '))
   }
 
+  function renderVerificationTrace(rejection) {
+    const { candidateTxid, failedCheck, operatorEvidence, emulationContext, attemptWindow } = rejection ?? {}
+    const { startMs, endMs } = attemptWindow ?? {}
+    const matched = operatorEvidence === 'matched' && emulationContext === 'matched' &&
+      typeof candidateTxid === 'string' && /^[a-f0-9]{64}$/.test(candidateTxid) &&
+      failedCheck?.input === 0 && failedCheck.script === 1 && failedCheck.opcode === 'OP_CHECKSIGFROMSTACK' &&
+      Number.isSafeInteger(failedCheck.position) && failedCheck.position > 0 &&
+      Number.isSafeInteger(startMs) && Number.isSafeInteger(endMs) && startMs > 0 && startMs <= endMs && endMs <= 8.64e15
+    byId('verification-trace').hidden = !matched
+    set('verification-step', matched
+      ? 'Vault input 0, script 1. Quicknet verification failed at OP_CHECKSIGFROMSTACK, byte ' + failedCheck.position +
+        '. The keeper sent this request between ' + new Date(startMs).toISOString() + ' and ' + new Date(endMs).toISOString() + '.'
+      : '')
+    set('verification-key', matched ? 'ark_txid=' + candidateTxid : '')
+  }
+
   function settlementAttemptSummary(attempts, snapshot) {
     if (!attempts || !snapshot?.outpoint ||
         attempts.txid !== snapshot.outpoint.txid || attempts.vout !== snapshot.outpoint.vout ||
@@ -318,6 +339,7 @@
     const fundedRound = snapshot?.phase === 'funded' && Number.isSafeInteger(round) && round > 0
     set('settlement-issue', fundedRound && issue
       ? 'Round ' + round.toLocaleString() + ' is pending. ' + issue : '')
+    renderVerificationTrace(fundedRound && state.settlementIssue === 'unsupported-proof' ? state.rejectedSettlement : undefined)
     set('proof-recovery', fundedRound ? proofRecoveryMessages.get(state?.proofRecovery) ?? '' : '')
     const rejected = state?.rejectedBatch
     const recovering = rejected && Number.isSafeInteger(rejected.round) && rejected.round > 0

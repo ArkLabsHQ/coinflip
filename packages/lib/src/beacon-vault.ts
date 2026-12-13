@@ -15,7 +15,7 @@ import {
   signPoolWalletStage, submitPoolWalletStage, verifyPoolBootstrap, type PoolBootstrapStage,
   type PoolGameDescriptor, type PoolGamePosition, type PoolGameSnapshot,
 } from './pool-game-vault'
-import { BeaconOrderRetries, rejectedSettlement, unsupportedQuicknet, type RejectedSettlement } from './beacon-recovery'
+import { BeaconOrderRetries, matchesRejectedAdmission, rejectedAdmission, rejectedSettlement, unsupportedQuicknet, type RejectedSettlement } from './beacon-recovery'
 import { PoolSpendConflict } from './pool-transactions'
 import { betCode, maxBeaconStake, quoteBeaconBet, type Side } from './beacon-games'
 import {
@@ -609,7 +609,8 @@ export async function executeBeaconStep(client: Client, descriptor: PoolGameDesc
     if (selected.length) {
       // The next round strictly after two seconds is 3–5 whole seconds ahead.
       // Admission still has to pass the contract's operator-time check.
-      const admission = buildBeaconAdmission(client, descriptor, head, selected, futureRound(clock(), 2))
+      const round = futureRound(clock(), 2)
+      const admission = buildBeaconAdmission(client, descriptor, head, selected, round)
       let result
       try {
         result = retries
@@ -619,8 +620,11 @@ export async function executeBeaconStep(client: Client, descriptor: PoolGameDesc
       } catch (error) {
         relayOptions?.signal?.throwIfAborted()
         if (error instanceof PoolSpendConflict) return { action: 'waiting' }
+        if (!await matchesRejectedAdmission(admission, error)) throw error
         if (retries?.failedAdmission(error, selected)) throw error
         if (descriptor.beacon.admissionProof !== 1 || !unsupportedQuicknet(error)) throw error
+        const program = createPoolGameVault(client, descriptor).unlock.admit({ arkadeScript: [round] }).fn.arkadeScript
+        if (!program || !rejectedAdmission(error, program)) throw error
         relayOptions?.onAdmissionProof?.('rejected')
         if (relayOptions?.refundOrders === false) throw error
         // A full batch can end selection before the first expired order is visible.

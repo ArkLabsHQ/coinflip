@@ -6,7 +6,7 @@ import { poolRenewalSchedule, reportedPoolWatch, type PoolRenewalWatch } from 'a
 import { fundedBeaconExposure, gameForBet, maxBeaconStake, MIN_STAKE, settlementDelayed, type FlipReceipt } from 'arkade-coinflip/beacon-market'
 import type { BeaconSettlementIssue } from 'arkade-coinflip/beacon-vault'
 import type { PoolGameDescriptor, PoolGameSnapshot } from 'arkade-coinflip/dist/pool-game-vault.js'
-import type { PoolEvidence, RejectedBatch } from './poolCheck'
+import type { AdmissionRecovery, PoolEvidence, RejectedBatch } from './poolCheck'
 import type { ShareLotOutpoint } from './beaconLiquidity'
 
 export interface VaultRenewalInfo {
@@ -32,6 +32,8 @@ export interface TableStatus {
   poolEvidence?: PoolEvidence
   available: boolean
   admissionPause?: 'unsupported-proof' | 'recovery-only' | 'keeper-delayed'
+  admissionRejectedAt?: number
+  admissionRecovery?: AdmissionRecovery
   rejectedBatch?: RejectedBatch
   settlementDelayed?: boolean
   draw?: {
@@ -65,6 +67,8 @@ export interface TableStatus {
 }
 export interface PublicState {
   admissionPause?: TableStatus['admissionPause']
+  admissionRejectedAt?: number
+  admissionRecovery?: AdmissionRecovery
   renewalWatch?: PoolRenewalWatch
   drawProof?: unknown
   settlementIssue?: BeaconSettlementIssue
@@ -83,6 +87,19 @@ function reportedRejection(batch?: RejectedBatch) {
   if (typeof batch?.txid !== 'string' || !/^[a-f0-9]{64}$/.test(batch.txid) ||
       !Number.isSafeInteger(batch.round) || batch.round < 1 || batch.round > 0xffffffff) return
   return { txid: batch.txid, round: batch.round }
+}
+
+function validTime(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value > 0 && value <= 8640000000000000
+}
+
+function reportedAdmissionRecovery(value?: AdmissionRecovery): AdmissionRecovery | undefined {
+  const { outpoint, fundedAt, rejectedAt, resumedAt } = value ?? {}
+  const match = typeof outpoint === 'string' && /^[a-f0-9]{64}:(0|[1-9][0-9]{0,9})$/.exec(outpoint)
+  if (!match || match[0] !== outpoint || Number(match[1]) > 0xffffffff ||
+      !validTime(fundedAt) || !validTime(rejectedAt) || !validTime(resumedAt) ||
+      fundedAt <= rejectedAt || resumedAt < fundedAt || resumedAt - fundedAt > 15 * 60_000) return
+  return { outpoint, fundedAt, rejectedAt, resumedAt }
 }
 
 function readableReceipt(receipt: FlipReceipt) {
@@ -133,7 +150,12 @@ export function projectTable(state: PublicState, snapshot = state.snapshot, acco
   const admissionPause = recoveryOnly || state.admissionPause === 'recovery-only' ? 'recovery-only'
     : rejectedBatch || state.admissionPause === 'unsupported-proof' ? 'unsupported-proof'
       : state.admissionPause === 'keeper-delayed' ? 'keeper-delayed' : state.status === 'paused' ? 'recovery-only' : undefined
-  if (!snapshot) return { ...unavailable, pending, admissionPause, rejectedBatch, liquidityPending, receiptVault: descriptor, shareAssetId: descriptor.shareAssetId,
+  const checked = approved && !direct && descriptor.beacon.admissionProof === 1
+  const admissionRejectedAt = checked && !rejectedBatch && admissionPause === 'unsupported-proof' && validTime(state.admissionRejectedAt)
+    ? state.admissionRejectedAt : undefined
+  const admissionRecovery = checked && !admissionPause && state.status === 'ready' && snapshot?.phase === 'idle'
+    ? reportedAdmissionRecovery(state.admissionRecovery) : undefined
+  if (!snapshot) return { ...unavailable, pending, admissionPause, admissionRejectedAt, rejectedBatch, liquidityPending, receiptVault: descriptor, shareAssetId: descriptor.shareAssetId,
     edgeBps: descriptor.minHouseEdgeBps, missingSnapshot: 'indexing', reason: 'Waiting for the indexed vault.' }
   const navSats = Number(snapshot.navSats), maxStakeSats = maxBeaconStake(navSats, descriptor.maxStakeBps)
   const sameBatch = snapshot.phase === 'funded' && snapshot.batch && state.snapshot?.batch?.round === snapshot.batch.round &&
@@ -155,7 +177,7 @@ export function projectTable(state: PublicState, snapshot = state.snapshot, acco
     : issue === 'proof-unavailable' ? 'Waiting for a verified draw from Quicknet. The original round stays locked.'
       : 'Settlement is delayed. New wagers and pool transfers are paused. Saved tickets can still be checked.'
   return {
-    receiptVault: descriptor, admissionPause, rejectedBatch,
+    receiptVault: descriptor, admissionPause, admissionRejectedAt, admissionRecovery, rejectedBatch,
     poolHead: snapshot.outpoint?.txid,
     renewal: inconsistent ? undefined : renewalInfo(snapshot, state),
     poolEvidence: snapshot.outpoint && !inconsistent ? { descriptor, snapshot } : undefined,

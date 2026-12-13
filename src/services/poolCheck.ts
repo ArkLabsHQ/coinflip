@@ -2,6 +2,9 @@ import type { BeaconAdmission, BeaconReceiptEvidence, FlipReceipt } from 'arkade
 import type { WagerTimelineData } from './beaconReceiptLookup'
 import type { PoolActivityReport, PoolShareLot } from 'arkade-coinflip/dist/pool-activity.js'
 import type { PoolGameDescriptor, PoolGameSnapshot } from 'arkade-coinflip/dist/pool-game-vault.js'
+import type { AdmissionRecovery } from 'arkade-coinflip/dist/quicknet-check.js'
+
+export type { AdmissionRecovery }
 
 export interface PoolEvidence {
   descriptor: PoolGameDescriptor
@@ -11,7 +14,8 @@ export interface PoolEvidence {
 export type PoolCheckResult = 'verified' | 'mismatch' | 'changed' | 'unavailable'
 export interface PendingTicket { admission: BeaconAdmission; timeline: WagerTimelineData }
 export interface RejectedBatch { txid: string; round: number }
-type PublicCheck = { activity: PoolActivityReport } | { ticket: PendingTicket } | { rejectedBatch: RejectedBatch }
+type PublicCheck = { activity: PoolActivityReport } | { ticket: PendingTicket } | { rejectedBatch: RejectedBatch } |
+  { admissionRecovery: AdmissionRecovery }
 type Query = PublicCheck | { lots: PoolShareLot[] }
 export type PoolCheckRequest = (PoolEvidence & Query) | { descriptor: PoolGameDescriptor; receipt: FlipReceipt }
 export type SettlementCheck = BeaconReceiptEvidence | 'unavailable' | 'mismatch'
@@ -33,6 +37,11 @@ function verify(evidence: PoolEvidence, query: PublicCheck, done: (result: PoolC
 
 export function requestBatchRecoveryCheck(evidence: PoolEvidence, rejectedBatch: RejectedBatch, done: (result: PoolCheckResult) => void) {
   return verify(evidence, { rejectedBatch }, done)
+}
+
+export function requestAdmissionRecoveryCheck(evidence: PoolEvidence, admissionRecovery: AdmissionRecovery,
+  done: (result: PoolCheckResult) => void) {
+  return verify(evidence, { admissionRecovery }, done)
 }
 
 export function requestSettlementCheck(descriptor: PoolGameDescriptor, receipt: FlipReceipt, done: (result: SettlementCheck) => void) {

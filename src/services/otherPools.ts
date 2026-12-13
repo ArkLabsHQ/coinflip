@@ -3,7 +3,7 @@ import { maxBeaconStake } from 'arkade-coinflip/beacon-market'
 import { poolId, validPool } from './arcadeLane'
 import { acceptsDeployment } from './mutinynet'
 import type { TableStatus } from './beaconMarket'
-import { requestBatchRecoveryCheck, type RejectedBatch } from './poolCheck'
+import { requestAdmissionRecoveryCheck, requestBatchRecoveryCheck, type PoolCheckResult, type RejectedBatch } from './poolCheck'
 
 export type OtherPools = Record<string, TableStatus>
 export const otherPoolsKey: InjectionKey<OtherPools> = Symbol('Other pools')
@@ -13,9 +13,11 @@ type Vault = NonNullable<TableStatus['receiptVault']>
 type Refusal = {
   operator: string
   batch?: RejectedBatch
-  verified?: boolean
+  batchVerified?: boolean
+  admission?: { rejectedAt?: number; verified?: boolean }
+  unbound?: boolean
   retryAt: number
-  checking?: { head: string; cancel?: () => void }
+  checking?: { head: string; marker?: string; cancel?: () => void }
 }
 const refusedOperators = new WeakMap<OtherPools, Map<string, Refusal>>()
 const RECOVERY_RETRY_MS = 30_000
@@ -57,14 +59,22 @@ function cancelRecovery(refusal: Refusal) {
   checking?.cancel?.()
 }
 
+function unresolved(refusal: Refusal) {
+  return refusal.unbound || (refusal.batch && !refusal.batchVerified) ||
+    (refusal.admission && !refusal.admission.verified)
+}
+
 export function observePoolOperator(pools: OtherPools, table: TableStatus) {
   const { receiptVault, poolEvidence } = table
+  if (!receiptVault) return
   const operator = operatorKey(receiptVault)
   const key = vaultKey(receiptVault)
   if (!key || !operator) return
   const records = refusals(pools)
   const prior = records.get(key)
-  const evidence = vaultKey(poolEvidence?.descriptor) === key ? poolEvidence : undefined
+  const evidence = poolEvidence && vaultKey(poolEvidence.descriptor) === key &&
+    poolEvidence.descriptor.operatorUrl === receiptVault.operatorUrl &&
+    poolEvidence.descriptor.bootstrapTxid === receiptVault.bootstrapTxid ? poolEvidence : undefined
   const snapshot = evidence?.snapshot
   const head = snapshot?.outpoint.vout === 0 && txidPattern.test(snapshot.outpoint.txid) ? snapshot.outpoint.txid : undefined
 
@@ -74,36 +84,60 @@ export function observePoolOperator(pools: OtherPools, table: TableStatus) {
       table.draw?.issue === 'unsupported-proof' && Number.isSafeInteger(round) && round > 0 && round <= 0xffffffff
       ? { txid: head, round } : undefined
     const batch = table.rejectedBatch ?? observed
-    if (prior?.batch && batch && (batch.round < prior.batch.round ||
-        (prior.verified && batch.round === prior.batch.round && batch.txid === prior.batch.txid))) return
-    if (prior) cancelRecovery(prior)
-    const idleHold = !batch && snapshot?.phase === 'idle' && table.admissionPause === 'unsupported-proof'
-    if (!prior || prior.verified || idleHold || (batch && (!prior.batch || batch.round > prior.batch.round))) {
-      records.set(key, { operator, batch, retryAt: 0 })
+    if (batch) {
+      if (prior?.batch && (batch.round < prior.batch.round ||
+          (prior.batchVerified && batch.round === prior.batch.round && batch.txid === prior.batch.txid))) return
+      if (prior) cancelRecovery(prior)
+      if (!prior?.batch || prior.batchVerified || batch.round > prior.batch.round) {
+        records.set(key, { ...prior, operator, batch, batchVerified: false, unbound: false, retryAt: 0 })
+      }
+    } else {
+      const rejectedAt = table.admissionRejectedAt
+      const isAdmission = table.admissionPause === 'unsupported-proof' && (rejectedAt !== undefined || snapshot?.phase === 'idle')
+      const old = prior?.admission
+      if (isAdmission && rejectedAt !== undefined && old?.rejectedAt !== undefined &&
+          (rejectedAt < old.rejectedAt || (old.verified && rejectedAt === old.rejectedAt))) return
+      if (prior) cancelRecovery(prior)
+      if (isAdmission) {
+        records.set(key, { ...prior, operator, admission: { rejectedAt }, unbound: false, retryAt: prior?.retryAt ?? 0 })
+      } else if (!prior || !unresolved(prior)) {
+        records.set(key, { ...prior, operator, unbound: true, retryAt: 0 })
+      }
     }
     return
   }
 
-  if (!prior?.batch || prior.verified) return
-  if (prior.checking && prior.checking.head !== head) cancelRecovery(prior)
-  if (!evidence || snapshot?.phase !== 'idle' || !head || head === prior.batch.txid ||
-      prior.checking || Date.now() < prior.retryAt) return
+  if (!prior || !unresolved(prior)) return
+  const batch = !prior.batchVerified && prior.batch ? prior.batch : undefined
+  const recovery = !batch && prior.admission && !prior.admission.verified && prior.admission.rejectedAt !== undefined &&
+    table.admissionRecovery && table.admissionRecovery.rejectedAt >= prior.admission.rejectedAt &&
+    receiptVault.beacon.admissionProof === 1 && evidence?.descriptor.beacon.admissionProof === 1 &&
+    table.available && !table.admissionPause ? table.admissionRecovery : undefined
+  const marker = recovery && JSON.stringify(recovery)
+  if (prior.checking && (prior.checking.head !== head || prior.checking.marker !== marker)) cancelRecovery(prior)
+  if (!evidence || snapshot?.phase !== 'idle' || !head || head === batch?.txid ||
+      prior.checking || Date.now() < prior.retryAt || (!batch && !recovery)) return
 
-  const checking: NonNullable<Refusal['checking']> = { head }
+  const checking: NonNullable<Refusal['checking']> = { head, marker }
   prior.checking = checking
   prior.retryAt = Date.now() + RECOVERY_RETRY_MS
-  checking.cancel = requestBatchRecoveryCheck(evidence, prior.batch, result => {
+  const done = (result: PoolCheckResult) => {
     if (records.get(key) !== prior || prior.checking !== checking) return
     prior.checking = undefined
-    if (result === 'verified') records.set(key, { ...prior, verified: true })
-  })
+    if (result !== 'verified') return
+    records.set(key, batch
+      ? { ...prior, batchVerified: true, retryAt: 0 }
+      : { ...prior, admission: { rejectedAt: recovery?.rejectedAt, verified: true }, retryAt: 0 })
+  }
+  if (batch) checking.cancel = requestBatchRecoveryCheck(evidence, batch, done)
+  else if (recovery) checking.cancel = requestAdmissionRecoveryCheck(evidence, recovery, done)
 }
 
 export function operatorRefused(pools: OtherPools, table?: TableStatus) {
   const operator = operatorKey(table?.receiptVault)
   if (!operator) return false
   for (const record of refusals(pools).values()) {
-    if (record.operator === operator && !record.verified) return true
+    if (record.operator === operator && unresolved(record)) return true
   }
   return false
 }

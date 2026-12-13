@@ -2,14 +2,17 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { computed, effectScope, shallowRef } from 'vue'
 import { projectTable, unavailable, type TableStatus } from './beaconMarket'
 import { observePoolOperator, operatorRefused, usePoolReview } from './otherPools'
-import { requestBatchRecoveryCheck, type PoolCheckResult } from './poolCheck'
+import { requestAdmissionRecoveryCheck, requestBatchRecoveryCheck, type PoolCheckResult } from './poolCheck'
 
-vi.mock('./poolCheck', () => ({ requestBatchRecoveryCheck: vi.fn() }))
+vi.mock('./poolCheck', () => ({ requestBatchRecoveryCheck: vi.fn(), requestAdmissionRecoveryCheck: vi.fn() }))
 const check = vi.mocked(requestBatchRecoveryCheck)
+const admissionCheck = vi.mocked(requestAdmissionRecoveryCheck)
 const round = 34_757_129
 const failed = 'a'.repeat(64)
 const renewed = 'b'.repeat(64)
 const successor = 'c'.repeat(64)
+const rejectedAt = 1797127733132
+const recovery = { outpoint: 'd'.repeat(64) + ':0', rejectedAt, fundedAt: rejectedAt + 500, resumedAt: rejectedAt + 1000 }
 
 function table(id: string, txid = successor, fundedRound?: number): TableStatus {
   const receiptVault = {
@@ -35,12 +38,19 @@ function table(id: string, txid = successor, fundedRound?: number): TableStatus 
 }
 
 let attempts: { done: (result: PoolCheckResult) => void; cancel: ReturnType<typeof vi.fn> }[]
+let admissions: typeof attempts
 beforeEach(() => {
   vi.useFakeTimers()
   attempts = []
+  admissions = []
   check.mockReset().mockImplementation((_evidence, _batch, done) => {
     const cancel = vi.fn()
     attempts.push({ done, cancel })
+    return cancel
+  })
+  admissionCheck.mockReset().mockImplementation((_evidence, _recovery, done) => {
+    const cancel = vi.fn()
+    admissions.push({ done, cancel })
     return cancel
   })
 })
@@ -172,5 +182,90 @@ describe('shared operator recovery', () => {
     observePoolOperator(pools, idle)
     expect(check).toHaveBeenCalledTimes(1)
     expect(operatorRefused(pools, pools.east)).toBe(true)
+  })
+
+  it('clears only a previously observed idle hold after independently checking its fresh proof', () => {
+    const pools = { west: table('west') }
+    const { descriptor, snapshot } = table('main').poolEvidence!
+    const state = { descriptor, snapshot, recent: [] }
+    const held = projectTable({ ...state, status: 'paused', admissionPause: 'unsupported-proof', admissionRejectedAt: rejectedAt })
+    const ready = projectTable({ ...state, status: 'ready', admissionRecovery: recovery })
+    observePoolOperator(pools, held)
+    observePoolOperator(pools, { ...ready, admissionRecovery: undefined })
+    observePoolOperator(pools, { ...ready, admissionRecovery: { ...recovery, rejectedAt: rejectedAt - 1 } })
+    observePoolOperator(pools, { ...ready, poolEvidence: table('west').poolEvidence })
+    expect(admissionCheck).not.toHaveBeenCalled()
+    observePoolOperator(pools, ready)
+    observePoolOperator(pools, ready)
+    expect(admissionCheck).toHaveBeenCalledExactlyOnceWith(ready.poolEvidence, recovery, expect.any(Function))
+    expect(operatorRefused(pools, pools.west)).toBe(true)
+    admissions[0].done('verified')
+    observePoolOperator(pools, held)
+    expect(operatorRefused(pools, pools.west)).toBe(false)
+  })
+
+  it('cancels a recovery check for an older hold and ignores a late worker reply', () => {
+    const pools = { west: table('west') }
+    const ready = { ...table('main'), admissionRecovery: recovery }
+    const held = { ...table('main'), admissionPause: 'unsupported-proof' as const, admissionRejectedAt: rejectedAt }
+    observePoolOperator(pools, held)
+    observePoolOperator(pools, ready)
+    const later = rejectedAt + 3000
+    observePoolOperator(pools, { ...held, admissionRejectedAt: later })
+    expect(admissions[0].cancel).toHaveBeenCalledTimes(1)
+    admissions[0].done('verified')
+    vi.advanceTimersByTime(30_000)
+    observePoolOperator(pools, ready)
+    expect(admissionCheck).toHaveBeenCalledTimes(1)
+    expect(operatorRefused(pools, pools.west)).toBe(true)
+    observePoolOperator(pools, {
+      ...ready,
+      admissionRecovery: { ...recovery, outpoint: 'e'.repeat(64) + ':0', rejectedAt: later, fundedAt: later + 500, resumedAt: later + 1000 },
+    })
+    admissions[1].done('verified')
+    expect(operatorRefused(pools, pools.west)).toBe(false)
+  })
+
+  it('keeps recommendations paused on an index mismatch and retries without reloading', () => {
+    const pools = { west: table('west') }
+    const idle = { ...table('main'), admissionRecovery: recovery }
+    observePoolOperator(pools, { ...table('main'), admissionPause: 'unsupported-proof', admissionRejectedAt: rejectedAt })
+    observePoolOperator(pools, idle)
+    admissions[0].done('mismatch')
+    observePoolOperator(pools, idle)
+    expect(admissionCheck).toHaveBeenCalledTimes(1)
+    expect(operatorRefused(pools, pools.west)).toBe(true)
+    vi.advanceTimersByTime(30_000)
+    observePoolOperator(pools, idle)
+    admissions[1].done('verified')
+    expect(operatorRefused(pools, pools.west)).toBe(false)
+  })
+
+  it('requires both the funded batch and admission recovery when both were observed', () => {
+    const pools = { west: table('west') }
+    observePoolOperator(pools, table('main', failed, round))
+    observePoolOperator(pools, { ...table('main'), admissionPause: 'unsupported-proof', admissionRejectedAt: rejectedAt })
+    const idle = { ...table('main'), admissionRecovery: recovery }
+    observePoolOperator(pools, idle)
+    expect(check).toHaveBeenCalledExactlyOnceWith(idle.poolEvidence, { txid: failed, round }, expect.any(Function))
+    expect(admissionCheck).not.toHaveBeenCalled()
+    attempts[0].done('verified')
+    expect(operatorRefused(pools, pools.west)).toBe(true)
+    observePoolOperator(pools, idle)
+    admissions[0].done('verified')
+    expect(operatorRefused(pools, pools.west)).toBe(false)
+  })
+
+  it.each([
+    { outpoint: 'bad' },
+    { outpoint: 'd'.repeat(64) + ':4294967296' },
+    { fundedAt: rejectedAt },
+    { resumedAt: recovery.fundedAt - 1 },
+    { resumedAt: recovery.fundedAt + 900_001 },
+  ])('ignores malformed admission recovery %o', override => {
+    const { descriptor, snapshot } = table('main').poolEvidence!
+    const state = { descriptor, snapshot, recent: [], status: 'ready' as const }
+    expect(projectTable({ ...state, admissionRecovery: { ...recovery, ...override } }).admissionRecovery).toBeUndefined()
+    expect(projectTable({ ...state, admissionRecovery: recovery }, snapshot, { direct: true }).admissionRecovery).toBeUndefined()
   })
 })

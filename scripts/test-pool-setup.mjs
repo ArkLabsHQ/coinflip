@@ -112,8 +112,30 @@ try {
   assert.equal(await page.locator('#vault-detail').innerText(), state.snapshot.recoveryReason)
   assert.equal(await proofRecovery.innerText(), '')
   assert.equal(await attempts.innerText(), '')
+  const trace = page.locator('#verification-trace')
+  const rejection = {
+    candidateTxid: 'c'.repeat(64), operatorEvidence: 'matched', emulationContext: 'matched',
+    failedCheck: { input: 0, script: 1, position: 425, opcode: 'OP_CHECKSIGFROMSTACK' },
+    attemptWindow: { startMs: 1797127729247, endMs: 1797127733084 },
+  }
+  assert.equal(await trace.isVisible(), false)
+  state.rejectedSettlement = rejection
+  await refreshStatus()
+  await trace.locator('summary').click()
+  assert.match(await trace.innerText(), /OP_CHECKSIGFROMSTACK, byte 425/)
+  assert.match(await trace.innerText(), /2026-12-13T02:08:49.247Z/)
+  assert.equal(await trace.locator('code').innerText(), 'ark_txid=' + rejection.candidateTxid)
+  for (const change of [{ operatorEvidence: 'mismatch' }, { emulationContext: 'unavailable' },
+    { failedCheck: { ...rejection.failedCheck, input: 1 } }, { attemptWindow: { startMs: 10, endMs: 3 } }]) {
+    state.rejectedSettlement = { ...rejection, ...change }
+    await refreshStatus()
+    assert.equal(await trace.isVisible(), false)
+    assert.equal(await trace.locator('code').textContent(), '')
+  }
+  state.rejectedSettlement = rejection
   state.settlementIssue = 'proof-unavailable'
   await refreshStatus()
+  assert.equal(await trace.isVisible(), false)
   assert.equal(await issue.innerText(), 'Round 34,757,129 is pending. No relay supplied a verified Quicknet proof yet.')
   for (const [status, message] of [
     ['saved', 'A rechecked local copy of this round’s Quicknet proof is available. The operator still needs to execute settlement.'],

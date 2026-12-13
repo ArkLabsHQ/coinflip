@@ -71,12 +71,20 @@ async function reconstructRejection(client, descriptor, current, signature, repo
     sha256: createHash('sha256').update(script).digest('hex'),
     bytes: script.length, proofBytes: proof.length, input: 0,
   }
+  const failed = reported?.failedCheck
+  const verify = '4c6113' + QUICKNET.publicKey + '7858d7d9a858797b7b7ccc'
+  const start = program.indexOf(verify)
+  const position = (start + verify.length) / 2 - 1
+  const failedCheck = emulationContext === 'matched' && start >= 0 && start % 2 === 0 &&
+    program.lastIndexOf(verify) === start && failed?.input === 0 && failed.script === 1 &&
+    failed.opcode === 'OP_CHECKSIGFROMSTACK' && failed.position === position
+    ? { input: 0, script: 1, position, opcode: 'OP_CHECKSIGFROMSTACK', keyPrefix: '13' } : undefined
   const { startMs, endMs } = reported?.attemptWindow ?? {}
   const logLookup = operatorEvidence === 'matched' && Number.isSafeInteger(startMs) && Number.isSafeInteger(endMs) &&
     startMs > 0 && endMs >= startMs && endMs <= 8.64e15
     ? { key: 'ark_txid=' + candidateTxid, from: new Date(startMs).toISOString(), to: new Date(endMs).toISOString() }
     : undefined
-  return { candidateTxid, operatorEvidence, emulationContext, settlementProgram, logLookup }
+  return { candidateTxid, operatorEvidence, emulationContext, settlementProgram, failedCheck, logLookup }
 }
 
 /** Indexer times are Unix seconds. A proof fetched now cannot date its first publication. */

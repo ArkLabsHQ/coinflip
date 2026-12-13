@@ -1,0 +1,97 @@
+import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import type { PoolCheckRequest, PoolEvidence } from './poolCheck'
+import policy from './mutinynet.json'
+
+const mocks = vi.hoisted(() => ({
+  operator: vi.fn(),
+  getInfo: vi.fn(),
+  connect: vi.fn(),
+  dispose: vi.fn(),
+  inspectIndex: vi.fn(),
+  verifyProof: vi.fn(),
+}))
+vi.mock('@arkade-os/sdk', async original => ({
+  ...await original<object>(),
+  RestOperatorProvider: class {
+    constructor(url: string) { mocks.operator(url) }
+    getInfo = mocks.getInfo
+  },
+  arkade: { Arkade: { connect: mocks.connect } },
+}))
+vi.mock('arkade-coinflip/dist/pool-indexer.js', () => ({ PoolIndexer: class {} }))
+vi.mock('arkade-coinflip/dist/pool-activity.js', () => ({
+  withCurrentPoolHistory: mocks.inspectIndex,
+  PoolHeadChanged: class extends Error {},
+  PoolReportMismatch: class extends Error {},
+}))
+vi.mock('arkade-coinflip/dist/quicknet-check.js', () => ({ verifyAdmissionRecovery: mocks.verifyProof }))
+vi.mock('arkade-coinflip/beacon-vault', () => ({}))
+vi.mock('arkade-coinflip/beacon-market', () => ({}))
+
+const outpoint = { txid: 'a'.repeat(64), vout: 0 }
+const evidence = {
+  descriptor: { network: 'mutinynet', operatorUrl: policy.operator, bootstrapTxid: policy.activations.primary,
+    beacon: { games: 2, admissionProof: 1 } },
+  snapshot: { phase: 'idle', outpoint },
+} as PoolEvidence
+const admissionRecovery = { outpoint: outpoint.txid + ':0', rejectedAt: 1000, fundedAt: 2000, resumedAt: 3000 }
+const request = { ...evidence, admissionRecovery }
+const client = { dispose: mocks.dispose }
+
+let worker: {
+  location: { hostname: string }
+  postMessage: ReturnType<typeof vi.fn>
+  onmessage?: (message: { data: { id: number; request: PoolCheckRequest } }) => Promise<void>
+}
+
+beforeEach(async () => {
+  vi.resetModules()
+  vi.resetAllMocks()
+  worker = { location: { hostname: policy.site }, postMessage: vi.fn() }
+  vi.stubGlobal('self', worker)
+  mocks.getInfo.mockResolvedValue({ network: 'mutinynet' })
+  mocks.connect.mockResolvedValue(client)
+  mocks.inspectIndex.mockImplementation((_client, _descriptor, _snapshot, inspect) => inspect())
+  mocks.verifyProof.mockResolvedValue(true)
+  await import('./poolCheck.worker')
+})
+afterEach(() => vi.unstubAllGlobals())
+
+async function check(value: PoolCheckRequest, result: string) {
+  await worker.onmessage!({ data: { id: 1, request: value } })
+  expect(worker.postMessage).toHaveBeenCalledExactlyOnceWith({ id: 1, result })
+}
+
+it('verifies the recovery proof and current vault history through the pinned operator', async () => {
+  await check(request, 'verified')
+  expect(mocks.operator).toHaveBeenCalledExactlyOnceWith(policy.operator)
+  expect(mocks.inspectIndex).toHaveBeenCalledExactlyOnceWith(client, evidence.descriptor, evidence.snapshot, expect.any(Function))
+  expect(mocks.verifyProof).toHaveBeenCalledExactlyOnceWith(client, admissionRecovery)
+  expect(mocks.dispose).toHaveBeenCalledTimes(1)
+})
+
+it.each([
+  { ...request, descriptor: { ...evidence.descriptor, operatorUrl: 'https://other.invalid' } },
+  { ...request, descriptor: { ...evidence.descriptor, bootstrapTxid: 'b'.repeat(64) } },
+  { ...request, descriptor: { ...evidence.descriptor, beacon: { ...evidence.descriptor.beacon, admissionProof: undefined } } },
+  { ...request, snapshot: { ...evidence.snapshot, phase: 'funded' as const } },
+  { ...request, snapshot: { ...evidence.snapshot, outpoint: { ...outpoint, vout: 1 } } },
+])('rejects unauthorized activation, network endpoint or vault state before connecting %#', async candidate => {
+  await check(candidate, 'mismatch')
+  expect(mocks.getInfo).not.toHaveBeenCalled()
+  expect(mocks.inspectIndex).not.toHaveBeenCalled()
+  expect(mocks.verifyProof).not.toHaveBeenCalled()
+})
+
+it('reports a mismatch when the indexed compatibility proof is invalid', async () => {
+  mocks.verifyProof.mockResolvedValue(false)
+  await check(request, 'mismatch')
+  expect(mocks.dispose).toHaveBeenCalledTimes(1)
+})
+
+it('reports a changed vault when the requested head is no longer current', async () => {
+  const { PoolHeadChanged } = await import('arkade-coinflip/dist/pool-activity.js')
+  mocks.inspectIndex.mockRejectedValue(new PoolHeadChanged())
+  await check(request, 'changed')
+  expect(mocks.dispose).toHaveBeenCalledTimes(1)
+})

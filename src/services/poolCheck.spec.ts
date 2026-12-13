@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { reactive } from 'vue'
-import type { PendingTicket, PoolCheckRequest, PoolEvidence } from './poolCheck'
+import type { AdmissionRecovery, PendingTicket, PoolCheckRequest, PoolEvidence } from './poolCheck'
 
 const head = 'a'.repeat(64)
 const evidence = {
@@ -124,5 +124,18 @@ describe('pool verification worker', () => {
     expect(worker.latest.request).toEqual({ ...evidence, lots })
     worker.reply([3n])
     expect(done).toHaveBeenCalledExactlyOnceWith([3n])
+  })
+
+  it('sends the admission recovery proof through the existing verified worker', () => {
+    const admissionRecovery: AdmissionRecovery = { outpoint: head + ':0', rejectedAt: 1000, fundedAt: 2000, resumedAt: 3000 }
+    const done = vi.fn()
+    checks.requestPoolCheck(evidence, activity, vi.fn())
+    const [worker] = CheckWorker.instances
+    worker.reply('verified')
+    checks.requestAdmissionRecoveryCheck(reactive(evidence), reactive(admissionRecovery), done)
+    expect(CheckWorker.instances).toHaveLength(1)
+    expect(worker.latest.request).toEqual({ ...evidence, admissionRecovery })
+    worker.reply('verified')
+    expect(done).toHaveBeenCalledExactlyOnceWith('verified')
   })
 })

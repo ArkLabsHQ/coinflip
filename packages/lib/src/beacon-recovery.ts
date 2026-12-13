@@ -1,5 +1,6 @@
-import { ArkError, Transaction, type arkade } from '@arkade-os/sdk'
-import { base64 } from '@scure/base'
+import { ArkError, Extension, Transaction, type arkade } from '@arkade-os/sdk'
+import { base64, hex } from '@scure/base'
+import { QUICKNET } from '@arkade-os/spellbook/quicknet'
 import { KeeperSpendMonitor } from './beacon-submit'
 import { compareEmulationContext } from './beacon-emulation'
 
@@ -7,6 +8,7 @@ export interface RejectedSettlement {
   candidateTxid: string
   operatorEvidence: 'matched' | 'mismatch' | 'unavailable'
   emulationContext?: ReturnType<typeof compareEmulationContext>
+  failedCheck?: { input: 0; script: 1; position: number; opcode: 'OP_CHECKSIGFROMSTACK' }
   attemptWindow?: { startMs: number; endMs: number }
 }
 
@@ -14,12 +16,52 @@ function invalidPSBT(error: unknown): error is Error {
   return error instanceof Error && (error.name === 'INVALID_ARK_PSBT' || /\bINVALID_ARK_PSBT\b/.test(error.message))
 }
 
+function rejectedInput(error: unknown) {
+  if (!invalidPSBT(error)) return
+  const inputs = error.message.matchAll(/\binput (0|[1-9]\d*): failed to execute arkade script\b/gi)
+  const first = inputs.next().value
+  if (first && inputs.next().done) return Number(first[1])
+}
+
+function schemeFailure(error: unknown) {
+  if (rejectedInput(error) !== 0 || !(error instanceof Error)) return
+  const failure = /\bscript=1 opcode=OP_CHECKSIGFROMSTACK position=(0|[1-9]\d{0,7}): unsupported pubkey scheme\b/i.exec(error.message)
+  if (failure) return Number(failure[1])
+}
+
 export function unsupportedQuicknet(error: unknown) {
-  return invalidPSBT(error) && /opcode=OP_CHECKSIGFROMSTACK\b.*unsupported pubkey scheme/i.test(error.message)
+  return schemeFailure(error) !== undefined
+}
+
+// The deployed compiler emits these instructions between the tagged key and
+// CHECKSIGFROMSTACK. Compare the reported byte offset, never just the error name.
+export function quicknetCheckAt(script: Uint8Array, position: number, entry: 'admit' | 'settle') {
+  if (!Number.isSafeInteger(position) || position < 0 || position >= script.length) return false
+  const suffix = entry === 'settle' ? '7858d7d9a858797b7b7ccc' : '7b58d7d9a87b7b7b7ccc'
+  const check = '4c6113' + QUICKNET.publicKey + suffix
+  const from = position + 1 - check.length / 2
+  return from >= 0 && hex.encode(script.subarray(from, position + 1)) === check
+}
+
+export function rejectedAdmission(error: unknown, script: Uint8Array) {
+  const position = schemeFailure(error)
+  return position !== undefined && quicknetCheckAt(script, position, 'admit')
+}
+
+export async function matchesRejectedAdmission(builder: Pick<arkade.ArkadeTransactionBuilder, 'build'>, error: unknown) {
+  if (rejectedInput(error) === undefined) return false
+  const response = error instanceof ArkError ? error.metadata?.tx : undefined
+  if (response === undefined) return true
+  if (typeof response !== 'string' || !response.length || response.length > 262144) return false
+  try {
+    const reported = Transaction.fromPSBT(base64.decode(response))
+    return reported.id === (await builder.build()).arkTx.id
+  } catch { return false }
 }
 
 export async function rejectedSettlement(builder: Pick<arkade.ArkadeTransactionBuilder, 'build'>, error: unknown): Promise<RejectedSettlement | undefined> {
-  if (!unsupportedQuicknet(error)) return
+  const position = schemeFailure(error)
+  if (position === undefined) return
   const { arkTx } = await builder.build()
   const candidateTxid = arkTx.id
   const response = error instanceof ArkError && error.name === 'INVALID_ARK_PSBT' ? error.metadata?.tx : undefined
@@ -27,7 +69,13 @@ export async function rejectedSettlement(builder: Pick<arkade.ArkadeTransactionB
     try {
       const returned = Transaction.fromPSBT(base64.decode(response))
       if (returned.id !== candidateTxid) return { candidateTxid, operatorEvidence: 'mismatch' }
-      return { candidateTxid, operatorEvidence: 'matched', emulationContext: compareEmulationContext(arkTx, returned) }
+      const emulationContext = compareEmulationContext(arkTx, returned)
+      const matched: RejectedSettlement = { candidateTxid, operatorEvidence: 'matched', emulationContext }
+      const entry = emulationContext === 'matched' && Extension.fromTx(arkTx).getEmulatorPacket()?.entries[0]
+      if (entry && entry.vin === 0 && quicknetCheckAt(entry.script, position, 'settle')) {
+        matched.failedCheck = { input: 0, script: 1, position, opcode: 'OP_CHECKSIGFROMSTACK' }
+      }
+      return matched
     } catch { /* Missing or malformed operator evidence cannot establish a match. */ }
   }
   return { candidateTxid, operatorEvidence: 'unavailable' }
@@ -117,11 +165,9 @@ export class BeaconOrderRetries {
   }
 
   failedAdmission(error: unknown, orders: readonly { coin: { txid: string } }[]): boolean {
-    if (!invalidPSBT(error) || unsupportedQuicknet(error)) return false
-    const failure = /\binput (\d+): failed to execute arkade script\b/i.exec(error.message)
-    const input = Number(failure?.[1])
+    const input = rejectedInput(error)
     // Input zero is the vault. Only an explicit pre-signing error for a selected ticket identifies it.
-    if (!Number.isSafeInteger(input) || input < 1 || input > orders.length) return false
+    if (input === undefined || !Number.isSafeInteger(input) || input < 1 || input > orders.length) return false
     this.defer('admit', orders[input - 1].coin.txid)
     return true
   }

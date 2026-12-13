@@ -1,5 +1,6 @@
-import { arkade, SingleKey, type Wallet } from '@arkade-os/sdk'
-import { hex } from '@scure/base'
+import { arkade, ArkError, SingleKey, Transaction, type Wallet } from '@arkade-os/sdk'
+import { QUICKNET } from '@arkade-os/spellbook/quicknet'
+import { base64, hex } from '@scure/base'
 import { PoolIndexer } from 'arkade-coinflip/dist/pool-indexer.js'
 import {
   BeaconOrderRetries, discoverBeaconOrders, executeBeaconStep, quoteBeaconBet, recoverBeaconReceipt, refundNextBeaconOrder, stageBeaconOrder, verifyFlipReceipt,
@@ -182,7 +183,12 @@ it('skips a rejected refund during guarded recovery, then settles the eligible b
     } finally { rejectRefund.mockRestore() }
 
     const onAdmissionProof = jest.fn()
-    const rejection = 'INVALID_ARK_PSBT (1): input 0: failed to execute arkade script: script=1 opcode=OP_CHECKSIGFROMSTACK position=425: unsupported pubkey scheme'
+    const admitScript = hex.encode(vault.unlock.admit({ arkadeScript: [34757129] }).fn.arkadeScript!)
+    const admitsQuicknet = '4c6113' + QUICKNET.publicKey + '7b58d7d9a87b7b7b7ccc'
+    const quicknetPush = admitScript.indexOf(admitsQuicknet)
+    expect(quicknetPush).toBeGreaterThanOrEqual(0)
+    const admitOpcode = (quicknetPush + admitsQuicknet.length) / 2 - 1
+    const rejection = `INVALID_ARK_PSBT (1): input 0: failed to execute arkade script: script=1 opcode=OP_CHECKSIGFROMSTACK position=${admitOpcode}: unsupported pubkey scheme`
     const rejectAdmission = jest.spyOn(founder.arkProvider, 'submitTx').mockRejectedValueOnce(new Error(rejection))
     const refund = await executeBeaconStep(keeper, descriptor, { onAdmissionProof, retries })
       .finally(() => rejectAdmission.mockRestore())
@@ -347,6 +353,42 @@ it('skips a rejected refund during guarded recovery, then settles the eligible b
       await started.held?.then(() => indexedRefund(held.coin.txid)).catch(() => {})
       submitting.mockRestore()
     }
+
+    const healthy = await stage(1000, 0)
+    const healthyOrder = await waitForOrder(healthy)
+    const rejected = await stageBeaconOrder(bettor, player, descriptor, 600, 1, async () => {}, 14)
+    const rejectedOrder = await waitForOrder(rejected)
+    const isolatedRetries = new BeaconOrderRetries()
+    onAdmissionProof.mockClear()
+    const deniedProof = jest.spyOn(founder.arkProvider, 'submitTx').mockImplementationOnce(async (psbt, checkpoints) => {
+      const admission = Transaction.fromPSBT(base64.decode(psbt))
+      const checkpoint = checkpoints.map(encoded => Transaction.fromPSBT(base64.decode(encoded)))
+        .find(tx => hex.encode(tx.getInput(0).txid!) === rejected)
+      expect(checkpoint).toBeDefined()
+      expect(admission.inputsLength).toBe(3)
+      const input = [1, 2].find(i => hex.encode(admission.getInput(i).txid!) === checkpoint!.id)
+      expect(input).toBeDefined()
+      throw new ArkError(1,
+        `input ${input}: failed to execute arkade script: script=1 opcode=OP_CHECKSIGFROMSTACK position=425: unsupported pubkey scheme`,
+        'INVALID_ARK_PSBT', { tx: psbt })
+    })
+    try {
+      await expect(executeBeaconStep(keeper, descriptor, { onAdmissionProof, retries: isolatedRetries }))
+        .rejects.toThrow('unsupported pubkey scheme')
+      expect(deniedProof).toHaveBeenCalledTimes(1)
+      expect(onAdmissionProof).not.toHaveBeenCalled()
+    } finally { deniedProof.mockRestore() }
+    expect(isolatedRetries.ready('admit', rejected)).toBe(false)
+    expect(isolatedRetries.ready('refund', rejected)).toBe(true)
+    expect(isolatedRetries.ready('admit', healthy)).toBe(true)
+    const admittedHealthy = await executeBeaconStep(keeper, descriptor, { onAdmissionProof, retries: isolatedRetries })
+    expect(admittedHealthy.action).toBe('admitted')
+    expect(onAdmissionProof.mock.calls).toEqual([['accepted']])
+    await settleCoins(admittedHealthy.txid!, [healthyOrder])
+    expect(await recoverBeaconReceipt(player, descriptor, rejected)).toBeUndefined()
+    await sleep(Math.max(0, rejectedOrder.expires * 1000 + 1000 - Date.now()))
+    expect((await refundNextBeaconOrder(keeper, descriptor, isolatedRetries)).action).toBe('refunded')
+    expect(await indexedRefund(rejected)).toBe('refunded')
   } finally {
     for (const client of clients) client.dispose()
     for (const wallet of wallets) await wallet.dispose()

@@ -68,7 +68,16 @@ it('preserves holds predating batch evidence and persists new evidence atomicall
     expect(await store.admissionHeld(id)).toBe(true)
     expect(await store.rejectedBatch(id)).toEqual(failed)
     expect(await store.rejectedBatch('other')).toBeUndefined()
+    const proof = { rejectedAt: 1000, fundedAt: 2000, resumedAt: 3000, outpoint: 'bb'.repeat(32) + ':0' }
+    await expect(store.setAdmissionHeld(id, false, undefined, proof)).rejects.toThrow('hold changed')
+    expect(await store.rejectedBatch(id)).toEqual(failed)
+    expect(await store.admissionRecovery(id)).toBeUndefined()
     await store.setAdmissionHeld(id, true)
+    await store.setAdmissionHeld(id, false, undefined, proof)
+    expect(await store.admissionHeld(id)).toBe(false)
+    expect(await store.admissionRecovery(id)).toEqual(proof)
+    await store.setAdmissionHeld(id, true)
+    expect(await store.admissionRecovery(id)).toBeUndefined()
     expect(await store.rejectedBatch(id)).toBeUndefined()
     expect(await store.admissionHeld(id)).toBe(true)
   } finally { restarted.close() }

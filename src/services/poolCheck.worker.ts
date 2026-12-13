@@ -1,6 +1,6 @@
 import { arkade, RestOperatorProvider } from '@arkade-os/sdk'
 import { PoolIndexer } from 'arkade-coinflip/dist/pool-indexer.js'
-import { matchesPoolActivity, PoolHeadChanged, PoolReportMismatch, readPoolActivity, readPoolLotCosts } from 'arkade-coinflip/dist/pool-activity.js'
+import { matchesPoolActivity, PoolHeadChanged, PoolReportMismatch, readPoolActivity, readPoolLotCosts, withCurrentPoolHistory } from 'arkade-coinflip/dist/pool-activity.js'
 import { readIndexedPendingTicket, recoverIndexedBeaconBatch, verifyIndexedBeaconReceipt } from 'arkade-coinflip/beacon-vault'
 import { matchesPendingTicket } from './pendingTicket'
 import { fundedBeaconExposure } from 'arkade-coinflip/beacon-market'
@@ -14,6 +14,7 @@ async function verify(request: PoolCheckRequest): Promise<PoolCheckResult | Posi
   const url = poolIndexTarget(descriptor, self.location.hostname)
   if (!url || descriptor.beacon.games !== 2 || ('snapshot' in request && request.snapshot.outpoint.vout !== 0) ||
       ('rejectedBatch' in request && request.snapshot.phase !== 'idle') ||
+      ('admissionRecovery' in request && (request.snapshot.phase !== 'idle' || descriptor.beacon.admissionProof !== 1)) ||
       ('activity' in request && request.activity.head !== request.snapshot.outpoint.txid)) return 'mismatch'
   const info = await new RestOperatorProvider(url).getInfo()
   if (info.network !== descriptor.network) return 'mismatch'
@@ -27,6 +28,12 @@ async function verify(request: PoolCheckRequest): Promise<PoolCheckResult | Posi
     if ('rejectedBatch' in request) {
       const receipts = await recoverIndexedBeaconBatch(client, descriptor, snapshot, request.rejectedBatch)
       return receipts?.length ? 'verified' : 'unavailable'
+    }
+    if ('admissionRecovery' in request) {
+      const { verifyAdmissionRecovery } = await import('arkade-coinflip/dist/quicknet-check.js')
+      const verified = await withCurrentPoolHistory(client, descriptor, snapshot,
+        () => verifyAdmissionRecovery(client, request.admissionRecovery))
+      return verified ? 'verified' : 'mismatch'
     }
     if ('lots' in request) return await readPoolLotCosts(client, descriptor, snapshot, request.lots)
     if ('ticket' in request) {

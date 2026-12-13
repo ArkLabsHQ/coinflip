@@ -1,6 +1,7 @@
 import { ArkError, Transaction } from '@arkade-os/sdk'
 import { base64, hex } from '@scure/base'
-import { BeaconOrderRetries, rejectedSettlement, unsupportedQuicknet } from 'arkade-coinflip/dist/beacon-recovery.js'
+import { QUICKNET } from '@arkade-os/spellbook/quicknet'
+import { BeaconOrderRetries, matchesRejectedAdmission, quicknetCheckAt, rejectedAdmission, rejectedSettlement, unsupportedQuicknet } from 'arkade-coinflip/dist/beacon-recovery.js'
 
 const rejection = 'input 0: failed to execute arkade script: script=1 opcode=OP_CHECKSIGFROMSTACK position=425: unsupported pubkey scheme'
 const orders = [1, 2, 3].map(n => ({ coin: { txid: String(n).padStart(64, '0') } }))
@@ -21,12 +22,33 @@ it('matches only the actual rejected candidate and never forwards operator bytes
   const candidateTxid = arkTx.id
   expect(await rejectedSettlement(builder, new Error('ordinary failure'))).toBeUndefined()
   expect(builder.build).not.toHaveBeenCalled()
+  expect(await matchesRejectedAdmission(builder, metadata(first))).toBe(true)
+  expect(await matchesRejectedAdmission(builder, metadata(other))).toBe(false)
+  expect(await matchesRejectedAdmission(builder, metadata('not a transaction'))).toBe(false)
   expect(await rejectedSettlement(builder, metadata(first))).toEqual({ candidateTxid, operatorEvidence: 'matched', emulationContext: 'unavailable' })
   expect(await rejectedSettlement(builder, metadata(other))).toEqual({ candidateTxid, operatorEvidence: 'mismatch' })
   for (const error of [metadata('bad'), metadata('x'.repeat(262145)), new Error('INVALID_ARK_PSBT (1): ' + rejection)]) {
     expect(await rejectedSettlement(builder, error)).toEqual({ candidateTxid, operatorEvidence: 'unavailable' })
   }
   expect(unsupportedQuicknet(new Error(rejection))).toBe(false)
+})
+
+it('binds the error to the exact Quicknet key, function, opcode and byte position', () => {
+  const script = hex.decode('ab4c6113' + QUICKNET.publicKey + '7b58d7d9a87b7b7b7ccc')
+  const pos = script.length - 1
+  const cause = (message: string) => new ArkError(1, message, 'INVALID_ARK_PSBT')
+  const detail = rejection.replace('425', String(pos))
+  expect(rejectedAdmission(cause(detail), script)).toBe(true)
+  expect(quicknetCheckAt(script, pos, 'settle')).toBe(false)
+  for (const invalid of [rejection, detail.replace('script=1', 'script=0'), detail.replace('input 0', 'input 2'),
+    detail.replace('position=' + pos, 'position=' + (pos - 1)), detail + ' ' + detail]) {
+    expect(rejectedAdmission(cause(invalid), script)).toBe(false)
+  }
+  for (const offset of [2, 3, 10, pos]) {
+    const changed = script.slice()
+    changed[offset] ^= 1
+    expect(rejectedAdmission(cause(detail), changed)).toBe(false)
+  }
 })
 
 it('only defers the rejected input in the affected operation and keeper', () => {
@@ -112,11 +134,21 @@ it('bounds concurrent slow refunds while admission can spend unrelated inputs', 
   } finally { jest.useRealTimers() }
 })
 
-it('does not attribute vault, scheme, unknown input or transport errors to a player', () => {
+it('isolates a ticket input error even if the message also names the proof opcode', () => {
+  const retries = new BeaconOrderRetries()
+  const failure = (n: number) => new ArkError(1, rejection.replace('input 0', 'input ' + n), 'INVALID_ARK_PSBT')
+  expect(unsupportedQuicknet(failure(0))).toBe(true)
+  expect(unsupportedQuicknet(failure(2))).toBe(false)
+  expect(retries.failedAdmission(failure(2), orders)).toBe(true)
+  expect(orders.map(o => retries.ready('admit', o.coin.txid))).toEqual([true, false, true])
+  expect(orders.every(o => retries.ready('refund', o.coin.txid))).toBe(true)
+})
+
+it('does not attribute vault, ambiguous, unknown input or transport errors to a player', () => {
   const retries = new BeaconOrderRetries()
   const prefix = 'INVALID_ARK_PSBT (1): '
   for (const error of [
-    new Error(prefix + rejection), new Error(prefix + rejection.replace('input 0', 'input 1')),
+    new Error(prefix + rejection), new Error(prefix + 'input 1: failed to execute arkade script: ' + rejection),
     new Error(prefix + 'input 0: failed to execute arkade script'),
     new Error(prefix + 'input 4: failed to execute arkade script'),
     new Error('input 1: failed to execute arkade script'), new Error('timeout after submit'),

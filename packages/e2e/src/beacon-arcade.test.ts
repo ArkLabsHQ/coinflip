@@ -387,6 +387,7 @@ it('settles six arcade games, isolates a stalled batch and recovers its original
       ...attempted, issue: 'unsupported-proof', outcome: 'unsupported-proof',
       rejectedSettlement: {
         candidateTxid: rejectedId, operatorEvidence: 'matched', emulationContext: 'matched',
+        failedCheck: { input: 0, script: 1, position: 425, opcode: 'OP_CHECKSIGFROMSTACK' },
         attemptWindow: { startMs: expect.any(Number), endMs: expect.any(Number) },
       },
     })

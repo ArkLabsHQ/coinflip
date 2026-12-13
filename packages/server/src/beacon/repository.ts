@@ -1,5 +1,6 @@
 import { BEACON_SETTLEMENT_OUTCOMES, type BeaconSettlementAttempt, type BeaconSettlementOutcome, type FlipReceipt } from 'arkade-coinflip/dist/beacon-vault.js'
 import type { QuicknetProofRecord, QuicknetProofStore } from '@arkade-os/spellbook/quicknet'
+import type { AdmissionRecovery } from 'arkade-coinflip/dist/quicknet-check.js'
 import type { SQLExecutor } from '../db.js'
 
 export const BEACON_SCHEMA = `
@@ -15,7 +16,8 @@ CREATE INDEX IF NOT EXISTS beacon_receipts_recent ON beacon_receipts(round DESC,
 CREATE TABLE IF NOT EXISTS beacon_admission_holds (
   control_asset TEXT PRIMARY KEY,
   rejected_txid TEXT,
-  rejected_round INTEGER
+  rejected_round INTEGER,
+  resumed_json TEXT
 );
 CREATE TABLE IF NOT EXISTS beacon_last_rejection (
   slot INTEGER PRIMARY KEY CHECK (slot = 1),
@@ -96,7 +98,7 @@ export class SQLiteBeaconReceipts {
   }
 
   async admissionHeld(controlAssetId: string): Promise<boolean> {
-    return !!await this.db.get('SELECT 1 FROM beacon_admission_holds WHERE control_asset = ?', [controlAssetId])
+    return !!await this.db.get('SELECT 1 FROM beacon_admission_holds WHERE control_asset = ? AND resumed_json IS NULL', [controlAssetId])
   }
 
   async rejectedBatch(controlAssetId: string): Promise<RejectedBatch | undefined> {
@@ -105,7 +107,22 @@ export class SQLiteBeaconReceipts {
     if (row && validHead({ ...row, vout: 0 })) return row
   }
 
-  async setAdmissionHeld(controlAssetId: string, held: boolean, failed?: RejectedBatch): Promise<void> {
+  async admissionRecovery(controlAssetId: string): Promise<AdmissionRecovery | undefined> {
+    const row = await this.db.get<{ resumed_json: string }>(
+      'SELECT resumed_json FROM beacon_admission_holds WHERE control_asset = ? AND resumed_json IS NOT NULL', [controlAssetId])
+    if (!row) return
+    const { outpoint, rejectedAt, fundedAt, resumedAt } = JSON.parse(row.resumed_json)
+    return { outpoint, rejectedAt, fundedAt, resumedAt }
+  }
+
+  async setAdmissionHeld(controlAssetId: string, held: boolean, failed?: RejectedBatch, recovery?: AdmissionRecovery): Promise<void> {
+    if (!held && recovery) {
+      const updated = await this.db.get(
+        'UPDATE beacon_admission_holds SET resumed_json = ? WHERE control_asset = ? AND resumed_json IS NULL AND rejected_txid IS NULL AND rejected_round IS NULL RETURNING control_asset',
+        [JSON.stringify(recovery), controlAssetId])
+      if (!updated) throw new Error('Pool admission hold changed')
+      return
+    }
     if (!held) return this.db.run('DELETE FROM beacon_admission_holds WHERE control_asset = ?', [controlAssetId])
     if (failed && !validHead({ ...failed, vout: 0 })) throw new Error('Invalid rejected batch')
     await this.db.run(

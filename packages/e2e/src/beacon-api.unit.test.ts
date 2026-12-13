@@ -483,6 +483,7 @@ describe('Beacon server lifecycle', () => {
     await receipts.setAdmissionHeld(descriptor.controlAssetId, true)
     adapter.read.mockResolvedValue({ ...snapshot, readyForOperations: true })
     await request(publicApi).post(route).send({ quicknetCheck }).expect(404)
+    expect((await beacon.state(true)).admissionRejectedAt).toBe(50_000)
     check.mockRejectedValueOnce(new Error('private receipt error'))
     await resume().expect(503).expect(({ text }) => expect(text).not.toContain('private receipt error'))
     clock.mockReturnValue(70_000)
@@ -504,9 +505,26 @@ describe('Beacon server lifecycle', () => {
     await resume().expect(200, { resumed: true })
     expect(check).toHaveBeenLastCalledWith(expect.anything(), quicknetCheck)
     expect(await receipts.admissionHeld(descriptor.controlAssetId)).toBe(false)
-    expect((await beacon.state()).status).toBe('ready')
+    const marker = { outpoint: quicknetCheck, rejectedAt: 50_000, fundedAt: 79_000, resumedAt: 80_000 }
+    expect(await beacon.state()).toMatchObject({ status: 'ready', admissionRecovery: marker })
     expect(executeBeaconStep).not.toHaveBeenCalled()
     await resume().expect(409)
+    beacon.stop()
+    serve(undefined, gate)
+    await request(publicApi).get('/api/beacon').expect(200).expect(({ body }) => {
+      expect(body.admissionRecovery).toEqual(marker)
+      expect(body.admissionRejectedAt).toBeUndefined()
+    })
+    clock.mockReturnValue(81_000)
+    jest.mocked(executeBeaconStep).mockImplementationOnce(async (_client, _descriptor, options) => {
+      options?.onAdmissionProof?.('rejected')
+      return { action: 'refunded' }
+    })
+    await beacon.tick()
+    const paused = await beacon.state(true)
+    expect(paused.admissionRejectedAt).toBe(81_000)
+    expect(paused.admissionRecovery).toBeUndefined()
+    expect(await receipts.admissionRecovery(descriptor.controlAssetId)).toBeUndefined()
   })
 
   it.each([true, false])('replays another keeper’s exact settlement across restart (guarded=%s)', async guarded => {

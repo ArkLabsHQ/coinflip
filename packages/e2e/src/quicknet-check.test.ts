@@ -1,7 +1,7 @@
 import { arkade, ArkAddress, getAllNormalizedVtxos, SingleKey } from '@arkade-os/sdk'
 import { hex } from '@scure/base'
 import { bootstrapPool, type PoolBootstrapJournal } from 'arkade-coinflip/dist/pool-game-vault'
-import { assertRecentQuicknetCheck, quicknetCheck } from 'arkade-coinflip/dist/quicknet-check'
+import { assertRecentQuicknetCheck, quicknetCheck, verifyAdmissionRecovery } from 'arkade-coinflip/dist/quicknet-check'
 import { OperatorProofGate } from 'arkade-coinflip-server'
 import { createTestWallet, fundWallet, regtest } from './helpers'
 import { waitForIndexedResult } from './test-helpers/await-beacon-index'
@@ -56,13 +56,21 @@ it('checks Quicknet with a fixed return address and distinguishes a proof-free r
       const returned = await indexer.getVtxos({ outpoints: [{ txid: spend, vout: 0 }], spendableOnly: false })
       expect(returned.vtxos[0]).toMatchObject({ value: check.amount, script: recipient })
       await expect(check.submit(point, path)).rejects.toThrow('no longer spendable')
+      const fundedAt = result.fundedAt!
+      const marker = { outpoint: key, rejectedAt: fundedAt - 1000, fundedAt, resumedAt: fundedAt + 1 }
       if (path === 'refund') {
+        await expect(verifyAdmissionRecovery(client, marker)).rejects.toThrow('indexed Quicknet proof spend')
         await expect(setup(key)).rejects.toThrow('indexed Quicknet proof spend')
         expect(journal).toBeUndefined()
       } else {
         const clock = jest.spyOn(Date, 'now').mockReturnValue(result.fundedAt! + 900_001)
         try {
           await expect(assertRecentQuicknetCheck(client, key)).rejects.toThrow('last 15 minutes')
+          await expect(verifyAdmissionRecovery(client, marker)).resolves.toBe(true)
+          for (const invalid of [{ fundedAt: fundedAt - 1 }, { resumedAt: fundedAt - 1 }, { rejectedAt: fundedAt },
+            { resumedAt: fundedAt + 900_001 }, { rejectedAt: 0 }]) {
+            await expect(verifyAdmissionRecovery(client, { ...marker, ...invalid })).resolves.toBe(false)
+          }
           clock.mockReturnValue(result.fundedAt! - 1)
           await expect(assertRecentQuicknetCheck(client, key)).rejects.toThrow('last 15 minutes')
         } finally { clock.mockRestore() }

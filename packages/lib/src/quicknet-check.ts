@@ -60,19 +60,48 @@ async function inspectReturn(client: arkade.Arkade, point: Point, expected?: str
       source.witnessUtxo?.amount !== BigInt(amount) || hex.encode(source.witnessUtxo.script) !== coin.script) {
     throw new Error('Unexpected Quicknet return checkpoint')
   }
-  const packet = Extension.fromTx(tx).getPacketByType(45)?.serialize()
-  if (packet && hex.encode(packet) !== signature) throw new Error('Unexpected Quicknet signature')
+  const extension = Extension.fromTx(tx)
+  const packet = extension.getPacketByType(45)?.serialize()
+  if (packet) {
+    if (hex.encode(packet) !== signature) throw new Error('Unexpected Quicknet signature')
+    const entries = extension.getEmulatorPacket()?.entries
+    const script = destination(client, recipient).contract.unlock.check({ arkadeScript: [packet] }).fn.arkadeScript
+    if (!script || entries?.length !== 1 || entries[0].vin !== 0 || hex.encode(entries[0].script) !== hex.encode(script) ||
+        !entries[0].witness || hex.encode(entries[0].witness) !== '0130' + signature) {
+      throw new Error('Wrong Quicknet verification program or witness')
+    }
+  }
   return { status: packet ? 'verified' : 'refunded', txid: tx.id, fundedAt: coin.createdAt.getTime() }
 }
 
-export async function assertRecentQuicknetCheck(client: arkade.Arkade, outpoint?: string) {
+export interface AdmissionRecovery {
+  outpoint: string
+  rejectedAt: number
+  fundedAt: number
+  resumedAt: number
+}
+
+async function checkedFunding(client: arkade.Arkade, outpoint?: string) {
   const match = typeof outpoint === 'string' && /^([a-f0-9]{64}):(0|[1-9][0-9]{0,9})$/.exec(outpoint)
   if (!match || match[0] !== outpoint) throw new Error('Enter the Quicknet check funding outpoint')
   const result = await inspectReturn(client, { txid: match[1], vout: Number(match[2]) })
   if (result.status !== 'verified' || result.fundedAt === undefined) throw new Error('An indexed Quicknet proof spend is required')
-  const age = Date.now() - result.fundedAt
-  if (!Number.isSafeInteger(age) || age < 0 || age > 15 * 60_000) throw new Error('Quicknet check funding must be from the last 15 minutes')
   return result.fundedAt
+}
+
+export async function verifyAdmissionRecovery(client: arkade.Arkade, recovery: AdmissionRecovery) {
+  const { outpoint, rejectedAt, fundedAt, resumedAt } = recovery
+  if (![rejectedAt, fundedAt, resumedAt].every(Number.isSafeInteger) || rejectedAt <= 0 ||
+      fundedAt <= rejectedAt || resumedAt < fundedAt || resumedAt - fundedAt > 15 * 60_000 ||
+      resumedAt > Date.now() + 30_000) return false
+  return await checkedFunding(client, outpoint) === fundedAt
+}
+
+export async function assertRecentQuicknetCheck(client: arkade.Arkade, outpoint?: string) {
+  const fundedAt = await checkedFunding(client, outpoint)
+  const age = Date.now() - fundedAt
+  if (!Number.isSafeInteger(age) || age < 0 || age > 15 * 60_000) throw new Error('Quicknet check funding must be from the last 15 minutes')
+  return fundedAt
 }
 
 export function quicknetCheck(client: arkade.Arkade, recipientHex: string) {

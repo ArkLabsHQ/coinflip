@@ -87,6 +87,7 @@ export async function bootstrap() {
   const pending = new Set<Promise<void>>()
   const retries = new Map<string, NodeJS.Timeout>()
   let started = false, closing = false
+  let shutdown: Promise<void> | undefined
   const api = express()
   api.use(cors())
   api.get('/health', (_req, res) => {
@@ -188,12 +189,19 @@ export async function bootstrap() {
       started = true
       for (const lane of running.values()) lane.beacon.start()
     },
-    async stop() {
-      if (closing) return
+    stop(requestsClosed?: Promise<void>) {
+      if (shutdown) return shutdown
       closing = true
       for (const timer of retries.values()) clearTimeout(timer)
-      for (const lane of running.values()) lane.beacon.stop()
-      await Promise.all([...pending, ...Array.from(running.values(), dispose)])
+      const lanes = Array.from(running.values(), async lane => {
+        lane.pool.stopRenewals()
+        await Promise.all([lane.beacon.shutdown(), requestsClosed])
+        await dispose(lane)
+      })
+      return shutdown = Promise.allSettled([...pending, ...lanes, requestsClosed]).then(results => {
+        const failed = results.find(result => result.status === 'rejected')
+        if (failed) throw failed.reason
+      })
     },
   }
 }
@@ -203,9 +211,13 @@ async function main() {
   const publicServer = api.listen(Number(process.env.PUBLIC_PORT || 3001), process.env.PUBLIC_HOST || '0.0.0.0')
   const adminServer = admin.listen(Number(process.env.ADMIN_PORT || 3002), adminHost)
   start()
+  let stopping = false
   const shutdown = async () => {
-    await Promise.all([publicServer, adminServer].map(server => new Promise<void>(resolve => server.close(() => resolve()))))
-    await stop()
+    if (stopping) return
+    stopping = true
+    const requestsClosed = Promise.all([publicServer, adminServer].map(server =>
+      new Promise<void>(resolve => server.close(() => resolve())))).then(() => {})
+    await stop(requestsClosed)
     process.exit(0)
   }
   process.once('SIGINT', shutdown)

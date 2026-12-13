@@ -589,6 +589,7 @@ export async function executeBeaconStep(client: Client, descriptor: PoolGameDesc
   const batch = head?.state.batch
   const drawAtMs = batch && !head.coin.isSwept ? timeOfRound(batch.round) * 1000 : undefined
   const retries = relayOptions?.retries
+  if (retries?.spends.draining) return { action: 'waiting' }
   const expected = relayOptions?.expectedRound
   if (expected !== undefined && expected !== batch?.round) return { action: 'waiting' }
   if (head && batch) relayOptions?.onFunded?.(poolGameSnapshot(head))
@@ -604,6 +605,7 @@ export async function executeBeaconStep(client: Client, descriptor: PoolGameDesc
         retryNotFound: now - drawAtMs < 3000, ...relayOptions,
       })
       relayOptions?.signal?.throwIfAborted()
+      if (retries?.spends.draining) return { action: 'waiting' }
       failure = 'build-failed'
       relayOptions?.onDrawProof?.({ ...attempt, signature })
       builder = buildBeaconSettlement(client, descriptor, head, signature).builder
@@ -621,7 +623,7 @@ export async function executeBeaconStep(client: Client, descriptor: PoolGameDesc
         : rejection?.failedCheck ? 'unsupported-proof' : undefined
       if (rejection && startMs !== undefined && endMs >= startMs) rejection.attemptWindow = { startMs, endMs }
       relayOptions?.onSettlement?.({ ...attempt, outcome: issue ?? failure, issue, rejectedSettlement: rejection })
-      if (expected !== undefined || relayOptions?.refundOrders === false) throw error
+      if (expected !== undefined || relayOptions?.refundOrders === false || retries?.spends.draining) throw error
       // An operator rejecting settlement must not strand unadmitted orders behind it.
       const refund = await refundNextBeaconOrder(client, descriptor, retries, relayOptions?.signal)
       if (refund.action === 'refunded') return refund
@@ -660,7 +662,7 @@ export async function executeBeaconStep(client: Client, descriptor: PoolGameDesc
         const program = createPoolGameVault(client, descriptor).unlock.admit({ arkadeScript: [round] }).fn.arkadeScript
         if (!program || !rejectedAdmission(error, program)) throw error
         relayOptions?.onAdmissionProof?.('rejected')
-        if (relayOptions?.refundOrders === false) throw error
+        if (relayOptions?.refundOrders === false || retries?.spends.draining) throw error
         // A full batch can end selection before the first expired order is visible.
         const refundable = expired ?? await firstRefund(client, descriptor, retries)
         relayOptions?.signal?.throwIfAborted()

@@ -95,6 +95,48 @@ describe('Pool renewal handoff', () => {
     expect(repo.claimRenewal).not.toHaveBeenCalled()
   })
 
+  it('does not claim a new renewal after shutdown interrupts the final head check', async () => {
+    const { repo, adapter, supervisor, gate } = fixture()
+    gate.mockImplementationOnce(async () => {
+      adapter.read.mockImplementationOnce(async () => { supervisor.stop(); return head })
+      return true
+    })
+    await supervisor.tick(gate)
+    await supervisor.tick(gate)
+    expect(adapter.read).toHaveBeenCalledTimes(2)
+    expect(repo.claimRenewal).not.toHaveBeenCalled()
+  })
+
+  it('releases an unused sponsor if shutdown interrupts coin selection', async () => {
+    const { repo, adapter, supervisor } = fixture()
+    repo.claimRenewal.mockResolvedValueOnce(true)
+    repo.operation.mockResolvedValueOnce({ operation_id: 'renew:claimed' })
+    const release = jest.fn()
+    adapter.reserveRenewalSponsor.mockImplementationOnce(async () => {
+      supervisor.stop()
+      return { reservation: { release } }
+    })
+    await supervisor.tick()
+    expect(release).toHaveBeenCalledTimes(1)
+    expect(adapter.renew).not.toHaveBeenCalled()
+  })
+
+  it('stops before recording a new registration attempt but accepts an already submitted renewal', async () => {
+    const { repo, adapter, supervisor } = fixture()
+    const saved = { operation_id: 'renew:replay', head_txid: head.outpoint.txid, head_vout: 0,
+      ark_txid: '35'.repeat(32), status: 'pending', renewal_journal_json: '{}' }
+    const receipt = { proofTxid: saved.ark_txid, nextHead: { txid: '47'.repeat(32), vout: 0 } }
+    repo.activeRenewal.mockResolvedValueOnce(saved)
+    repo.operation.mockResolvedValueOnce(saved)
+    adapter.renew.mockImplementationOnce(async (_descriptor, persistence) => {
+      supervisor.stop()
+      await expect(persistence.save({ registrationAttempted: true })).rejects.toThrow('stopping before renewal registration')
+      return receipt
+    })
+    await supervisor.tick()
+    expect(repo.finishRenewal).toHaveBeenCalledWith(saved.operation_id, receipt)
+  })
+
   it('resumes the saved renewal without opening a new claim', async () => {
     const { repo, adapter, supervisor, gate } = fixture()
     const saved: PoolOperationRow = {

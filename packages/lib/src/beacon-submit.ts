@@ -28,6 +28,8 @@ async function replaced(indexer: Index, coin: VirtualCoin, expected: string) {
 export class KeeperSpendMonitor {
   private paused = false
   private outstanding = 0
+  private shutdown?: Promise<void>
+  private readonly submitted = new Set<Promise<Spend>>()
   private readonly changes = new Set<(paused: boolean) => void>()
 
   setPaused(paused: boolean) {
@@ -36,8 +38,15 @@ export class KeeperSpendMonitor {
     for (const change of this.changes) change(paused)
   }
 
+  get draining() { return !!this.shutdown }
+
+  drain(): Promise<void> {
+    return this.shutdown ??= Promise.allSettled(this.submitted).then(() => {})
+  }
+
   /** One send only. Lost HTTP replies can be overtaken by an indexed spend, never by a timeout. */
   send(builder: Builder, indexer: Index): Promise<Spend> {
+    if (this.draining) return Promise.reject(new Error('Keeper is shutting down'))
     let timer: ReturnType<typeof setTimeout> | undefined
     let done = false, active = 0, delay = 2000
     const pending = builder.send()
@@ -88,10 +97,13 @@ export class KeeperSpendMonitor {
       this.changes.add(schedule)
       schedule(this.paused)
     })
-    return Promise.race([pending, indexed]).finally(() => {
+    const result = Promise.race([pending, indexed]).finally(() => {
+      this.submitted.delete(result)
       done = true
       clearTimeout(timer)
       this.changes.delete(schedule)
     })
+    this.submitted.add(result)
+    return result
   }
 }

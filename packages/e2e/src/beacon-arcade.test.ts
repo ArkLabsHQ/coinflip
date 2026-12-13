@@ -7,7 +7,7 @@ import { createQuicknetVerifier, type QuicknetProofRecord } from '@arkade-os/spe
 import * as receiptModule from 'arkade-coinflip/dist/beacon-receipt.js'
 import type { FlipReceipt } from 'arkade-coinflip/dist/beacon-receipt.js'
 import {
-  beaconOrderContract, buildBeaconAdmission, createBeaconReceiptReader, discoverBeaconOrders, executeBeaconStep, fundedBeaconExposure, maxBeaconStake, quoteBeaconBet,
+  BeaconOrderRetries, beaconOrderContract, buildBeaconAdmission, createBeaconReceiptReader, discoverBeaconOrders, executeBeaconStep, fundedBeaconExposure, maxBeaconStake, quoteBeaconBet,
   readIndexedPendingTicket, recoverBeaconReceipt, recoverCheckedAdmission, recoverIndexedBeaconBatch, stageBeaconOrder, verifyFlipReceipt, verifyIndexedBeaconReceipt,
 } from 'arkade-coinflip/dist/beacon-vault'
 import { matchesPoolActivity, PoolHeadChanged, PoolReportMismatch, readPoolActivity } from 'arkade-coinflip/dist/pool-activity'
@@ -442,6 +442,17 @@ it('settles six arcade games, isolates a stalled batch and recovers its original
         expect(onSettlement.mock.calls.at(-1)![0].issue).toBeUndefined()
       }
     } finally { unrelated.mockRestore() }
+    const ending = new BeaconOrderRetries()
+    const lateProof = jest.spyOn(founder.arkProvider, 'submitTx').mockImplementationOnce(async tx => {
+      void ending.spends.drain()
+      throw new ArkError(1, rejection, 'INVALID_ARK_PSBT', { tx })
+    })
+    try {
+      await expect(executeBeaconStep(keeper, descriptor, { onSettlement, retries: ending })).rejects.toThrow('unsupported pubkey scheme')
+      await ending.spends.drain()
+      expect(lateProof).toHaveBeenCalledTimes(1)
+      expect(onSettlement).toHaveBeenLastCalledWith(expect.objectContaining({ ...attempted, outcome: 'unsupported-proof' }))
+    } finally { lateProof.mockRestore() }
     let rejectedId: string | undefined, operatorAt = 0
     const rejectSettlement = jest.spyOn(founder.arkProvider, 'submitTx').mockImplementationOnce(async tx => {
       operatorAt = Date.now()
@@ -507,7 +518,21 @@ it('settles six arcade games, isolates a stalled batch and recovers its original
     expect(spareRound).toBeGreaterThan(queuedRound)
     expect(spareAdmission.navSats).toBe(String(spareNav))
     await sleep(Math.max(0, timeOfRound(spareRound) * 1000 - Date.now() + 1400))
-    expect(await spareService.tick()).toBe(true)
+    let closing: Promise<void> | undefined
+    const send = spareFounder.arkProvider.submitTx.bind(spareFounder.arkProvider)
+    const submission = jest.spyOn(spareFounder.arkProvider, 'submitTx').mockImplementationOnce(async (...args) => {
+      const accepted = await send(...args)
+      closing = spareService.shutdown()
+      return accepted
+    })
+    try {
+      expect(await spareService.tick()).toBe(true)
+      expect(closing).toBeDefined()
+      await closing
+      expect(spareReceipts.has(spareOrder)).toBe(true)
+      expect(await spareService.tick()).toBe(false)
+      expect(submission).toHaveBeenCalledTimes(1)
+    } finally { submission.mockRestore() }
     const answer = await spareService.receipt(spareOrder)
     if (answer.status !== 'settled') throw new Error('Independent vault did not settle its wager')
     const spareReceipt = answer.receipt

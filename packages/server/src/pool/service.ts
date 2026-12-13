@@ -58,6 +58,8 @@ export class PoolService {
     return (await this.repo.bootstrap())?.status ?? 'unconfigured'
   }
 
+  stopRenewals() { this.renewal.stop() }
+
   async maintain(canStart?: PoolRenewalGate): Promise<void> {
     await this.renewal.tick(canStart)
   }

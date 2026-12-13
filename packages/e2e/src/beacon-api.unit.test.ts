@@ -1194,6 +1194,56 @@ describe('Beacon server lifecycle', () => {
     expect(executeBeaconStep).not.toHaveBeenCalled()
   })
 
+  it('waits for detached renewal work even after the active tick returned', async () => {
+    await pool.beginBootstrap(setup)
+    await pool.finishBootstrap(descriptor)
+    const renewal = deferred<void>()
+    maintain.mockReturnValueOnce(renewal.pending)
+    jest.mocked(refundNextBeaconOrder).mockResolvedValueOnce({ action: 'waiting' })
+    jest.useFakeTimers()
+    try {
+      const first = beacon.tick()
+      await jest.advanceTimersByTimeAsync(1000)
+      expect(await first).toBe(false)
+      const finished = jest.fn()
+      const ending = beacon.shutdown().then(finished)
+      await jest.advanceTimersByTimeAsync(2000)
+      expect(finished).not.toHaveBeenCalled()
+      renewal.resolve()
+      await ending
+      expect(finished).toHaveBeenCalledTimes(1)
+      beacon.start()
+      await jest.advanceTimersByTimeAsync(6000)
+      expect(await beacon.tick()).toBe(false)
+      expect(maintain).toHaveBeenCalledTimes(1)
+      expect(executeBeaconStep).not.toHaveBeenCalled()
+    } finally { renewal.resolve(); jest.useRealTimers() }
+  })
+
+  it('keeps the journal open for asynchronous hold writes and retries a failed hold once on shutdown', async () => {
+    await pool.beginBootstrap(setup)
+    await pool.finishBootstrap(descriptor)
+    const released = deferred<void>()
+    const attempt = { txid: snapshot.outpoint.txid, vout: 0, round: 45, outcome: 'unsupported-proof' as const }
+    jest.mocked(executeBeaconStep).mockImplementationOnce(async (_client, _descriptor, options) => {
+      options?.onSettlement?.(attempt)
+      return { action: 'waiting' }
+    })
+    const record = jest.spyOn(receipts, 'recordSettlementAttempt').mockReturnValueOnce(released.pending)
+    const persist = jest.spyOn(receipts, 'setAdmissionHeld').mockRejectedValueOnce(new Error('transient disk error'))
+    await beacon.tick()
+    const finished = jest.fn()
+    const ending = beacon.shutdown().then(finished)
+    try {
+      await new Promise(resolve => setImmediate(resolve))
+      expect(finished).not.toHaveBeenCalled()
+      expect(record).toHaveBeenCalledTimes(1)
+      expect(persist).toHaveBeenCalledTimes(1)
+    } finally { released.resolve(); await ending }
+    expect(persist).toHaveBeenCalledTimes(2)
+    expect(await receipts.rejectedBatch(descriptor.controlAssetId)).toEqual({ txid: attempt.txid, round: attempt.round })
+  })
+
   it('keeps processing refunds during slow maintenance without starting another vault operation', async () => {
     await pool.beginBootstrap(setup)
     await pool.finishBootstrap(descriptor)

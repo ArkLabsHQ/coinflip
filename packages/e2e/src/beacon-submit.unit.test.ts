@@ -13,8 +13,8 @@ function spend(ids: string[], amount: bigint) {
   return tx
 }
 
-function fixture() {
-  const sources = ['11'.repeat(32), '22'.repeat(32)]
+function fixture(firstInput = '11') {
+  const sources = [firstInput.repeat(32), '22'.repeat(32)]
   const checkpoints = sources.map(id => spend([id], 500n))
   const arkTx = spend(checkpoints.map(tx => tx.id), 1000n)
   const inputs = sources.map((txid, i) => ({
@@ -106,6 +106,64 @@ describe('Lost keeper submission reply', () => {
     await jest.advanceTimersByTimeAsync(2000)
     expect((await result).txid).toBe(reply.txid)
     finish(reply)
+    expect(builder.send).toHaveBeenCalledTimes(1)
+    expect(jest.getTimerCount()).toBe(0)
+  })
+
+  it('drains every outstanding submission and permanently fences new sends', async () => {
+    const keeper = new KeeperSpendMonitor()
+    const success = fixture()
+    const rejection = fixture('33')
+    const blocked = fixture('44')
+    const paid = keeper.send(success.builder, success.indexer)
+    const rejected = expect(keeper.send(rejection.builder, rejection.indexer)).rejects.toThrow('operator rejection')
+    const complete = jest.fn()
+    const draining = keeper.drain().then(complete)
+    const trySend = async () => keeper.send(blocked.builder, blocked.indexer)
+
+    await expect(trySend()).rejects.toThrow('Keeper is shutting down')
+    keeper.setPaused(true)
+    await jest.advanceTimersByTimeAsync(2000)
+    expect(success.indexer.getVtxos).not.toHaveBeenCalled()
+    expect(rejection.indexer.getVtxos).not.toHaveBeenCalled()
+    keeper.setPaused(false)
+    await expect(trySend()).rejects.toThrow('Keeper is shutting down')
+    expect(blocked.builder.send).not.toHaveBeenCalled()
+
+    success.finish(success.reply)
+    await expect(paid).resolves.toBe(success.reply)
+    await jest.advanceTimersByTimeAsync(0)
+    expect(complete).not.toHaveBeenCalled()
+    rejection.fail(new Error('operator rejection'))
+    await rejected
+    await draining
+
+    expect(complete).toHaveBeenCalledTimes(1)
+    expect(success.builder.send).toHaveBeenCalledTimes(1)
+    expect(rejection.builder.send).toHaveBeenCalledTimes(1)
+    await expect(trySend()).rejects.toThrow('Keeper is shutting down')
+    expect(blocked.builder.send).not.toHaveBeenCalled()
+    expect(jest.getTimerCount()).toBe(0)
+  })
+
+  it('drains a lost submission reply after observing the exact indexed spend', async () => {
+    const { builder, built, indexer, fail } = fixture()
+    const keeper = new KeeperSpendMonitor()
+    const submitted = keeper.send(builder, indexer)
+    const complete = jest.fn()
+    const draining = keeper.drain().then(complete)
+
+    await jest.advanceTimersByTimeAsync(1999)
+    expect(complete).not.toHaveBeenCalled()
+    expect(indexer.getVtxos).not.toHaveBeenCalled()
+    await jest.advanceTimersByTimeAsync(1)
+    const result = await submitted
+    await draining
+
+    expect(result).toMatchObject({ txid: built.arkTx.id, indexed: { id: built.arkTx.id } })
+    expect(complete).toHaveBeenCalledTimes(1)
+    fail(new Error('late disconnect'))
+    await jest.advanceTimersByTimeAsync(20000)
     expect(builder.send).toHaveBeenCalledTimes(1)
     expect(jest.getTimerCount()).toBe(0)
   })

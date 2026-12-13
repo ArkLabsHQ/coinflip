@@ -5,6 +5,9 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { hashSync } from 'bcryptjs'
 import request from 'supertest'
 import type { Wallet } from '@arkade-os/sdk'
+import type { PoolGameDescriptor } from 'arkade-coinflip'
+import type { FlipReceipt } from 'arkade-coinflip/dist/beacon-vault.js'
+import type { PoolAdapter } from 'arkade-coinflip-server/dist/pool/adapter.js'
 
 type ServerModule = typeof import('arkade-coinflip-server')
 type StorageModule = typeof import('arkade-coinflip-server/dist/db.js')
@@ -20,6 +23,9 @@ let directory: string
 let server: ServerModule
 let storage: StorageModule
 let wallets: WalletModule
+let vault: typeof import('arkade-coinflip/dist/beacon-vault.js')
+let adapter: typeof import('arkade-coinflip-server/dist/pool/adapter.js')
+let sdk: typeof import('@arkade-os/sdk')
 
 beforeEach(() => {
   directory = mkdtempSync(join(tmpdir(), 'arcade-startup-'))
@@ -30,6 +36,9 @@ beforeEach(() => {
     server = require('arkade-coinflip-server') as ServerModule
     storage = require('arkade-coinflip-server/dist/db.js') as StorageModule
     wallets = require('arkade-coinflip-server/dist/wallet.js') as WalletModule
+    vault = require('arkade-coinflip/dist/beacon-vault.js')
+    adapter = require('arkade-coinflip-server/dist/pool/adapter.js')
+    sdk = require('@arkade-os/sdk')
   })
   jest.spyOn(console, 'error').mockImplementation(() => {})
 })
@@ -61,6 +70,160 @@ async function readWhenReady(api: Runtime['api'], path: string) {
     await delay(10)
   }
 }
+
+const fundedHead = { txid: '23'.repeat(32), vout: 0, round: 34757129 }
+const settledReceipt: FlipReceipt = {
+  round: fundedHead.round, slot: 0, txid: '77'.repeat(32), orderTxid: 'aa'.repeat(32),
+  signature: '89'.repeat(48), randomness: 'ab'.repeat(32), stakeSats: 1000, payoutSats: 1980,
+  side: 'tails', result: 'tails', code: 1, roll: 63, ticketHex: '10'.repeat(58), edgeBps: 100,
+}
+const vaultTerms = { depositFeeBps: 50, withdrawalFeeBps: 75, games: 2 as const, admissionProof: 1 as const }
+const fundedVault: PoolGameDescriptor = {
+  version: 1, name: 'Main vault', ...network, controlAssetId: 'ab'.repeat(32) + '0000',
+  shareAssetId: 'ab'.repeat(32) + '0100', operatorPubkey: '33'.repeat(32), operatorPayoutPkScript: '5120' + '44'.repeat(32),
+  bootstrapTxid: '55'.repeat(32), operatorFeeBps: 0, minHouseEdgeBps: 100, maxStakeBps: 2000, checkpointPsbts: ['', ''],
+  beacon: vaultTerms,
+}
+
+function deferred() {
+  let resolve!: () => void
+  const pending = new Promise<void>(done => { resolve = done })
+  return { pending, resolve }
+}
+
+async function seedShutdownLanes() {
+  process.env.REQUIRE_EXISTING_WALLET = '0'
+  delete process.env.BEACON_EXECUTOR_URL
+  delete process.env.BEACON_EXECUTOR_ADMIN_URL
+  const mainWallet = fakeWallet()
+  const greenWallet = fakeWallet()
+  const primary = await storage.openPrimaryDb()
+  try {
+    await primary.executor.run('INSERT INTO house_wallet(id,private_key_hex,public_key_hex) VALUES(1,?,?)', ['key', 'main'])
+    const repository = new server.SQLitePoolRepository(primary.executor)
+    await repository.beginBootstrap({ name: fundedVault.name, initialNavSats: '100000', beacon: vaultTerms })
+    await repository.finishBootstrap(fundedVault)
+  } finally { primary.close() }
+  await seedGreen()
+  jest.spyOn(wallets, 'openWallet').mockImplementation(async db => {
+    const saved = await db.get<{ public_key_hex: string }>('SELECT public_key_hex FROM house_wallet')
+    return saved?.public_key_hex === 'main' ? mainWallet.wallet : greenWallet.wallet
+  })
+  jest.spyOn(server.PoolService.prototype, 'maintain').mockResolvedValue()
+  jest.spyOn(sdk.arkade.Arkade, 'connect').mockResolvedValue({} as Awaited<ReturnType<typeof sdk.arkade.Arkade.connect>>)
+  const bootstrap = jest.fn<ReturnType<PoolAdapter['bootstrap']>, Parameters<PoolAdapter['bootstrap']>>(
+    async (_request, persistence) => {
+      persistence.assertProofCurrent?.(Date.now())
+      throw new Error('Unexpected genesis submission')
+    },
+  )
+  const makePoolAdapter = adapter.makePoolAdapter
+  jest.spyOn(adapter, 'makePoolAdapter').mockImplementation(wallet => ({
+    ...makePoolAdapter(wallet),
+    read: async () => undefined,
+    bootstrap,
+  }))
+  const step = jest.spyOn(vault, 'executeBeaconStep').mockResolvedValue({ action: 'waiting' })
+  return { mainWallet, greenWallet, step, bootstrap }
+}
+
+it.each(['unsupported-proof', 'settled'] as const)('saves a late %s after shutdown starts and restores it from SQLite', async outcome => {
+  const { mainWallet, step, bootstrap } = await seedShutdownLanes()
+  const entered = deferred()
+  const reply = deferred()
+  let observedAt = 0
+  step.mockImplementationOnce(async (_client, descriptor, options) => {
+    expect(descriptor.controlAssetId).toBe(fundedVault.controlAssetId)
+    entered.resolve()
+    await reply.pending
+    if (outcome === 'settled') return { action: 'settled', receipts: [settledReceipt] }
+    observedAt = Date.now()
+    options?.onSettlement?.({ ...fundedHead, outcome, issue: outcome })
+    return { action: 'waiting' }
+  })
+  const runtime = await server.bootstrap()
+  let shutdown: Promise<void> | undefined
+  try {
+    expect((await readWhenReady(runtime.api, '/api/beacon')).status).toBe(200)
+    runtime.start()
+    await entered.pending
+    let completed = 0
+    shutdown = Promise.all([runtime.stop().then(() => completed++), runtime.stop().then(() => completed++)])
+      .then(() => undefined)
+    await delay(0)
+    expect(completed).toBe(0)
+    expect(mainWallet.dispose).not.toHaveBeenCalled()
+    reply.resolve()
+    await shutdown
+    expect(completed).toBe(2)
+    expect(mainWallet.dispose).toHaveBeenCalledTimes(1)
+  } finally {
+    reply.resolve()
+    await (shutdown ?? runtime.stop())
+  }
+  const restarted = await server.bootstrap()
+  try {
+    expect((await readWhenReady(restarted.api, '/api/beacon')).status).toBe(200)
+    expect((await readWhenReady(restarted.api, green + '/api/network')).status).toBe(200)
+    if (outcome === 'settled') {
+      await request(restarted.api).get('/api/beacon/receipts/' + settledReceipt.orderTxid)
+        .expect(200, { status: 'settled', receipt: settledReceipt })
+    } else {
+      const { txid, round } = fundedHead
+      await request(restarted.api).get('/api/beacon').expect(200).expect(({ body }) =>
+        expect(body).toMatchObject({ admissionPause: 'unsupported-proof', rejectedBatch: { txid, round } }))
+      await request(restarted.api).get('/api/lanes?proofHistory=true').expect(200).expect(({ body }) => {
+        expect(body.proofHistory).toMatchObject({ complete: true, rejectedBatches: 1 })
+        expect(body.proofHistory.lastRejectedAtMs).toBeGreaterThanOrEqual(observedAt)
+      })
+      const disk = await storage.openPrimaryDb()
+      try {
+        const receipts = new server.SQLiteBeaconReceipts(disk.executor)
+        const attempts = await receipts.settlementAttempts(fundedHead)
+        expect(attempts).toMatchObject({ ...fundedHead, count: 1, outcome })
+        expect(attempts!.firstAt).toBeGreaterThanOrEqual(Math.floor(observedAt / 1000))
+      } finally { disk.close() }
+      await request(restarted.admin).post(green + '/api/admin/beacon/bootstrap').auth(adminUser, adminPassword)
+        .send({ name: 'Green vault', initialNavSats: '100000', beacon: vaultTerms, quicknetCheck: 'dd'.repeat(32) + ':0' })
+        .expect(503).expect(({ body }) => expect(body.error).toContain('A rejected Quicknet batch still needs verified settlement'))
+      expect(bootstrap).toHaveBeenCalledTimes(1)
+    }
+  } finally { await restarted.stop() }
+}, 10_000)
+
+it('closes a healthy lane promptly and bounds shutdown while another keeper never settles', async () => {
+  const { mainWallet, greenWallet, step } = await seedShutdownLanes()
+  const entered = deferred()
+  step.mockImplementationOnce(() => {
+    entered.resolve()
+    return new Promise(() => {})
+  })
+  const runtime = await server.bootstrap()
+  try {
+    expect((await readWhenReady(runtime.api, '/api/beacon')).status).toBe(200)
+    expect((await readWhenReady(runtime.api, green + '/api/beacon')).status).toBe(200)
+    jest.useFakeTimers()
+    runtime.start()
+    await entered.pending
+    let completed = 0
+    const shutdown = Promise.all([runtime.stop().then(() => completed++), runtime.stop().then(() => completed++)])
+    await jest.advanceTimersByTimeAsync(0)
+    expect(greenWallet.dispose).toHaveBeenCalledTimes(1)
+    await jest.advanceTimersByTimeAsync(4999)
+    expect(mainWallet.dispose).not.toHaveBeenCalled()
+    expect(completed).toBe(0)
+    await jest.advanceTimersByTimeAsync(1)
+    await shutdown
+    expect(completed).toBe(2)
+    expect(mainWallet.dispose).toHaveBeenCalledTimes(1)
+    expect(greenWallet.dispose).toHaveBeenCalledTimes(1)
+    expect(step).toHaveBeenCalledTimes(1)
+  } finally {
+    await jest.advanceTimersByTimeAsync(5000)
+    jest.useRealTimers()
+    await runtime.stop()
+  }
+}, 10_000)
 
 it('restores a rejected batch before wallet connection and preserves its proof cutoff after settlement', async () => {
   process.env.REQUIRE_EXISTING_WALLET = '0'

@@ -46,8 +46,10 @@ export class BeaconService {
   private readonly retiredHistories = new PoolReads(INDEX_RESPONSE_TIMEOUT_MS, 2)
   private readonly tickets = new PoolReads(INDEX_RESPONSE_TIMEOUT_MS, 24)
   private timer?: ReturnType<typeof setTimeout>
-  private running = false
   private pendingTick?: Promise<boolean>
+  private shutdownTask?: Promise<void>
+  private closed = false
+  private readonly journalWrites = new Set<Promise<void>>()
   private stopped = true
   private priorError?: string
   private nextMaintenance = 0
@@ -151,13 +153,20 @@ export class BeaconService {
     this.persistHold(this.admissionHold)
   }
 
+  private trackWrite(job: Promise<void>) {
+    this.journalWrites.add(job)
+    const done = () => this.journalWrites.delete(job)
+    void job.then(done, done)
+  }
+
   private persistHold(hold: NonNullable<BeaconService['admissionHold']>) {
     const cause = hold.failed ? { ...hold.failed, observedAt: hold.since } : { rejectedAt: hold.rejectedAt ?? hold.since }
     hold.retryWrite = false
-    void this.receipts.setAdmissionHeld?.(hold.id, true, cause).then(() => { hold.dirty = false }, error => {
+    const write = this.receipts.setAdmissionHeld?.(hold.id, true, cause).then(() => { hold.dirty = false }, error => {
       hold.retryWrite = true
       this.logError(error)
     })
+    if (write) this.trackWrite(write)
   }
 
   async resumeAdmissions(outpoint: string): Promise<boolean> {
@@ -275,7 +284,7 @@ export class BeaconService {
     const existing = this.recovering.get(orderTxid)
     if (existing) return existing
     const pending = this.tickets.run(orderTxid, () => this.recoverReceipt(orderTxid)).then(async result => {
-      if (result.status === 'settled') await this.receipts.save([result.receipt])
+      if (!this.closed && result.status === 'settled') await this.receipts.save([result.receipt])
       return result
     }).finally(() => { this.recovering.delete(orderTxid) })
     this.recovering.set(orderTxid, pending)
@@ -351,14 +360,14 @@ export class BeaconService {
     hold.retryAt = Date.now() + 5000
     const recovered = await this.batchRecovery.run(head + ':' + rejectedAt, async () =>
       recoverCheckedAdmission(await this.connect(), descriptor, snapshot, rejectedAt))
-    if (this.admissionHold !== hold || !hold.held || hold.dirty) return
+    if (this.closed || this.admissionHold !== hold || !hold.held || hold.dirty) return
     if (!recovered?.length) {
       // Index timestamps and checkpoints can arrive after the idle head.
       hold.retryAt = Date.now() + 60_000
       return
     }
     await this.receipts.save(recovered)
-    if (this.admissionHold !== hold || !hold.held || hold.dirty) return
+    if (this.closed || this.admissionHold !== hold || !hold.held || hold.dirty) return
     hold.dirty = true
     try {
       if (await this.receipts.clearReplayedAdmission(hold.id, rejectedAt) && this.admissionHold === hold) {
@@ -380,9 +389,9 @@ export class BeaconService {
       return snapshot ? recoverIndexedBeaconBatch(client, descriptor, snapshot, failed)
         : recoverRetiredBeaconBatch(client, descriptor, failed)
     })
-    if (!recovered?.length || this.admissionHold !== hold) return
+    if (this.closed || !recovered?.length || this.admissionHold !== hold) return
     await this.receipts.save(recovered)
-    if (this.admissionHold !== hold) return
+    if (this.closed || this.admissionHold !== hold) return
     const recoveryOnly = descriptor.beacon.admissionProof !== 1
     const cleared = await this.receipts.clearReplayedBatch(hold.id, failed, recoveryOnly)
     if (this.admissionHold !== hold) return
@@ -400,22 +409,28 @@ export class BeaconService {
     this.view = undefined
   }
 
-  async tick(): Promise<boolean> {
-    if (this.running) return false
-    this.running = true
+  tick(): Promise<boolean> {
+    if (this.pendingTick || this.retries.spends.draining) return Promise.resolve(false)
+    return this.pendingTick = this.runTick()
+  }
+
+  private async runTick(): Promise<boolean> {
     this.drawAtMs = undefined
     try {
       const descriptor = await this.descriptor()
-      if (!descriptor) return false
+      if (!descriptor || this.retries.spends.draining) return false
       const pause = await this.admissionPause(descriptor)
+      if (this.retries.spends.draining) return false
       if (this.admissionHold?.retryWrite && this.admissionHold.id === descriptor.controlAssetId) this.persistHold(this.admissionHold)
       let busy
       try { busy = await this.renewalBusy() }
       catch (error) {
+        if (this.retries.spends.draining) throw error
         if (this.executor) this.registerRenewals(descriptor, this.executor)
         await this.duringMaintenance(descriptor).catch(refundError => this.logError(refundError))
         throw error
       }
+      if (this.retries.spends.draining) return false
       if (this.executor) this.registerRenewals(descriptor, this.executor)
       if (busy) return await this.duringMaintenance(descriptor)
       const failed = this.admissionHold?.id === descriptor.controlAssetId && this.admissionHold.failed
@@ -428,7 +443,9 @@ export class BeaconService {
         else return
         void replay.catch(error => this.logError(error))
       }
-      const result = await executeBeaconStep(await this.connect(), descriptor, {
+      const client = await this.connect()
+      if (this.retries.spends.draining) return false
+      const result = await executeBeaconStep(client, descriptor, {
         recoveryOnly: pause === 'recovery-only' || !!failed,
         onMissingHead: failed ? reconcile : undefined,
         onIdle: failed || pause === 'unsupported-proof' ? reconcile : undefined,
@@ -437,7 +454,7 @@ export class BeaconService {
         } : undefined,
         retries: this.retries,
         onAdmissionProof: outcome => {
-          if (outcome === 'rejected' && descriptor.beacon.admissionProof === 1) {
+          if (!this.closed && outcome === 'rejected' && descriptor.beacon.admissionProof === 1) {
             this.rejectProof(descriptor.controlAssetId)
           }
         },
@@ -448,17 +465,18 @@ export class BeaconService {
           this.view = undefined
         },
         onSettlement: attempt => {
+          if (this.closed) return
           const observedAt = Math.floor(Date.now() / 1000)
           this.lastAttempt = { ...attempt, observedAt }
           if (attempt.outcome === 'unsupported-proof') {
             this.rejectProof(descriptor.controlAssetId, { txid: attempt.txid, round: attempt.round })
           }
           this.view = undefined
-          // The local SQLite write runs synchronously. A failed diagnostic must never block a refund or payout.
-          void this.receipts.recordSettlementAttempt?.(attempt, observedAt).catch(() => {})
+          const write = this.receipts.recordSettlementAttempt?.(attempt, observedAt)
+          if (write) this.trackWrite(write)
         },
       }).then(async step => {
-        if (step.receipts?.length) await this.receipts.save(step.receipts)
+        if (!this.closed && step.receipts?.length) await this.receipts.save(step.receipts)
         return step
       }).finally(() => replay)
       this.lastProgressAt = Date.now()
@@ -467,7 +485,7 @@ export class BeaconService {
       this.priorError = undefined
       return result.action !== 'waiting'
     } finally {
-      this.running = false
+      this.pendingTick = undefined
     }
   }
 
@@ -579,7 +597,7 @@ export class BeaconService {
   }
 
   start(): void {
-    if (!this.stopped) return
+    if (!this.stopped || this.retries.spends.draining) return
     this.stopped = false
     this.retries.spends.setPaused(false)
     if (!this.pendingTick) this.lastProgressAt = Date.now()
@@ -589,7 +607,7 @@ export class BeaconService {
       const turn = this.watchTurn()
       this.slowTurn = turn
       // A restart while a submit is unresolved resumes its observer, not a second spend.
-      const current = this.pendingTick ??= this.tick()
+      const current = this.pendingTick ?? this.tick()
       try {
         if (await current) delay = 100
         else if (this.drawAtMs !== undefined) delay = Math.min(delay, Math.max(20, this.drawAtMs - Date.now()))
@@ -597,7 +615,6 @@ export class BeaconService {
         delay = this.retries.deferrals !== deferrals ? 250 : 3000
         this.logError(error)
       } finally {
-        if (this.pendingTick === current) this.pendingTick = undefined
         turn.abort()
       }
       if (this.slowTurn !== turn) return
@@ -610,11 +627,45 @@ export class BeaconService {
     void scan()
   }
 
-  stop(): void {
+  private stopScheduling() {
     this.stopped = true
-    this.retries.spends.setPaused(true)
     this.slowTurn?.abort()
     if (this.timer) clearTimeout(this.timer)
+  }
+
+  stop(): void {
+    this.stopScheduling()
+    this.retries.spends.setPaused(true)
+  }
+
+  shutdown(): Promise<void> {
+    this.stopScheduling()
+    return this.shutdownTask ??= this.finishShutdown()
+  }
+
+  private async finishShutdown() {
+    const submitted = this.retries.spends.drain()
+    const finish = async () => {
+      await Promise.allSettled([submitted, this.pendingTick, this.maintenance, ...this.recovering.values()])
+      await Promise.allSettled(this.journalWrites)
+      if (!this.closed && this.admissionHold?.retryWrite) {
+        this.persistHold(this.admissionHold)
+        await Promise.allSettled(this.journalWrites)
+      }
+    }
+    let timer: ReturnType<typeof setTimeout> | undefined
+    try {
+      await Promise.race([finish(), new Promise<void>(resolve => {
+        timer = setTimeout(() => {
+          this.logError(new Error('Keeper shutdown deadline reached. Reconcile pending work on restart.'))
+          resolve()
+        }, 5000)
+      })])
+    } finally {
+      clearTimeout(timer)
+      this.closed = true
+      this.retries.spends.setPaused(true)
+    }
   }
 
   private logError(error: unknown): void {

@@ -53,8 +53,11 @@ it('checks Quicknet with a fixed return address and distinguishes a proof-free r
         return index.txid === spend ? index : undefined
       })
       expect(result.status).toBe(path === 'check' ? 'verified' : 'refunded')
-      const returned = await indexer.getVtxos({ outpoints: [{ txid: spend, vout: 0 }], spendableOnly: false })
-      expect(returned.vtxos[0]).toMatchObject({ value: check.amount, script: recipient })
+      const returned = await waitForIndexedResult('Quicknet return output', async () => {
+        const { vtxos } = await indexer.getVtxos({ outpoints: [{ txid: spend, vout: 0 }], spendableOnly: false })
+        return vtxos[0]
+      })
+      expect(returned).toMatchObject({ txid: spend, vout: 0, value: check.amount, script: recipient })
       await expect(check.submit(point, path)).rejects.toThrow('no longer spendable')
       const fundedAt = result.fundedAt!
       const marker = { outpoint: key, rejectedAt: fundedAt - 1000, fundedAt, resumedAt: fundedAt + 1 }

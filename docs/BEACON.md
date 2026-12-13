@@ -16,6 +16,10 @@ To check which CoinFlip build is serving a request, compare the `X-CoinFlip-Buil
 
 ## Keeping a draw through a restart
 
+During a planned shutdown each keeper stops starting new spends and renewals. It has up to five seconds to finish work already in progress, including a submitted settlement, its indexed result and any pending receipt or rejection writes. Keepers do this in parallel. Each wallet and database stays open until its keeper finishes or reaches that deadline and the HTTP servers finish closing.
+
+If the process is killed or a reply arrives too late, the last result may be missing locally. Keep the data volume and run one writer per vault. On restart check the original output and its indexed history before treating a wager as paid or reopening admissions. A shutdown timeout says nothing about whether Arkade accepted a transaction.
+
 Each keeper saves the rejected batch and advances the operator’s last rejection time in one SQLite statement. A failed write rolls back both changes. The running keeper retains the hold and retries. After a restart it uses the latest recorded refusal across all vaults when checking a compatibility transaction. An unreadable history delays new vault creation and manual reopening. It retries independently with a delay of one second, doubling to a maximum of one minute. A database lock in one vault no longer makes the other keepers wait for SQLite’s busy timeout.
 
 When another keeper settles a batch, the browser checks the admission, intervening renewals and settlement against the index. Only after verifying every receipt can it disregard an older refusal for one of those exact funded outputs. Another transaction with the same draw number still needs its own verification.

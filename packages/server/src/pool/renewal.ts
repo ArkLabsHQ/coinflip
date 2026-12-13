@@ -12,6 +12,7 @@ export type PoolRenewalGate = (head: PoolGameSnapshot) => Promise<boolean>
 
 export class PoolRenewalSupervisor {
   private running = false
+  private stopping = false
   private readonly headReads = new PoolReads(8000, 2)
   private readonly sponsorHolds = new Map<string, PoolInputReservation>()
   constructor(private readonly repo: SQLitePoolRepository, private readonly adapter: PoolAdapter) {}
@@ -23,8 +24,10 @@ export class PoolRenewalSupervisor {
     }
   }
 
+  stop() { this.stopping = true }
+
   async tick(canStart?: PoolRenewalGate): Promise<void> {
-    if (this.running) return
+    if (this.stopping || this.running) return
     this.running = true
     let claimed: PoolOperationRow | undefined
     try {
@@ -44,12 +47,18 @@ export class PoolRenewalSupervisor {
           if (!current || current.outpoint.txid !== head.outpoint.txid || current.outpoint.vout !== head.outpoint.vout ||
               current.expiresAt !== head.expiresAt || current.expiresAtHeight !== null) return
         }
+        if (this.stopping) return
         const operationId = `renew:${randomUUID()}`
         if (!await this.repo.claimRenewal(operationId, head.outpoint)) return
         claimed = (await this.repo.operation(operationId))!
       }
+      if (this.stopping) return
       const operationId = claimed.operation_id
       const selected = !claimed.renewal_journal_json ? await this.adapter.reserveRenewalSponsor() : undefined
+      if (this.stopping) {
+        selected?.reservation.release()
+        return
+      }
       if (selected) this.sponsorHolds.set(operationId, selected.reservation)
       const receipt = await this.adapter.renew(descriptor, {
         load: async () => {
@@ -57,6 +66,7 @@ export class PoolRenewalSupervisor {
           return saved ? JSON.parse(saved) as PoolRenewalJournal : undefined
         },
         save: async journal => {
+          if (this.stopping && journal.registrationAttempted && !journal.intentId) throw new Error('Pool is stopping before renewal registration')
           const proof = Transaction.fromPSBT(base64.decode(journal.proof))
           await this.repo.saveRenewalJournal(operationId, journal, proof.id)
           await this.repo.updateOperation(operationId, 'pending')

@@ -613,6 +613,7 @@ function proofFields(item: FlipReceipt) {
 let lookupRevision = 0
 let lookupController: AbortController | undefined
 let lookupTimer: ReturnType<typeof setTimeout> | undefined
+let guestLookup: 'reading' | 'pending' | 'retry' | undefined
 const receiptRetryDelays = [500, 1500, 4000, 10_000]
 const lookupPanel = ref<HTMLDetailsElement>()
 const lookupExpanded = ref(false)
@@ -634,7 +635,7 @@ const receiptHeadChanged = computed(() => !!timeline.value && !!status.value?.po
 watch([() => status.value?.poolHead, inspecting], ([head, open]) => {
   if (!open) cancelLookup()
   else if (head && timeline.value && head !== timeline.value.headTxid && !lookupBusy.value &&
-      lookupTimer === undefined && (wallet.value || !document.hidden)) void lookup()
+      lookupTimer === undefined && (wallet.value || (guestLookup && !document.hidden))) void lookup()
 })
 
 function clearLookupEvidence() {
@@ -651,6 +652,7 @@ function cancelLookup() {
   lookupRevision++
   clearTimeout(lookupTimer)
   lookupTimer = undefined
+  guestLookup = undefined
   lookupController?.abort()
   lookupController = undefined
   lookupBusy.value = false
@@ -662,12 +664,23 @@ watch(lookupInput, () => {
   lookupMessage.value = ''
   lookupFailed.value = false
 }, { flush: 'sync' })
-function cancelHiddenGuestLookup() {
-  if (document.hidden && !wallet.value) cancelLookup()
+async function guestLookupVisibilityChanged() {
+  if (wallet.value) return
+  if (document.hidden) {
+    const state = guestLookup
+    cancelLookup()
+    guestLookup = state === 'reading' ? 'retry' : state
+    return
+  }
+  const revision = lookupRevision
+  await nextTick()
+  if (revision !== lookupRevision || document.hidden || wallet.value || !inspecting.value ||
+      lookupBusy.value || lookupTimer !== undefined) return
+  if (guestLookup === 'retry' || (guestLookup === 'pending' && receiptHeadChanged.value)) void lookup()
 }
-onMounted(() => document.addEventListener('visibilitychange', cancelHiddenGuestLookup))
+onMounted(() => document.addEventListener('visibilitychange', guestLookupVisibilityChanged))
 onBeforeUnmount(() => {
-  document.removeEventListener('visibilitychange', cancelHiddenGuestLookup)
+  document.removeEventListener('visibilitychange', guestLookupVisibilityChanged)
   cancelLookup()
 })
 watch([wallet, table.owner], ([active, owner], [previous, oldOwner]) => {
@@ -734,6 +747,7 @@ async function lookup(attempt = 0) {
   const owner = table.owner.value
   const controller = connected ? undefined : new AbortController()
   lookupController = controller
+  guestLookup = connected ? undefined : 'reading'
   const previous = !connected && timeline.value && roundProof.value === 'verified' && pendingAdmission.value?.orderTxid === orderTxid
     ? { admission: pendingAdmission.value, timeline: timeline.value } : undefined
   if (!previous) {
@@ -746,7 +760,9 @@ async function lookup(attempt = 0) {
     wallet.value === connected && table.owner.value === owner &&
     orderTxid === lookupInput.value.trim().toLowerCase()
   const retryGuest = () => {
-    if (connected || !inspecting.value || document.hidden || attempt >= receiptRetryDelays.length) return
+    if (connected) return
+    guestLookup = 'retry'
+    if (!inspecting.value || document.hidden || attempt >= receiptRetryDelays.length) return
     lookupTimer = setTimeout(() => {
       lookupTimer = undefined
       if (isCurrent() && inspecting.value && !document.hidden) void lookup(attempt + 1)
@@ -783,6 +799,7 @@ async function lookup(attempt = 0) {
         lookupMessage.value = 'The latest report has no wager details. Showing the last verified draw.'
         retryGuest()
       } else if (result.admission) {
+        if (!connected && observed) guestLookup = 'pending'
         lookupStale.value = false
         pendingAdmission.value = result.admission
         timeline.value = observed && previous ? {
@@ -814,6 +831,7 @@ async function lookup(attempt = 0) {
     }
   } finally {
     if (revision === lookupRevision) {
+      if (guestLookup === 'reading') guestLookup = undefined
       lookupController = undefined
       lookupBusy.value = false
     }

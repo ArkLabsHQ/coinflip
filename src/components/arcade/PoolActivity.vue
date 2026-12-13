@@ -155,14 +155,14 @@ function isActivity(value: unknown): value is Activity {
 }
 
 const historyUrl = arcadeApi + '/api/beacon/activity'
-const retryDelays = [400, 1000]
+const retryDelays = [400, 1000, 4000, 10_000]
 type HistoryRead = { data: unknown } | { transient: boolean }
 
 async function readHistory(signal: AbortSignal): Promise<HistoryRead> {
   let response: Response
   try { response = await guestRequest(historyUrl, signal) }
   catch { return { transient: true } }
-  if (!response.ok) return { transient: response.status === 503 }
+  if (!response.ok) return { transient: [502, 503, 504].includes(response.status) }
   try { return { data: await response.json() } }
   catch { return { transient: false } }
 }
@@ -174,7 +174,7 @@ let initial = props.head || cached?.url === historyUrl ? undefined : readHistory
 onScopeDispose(() => first.abort())
 
 const vaultId = () => props.evidence?.descriptor.controlAssetId
-watch([() => props.head, () => props.navSats, () => props.supply, vaultId, retry], ([head, nav, supply, vault], _, cleanup) => {
+watch([() => props.head, () => props.navSats, () => props.supply, vaultId, retry], ([head, nav, supply, vault, revision], _, cleanup) => {
   activity.value = undefined
   failed.value = false
   loading.value = true
@@ -190,13 +190,10 @@ watch([() => props.head, () => props.navSats, () => props.supply, vaultId, retry
   const started = initial
   initial = undefined
   const controller = started ? first : new AbortController()
-  let timer: ReturnType<typeof setTimeout>
-  cleanup(() => {
-    controller.abort()
-    clearTimeout(timer)
-  })
+  let timer: ReturnType<typeof setTimeout> | undefined
+  let queuedAttempt: number | undefined
   const current = () => !controller.signal.aborted && props.head === head && props.navSats === nav &&
-    props.supply === supply && vaultId() === vault
+    props.supply === supply && vaultId() === vault && retry.value === revision
 
   const load = async (attempt: number, preloaded?: Promise<HistoryRead>) => {
     const result = await (preloaded ?? readHistory(controller.signal))
@@ -217,12 +214,30 @@ watch([() => props.head, () => props.navSats, () => props.supply, vaultId, retry
     failed.value = true
     loading.value = false
     const transient = 'transient' in result ? result.transient : report && report.head !== head
-    if (transient && !document.hidden && attempt < retryDelays.length) {
-      timer = setTimeout(() => {
-        if (current() && !document.hidden) void load(attempt + 1)
-      }, retryDelays[attempt])
+    if (transient && attempt < retryDelays.length) {
+      queuedAttempt = attempt + 1
+      if (!document.hidden) timer = setTimeout(runQueued, retryDelays[attempt])
     }
   }
+  const runQueued = () => {
+    timer = undefined
+    if (!current() || document.hidden || queuedAttempt === undefined) return
+    const attempt = queuedAttempt
+    queuedAttempt = undefined
+    void load(attempt)
+  }
+  const visibilityChanged = () => {
+    if (document.hidden) {
+      clearTimeout(timer)
+      timer = undefined
+    } else if (timer === undefined) runQueued()
+  }
+  document.addEventListener('visibilitychange', visibilityChanged)
+  cleanup(() => {
+    controller.abort()
+    clearTimeout(timer)
+    document.removeEventListener('visibilitychange', visibilityChanged)
+  })
   void load(0, started)
 }, { immediate: true })
 </script>

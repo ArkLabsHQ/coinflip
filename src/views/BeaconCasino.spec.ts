@@ -986,6 +986,78 @@ describe('Beacon casino', () => {
         expect(table.view.querySelector('.wager-timeline')).toBeNull()
       } else expect(table.text()).not.toContain('The pool reported conflicting wager details.')
       expect(fetch).toHaveBeenCalledTimes(3)
+      if (transition !== 'hide') {
+        visibility.mockReturnValue(true)
+        document.dispatchEvent(new Event('visibilitychange'))
+        await vi.advanceTimersByTimeAsync(0)
+        visibility.mockReturnValue(false)
+        document.dispatchEvent(new Event('visibilitychange'))
+        await vi.advanceTimersByTimeAsync(20_000)
+        expect(fetch).toHaveBeenCalledTimes(3)
+      }
+      expect(api.playTable).not.toHaveBeenCalled()
+    } finally {
+      vi.useRealTimers()
+      visibility.mockRestore()
+    }
+  })
+
+  it.each(['retry paused on the same head', 'vault renewed while hidden'])('rechecks the same guest receipt on return when %s', async scenario => {
+    const orderTxid = 'a'.repeat(64)
+    const admission = { orderTxid, round: 34_757_129, slot: 0, code: 1, stakeSats: 500 }
+    const timeline = { headTxid: 'b'.repeat(64), orderedAt: 1797074742, admittedAt: 1797074746 }
+    const renewed = 'c'.repeat(64)
+    const headUpdate = Promise.withResolvers<TableStatus>()
+    const refresh = Promise.withResolvers<Response>()
+    const retryPaused = scenario === 'retry paused on the same head'
+    const fetch = vi.fn().mockResolvedValueOnce(Response.json({ status: 'pending', admission, timeline }))
+    if (retryPaused) fetch.mockResolvedValueOnce(new Response(null, { status: 503 }))
+    fetch.mockReturnValueOnce(refresh.promise)
+    vi.stubGlobal('fetch', fetch)
+    const draw = { round: admission.round, delayed: true, issue: 'unsupported-proof' as const }
+    api.readTable.mockResolvedValue({ ...ready, poolHead: timeline.headTxid, draw })
+    const visibility = vi.spyOn(document, 'hidden', 'get').mockReturnValue(false)
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date('2026-12-13T12:00:00Z'))
+    try {
+      const table = await mount(BeaconTableView, false, '/#receipt/' + orderTxid)
+      await vi.advanceTimersByTimeAsync(0)
+      expect(table.text()).toContain('Quicknet proof verified')
+      if (retryPaused) {
+        await table.submit('Find receipt')
+        await vi.advanceTimersByTimeAsync(0)
+        expect(table.text()).toContain('Showing the last verified draw')
+      } else {
+        api.readTable.mockReturnValueOnce(headUpdate.promise)
+        await vi.advanceTimersByTimeAsync(6000)
+      }
+
+      visibility.mockReturnValue(true)
+      document.dispatchEvent(new Event('visibilitychange'))
+      if (!retryPaused) {
+        const fresh = { ...ready, poolHead: renewed, draw }
+        api.readTable.mockResolvedValue(fresh)
+        headUpdate.resolve(fresh)
+      }
+      const priorReads = retryPaused ? 2 : 1
+      await vi.advanceTimersByTimeAsync(20_000)
+      expect(fetch).toHaveBeenCalledTimes(priorReads)
+
+      visibility.mockReturnValue(false)
+      document.dispatchEvent(new Event('visibilitychange'))
+      document.dispatchEvent(new Event('visibilitychange'))
+      await vi.advanceTimersByTimeAsync(0)
+      expect(fetch).toHaveBeenCalledTimes(priorReads + 1)
+      expect(fetch.mock.calls.at(-1)?.[0]).toBe('/api/beacon/receipts/' + orderTxid)
+      expect(table.text()).toContain('Quicknet proof verified')
+      refresh.resolve(Response.json({ status: 'pending', admission, timeline: {
+        ...timeline, headTxid: retryPaused ? timeline.headTxid : renewed,
+      } }))
+      await vi.advanceTimersByTimeAsync(6000)
+      expect(table.text()).toContain('Awaiting settlement')
+      expect(table.text()).toContain('Quicknet proof verified')
+      expect(table.text()).not.toContain('The pool has moved')
+      expect(fetch).toHaveBeenCalledTimes(priorReads + 1)
       expect(api.playTable).not.toHaveBeenCalled()
     } finally {
       vi.useRealTimers()

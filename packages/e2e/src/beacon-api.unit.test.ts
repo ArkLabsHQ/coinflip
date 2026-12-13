@@ -645,6 +645,136 @@ describe('Beacon server lifecycle', () => {
     expect(state.recent).toEqual([receipt])
   })
 
+  it.each([
+    { guarded: true, failRefund: false },
+    { guarded: false, failRefund: false },
+    { guarded: false, failRefund: true },
+  ])('replays an indexed settlement independent of refunds (guarded=$guarded, failRefund=$failRefund)', async ({ guarded, failRefund }) => {
+    const vault = guarded ? descriptor : { ...descriptor, beacon: setup.beacon }
+    const failed = { txid: '23'.repeat(32), round: receipt.round }
+    const renewed = { ...failed, txid: '24'.repeat(32), vout: 0 }
+    const idle = { ...snapshot, outpoint: { txid: receipt.txid, vout: 0 }, readyForOperations: true }
+    await pool.beginBootstrap(setup)
+    await pool.finishBootstrap(vault)
+    await receipts.setAdmissionHeld(vault.controlAssetId, true, failed)
+    const gate = new OperatorProofGate(['primary'])
+    gate.restored('primary', 0, vault.controlAssetId)
+    beacon.stop()
+    serve(undefined, gate)
+
+    const step = jest.mocked(executeBeaconStep)
+    step.mockImplementationOnce(async (_client, _descriptor, options) => {
+      expect(options?.recoveryOnly).toBe(true)
+      options?.onSettlement?.({ ...renewed, outcome: 'unsupported-proof' })
+      return { action: 'waiting' }
+    })
+    await beacon.tick()
+    expect(await receipts.rejectedBatch(vault.controlAssetId)).toEqual(failed)
+    expect(gate.status().rejectedBatches).toBe(1)
+
+    adapter.read.mockResolvedValue(idle)
+    const recover = jest.mocked(recoverIndexedBeaconBatch)
+    recover.mockResolvedValueOnce([receipt])
+    const entered = deferred<void>(), refund = deferred<void>()
+    const refundError = new Error('Unrelated order refund failed')
+    step.mockImplementationOnce(async (_client, _descriptor, options) => {
+      expect(options?.recoveryOnly).toBe(true)
+      options?.onIdle?.(idle)
+      entered.resolve()
+      await refund.pending
+      if (failRefund) throw refundError
+      return { action: 'waiting' }
+    })
+    jest.useFakeTimers()
+    const turn = beacon.tick().catch(error => error)
+    try {
+      await entered.pending
+      if (failRefund) {
+        refund.resolve()
+        expect(await turn).toBe(refundError)
+      } else {
+        expect(await beacon.tick()).toBe(false)
+        expect(step).toHaveBeenCalledTimes(2)
+      }
+      await jest.advanceTimersByTimeAsync(0)
+      expect(recover).toHaveBeenCalledTimes(1)
+      expect(recover).toHaveBeenCalledWith(expect.anything(), vault, idle, failed)
+      expect(await receipts.receipt(receipt.orderTxid)).toEqual(receipt)
+      expect(await receipts.rejectedBatch(vault.controlAssetId)).toBeUndefined()
+      expect(gate.status().rejectedBatches).toBe(0)
+      expect((await beacon.state(true)).admissionPause).toBe(guarded ? undefined : 'recovery-only')
+    } finally {
+      refund.resolve()
+      await turn
+      jest.useRealTimers()
+    }
+  })
+
+  it.each([true, false])('does not release a newer stored batch after replaying old receipts (guarded=%s)', async guarded => {
+    const vault = guarded ? descriptor : { ...descriptor, beacon: setup.beacon }
+    const asset = vault.controlAssetId
+    const original = { txid: '23'.repeat(32), round: receipt.round }
+    const replacement = { txid: '42'.repeat(32), round: receipt.round + 1 }
+    await pool.beginBootstrap(setup)
+    await pool.finishBootstrap(vault)
+    await receipts.setAdmissionHeld(asset, true, original)
+    const gate = new OperatorProofGate()
+    gate.reject(asset, true)
+    serve(undefined, gate)
+    const idle = () => jest.mocked(executeBeaconStep).mockImplementationOnce(async (_client, _descriptor, options) => {
+      options?.onIdle?.(snapshot)
+      return { action: 'waiting' }
+    })
+    idle()
+    const replay = jest.mocked(recoverIndexedBeaconBatch)
+    replay.mockImplementationOnce(async () => {
+      await receipts.setAdmissionHeld(asset, true, replacement)
+      return [receipt]
+    })
+    await beacon.tick()
+    expect(await receipts.receipt(receipt.orderTxid)).toEqual(receipt)
+    expect(await receipts.rejectedBatch(asset)).toEqual(replacement)
+    expect((await beacon.state(true)).rejectedBatch).toEqual(replacement)
+    expect(gate.status().rejectedBatches).toBe(1)
+    idle()
+    replay.mockResolvedValueOnce(undefined)
+    await beacon.tick()
+    expect(replay).toHaveBeenLastCalledWith(expect.anything(), vault, snapshot, replacement)
+  })
+
+  it('retains the operator block until both receipt and hold writes succeed', async () => {
+    const asset = descriptor.controlAssetId
+    const failed = { txid: '24'.repeat(32), round: receipt.round }
+    await pool.beginBootstrap(setup)
+    await pool.finishBootstrap(descriptor)
+    await receipts.setAdmissionHeld(asset, true, failed)
+    const gate = new OperatorProofGate()
+    gate.reject(asset, true)
+    serve(undefined, gate)
+    const clock = jest.spyOn(Date, 'now').mockReturnValue(120_000)
+    db.exec("CREATE TRIGGER blocked_close BEFORE DELETE ON beacon_admission_holds BEGIN SELECT RAISE(ABORT, 'write failed'); END")
+    const replay = jest.mocked(recoverIndexedBeaconBatch)
+    const attempt = () => {
+      jest.mocked(executeBeaconStep).mockImplementationOnce(async (_client, _descriptor, options) => {
+        options?.onIdle?.(snapshot)
+        return { action: 'waiting' }
+      })
+      replay.mockResolvedValueOnce([receipt])
+      return beacon.tick()
+    }
+    await expect(attempt()).rejects.toThrow('write failed')
+    expect(await receipts.rejectedBatch(asset)).toEqual(failed)
+    expect((await beacon.state(true)).rejectedBatch).toEqual(failed)
+    expect(gate.status().rejectedBatches).toBe(1)
+    expect(await receipts.receipt(receipt.orderTxid)).toEqual(receipt)
+    db.exec('DROP TRIGGER blocked_close')
+    clock.mockReturnValue(126_000)
+    await attempt()
+    expect(await receipts.admissionHeld(asset)).toBe(false)
+    expect(gate.status().rejectedBatches).toBe(0)
+    expect(await receipts.recent()).toEqual([receipt])
+  })
+
   it('keeps a failed unguarded vault in recovery even after settlement and restart', async () => {
     const original = { ...descriptor, beacon: setup.beacon }
     await pool.beginBootstrap(setup)

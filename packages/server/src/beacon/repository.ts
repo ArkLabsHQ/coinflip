@@ -123,6 +123,16 @@ export class SQLiteBeaconReceipts {
     return row?.rejected_at_ms ?? undefined
   }
 
+  async clearReplayedBatch(controlAssetId: string, batch: RejectedBatch, recoveryOnly: boolean): Promise<boolean> {
+    const change = recoveryOnly
+      ? 'UPDATE beacon_admission_holds SET rejected_txid = NULL, rejected_round = NULL'
+      : 'DELETE FROM beacon_admission_holds'
+    return !!await this.db.get(
+      `${change} WHERE control_asset = ? AND rejected_txid = ? AND rejected_round = ?
+       AND resumed_json IS NULL AND rejected_at_ms IS NULL RETURNING control_asset`,
+      [controlAssetId, batch.txid, batch.round])
+  }
+
   async clearReplayedAdmission(controlAssetId: string, rejectedAt: number): Promise<boolean> {
     return !!await this.db.get(
       'DELETE FROM beacon_admission_holds WHERE control_asset = ? AND rejected_at_ms = ? AND rejected_txid IS NULL AND rejected_round IS NULL AND resumed_json IS NULL RETURNING control_asset',

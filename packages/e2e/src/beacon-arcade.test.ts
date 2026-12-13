@@ -579,14 +579,25 @@ it('settles six arcade games, isolates a stalled batch and recovers its original
       receipt: async id => cache.get(id), recent: async () => [...cache.values()],
       save: async records => { for (const record of records) cache.set(record.orderTxid, record) },
       admissionHeld: async () => held, rejectedBatch: async () => attempted,
-      setAdmissionHeld: async (_asset, paused) => { held = paused },
+      clearReplayedBatch: async (asset, batch, recoveryOnly) => {
+        expect(asset).toBe(descriptor.controlAssetId)
+        expect(batch).toEqual(attempted)
+        held = recoveryOnly
+        return true
+      },
     }, async () => {})
+    const listVtxos = indexer.getVtxos.bind(indexer)
+    const refundFailure = new Error('Unrelated order index unavailable')
+    const orderReads = jest.spyOn(indexer, 'getVtxos').mockImplementation(async options => {
+      if (options?.scripts?.includes(hex.encode(order.pkScript)) && options.spendableOnly) throw refundFailure
+      return listVtxos(options)
+    })
     try {
       expect(await returningKeeper.state()).toMatchObject({ status: 'paused', recent: [], rejectedBatch: attempted })
-      await returningKeeper.tick()
+      await expect(returningKeeper.tick()).rejects.toBe(refundFailure)
       expect(await returningKeeper.state()).toMatchObject({ status: 'ready', recent: [queuedReceipt] })
       expect(held).toBe(false)
-    } finally { returningKeeper.stop() }
+    } finally { orderReads.mockRestore(); returningKeeper.stop() }
 
     const refundOutpoint = { txid: refunded.txid!, vout: 0 }
     const readRefund = () => indexer.getVtxos({ outpoints: [refundOutpoint], spendableOnly: false })

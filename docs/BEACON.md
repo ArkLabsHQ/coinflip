@@ -16,6 +16,29 @@ CoinFlip treats a MutinyNet vault without checked admission as recovery only, ev
 
 To check which CoinFlip build is serving a request, compare the `X-CoinFlip-Build` header from `GET /health` with `node packages/server/scripts/build-fingerprint.cjs --print` after building the repository. The digest covers compiled server and library code, the operator dashboard and contract artifacts. It identifies the application build only. The operator’s signer requires separate evidence.
 
+## Atomic liquidity and wager admission
+
+Only a **new vault** with `beacon.admissionProof = 1` and `beacon.atomicLiquidity = 1` accepts liquidity orders. This is an opt-in library and keeper feature. The browser’s existing LP form still uses a direct owner-authorized transaction. Do not edit the descriptor of an existing vault. The new scripts produce different addresses.
+
+An LP signs the funding transaction once. The request belongs to one pool and commits to a destination, amount, minimum return and deadline. It does not depend on a particular vault head. The keeper can execute it without another signature. The order and its funding transaction must be persisted before submission.
+
+| Input or output | Mixed admission |
+| --- | --- |
+| Input 0 | Idle vault with the control asset |
+| Inputs 1 through N | One to six independent wagers in draw order |
+| Input N + 1 | One funded LP order |
+| Output 0 | Same vault with adjusted equity, outstanding supply, locked stakes, tickets and future round |
+| Output 1 | LP change and new shares, or withdrawal proceeds and unburned shares |
+| Final two outputs | Zero-value extension and anchor |
+
+The LP fill and wager admission either both execute or neither executes. The draw settles later. The LP price uses the idle equity and supply. Fees round up and stay in the pool. Exposure is then checked against the revised equity. Stakes do not count as LP profit when admitted. For example, a 10,000-sat deposit into 100,000 sats of equity with a 0.5% entry fee mints shares for 9,950 sats and raises equity to 110,000 sats. If 1,750 sats in wagers join that transaction, the vault holds 112,080 sats including the 330-sat reserve. Game profit and loss changes only when the draw settles.
+
+Packet 46 is 66 bytes. It contains the operation byte (1 deposit, 2 withdrawal), the 32-byte destination program, two six-byte little-endian amounts, five-byte Unix expiry and a 16-byte nonce. A deposit specifies sats and minimum new share units. A withdrawal specifies share units to burn and minimum sats after fees. A complete retirement requires the separate final redemption path.
+
+Use `arkade-coinflip/liquidity-order` to encode, decode and quote requests, and `arkade-coinflip/liquidity-input` to stage, discover, follow renewal or refund them. The keeper can fill a request alone when there are no eligible wagers. An incompatible minimum skips that request. A rejection identifying only the LP input defers that request so the player queue can continue. Executor preserves packet 46 across renewal. Once the deadline passes, a refund returns the original sats and any shares to the committed script without consuming the vault. Keep watching the original outpoint until the indexed spend is known.
+
+See the [funded transaction tests](../packages/e2e/src/beacon-mixed.test.ts) and [Executor coverage](../packages/e2e/src/beacon-executor.test.ts). History uses the opt-in mixed transition in [Spellbook PR 1379](https://github.com/arkade-os/ts-sdk/pull/1379). The build uses a pinned local archive.
+
 ## Checking a receipt while the pool wallet is offline
 
 Use the original pool’s `GET /api/beacon/receipts/:orderTxid` link during startup or between wallet retries. Once that pool’s database opens, the server can check a saved receipt against the order ID, settlement ID, round, slot, house edge, Quicknet signature and payout rules. A saved receipt includes the public vault descriptor in `receiptVault`. A guest can select **Verify settlement** to check the indexed transaction and its outputs. The displayed draw payout alone does not establish payment.

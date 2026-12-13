@@ -171,11 +171,19 @@ const otherLeaves = artifact => artifact.functions.filter(fn => fn.name !== 'adm
 assert.deepEqual(otherLeaves(checkedVault), otherLeaves(fundedVault))
 const admission = checkedVault.functions.find(fn => fn.name === 'admit').arkade.asm
 const settlement = checkedVault.functions.find(fn => fn.name === 'settle').arkade.asm
+const atomicVault = program('beacon_arcade_atomic')
+for (const leaf of otherLeaves(checkedVault)) {
+  assert.deepEqual(atomicVault.functions.find(fn => fn.name === leaf.name), leaf)
+}
+const atomicAdmission = atomicVault.functions.find(fn => fn.name === 'admit').arkade.asm
 const probe = admission.indexOf('34757129')
 assert(probe >= 0)
 assert.equal(admission.filter(op => op === 'OP_CHECKSIGFROMSTACK').length, 1)
 const key = settlement.find(op => /^0x13[0-9a-f]{192}$/.test(op))
 assert(key && admission.includes(key))
+assert(atomicAdmission.includes(key))
+assert.equal(atomicAdmission.filter(op => op === 'OP_CHECKSIGFROMSTACK').length, 1)
+assert.equal(atomicAdmission[atomicAdmission.indexOf('34757129') + 1], admission[probe + 1])
 assert.equal((await import(quicknetId)).verifyQuicknet(34757129, admission[probe + 1].slice(2)), true)
 
 for (const { createQuicknetVerifier, verifyStoredQuicknetProof, fetchRound: fetchOnce, waitForQuicknetRound, QuicknetProofUnavailableError, QUICKNET } of [await import(quicknetId), require(quicknetId)]) {

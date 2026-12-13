@@ -2,6 +2,7 @@ import { base64, hex } from '@scure/base'
 import { arkade, Extension, isVtxoSpent, RestIndexerProvider, RestOperatorProvider, SingleKey, Transaction } from '@arkade-os/sdk'
 import { registerBeaconRenewals } from 'arkade-coinflip/dist/beacon-executor.js'
 import { beaconOrderContract, buildBeaconAdmission, discoverBeaconOrders, followBeaconRenewals, stageBeaconOrder } from 'arkade-coinflip/dist/beacon-vault.js'
+import { stageLiquidityOrder, readLiquidityOrder } from 'arkade-coinflip/dist/liquidity-input.js'
 import { futureRound } from 'arkade-coinflip/dist/beacon/index.js'
 import {
   bootstrapPool, createPoolFreshInput, createPoolGameVault, readPoolGamePosition, readPoolFreshInput,
@@ -12,7 +13,7 @@ import { stagePoolTestInput } from './test-helpers/pool-fresh'
 
 const { ark: arkUrl, executor: publicUrl, executorAdmin: adminUrl } = regtest
 
-it.each(['idle', 'funded'] as const)('renews %s Arcade vault state, an order and member shares through Executor', async phase => {
+it.each(['idle', 'funded', 'atomic'] as const)('renews %s Arcade vault state, an order and member shares through Executor', async phase => {
   for (const endpoint of [publicUrl, adminUrl]) {
     expect(['localhost', '127.0.0.1', '[::1]']).toContain(new URL(endpoint).hostname)
   }
@@ -27,7 +28,8 @@ it.each(['idle', 'funded'] as const)('renews %s Arcade vault state, an order and
     let journal: PoolBootstrapJournal | undefined
     const { descriptor } = await bootstrapPool(wallet, {
       name: 'Executor integration', initialNavSats: '100000', network: 'regtest', operatorUrl: arkUrl,
-      minHouseEdgeBps: 100, maxStakeBps: 1000, beacon: { games: 2, depositFeeBps: 20, withdrawalFeeBps: 30 },
+      minHouseEdgeBps: 100, maxStakeBps: 1000, beacon: { games: 2, depositFeeBps: 20, withdrawalFeeBps: 30,
+        ...(phase === 'atomic' && { admissionProof: 1 as const, atomicLiquidity: 1 as const }) },
     }, { load: async () => journal, save: async value => { journal = structuredClone(value) } })
     const vault = createPoolGameVault(client, descriptor)
     const order = beaconOrderContract(client, descriptor)
@@ -43,7 +45,9 @@ it.each(['idle', 'funded'] as const)('renews %s Arcade vault state, an order and
     const owner = await packet(staged.coin.txid, 42)
     const payout = await packet(staged.coin.txid, 43)
     let initialVault = (await readPoolGamePosition(vault, descriptor, indexer))!
-    if (phase === 'funded') {
+    const pendingId = phase === 'atomic' ? await stageLiquidityOrder(wallet, client, descriptor, 'deposit', 1000n, 1n, async () => {}) : undefined
+    const pending = pendingId && await eventually(() => readLiquidityOrder(client, descriptor, pendingId))
+    if (phase !== 'idle') {
       const admittedTxid = await stageBeaconOrder(wallet, client, descriptor, 1000, 80, async () => {}, 120)
       const accepted = (await discoverBeaconOrders(client, descriptor)).find(value => value.coin.txid === admittedTxid)!
       const round = futureRound(Math.floor(Date.now() / 1000), 6)
@@ -53,7 +57,7 @@ it.each(['idle', 'funded'] as const)('renews %s Arcade vault state, an order and
         return head?.coin.txid === admission.txid ? head : undefined
       })
     }
-    expect(initialVault.state.phase).toBe(phase)
+    expect(initialVault.state.phase).toBe(phase === 'idle' ? 'idle' : 'funded')
     const registered = await registerBeaconRenewals(client, descriptor, { publicUrl, adminUrl })
     delegationIds.push(...Object.values(registered).map(delegation => delegation.id))
 
@@ -65,6 +69,16 @@ it.each(['idle', 'funded'] as const)('renews %s Arcade vault state, an order and
     expect(nextVault.coin.value).toBe(initialVault.coin.value)
     expect(nextVault.coin.assets).toEqual(initialVault.coin.assets)
 
+    if (pending && pendingId) {
+      expect(registered.liquidity?.id).toBeTruthy()
+      const renewed = await eventually(async () => {
+        const filled = await readLiquidityOrder(client, descriptor, pendingId)
+        return filled && filled.coin.txid !== pendingId ? filled : undefined
+      })
+      expect(renewed.order).toEqual(pending.order)
+      expect(renewed.coin.value).toBe(pending.coin.value)
+      expect(await packet(renewed.coin.txid, 46)).toBe(await packet(pendingId, 46))
+    }
     const nextOrder = await eventually(async () => (await order.getUtxos()).find(coin => coin.txid !== orderTxid))
     expect(nextOrder.value).toBe(initialOrder.value)
     expect(await packet(nextOrder.txid, 44)).toBe(orderTicket)

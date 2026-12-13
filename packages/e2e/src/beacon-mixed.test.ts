@@ -1,0 +1,243 @@
+import { arkade, asset, isVtxoSpent, SingleKey, UnknownPacket, type Wallet } from '@arkade-os/sdk'
+import { hex } from '@scure/base'
+import { encodeBeaconBatch } from '@arkade-os/spellbook/beacon-order'
+import { quoteVaultDeposit, quoteVaultWithdrawal } from 'arkade-coinflip'
+import { QUICKNET, futureRound, timeOfRound } from 'arkade-coinflip/dist/beacon'
+import {
+  BeaconOrderRetries, beaconOrderContract, buildBeaconAdmission, discoverBeaconOrders, executeBeaconStep, refundNextBeaconOrder, recoverBeaconReceipt, recoverCheckedAdmission, stageBeaconOrder,
+  verifyFlipReceipt,
+} from 'arkade-coinflip/dist/beacon-vault'
+import {
+  liquidityOrderContract, readLiquidityOrder, refundLiquidityOrder, stageLiquidityOrder,
+} from 'arkade-coinflip/dist/liquidity-input.js'
+import { readPoolActivity } from 'arkade-coinflip/dist/pool-activity'
+import {
+  bootstrapPool, createPoolGameVault, poolGameSnapshot, poolStatePackets, readPoolGamePosition, renewPool,
+  type PoolBootstrapJournal, type PoolRenewalJournal,
+} from 'arkade-coinflip/dist/pool-game-vault'
+import { waitForIndexedResult, waitForVaultHead } from './test-helpers/await-beacon-index'
+import { createTestWallet, fundWallet, regtest, sleep } from './helpers'
+
+const freshRound = () => futureRound(Math.floor(Date.now() / 1000), 6)
+const ownerScript = (payout: Uint8Array) => '5120' + hex.encode(payout)
+
+it('commits LP deposits and withdrawals with wagers, leaves rejected requests refundable and settles through renewal', async () => {
+  const url = regtest.ark
+  expect(['localhost', '127.0.0.1', '[::1]']).toContain(new URL(url).hostname)
+  const wallets: Wallet[] = []
+  const clients: arkade.Arkade[] = []
+  try {
+    for (const sats of [200_000, 65_000, 30_000]) {
+      const wallet = await createTestWallet(SingleKey.fromRandomBytes())
+      wallets.push(wallet)
+      expect((await wallet.getArkadeInfo({ requireLive: true })).network).toBe('regtest')
+      await fundWallet(wallet, sats)
+      clients.push(await arkade.Arkade.connect({ arkade: wallet.arkProvider, indexer: wallet.indexerProvider, network: wallet.network }))
+    }
+    const [founder, member, player] = wallets
+    const [keeper, memberClient, playerClient] = clients
+    const indexer = founder.indexerProvider
+    let journal: PoolBootstrapJournal | undefined
+    const { descriptor, snapshot } = await bootstrapPool(founder, {
+      name: 'Atomic liquidity regtest', network: 'regtest', operatorUrl: url, initialNavSats: '100000',
+      operatorFeeBps: 0, minHouseEdgeBps: 100, maxStakeBps: 2000,
+      beacon: { games: 2, admissionProof: 1, atomicLiquidity: 1, depositFeeBps: 50, withdrawalFeeBps: 75 },
+    }, { load: async () => journal, save: async j => { journal = structuredClone(j) } })
+    expect(descriptor.beacon.atomicLiquidity).toBe(1)
+    const vault = createPoolGameVault(keeper, descriptor)
+    const request = liquidityOrderContract(keeper, descriptor)
+    const ticket = beaconOrderContract(keeper, descriptor)
+    const head = (expected: { txid: string; vout: number }) =>
+      waitForVaultHead(() => readPoolGamePosition(vault, descriptor, indexer), expected)
+    const vtxo = (txid: string, vout: number) => waitForIndexedResult('output ' + txid + ':' + vout, async () => {
+      const { vtxos } = await indexer.getVtxos({ outpoints: [{ txid, vout }], spendableOnly: false })
+      return vtxos.find(c => c.txid === txid && c.vout === vout)
+    })
+    const order = (txid: string) => waitForIndexedResult('wager ' + txid,
+      async () => (await discoverBeaconOrders(keeper, descriptor)).find(o => o.coin.txid === txid))
+    const intent = (txid: string) => waitForIndexedResult('liquidity order ' + txid,
+      () => readLiquidityOrder(keeper, descriptor, txid))
+
+    const idle = await head(snapshot.outpoint)
+    const depositSats = 10_000n
+    const quote = quoteVaultDeposit(idle.state.navSats, idle.state.supply, depositSats, descriptor.beacon.depositFeeBps)
+    expect(quote).toEqual({ feeSats: 50n, mintedShares: 9_950_000_000n, nextNavSats: 110_000n, nextSupply: 109_950_000_000n })
+    const badId = await stageLiquidityOrder(member, memberClient, descriptor, 'deposit', depositSats,
+      quote.mintedShares + 1n, async () => {}, 15)
+    const depositId = await stageLiquidityOrder(member, memberClient, descriptor, 'deposit', depositSats,
+      quote.mintedShares, async () => {})
+    const firstWager = await stageBeaconOrder(player, playerClient, descriptor, 1_000, 'heads', async () => {}, 120)
+    const secondWager = await stageBeaconOrder(player, playerClient, descriptor, 750, 'tails', async () => {}, 120)
+    const [deposit, bad, first, second] = await Promise.all([intent(depositId), intent(badId), order(firstWager), order(secondWager)])
+    const wagers = [first, second]
+    const stakes = 1_750n
+    expect(bad.order.minimum).toBe(quote.mintedShares + 1n)
+    expect(() => buildBeaconAdmission(keeper, descriptor, idle, wagers, freshRound(), bad)).toThrow(/minimum|slippage/i)
+    expect(isVtxoSpent(await vtxo(firstWager, 0))).toBe(false)
+    expect(isVtxoSpent(await vtxo(badId, 0))).toBe(false)
+    expect(await refundLiquidityOrder(keeper, descriptor, badId)).toBeUndefined()
+
+    const round = freshRound()
+    const wrongPayee = vault.functions.admit({ arkadeScript: [round] }).from(idle.coin)
+    for (const wager of wagers) wrongPayee.from(wager.coin, ticket.unlock.fill())
+    wrongPayee.from(deposit.coin, request.unlock.fill())
+    const roundPacket = Buffer.alloc(4)
+    roundPacket.writeUInt32LE(round)
+    const control = asset.AssetGroup.create(asset.AssetId.fromString(descriptor.controlAssetId), null,
+      [asset.AssetInput.create(0, 1n)], [asset.AssetOutput.create(0, 1n)], [])
+    const shares = asset.AssetGroup.create(asset.AssetId.fromString(descriptor.shareAssetId), null,
+      [], [asset.AssetOutput.create(1, quote.mintedShares)], [])
+    const memberChange = BigInt(deposit.coin.value) - depositSats
+    expect(ownerScript(first.ticket.slice(0, 32))).not.toBe(ownerScript(deposit.order.payout))
+    wrongPayee.to(vault.pkScript, quote.nextNavSats + 330n + stakes)
+      .to(hex.decode(ownerScript(first.ticket.slice(0, 32))), memberChange)
+      .withPacket(new UnknownPacket(36, encodeBeaconBatch(wagers.map(o => o.ticket), 6)))
+      .withPacket(new UnknownPacket(37, roundPacket))
+      .withPacket(asset.Packet.create([control, shares]))
+    for (const packet of poolStatePackets({ phase: 'funded', supply: quote.nextSupply })) wrongPayee.withPacket(packet)
+    await expect(wrongPayee.send()).rejects.toThrow(/failed to execute arkade script/i)
+    expect((await head(idle.coin)).state).toEqual(idle.state)
+    expect(isVtxoSpent(await vtxo(depositId, 0))).toBe(false)
+
+    const retries = new BeaconOrderRetries()
+    const signatureCheck = '4c6113' + QUICKNET.publicKey + '7b58d7d9a87b7b7b7ccc'
+    const script = hex.encode(vault.unlock.admit({ arkadeScript: [round] }).fn.arkadeScript!)
+    const start = script.indexOf(signatureCheck)
+    expect(start).toBeGreaterThanOrEqual(0)
+    const offset = (start + signatureCheck.length) / 2 - 1
+    const refusal = new Error('INVALID_ARK_PSBT (1): input 0: failed to execute arkade script: script=1 opcode=OP_CHECKSIGFROMSTACK position=' +
+      offset + ': unsupported pubkey scheme')
+    const onAdmissionProof = jest.fn()
+    const reject = jest.spyOn(founder.arkProvider, 'submitTx').mockRejectedValueOnce(refusal)
+    try {
+      await expect(executeBeaconStep(keeper, descriptor, { retries, onAdmissionProof, refundOrders: false })).rejects.toThrow(refusal)
+    } finally { reject.mockRestore() }
+    expect(onAdmissionProof.mock.calls).toEqual([['rejected']])
+    expect((await head(idle.coin)).state).toEqual(idle.state)
+    expect(isVtxoSpent(await vtxo(depositId, 0))).toBe(false)
+    const admitted = await executeBeaconStep(keeper, descriptor, { retries, onAdmissionProof })
+    expect(onAdmissionProof.mock.calls).toEqual([['rejected'], ['accepted']])
+    expect(admitted.action).toBe('admitted')
+    const admission = { txid: admitted.txid! }
+    const funded = await head({ txid: admission.txid, vout: 0 })
+    expect(funded.state).toMatchObject({ phase: 'funded', navSats: quote.nextNavSats, supply: quote.nextSupply })
+    expect(BigInt(funded.coin.value)).toBe(quote.nextNavSats + 330n + stakes)
+    const pending = await readPoolActivity(keeper, descriptor, poolGameSnapshot(funded), { requireCurrent: true })
+    expect(pending).toMatchObject({ depositsSats: '10000', feesSats: '50', lockedStakeSats: '1750', gamePnlSats: '0' })
+    const lpOutput = await vtxo(admission.txid, 1)
+    expect(lpOutput.script).toBe(ownerScript(deposit.order.payout))
+    expect(BigInt(lpOutput.value)).toBe(memberChange)
+    expect(lpOutput.assets).toEqual([{ assetId: descriptor.shareAssetId, amount: quote.mintedShares }])
+    await expect(async () => buildBeaconAdmission(keeper, descriptor, idle, wagers, freshRound(), deposit).send()).rejects.toThrow()
+    const refundAt = (bad.order.expires + 1) * 1000
+    if (refundAt > Date.now()) await sleep(refundAt - Date.now())
+    const refund = await refundNextBeaconOrder(keeper, descriptor, retries)
+    expect(refund.action).toBe('refunded')
+    const refundTxid = refund.txid
+    expect(refundTxid).toBeDefined()
+    if (!refundTxid) throw new Error('Missing expired liquidity refund')
+    expect(await vtxo(refundTxid, 0)).toMatchObject({ value: bad.coin.value, script: ownerScript(bad.order.payout) })
+    expect((await head(funded.coin)).state).toEqual(funded.state)
+
+    let active = funded
+    if (process.env.BEACON_TEST_RENEWAL === '1') {
+      let renewal: PoolRenewalJournal | undefined
+      const renewed = await renewPool(founder, descriptor, {
+        load: async () => renewal, save: async j => { renewal = structuredClone(j) },
+      })
+      expect(renewed.nextHead.txid).not.toBe(funded.coin.txid)
+      active = await head(renewed.nextHead)
+      expect(active.state).toEqual(funded.state)
+      expect(active.coin.value).toBe(funded.coin.value)
+    }
+
+    const settle = async (position: typeof funded, tickets: string[]) => {
+      const round = position.state.batch!.round
+      const wait = timeOfRound(round) * 1000 + 1_000 - Date.now()
+      if (wait > 0) await sleep(wait)
+      const result = await executeBeaconStep(keeper, descriptor, { expectedRound: round })
+      expect(result.action).toBe('settled')
+      expect(result.receipts?.map(r => r.orderTxid).sort()).toEqual([...tickets].sort())
+      for (const receipt of result.receipts!) {
+        expect(verifyFlipReceipt(receipt)).toBe(true)
+        const indexed = await waitForIndexedResult('mixed admission receipt', () => recoverBeaconReceipt(playerClient, descriptor, receipt.orderTxid))
+        expect(indexed).toEqual(receipt)
+      }
+      const next = await head({ txid: result.txid!, vout: 0 })
+      const paid = result.receipts!.reduce((sum, r) => sum + BigInt(r.payoutSats), 0n)
+      const staked = result.receipts!.reduce((sum, r) => sum + BigInt(r.stakeSats), 0n)
+      expect(next.state).toMatchObject({
+        phase: 'idle', navSats: position.state.navSats + staked - paid, supply: position.state.supply,
+      })
+      return next
+    }
+    const afterDeposit = await settle(active, [firstWager, secondWager])
+    const admittedAt = poolGameSnapshot(funded).admittedAt
+    if (!admittedAt) throw new Error('Missing indexed admission time')
+    const checked = await recoverCheckedAdmission(playerClient, descriptor, poolGameSnapshot(afterDeposit), admittedAt * 1000 - 1)
+    expect(checked?.map(r => r.orderTxid).sort()).toEqual([firstWager, secondWager].sort())
+    const burn = 4_000_000_000n
+    const redemption = quoteVaultWithdrawal(afterDeposit.state.navSats, afterDeposit.state.supply,
+      burn, descriptor.beacon.withdrawalFeeBps)
+    expect(redemption.feeSats).toBeGreaterThan(0n)
+    const withdrawalId = await stageLiquidityOrder(member, memberClient, descriptor, 'withdraw', burn,
+      redemption.payoutSats, async () => {}, 120, { txid: admission.txid, vout: 1 })
+    const finalWager = await stageBeaconOrder(player, playerClient, descriptor, 1_000, 'heads', async () => {}, 120)
+    const [withdrawal, last] = await Promise.all([intent(withdrawalId), order(finalWager)])
+    const next = { txid: (await executeBeaconStep(keeper, descriptor, { retries })).txid! }
+    const withdrawalHead = await head({ txid: next.txid, vout: 0 })
+    expect(withdrawalHead.state).toMatchObject({
+      phase: 'funded', navSats: redemption.nextNavSats, supply: redemption.nextSupply,
+    })
+    expect(BigInt(withdrawalHead.coin.value)).toBe(redemption.nextNavSats + 330n + BigInt(last.coin.value))
+    const paid = await vtxo(next.txid, 1)
+    expect(paid.script).toBe(ownerScript(withdrawal.order.payout))
+    expect(BigInt(paid.value)).toBe(BigInt(withdrawal.coin.value) + redemption.payoutSats)
+    expect(paid.assets).toEqual([{ assetId: descriptor.shareAssetId, amount: quote.mintedShares - burn }])
+    const final = await settle(withdrawalHead, [finalWager])
+    const history = await readPoolActivity(keeper, descriptor, poolGameSnapshot(final), { requireCurrent: true })
+    const netGames = final.state.navSats - idle.state.navSats - depositSats + redemption.payoutSats
+    expect(history).toMatchObject({
+      depositsSats: '10000', withdrawalsSats: String(redemption.payoutSats), feesSats: String(quote.feeSats + redemption.feeSats),
+      stakedSats: '2750', lockedStakeSats: '0', gamePnlSats: String(netGames),
+    })
+    const single = await stageLiquidityOrder(member, memberClient, descriptor, 'deposit', 2_500n, 1n, async () => {})
+    await intent(single)
+    const applied = await executeBeaconStep(keeper, descriptor, { retries })
+    expect(applied.action).toBe('liquidity')
+    const lpOnly = await head({ txid: applied.txid!, vout: 0 })
+    expect(lpOnly.state.phase).toBe('idle')
+    expect(lpOnly.state.navSats).toBe(final.state.navSats + 2_500n)
+
+    // Only the LP input fails. The next tick must still admit the player on the same head.
+    const queued = await stageLiquidityOrder(member, memberClient, descriptor, 'withdraw', 500_000_000n,
+      1n, async () => {}, 8, { txid: next.txid, vout: 1 })
+    const pendingWithdrawal = await intent(queued)
+    const singlePlayer = await stageBeaconOrder(player, playerClient, descriptor, 500, 'heads', async () => {})
+    await order(singlePlayer)
+    const error = new Error('INVALID_ARK_PSBT (1): input 2: failed to execute arkade script: rejected LP')
+    const rejectLP = jest.spyOn(founder.arkProvider, 'submitTx').mockRejectedValueOnce(error)
+    try {
+      await expect(executeBeaconStep(keeper, descriptor, { retries })).rejects.toThrow(error)
+    } finally { rejectLP.mockRestore() }
+    expect(retries.ready('admit', queued)).toBe(false)
+    expect(retries.ready('admit', singlePlayer)).toBe(true)
+    const accepted = await executeBeaconStep(keeper, descriptor, { retries })
+    expect(accepted.action).toBe('admitted')
+    const wagerOnly = await head({ txid: accepted.txid!, vout: 0 })
+    expect(wagerOnly.state.supply).toBe(lpOnly.state.supply)
+    expect(wagerOnly.state.navSats).toBe(lpOnly.state.navSats)
+    await settle(wagerOnly, [singlePlayer])
+    const until = (pendingWithdrawal.order.expires + 1) * 1000 - Date.now()
+    if (until > 0) await sleep(until)
+    const returned = await refundNextBeaconOrder(keeper, descriptor, retries)
+    expect(returned.action).toBe('refunded')
+    const back = await vtxo(returned.txid!, 0)
+    expect(back.script).toBe(ownerScript(pendingWithdrawal.order.payout))
+    expect(back.assets).toEqual(paid.assets)
+    expect(back.value).toBe(paid.value)
+  } finally {
+    for (const client of clients) client.dispose()
+    for (const wallet of wallets) await wallet.dispose()
+  }
+})

@@ -36,6 +36,16 @@
       "import": "./dist/beacon-receipt.js",
       "require": "./dist/beacon-receipt.js"
     },
+    "./liquidity-order": {
+      "types": "./dist/liquidity-order.d.ts",
+      "import": "./dist/liquidity-order.js",
+      "require": "./dist/liquidity-order.js"
+    },
+    "./liquidity-input": {
+      "types": "./dist/liquidity-input.d.ts",
+      "import": "./dist/liquidity-input.js",
+      "require": "./dist/liquidity-input.js"
+    },
     "./beacon-executor": {
       "types": "./dist/beacon-executor.d.ts",
       "import": "./dist/beacon-executor.js",

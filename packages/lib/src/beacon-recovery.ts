@@ -161,6 +161,10 @@ export class BeaconOrderRetries {
     this.deferred.set(key, Date.now() + (kind === 'refund' ? 15000 : 6000))
   }
 
+  failedLiquidity(txid: string) {
+    this.defer('admit', txid)
+  }
+
   failedRefund(txid: string) {
     this.defer('refund', txid)
   }

@@ -72,6 +72,9 @@
               <div><dt>Stakes</dt><dd>{{ sats(event.stakeSats) }}</dd></div>
               <div><dt>Payouts</dt><dd>{{ sats(event.payoutSats) }}</dd></div>
             </template>
+            <div v-if="(event.kind === 'deposit' || event.kind === 'withdrawal') && event.stakeSats !== '0'">
+              <dt>Stakes admitted together</dt><dd>{{ sats(event.stakeSats) }}</dd>
+            </div>
             <div v-if="event.kind === 'deposit' || event.kind === 'withdrawal'">
               <dt>Fee kept by pool</dt><dd>{{ sats(event.feeSats) }}</dd>
             </div>

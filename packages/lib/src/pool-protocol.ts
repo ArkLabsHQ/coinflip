@@ -67,6 +67,7 @@ export function poolKeeperPriorityAt(schedule: Extract<RenewalSchedule, { kind: 
 export interface BeaconVaultPolicy extends TokenVaultFees {
   games: 2
   admissionProof?: 1
+  atomicLiquidity?: 1
 }
 
 type VaultPolicy = { network: string; beacon: BeaconVaultPolicy }
@@ -82,7 +83,12 @@ export function assertVaultFundingAllowed(descriptor: VaultPolicy, ...networks: 
 export function validateBeaconVaultPolicy(policy: BeaconVaultPolicy): BeaconVaultPolicy {
   if (policy?.games !== 2) throw new Error('Unsupported Beacon games version')
   if (policy.admissionProof !== undefined && policy.admissionProof !== 1) throw new Error('Unsupported admission proof')
-  return { ...validateTokenVaultFees(policy), games: 2, ...(policy.admissionProof === 1 ? { admissionProof: 1 as const } : {}) }
+  if (policy.atomicLiquidity !== undefined && (policy.atomicLiquidity !== 1 || policy.admissionProof !== 1)) {
+    throw new Error('Atomic liquidity requires checked admission')
+  }
+  return { ...validateTokenVaultFees(policy), games: 2,
+    ...(policy.admissionProof === 1 ? { admissionProof: 1 as const } : {}),
+    ...(policy.atomicLiquidity === 1 ? { atomicLiquidity: 1 as const } : {}) }
 }
 
 export interface PoolBootstrapRequest {

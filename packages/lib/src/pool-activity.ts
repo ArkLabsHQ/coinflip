@@ -151,7 +151,7 @@ async function poolHistory(client: arkade.Arkade, descriptor: PoolGameDescriptor
     throw new PoolReportMismatch('Pool history does not reconcile to the current snapshot')
   }
 
-  const summary = summarizeVaultActivity(points, descriptor.beacon)
+  const summary = summarizeVaultActivity(points, descriptor.beacon, { atomicLiquidity: descriptor.beacon.atomicLiquidity === 1 })
   const checks: { id: string; previous: typeof chain[number] }[] = []
   for (const { index, kind } of summary.events.slice(Math.max(1, prefix.length))) {
     const previous = chain[index - 1], tx = sources[index - prefix.length]

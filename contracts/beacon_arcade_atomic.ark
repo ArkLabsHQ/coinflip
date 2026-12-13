@@ -1,0 +1,162 @@
+pragma arkade ^0.3.0;
+import { BeaconBatch } from "@arkade-os/spellbook/lib/beacon_batch.ark";
+import { BeaconWager } from "./beacon_wager.ark";
+import { BeaconLiquidity } from "./beacon_liquidity.ark";
+import { Quicknet } from "@arkade-os/spellbook/lib/quicknet.ark";
+
+contract BeaconArcadeAtomic(
+  AssetId controlId, AssetId shareId, ScriptPubKey reservePayout,
+  int depositFeeBps, int withdrawalFeeBps, int recoveryMargin, int edgeBps, int maxStakeBps
+) is BeaconBatch(controlId, shareId, reservePayout, depositFeeBps, withdrawalFeeBps, recoveryMargin) {
+  private function prize(int code, int sats) int {
+    int chances = code % 64;
+    if (code <= 1) { chances = 32; }
+    if (code == 2) { chances = 4; }
+    if (code >= 8 && code <= 15) { chances = 8; }
+    if (code >= 128 && code <= 191) { chances = 1; }
+    return sats * 64 * (10000 - edgeBps) / (10000 * chances);
+  }
+
+  private function wins(int code, int roll) bool {
+    return (code <= 1 && roll % 2 == code) ||
+      (code == 2 && roll % 21 == 0) ||
+      (code >= 8 && code <= 15 && roll % 8 == code - 8) ||
+      (code >= 128 && code <= 191 && roll == code - 128) ||
+      (((code >= 65 && code <= 127) || code >= 193) && roll < code % 64);
+  }
+
+  private function applyOrder(int i) int {
+    tail(2);
+    require(this.activeInputIndex == 0 && i == tx.numInputs - 1 && i >= 1 && i <= 7, "LP index");
+    require(tx.inputs[i].script == new BeaconLiquidity(controlId, shareId, recoveryMargin), "LP gate");
+    require(tx.inputs[0].assets.length == 1 && tx.inputs[0].assets.lookup(controlId) == 1, "control token");
+    require(tx.assetGroups.length == 2 && tx.outputs[0].script == tx.inputs[0].script, "vault");
+    let token = tx.assetGroups.lookup(controlId);
+    require(!token.isFresh && !token.hasControl && token.numInputs == 1 && token.sumInputs == 1, "singleton");
+    require(token.inputs[0].type == 1 && token.inputs[0].index == 0, "local control");
+    require(token.numOutputs == 1 && token.sumOutputs == 1 && token.outputs[0].index == 0, "control returned");
+    require(tx.outputs[0].assets.length == 1 && tx.outputs[0].assets.lookup(controlId) == 1, "sole control");
+    require(depositFeeBps >= 0 && depositFeeBps <= 1000 && withdrawalFeeBps >= 0 && withdrawalFeeBps <= 1000, "fees");
+    bytes terms = tx.inputs[i].packet(46);
+    ScriptPubKey payout = {version: 1, program: substr(terms, 1, 32)};
+    require(tx.outputs[1].script == payout && tx.inputs[i].value >= 330, "LP destination");
+    int amount = bytes2uint(substr(terms, 33, 6));
+    int supply = bytes2int(tx.inputs[0].packet(32));
+    int nav = tx.inputs[0].value - 330;
+    require(amount > 0 && nav > 0 && nav <= 1000000 && supply > 0 && supply <= 1000000000000, "bounds");
+    let shares = tx.assetGroups.lookup(shareId);
+    require(!shares.isFresh && !shares.hasControl, "existing shares");
+    if (left(terms, 1) == 0x01) {
+      require(amount <= 1000000 - nav && tx.inputs[i].value >= amount + 330, "deposit");
+      require(tx.inputs[i].assets.length == 0 && shares.numInputs == 0, "no shares in");
+      int minted = (amount - (amount * depositFeeBps + 9999) / 10000) * supply / nav;
+      require(minted > 0 && shares.numOutputs == 1 && shares.sumOutputs == minted && shares.outputs[0].index == 1, "mint");
+      require(tx.outputs[1].assets.length == 1 && tx.outputs[1].assets.lookup(shareId) == minted, "member shares");
+      require(tx.outputs[1].value == tx.inputs[i].value - amount, "LP change");
+      supply = supply + minted;
+      nav = nav + amount;
+    } else {
+      int held = tx.inputs[i].assets.lookup(shareId);
+      require(left(terms, 1) == 0x02 && amount < supply && amount <= held && held <= supply, "burn amount");
+      require(tx.inputs[i].assets.length == 1 && shares.numInputs == 1 && shares.sumInputs == held, "share input");
+      require(shares.inputs[0].type == 1 && shares.inputs[0].index == i && shares.sumOutputs == held - amount, "local burn");
+      int gross = amount * nav / supply;
+      int sats = gross - (gross * withdrawalFeeBps + 9999) / 10000;
+      require(sats > 0 && tx.outputs[1].value == tx.inputs[i].value + sats, "redemption");
+      if (held == amount) {
+        require(shares.numOutputs == 0 && tx.outputs[1].assets.length == 0, "fully redeemed");
+      } else {
+        require(shares.numOutputs == 1 && shares.outputs[0].index == 1, "share change");
+        require(tx.outputs[1].assets.length == 1 && tx.outputs[1].assets.lookup(shareId) == held - amount, "remaining shares");
+      }
+      supply = supply - amount;
+      nav = nav - sats;
+    }
+    require(supply > 0 && supply <= 1000000000000 && nav > 0, "capacity");
+    require(tx.packet(32) == bytes(supply) && tx.packet(33) == 0x00000000 && tx.packet(34) == 0x00000000, "LP accounting");
+    return nav;
+  }
+
+  function liquidity() {
+    require(tx.numInputs == 2 && !checkTime(this.expiry - max(6000, recoveryMargin + 3600)), "ready");
+    require(tx.inputs[0].packet(35) == 0x00 && tx.packet(35) == 0x00, "idle LP");
+    require(!tx.packet.has(36) && !tx.packet.has(37), "no games");
+    int updated = applyOrder(1);
+    require(tx.outputs[0].value == updated + 330, "LP balance");
+  }
+
+  function admit(int round) {
+    // The operator must support the settlement signature scheme before any stake is locked.
+    Quicknet.verify(34757129, 0xac48459506b9f66fc959d1fe70d2d07cc9e692e6788bd48610fc47513239d7ed28e8c394129efd2ef35535773c068d3c);
+    int end = tx.numInputs;
+    int nav = tx.inputs[0].value - 330;
+    if (tx.numOutputs == 4) {
+      end = end - 1;
+      nav = applyOrder(end);
+    } else {
+      control();
+      tail(1);
+    }
+    require(tx.inputs[0].packet(35) == 0x00 && tx.packet(35) == 0x01, "idle to funded");
+    require(end >= 2 && end <= 7 && !checkTime(this.expiry - max(6000, recoveryMargin + 3600)), "capacity");
+    require(edgeBps >= 0 && edgeBps <= 1000 && maxStakeBps > 0 && maxStakeBps <= 2000, "immutable game rules");
+    int scheduled = Quicknet.timeOfRound(round);
+    require(checkTime(scheduled - 12) && !checkTime(scheduled - 1), "upcoming round");
+    require(tx.packet(37) == int2bytes(round, 4), "round commitment");
+    bytes orders = tx.packet(36);
+    require(size(orders) == 58 * (end - 1), "one ticket per order");
+    int stakes = 0;
+    int exposure = 0;
+    for (i) in 1..7 {
+      if (i < end) {
+        require(tx.inputs[i].script == new BeaconWager(controlId, recoveryMargin) && tx.inputs[i].assets.length == 0, "order");
+        bytes ticket = substr(orders, (i - 1) * 58, 58);
+        require(tx.inputs[i].packet(44) == ticket, "ticket");
+        int stake = tx.inputs[i].value;
+        require(stake >= 500 && stake <= 1000000 && substr(ticket, 32, 4) == int2bytes(stake, 4), "stake");
+        int code = bytes2uint(substr(ticket, 36, 1));
+        require(code <= 2 || (code >= 8 && code <= 15) || (code >= 65 && code <= 191) || code >= 193, "selection");
+        int gross = prize(code, stake);
+        require(gross > stake, "positive winnings");
+        exposure = exposure + max(stake, gross - stake);
+        stakes = stakes + stake;
+      }
+    }
+    require(exposure <= nav * maxStakeBps / 10000 && nav + stakes <= 1000000, "aggregate exposure");
+    require(tx.outputs[0].value == nav + 330 + stakes, "escrow all stakes");
+  }
+
+  function settle(bytes proof) {
+    control();
+    require(tx.numInputs == 1 && tx.inputs[0].packet(35) == 0x01 && tx.packet(35) == 0x00, "funded to idle");
+    require(!tx.packet.has(36) && !tx.packet.has(37), "clear batch");
+    bytes orders = tx.inputs[0].packet(36);
+    int round = bytes2int(tx.inputs[0].packet(37));
+    Quicknet.verify(round, proof);
+    require(tx.packet(45) == proof, "publish proof");
+    int payouts = 0;
+    int output = 1;
+    for (i) in 0..6 {
+      if (size(orders) > 58 * i) {
+        bytes ticket = substr(orders, 58 * i, 58);
+        bytes32 draw = sha256("coinflip/quicknet/v1" + proof + ticket + int2bytes(i, 1));
+        int code = bytes2uint(substr(ticket, 36, 1));
+        if (wins(code, bytes2uint(left(draw, 1)) % 64)) {
+          int payout = prize(code, bytes2int(substr(ticket, 32, 4)));
+          ScriptPubKey winner = {version: 1, program: left(ticket, 32)};
+          require(tx.outputs[output].script == winner && tx.outputs[output].value == payout, "winner payment");
+          payouts = payouts + payout;
+          output = output + 1;
+        }
+      }
+    }
+    require(tx.outputs[0].value == tx.inputs[0].value - payouts, "all remainder stays in vault");
+    tail(output);
+  }
+
+  function renew() {
+    requireRenewal(max(7200, recoveryMargin + 4800));
+    int i = this.activeInputIndex;
+    preserveBatch(i);
+  }
+}

@@ -16,7 +16,9 @@ import {
   type PoolGameDescriptor, type PoolGamePosition, type PoolGameSnapshot,
 } from './pool-game-vault'
 import { BeaconOrderRetries, matchesRejectedAdmission, rejectedAdmission, rejectedSettlement, unsupportedQuicknet, type RejectedSettlement } from './beacon-recovery'
-import { assertVaultFundingAllowed, isRecoveryOnlyVault } from './pool-protocol'
+import { liquidityOrderContract, discoverLiquidityOrders, buildLiquidityRefund, type FundedLiquidityOrder } from './liquidity-input'
+import { encodeLiquidityOrder, quoteLiquidityOrder, LIQUIDITY_ORDER_PACKET } from './liquidity-order'
+import { assertVaultFundingAllowed, isRecoveryOnlyVault, POOL_RESERVE_SATS } from './pool-protocol'
 import { PoolSpendConflict } from './pool-transactions'
 import { betCode, maxBeaconStake, quoteBeaconBet, type Side } from './beacon-games'
 import {
@@ -26,8 +28,10 @@ import {
 export { BeaconOrderRetries } from './beacon-recovery'
 export * from './beacon-market'
 export { drawFlip, encodeTicket, verifyFlipReceipt } from './beacon-receipt'
+import wagerArtifact from './artifact/beacon_wager.json'
 import orderArtifact from './artifact/beacon_order.json'
 
+const wagerProgram = arkade.programFromArtifact(wagerArtifact, { singleOperatorKey: true })
 const orderProgram = arkade.programFromArtifact(orderArtifact, { singleOperatorKey: true })
 const clock = () => Math.floor(Date.now() / 1000)
 export interface BeaconOrder {
@@ -36,7 +40,7 @@ export interface BeaconOrder {
   expires: number
 }
 type Client = arkade.Arkade
-type Step = { action: 'waiting' | 'admitted' | 'settled' | 'refunded'; txid?: string; receipts?: FlipReceipt[]; drawAtMs?: number }
+type Step = { action: 'waiting' | 'admitted' | 'settled' | 'refunded' | 'liquidity'; txid?: string; receipts?: FlipReceipt[]; drawAtMs?: number }
 
 function index(client: Client) {
   if (!client.indexer) throw new Error('An indexer is required for coinflip')
@@ -48,7 +52,7 @@ function fixed(n: number, length: number) {
 }
 export function beaconOrderContract(client: Client, descriptor: PoolGameDescriptor): arkade.ArkadeContract {
   if (descriptor.beacon?.games !== 2) throw new Error('Expected a Beacon Arcade vault')
-  return new arkade.ArkadeContract(client, orderProgram, { operatorKey: client.operatorKey, controlId: assetFields(descriptor.controlAssetId), recoveryMargin: poolInputPolicy(client).recoveryMarginSeconds })
+  return new arkade.ArkadeContract(client, descriptor.beacon.atomicLiquidity === 1 ? wagerProgram : orderProgram, { operatorKey: client.operatorKey, controlId: assetFields(descriptor.controlAssetId), recoveryMargin: poolInputPolicy(client).recoveryMarginSeconds })
 }
 function exposure(descriptor: PoolGameDescriptor, ticket: Uint8Array) {
   const { code, stakeSats } = decodeArcadeTicket(ticket)
@@ -196,26 +200,69 @@ async function firstRefund(client: Client, descriptor: PoolGameDescriptor, retri
   }
 }
 
-function continuation(builder: arkade.ArkadeTransactionBuilder, descriptor: PoolGameDescriptor, position: PoolGamePosition, funded: boolean) {
+function planLiquidity(client: Client, descriptor: PoolGameDescriptor, position: PoolGamePosition, lp: FundedLiquidityOrder) {
+  const { coin, order } = lp
+  const contract = liquidityOrderContract(client, descriptor)
+  const script = Uint8Array.of(0x51, 0x20, ...order.payout)
+  const source = Transaction.fromRaw(coin.sourceTx), output = source.getOutput(coin.vout)
+  if (position.state.phase !== 'idle' || order.expires <= clock() || coin.txid !== source.id ||
+      coin.script !== hex.encode(contract.pkScript) || !output.script || hex.encode(output.script) !== coin.script ||
+      output.amount !== BigInt(coin.value) || hex.encode(script) === coin.script || hex.encode(script) === position.coin.script ||
+      hex.encode(packet(source, LIQUIDITY_ORDER_PACKET)) !== hex.encode(encodeLiquidityOrder(order))) {
+    throw new Error('Liquidity input differs from its terms or has expired')
+  }
+  const assets = coin.assets ?? []
+  if (assets.length && (assets.length !== 1 || assets[0].assetId !== descriptor.shareAssetId || assets[0].amount <= 0n)) {
+    throw new Error('Unexpected liquidity order assets')
+  }
+  const held = assets[0]?.amount ?? 0n
+  const quote = quoteLiquidityOrder(descriptor.beacon, position.state, order, { value: BigInt(coin.value), shares: held })
+  return { ...quote, contract, coin, held, script }
+}
+
+function applyLiquidity(tx: arkade.ArkadeTransactionBuilder, descriptor: PoolGameDescriptor, position: PoolGamePosition,
+  plan: ReturnType<typeof planLiquidity>, wagers: number, stakes: number) {
+  const { coin, contract, held, memberShares, memberSats, nextSupply, nextNavSats, script } = plan
+  const shares = asset.AssetGroup.create(asset.AssetId.fromString(descriptor.shareAssetId), null,
+    held ? [asset.AssetInput.create(wagers + 1, held)] : [], memberShares ? [asset.AssetOutput.create(1, memberShares)] : [], [])
+  tx.from(coin, contract.unlock.fill()).to([
+    { script: hex.decode(position.coin.script!), amount: nextNavSats + POOL_RESERVE_SATS + BigInt(stakes) },
+    { script, amount: memberSats },
+  ])
+  return continuation(tx, descriptor, position, wagers > 0, { shares, nextSupply })
+}
+
+export function buildLiquidityFill(client: Client, descriptor: PoolGameDescriptor, position: PoolGamePosition, lp: FundedLiquidityOrder): arkade.ArkadeTransactionBuilder {
+  if (lp.order.kind === 'deposit') assertVaultFundingAllowed(descriptor, client.network?.name)
+  const plan = planLiquidity(client, descriptor, position, lp)
+  const tx = createPoolGameVault(client, descriptor).functions.liquidity().from(position.coin)
+  return applyLiquidity(tx, descriptor, position, plan, 0, 0)
+}
+
+function continuation(builder: arkade.ArkadeTransactionBuilder, descriptor: PoolGameDescriptor, position: PoolGamePosition, funded: boolean,
+  liquidity?: { shares: ReturnType<typeof asset.AssetGroup.create>; nextSupply: bigint }) {
   const group = asset.AssetGroup.create(asset.AssetId.fromString(descriptor.controlAssetId), null,
     [asset.AssetInput.create(0, 1n)], [asset.AssetOutput.create(0, 1n)], [])
-  builder.withPacket(asset.Packet.create([group]))
-  for (const p of poolStatePackets({ ...position.state, phase: funded ? 'funded' : 'idle' })) builder.withPacket(p)
+  builder.withPacket(asset.Packet.create(liquidity ? [group, liquidity.shares] : [group]))
+  for (const p of poolStatePackets({ supply: liquidity?.nextSupply ?? position.state.supply, phase: funded ? 'funded' : 'idle' })) builder.withPacket(p)
   return builder
 }
 export function buildBeaconAdmission(client: Client, descriptor: PoolGameDescriptor, position: PoolGamePosition,
-  orders: BeaconOrder[], round: number): arkade.ArkadeTransactionBuilder {
+  orders: BeaconOrder[], round: number, liquidity?: FundedLiquidityOrder): arkade.ArkadeTransactionBuilder {
   assertVaultFundingAllowed(descriptor, client.network?.name)
   if (position.state.phase !== 'idle' || !orders.length || orders.length > MAX_BATCH || new Set(orders.map(o => o.coin.txid)).size !== orders.length) {
     throw new Error('Invalid batch')
   }
   const vault = createPoolGameVault(client, descriptor), order = beaconOrderContract(client, descriptor)
   const tickets = orders.map(o => o.ticket)
-  const { stakeSats: stakes } = quoteBeaconBatch(descriptor, Number(position.state.navSats), tickets)
+  const plan = liquidity && planLiquidity(client, descriptor, position, liquidity)
+  const { stakeSats: stakes } = quoteBeaconBatch(descriptor, Number(plan?.nextNavSats ?? position.state.navSats), tickets)
   const tx = vault.functions.admit({ arkadeScript: [round] }).from(position.coin)
   for (const o of orders) tx.from(o.coin, order.unlock.fill())
-  tx.to(vault.pkScript, BigInt(position.coin.value + stakes)).withPacket(new UnknownPacket(36, encodeBeaconBatch(tickets, MAX_BATCH)))
+  tx.withPacket(new UnknownPacket(36, encodeBeaconBatch(tickets, MAX_BATCH)))
     .withPacket(new UnknownPacket(37, fixed(round, 4)))
+  if (plan) return applyLiquidity(tx, descriptor, position, plan, orders.length, stakes)
+  tx.to(vault.pkScript, BigInt(position.coin.value + stakes))
   return continuation(tx, descriptor, position, true)
 }
 function draws(position: PoolGamePosition, signature: string, edgeBps: number) {
@@ -302,9 +349,21 @@ function transactionReader(client: Client) {
 
 type ReadTransaction = (id: string) => Promise<Transaction | undefined>
 
-function readCheckpoints(admission: Transaction, count: number, readTx: ReadTransaction) {
-  const ids = Array.from({ length: count }, (_, slot) => hex.encode(admission.getInput(1 + slot).txid!))
-  return Promise.all(ids.map(readTx))
+async function readCheckpoints(client: Client, descriptor: PoolGameDescriptor, admission: Transaction, count: number, readTx: ReadTransaction) {
+  const mixed = descriptor.beacon.atomicLiquidity === 1 && admission.inputsLength === count + 2
+  if (!mixed && admission.inputsLength !== count + 1) throw new Error('Invalid admission inputs')
+  const ids = Array.from({ length: count + Number(mixed) }, (_, slot) => hex.encode(admission.getInput(1 + slot).txid!))
+  const checkpoints = await Promise.all(ids.map(readTx))
+  if (mixed) {
+    const member = checkpoints.pop()
+    if (!member) throw new PendingRenewal('Waiting for liquidity checkpoint')
+    const script = member.getInput(0).witnessUtxo?.script
+    if (member.id !== ids[count] || member.inputsLength !== 1 || admission.getInput(count + 1).index !== 0 ||
+        admission.outputsLength !== 4 || !script || hex.encode(script) !== hex.encode(liquidityOrderContract(client, descriptor).pkScript)) {
+      throw new Error('Invalid liquidity checkpoint')
+    }
+  }
+  return checkpoints
 }
 
 async function receipts(client: Client, descriptor: PoolGameDescriptor, head: PoolGamePosition, settlement: Transaction,
@@ -312,7 +371,7 @@ async function receipts(client: Client, descriptor: PoolGameDescriptor, head: Po
   const signature = hex.encode(packet(settlement, 45)), edgeBps = descriptor.minHouseEdgeBps
   const results = draws(head, signature, edgeBps)
   // Replay already walked forward from the admission. Only a keeper starting at the head needs its ancestry.
-  const checkpoints = indexedCheckpoints ?? await readCheckpoints(
+  const checkpoints = indexedCheckpoints ?? await readCheckpoints(client, descriptor,
     Transaction.fromRaw((await traverseRenewals(client, descriptor, head, false)).sourceTx), results.length, transactionReader(client))
   const orderScript = hex.encode(beaconOrderContract(client, descriptor).pkScript)
   if (!head.coin.script) throw new Error('Missing funded vault script')
@@ -364,8 +423,8 @@ async function replaySettledBatch(client: Client, descriptor: PoolGameDescriptor
         hex.encode(entries[0].script) !== hex.encode(script)) return
   }
   const count = decodeBeaconBatch(hex.decode(position.state.batch.ticketsHex), MAX_BATCH).length
-  if (!count || admission.inputsLength !== count + 1 || settlement.inputsLength !== 1) return
-  const checkpoints = await readCheckpoints(admission, count, read)
+  if (!count || settlement.inputsLength !== 1) return
+  const checkpoints = await readCheckpoints(client, descriptor, admission, count, read)
   const verified = await receipts(client, descriptor, position, settlement, checkpoints)
   if (verified.length) onVerified?.(sources.fundedTxids)
   return verified
@@ -477,8 +536,7 @@ async function indexedReceipt(client: Client, resolve: ReceiptVault, orderTxid: 
   const spent = head.coin as VirtualCoin
   // Match the exact input even when two orders copied the same ticket bytes.
   const identify = (checkpoints: Transaction[]): BeaconAdmission => {
-    if (admission.inputsLength !== tickets.length + 1 ||
-        checkpoints.some((_, slot) => admission.getInput(slot + 1).index !== 0)) throw new Error('Invalid admission inputs')
+    if (checkpoints.some((_, slot) => admission.getInput(slot + 1).index !== 0)) throw new Error('Invalid admission inputs')
     const fields = identifyBeaconAdmission(tickets, ticket, hex.decode(order.txid), script, checkpoints)
     const output = original.getOutput(0)
     if (decodeArcadeTicket(ticket).stakeSats !== first.value || order.value !== first.value ||
@@ -494,7 +552,7 @@ async function indexedReceipt(client: Client, resolve: ReceiptVault, orderTxid: 
   })
   if (!spent?.arkTxId) {
     if (!report && !observe) return undefined
-    const checkpoints = await readCheckpoints(admission, tickets.length, readTx)
+    const checkpoints = await readCheckpoints(client, descriptor, admission, tickets.length, readTx)
     if (!checkpoints.every((tx): tx is Transaction => !!tx)) return undefined
     const details = identify(checkpoints)
     observe?.(evidence(details))
@@ -504,7 +562,7 @@ async function indexedReceipt(client: Client, resolve: ReceiptVault, orderTxid: 
   report?.({ phase: 'admitted', round: batch.round })
   report?.({ phase: 'verifying', round: batch.round })
   const [indexedSettlement, settlement, checkpoints] = await Promise.all([
-    load(spent.arkTxId), readTx(spent.arkTxId), readCheckpoints(admission, tickets.length, readTx),
+    load(spent.arkTxId), readTx(spent.arkTxId), readCheckpoints(client, descriptor, admission, tickets.length, readTx),
   ])
   if (!indexedSettlement || !settlement || !checkpoints.every((tx): tx is Transaction => !!tx)) return undefined
   const record = (await receipts(client, descriptor, head, settlement, checkpoints)).find(r => r.orderTxid === order.txid)
@@ -535,11 +593,58 @@ async function tryRefund(client: Client, descriptor: PoolGameDescriptor, order: 
   return await retries.refund(order.coin.txid, () => sendRefund(client, descriptor, order, retries)) ?? { action: 'waiting' }
 }
 
+// A slow LP index must never gate the player queue. Share a pending read across keeper ticks.
+const lpScans = new WeakMap<Client, Map<string, Promise<FundedLiquidityOrder[]>>>()
+async function liquidityCandidates(client: Client, descriptor: PoolGameDescriptor) {
+  if (descriptor.beacon.atomicLiquidity !== 1) return []
+  const scans = lpScans.get(client) ?? new Map<string, Promise<FundedLiquidityOrder[]>>()
+  lpScans.set(client, scans)
+  const id = descriptor.bootstrapTxid
+  let read = scans.get(id)
+  if (!read) {
+    read = discoverLiquidityOrders(client, descriptor).catch(() => []).finally(() => scans.delete(id))
+    scans.set(id, read)
+  }
+  let timer: ReturnType<typeof setTimeout> | undefined
+  try {
+    return await Promise.race([read, new Promise<FundedLiquidityOrder[]>(resolve => {
+      timer = setTimeout(() => resolve([]), 750)
+    })])
+  } finally { clearTimeout(timer) }
+}
+
+function compatibleLiquidity(client: Client, descriptor: PoolGameDescriptor, head: PoolGamePosition,
+  candidates: FundedLiquidityOrder[], selected: BeaconOrder[], retries?: BeaconOrderRetries) {
+  const cutoff = (clock() + poolInputPolicy(client).minTTL + 60) * 1000
+  for (const lp of candidates) {
+    if (lp.order.expires <= clock() + 1 || !lp.coin.expiresAt || lp.coin.expiresAt.getTime() <= cutoff ||
+        retries?.ready('admit', lp.coin.txid) === false) continue
+    try {
+      const plan = planLiquidity(client, descriptor, head, lp)
+      if (selected.length) quoteBeaconBatch(descriptor, Number(plan.nextNavSats), selected.map(order => order.ticket))
+      return lp
+    } catch { continue }
+  }
+}
+
+async function refundLiquidity(client: Client, descriptor: PoolGameDescriptor, candidates: FundedLiquidityOrder[],
+  retries?: BeaconOrderRetries): Promise<Step> {
+  const expired = candidates.find(lp => lp.order.expires <= clock() && retries?.ready('refund', lp.coin.txid) !== false)
+  if (!expired) return { action: 'waiting' }
+  const submit = async (): Promise<Step> => {
+    const tx = buildLiquidityRefund(client, descriptor, expired)
+    const result = await (retries ? retries.spends.send(tx, index(client)) : tx.send())
+    return { action: 'refunded', txid: result.txid }
+  }
+  return (retries ? await retries.refund(expired.coin.txid, submit) : await submit()) ?? { action: 'waiting' }
+}
+
 export async function refundNextBeaconOrder(client: Client, descriptor: PoolGameDescriptor, retries?: BeaconOrderRetries,
   signal?: AbortSignal): Promise<Step> {
   if (signal?.aborted) return { action: 'waiting' }
-  const order = await firstRefund(client, descriptor, retries)
-  return order && !signal?.aborted ? tryRefund(client, descriptor, order, retries) : { action: 'waiting' }
+  const [order, requests] = await Promise.all([firstRefund(client, descriptor, retries), liquidityCandidates(client, descriptor)])
+  if (signal?.aborted || retries?.spends.draining) return { action: 'waiting' }
+  return order ? tryRefund(client, descriptor, order, retries) : refundLiquidity(client, descriptor, requests, retries)
 }
 
 export async function refundExpiredBeaconOrder(client: Client, descriptor: PoolGameDescriptor, orderTxid: string, signal?: AbortSignal): Promise<Step> {
@@ -642,26 +747,46 @@ export async function executeBeaconStep(client: Client, descriptor: PoolGameDesc
   else if (!batch) relayOptions?.onIdle?.(poolGameSnapshot(head))
   if (head && !batch && !relayOptions?.recoveryOnly && !isRecoveryOnlyVault(descriptor, client.network?.name) &&
       poolGameSnapshot(head).readyForOperations) {
-    const plan = await chooseOrders(client, descriptor, Number(head.state.navSats), retries)
+    const [plan, requests] = await Promise.all([
+      chooseOrders(client, descriptor, Number(head.state.navSats), retries), liquidityCandidates(client, descriptor),
+    ])
     relayOptions?.signal?.throwIfAborted()
-    const { selected } = plan
+    if (retries?.spends.draining) return { action: 'waiting' }
+    const selected = plan.selected.filter(order => timely(order, poolInputPolicy(client).minTTL, clock()))
+    const lp = requests.length ? compatibleLiquidity(client, descriptor, head, requests, selected, retries) : undefined
     expired = plan.expired
+    if (lp && !selected.length) {
+      const fill = buildLiquidityFill(client, descriptor, head, lp)
+      try {
+        const result = retries ? await retries.admit([lp.coin.txid], () => retries.spends.send(fill, index(client))) : await fill.send()
+        return result ? { action: 'liquidity', txid: result.txid } : { action: 'waiting' }
+      } catch (error) {
+        if (error instanceof PoolSpendConflict) return { action: 'waiting' }
+        if (await matchesRejectedAdmission(fill, error)) retries?.failedLiquidity(lp.coin.txid)
+        throw error
+      }
+    }
+    if (!selected.length && !expired && requests.length && relayOptions?.refundOrders !== false) {
+      return refundLiquidity(client, descriptor, requests, retries)
+    }
     if (selected.length) {
       // The next round strictly after two seconds is 3–5 whole seconds ahead.
       // Admission still has to pass the contract's operator-time check.
       const round = futureRound(clock(), 2)
-      const admission = buildBeaconAdmission(client, descriptor, head, selected, round)
+      const admission = buildBeaconAdmission(client, descriptor, head, selected, round, lp)
+      const participants = lp ? [...selected, lp] : selected
       let result
       try {
         result = retries
-          ? await retries.admit(selected.map(order => order.coin.txid), () => retries.spends.send(admission, index(client)))
+          ? await retries.admit(participants.map(order => order.coin.txid), () => retries.spends.send(admission, index(client)))
           : await admission.send()
         if (!result) return { action: 'waiting' }
       } catch (error) {
         relayOptions?.signal?.throwIfAborted()
         if (error instanceof PoolSpendConflict) return { action: 'waiting' }
         if (!await matchesRejectedAdmission(admission, error)) throw error
-        if (retries?.failedAdmission(error, selected)) throw error
+        if (retries?.failedAdmission(error, participants)) throw error
+        if (lp && !unsupportedQuicknet(error)) retries?.failedLiquidity(lp.coin.txid)
         if (descriptor.beacon.admissionProof !== 1 || !unsupportedQuicknet(error)) throw error
         const program = createPoolGameVault(client, descriptor).unlock.admit({ arkadeScript: [round] }).fn.arkadeScript
         if (!program || !rejectedAdmission(error, program)) throw error

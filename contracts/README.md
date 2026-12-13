@@ -2,7 +2,7 @@
 
 ## Beacon
 
-New pools use `beacon_arcade_checked.ark`. Its admission path verifies a fixed, published Quicknet signature before accepting the batch. The settlement path separately verifies the selected future round. The original `beacon_arcade.ark` remains pinned for existing vaults. Each version implements [six games in one batch](../docs/ARCADE.md) with a shared exposure limit. The vault defines game selection, admission, payout and exposure checks. It uses these Arkade sources from `@arkade-os/spellbook`.
+New pools default to `beacon_arcade_checked.ark`. Setting both `beacon.admissionProof` and `beacon.atomicLiquidity` to `1` at creation selects [atomic LP batches](../docs/BEACON.md#atomic-liquidity-and-wager-admission). The new programs are `beacon_arcade_atomic.ark`, `beacon_wager.ark` and `beacon_liquidity.ark`. Existing contracts keep their original code hashes. Its admission path verifies a fixed, published Quicknet signature before accepting the batch. The settlement path separately verifies the selected future round. The original `beacon_arcade.ark` remains pinned for existing vaults. Each version implements [six games in one batch](../docs/ARCADE.md) with a shared exposure limit. The vault defines game selection, admission, payout and exposure checks. It uses these Arkade sources from `@arkade-os/spellbook`.
 
 | Package path | Purpose |
 | --- | --- |

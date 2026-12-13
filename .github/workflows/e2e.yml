@@ -119,7 +119,7 @@ jobs:
       max-parallel: 4
       matrix: ${{ fromJSON(needs.unit-tests.outputs.integration) }}
     env:
-      BEACON_TEST_RENEWAL: ${{ (matrix.file == 'src/beacon-vault.test.ts' || matrix.file == 'src/beacon-arcade.test.ts') && '1' || '0' }}
+      BEACON_TEST_RENEWAL: ${{ (matrix.file == 'src/beacon-vault.test.ts' || matrix.file == 'src/beacon-arcade.test.ts' || matrix.file == 'src/beacon-mixed.test.ts') && '1' || '0' }}
       TEST_FILE: ${{ matrix.file }}
     steps:
       - uses: actions/checkout@v4

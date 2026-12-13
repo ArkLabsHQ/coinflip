@@ -12,6 +12,9 @@ import { createPoolTransactionReader, indexedPoolSpend, PoolSpendConflict, readP
 import { assertRecentQuicknetCheck } from './quicknet-check'
 import { sha256 } from '@scure/btc-signer/utils.js'
 import arcadeArtifact from './artifact/beacon_arcade.json'
+import atomicArtifact from './artifact/beacon_arcade_atomic.json'
+import wagerArtifact from './artifact/beacon_wager.json'
+import liquidityArtifact from './artifact/beacon_liquidity.json'
 import checkedArtifact from './artifact/beacon_arcade_checked.json'
 import orderArtifact from './artifact/beacon_order.json'
 import memberArtifact from './artifact/beacon_member.json'
@@ -115,9 +118,13 @@ function policy(descriptor: PoolGameDescriptor): Uint8Array {
 const programOptions = { singleOperatorKey: true, contracts: [memberArtifact, orderArtifact] }
 const arcadeProgram = arkade.programFromArtifact(arcadeArtifact, programOptions)
 const checkedProgram = arkade.programFromArtifact(checkedArtifact, programOptions)
+const atomicProgram = arkade.programFromArtifact(atomicArtifact, {
+  singleOperatorKey: true, contracts: [memberArtifact, wagerArtifact, liquidityArtifact],
+})
 
 export function beaconVaultArtifact(policy: BeaconVaultPolicy) {
   validateBeaconVaultPolicy(policy)
+  if (policy.atomicLiquidity === 1) return atomicArtifact
   return policy.admissionProof === 1 ? checkedArtifact : arcadeArtifact
 }
 
@@ -125,7 +132,7 @@ export function createPoolGameVault(client: arkade.Arkade, descriptor: PoolGameD
   const payout = policy(descriptor)
   const { depositFeeBps, withdrawalFeeBps } = validateBeaconVaultPolicy(descriptor.beacon)
   if (descriptor.operatorFeeBps !== 0) throw new Error('Beacon vault requires zero operator fees')
-  const program = descriptor.beacon.admissionProof === 1 ? checkedProgram : arcadeProgram
+  const program = descriptor.beacon.atomicLiquidity === 1 ? atomicProgram : descriptor.beacon.admissionProof === 1 ? checkedProgram : arcadeProgram
   return new arkade.ArkadeContract(client, program, {
     operatorKey: client.operatorKey,
     controlId: assetFields(descriptor.controlAssetId), shareId: assetFields(descriptor.shareAssetId),

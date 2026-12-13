@@ -11,6 +11,10 @@ export type WagerTimelineData = Observations & { round: number; drawAt: number; 
 type ReceiptStatus = { status: 'pending'; admission?: BeaconAdmission; timeline?: WagerTimelineData } |
   { status: 'refunded' } | { status: 'settled'; receipt: FlipReceipt; evidence?: BeaconReceiptEvidence }
 
+export class ReceiptLookupUnavailable extends Error {
+  constructor() { super('Receipt lookup is unavailable. Try again shortly.') }
+}
+
 function pending(orderTxid: string, details?: BeaconAdmission, observations?: Observations): ReceiptStatus {
   if (!details) return { status: 'pending' }
   const { round, slot, stakeSats, code } = details
@@ -37,7 +41,7 @@ export async function checkReceiptDraw(receipt: FlipReceipt) {
   return verifyFlipReceipt(receipt)
 }
 
-export async function lookupBeaconReceipt(input: string, wallet?: Wallet | null): Promise<ReceiptStatus> {
+export async function lookupBeaconReceipt(input: string, wallet?: Wallet | null, signal?: AbortSignal): Promise<ReceiptStatus> {
   const orderTxid = input.trim().toLowerCase()
   if (!/^[\da-f]{64}$/.test(orderTxid)) throw new Error('Enter the 64-character wager transaction ID.')
   if (wallet) {
@@ -51,11 +55,25 @@ export async function lookupBeaconReceipt(input: string, wallet?: Wallet | null)
     if (indexed === 'refunded') return { status: 'refunded' }
     return { status: 'settled', receipt: indexed, evidence: evidence?.settlementTxid === indexed.txid ? evidence : undefined }
   }
-  const response = await guestRequest(`${arcadeApi}/api/beacon/receipts/${orderTxid}`)
+  let response: Response
+  try { response = await guestRequest(`${arcadeApi}/api/beacon/receipts/${orderTxid}`, signal) }
+  catch {
+    signal?.throwIfAborted()
+    throw new ReceiptLookupUnavailable()
+  }
+  signal?.throwIfAborted()
+  if ([502, 503, 504].includes(response.status)) throw new ReceiptLookupUnavailable()
   if (!response.ok || !response.headers.get('content-type')?.includes('json')) {
     throw new Error('Receipt lookup is unavailable. Try again shortly.')
   }
-  const result = await response.json() as Partial<ReceiptStatus> | null
+  let result: Partial<ReceiptStatus> | null
+  try { result = await response.json() }
+  catch (error) {
+    signal?.throwIfAborted()
+    if (error instanceof Error && ['AbortError', 'TimeoutError', 'TypeError'].includes(error.name)) throw new ReceiptLookupUnavailable()
+    throw error
+  }
+  signal?.throwIfAborted()
   if (result?.status === 'pending') return pending(orderTxid, result.admission, result.timeline)
   if (result?.status === 'refunded') return { status: 'refunded' }
   if (result?.status === 'settled' && result.receipt?.orderTxid === orderTxid &&

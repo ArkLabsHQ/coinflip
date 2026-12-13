@@ -2,11 +2,14 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { computed, effectScope, shallowRef } from 'vue'
 import { projectTable, unavailable, type TableStatus } from './beaconMarket'
 import { observePoolOperator, operatorRefused, usePoolReview } from './otherPools'
-import { requestAdmissionRecoveryCheck, requestBatchRecoveryCheck, type PoolCheckResult } from './poolCheck'
+import { requestAdmissionRecoveryCheck, requestBatchRecoveryCheck, requestCheckedAdmissionCheck, type PoolCheckResult } from './poolCheck'
 
-vi.mock('./poolCheck', () => ({ requestBatchRecoveryCheck: vi.fn(), requestAdmissionRecoveryCheck: vi.fn() }))
+vi.mock('./poolCheck', () => ({
+  requestBatchRecoveryCheck: vi.fn(), requestAdmissionRecoveryCheck: vi.fn(), requestCheckedAdmissionCheck: vi.fn(),
+}))
 const check = vi.mocked(requestBatchRecoveryCheck)
 const admissionCheck = vi.mocked(requestAdmissionRecoveryCheck)
+const automaticCheck = vi.mocked(requestCheckedAdmissionCheck)
 const round = 34_757_129
 const failed = 'a'.repeat(64)
 const renewed = 'b'.repeat(64)
@@ -39,10 +42,12 @@ function table(id: string, txid = successor, fundedRound?: number): TableStatus 
 
 let attempts: { done: (result: PoolCheckResult) => void; cancel: ReturnType<typeof vi.fn> }[]
 let admissions: typeof attempts
+let automaticAdmissions: typeof attempts
 beforeEach(() => {
   vi.useFakeTimers()
   attempts = []
   admissions = []
+  automaticAdmissions = []
   check.mockReset().mockImplementation((_evidence, _batch, done) => {
     const cancel = vi.fn()
     attempts.push({ done, cancel })
@@ -51,6 +56,11 @@ beforeEach(() => {
   admissionCheck.mockReset().mockImplementation((_evidence, _recovery, done) => {
     const cancel = vi.fn()
     admissions.push({ done, cancel })
+    return cancel
+  })
+  automaticCheck.mockReset().mockImplementation((_evidence, _cutoff, done) => {
+    const cancel = vi.fn()
+    automaticAdmissions.push({ done, cancel })
     return cancel
   })
 })
@@ -198,9 +208,78 @@ describe('shared operator recovery', () => {
     observePoolOperator(pools, ready)
     observePoolOperator(pools, ready)
     expect(admissionCheck).toHaveBeenCalledExactlyOnceWith(ready.poolEvidence, recovery, expect.any(Function))
+    expect(automaticAdmissions[0].cancel).toHaveBeenCalledTimes(1)
     expect(operatorRefused(pools, pools.west)).toBe(true)
     admissions[0].done('verified')
     observePoolOperator(pools, held)
+    expect(operatorRefused(pools, pools.west)).toBe(false)
+  })
+
+  it('checks later indexed admission and settlement only on a ready idle vault with an observed cutoff', () => {
+    const pools = { west: table('west') }
+    const { descriptor, snapshot } = table('main').poolEvidence!
+    const state = { descriptor, snapshot, recent: [] }
+    const paused = { ...state, status: 'paused', admissionPause: 'unsupported-proof' } as const
+    const ready = projectTable({ ...state, status: 'ready' })
+
+    observePoolOperator(pools, projectTable(paused))
+    observePoolOperator(pools, ready)
+    expect(automaticCheck).not.toHaveBeenCalled()
+    observePoolOperator(pools, projectTable({ ...paused, admissionRejectedAt: rejectedAt }))
+    observePoolOperator(pools, projectTable({ ...state, status: 'unavailable' }))
+    const differentVault = projectTable({ ...state, status: 'ready', descriptor: { ...descriptor, bootstrapTxid: renewed } })
+    observePoolOperator(pools, differentVault)
+    const changedShares = projectTable({ ...state, status: 'ready', descriptor: { ...descriptor, shareAssetId: 'other' } })
+    observePoolOperator(pools, changedShares)
+    expect(automaticCheck).not.toHaveBeenCalled()
+
+    observePoolOperator(pools, ready)
+    observePoolOperator(pools, ready)
+    expect(automaticCheck).toHaveBeenCalledExactlyOnceWith(ready.poolEvidence, rejectedAt, expect.any(Function))
+    automaticAdmissions[0].done('unavailable')
+    observePoolOperator(pools, ready)
+    expect(automaticCheck).toHaveBeenCalledTimes(1)
+    expect(operatorRefused(pools, pools.west)).toBe(true)
+    vi.advanceTimersByTime(30_000)
+    observePoolOperator(pools, ready)
+    automaticAdmissions[1].done('verified')
+    expect(operatorRefused(pools, pools.west)).toBe(false)
+  })
+
+  it('ignores a late automatic proof after a newer hold and checks after the newer cutoff instead', () => {
+    const pools = { west: table('west') }
+    const ready = { ...table('main'), admissionRecoveryReady: true }
+    const held = { ...table('main'), admissionPause: 'unsupported-proof' as const, admissionRejectedAt: rejectedAt }
+    observePoolOperator(pools, held)
+    observePoolOperator(pools, ready)
+    const later = rejectedAt + 500
+    observePoolOperator(pools, { ...held, admissionRejectedAt: later })
+    expect(automaticAdmissions[0].cancel).toHaveBeenCalledTimes(1)
+    automaticAdmissions[0].done('verified')
+    expect(operatorRefused(pools, pools.west)).toBe(true)
+    vi.advanceTimersByTime(30_000)
+    observePoolOperator(pools, ready)
+    expect(automaticCheck).toHaveBeenLastCalledWith(ready.poolEvidence, later, expect.any(Function))
+    automaticAdmissions[1].done('verified')
+    expect(operatorRefused(pools, pools.west)).toBe(false)
+  })
+
+  it('requires the exact rejected batch to recover before accepting automatic admission evidence', () => {
+    const pools = { west: table('west') }
+    const ready = { ...table('main'), admissionRecoveryReady: true }
+    observePoolOperator(pools, { ...table('main'), admissionPause: 'unsupported-proof', admissionRejectedAt: rejectedAt })
+    observePoolOperator(pools, ready)
+    observePoolOperator(pools, table('main', failed, round))
+    expect(automaticAdmissions[0].cancel).toHaveBeenCalledTimes(1)
+    automaticAdmissions[0].done('verified')
+    observePoolOperator(pools, ready)
+    expect(check).toHaveBeenCalledExactlyOnceWith(ready.poolEvidence, { txid: failed, round }, expect.any(Function))
+    expect(automaticCheck).toHaveBeenCalledTimes(1)
+    attempts[0].done('verified')
+    expect(operatorRefused(pools, pools.west)).toBe(true)
+    vi.advanceTimersByTime(30_000)
+    observePoolOperator(pools, ready)
+    automaticAdmissions[1].done('verified')
     expect(operatorRefused(pools, pools.west)).toBe(false)
   })
 

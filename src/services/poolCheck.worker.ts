@@ -1,7 +1,7 @@
 import { arkade, RestOperatorProvider } from '@arkade-os/sdk'
 import { PoolIndexer } from 'arkade-coinflip/dist/pool-indexer.js'
 import { matchesPoolActivity, PoolHeadChanged, PoolReportMismatch, readPoolActivity, readPoolLotCosts, withCurrentPoolHistory } from 'arkade-coinflip/dist/pool-activity.js'
-import { readIndexedPendingTicket, recoverIndexedBeaconBatch, verifyIndexedBeaconReceipt } from 'arkade-coinflip/beacon-vault'
+import { readIndexedPendingTicket, recoverCheckedAdmission, recoverIndexedBeaconBatch, verifyIndexedBeaconReceipt } from 'arkade-coinflip/beacon-vault'
 import { matchesPendingTicket } from './pendingTicket'
 import { fundedBeaconExposure } from 'arkade-coinflip/beacon-market'
 import type { PoolCheckRequest, PoolCheckResult, PositionCosts, SettlementCheck } from './poolCheck'
@@ -14,7 +14,10 @@ async function verify(request: PoolCheckRequest): Promise<PoolCheckResult | Posi
   const url = poolIndexTarget(descriptor, self.location.hostname)
   if (!url || descriptor.beacon.games !== 2 || ('snapshot' in request && request.snapshot.outpoint.vout !== 0) ||
       ('rejectedBatch' in request && request.snapshot.phase !== 'idle') ||
-      ('admissionRecovery' in request && (request.snapshot.phase !== 'idle' || descriptor.beacon.admissionProof !== 1)) ||
+      (('admissionRecovery' in request || 'checkedAdmissionAfter' in request) &&
+        (request.snapshot.phase !== 'idle' || descriptor.beacon.admissionProof !== 1)) ||
+      ('checkedAdmissionAfter' in request && (!request.snapshot.readyForOperations ||
+        !Number.isSafeInteger(request.checkedAdmissionAfter) || request.checkedAdmissionAfter <= 0)) ||
       ('activity' in request && request.activity.head !== request.snapshot.outpoint.txid)) return 'mismatch'
   const info = await new RestOperatorProvider(url).getInfo()
   if (info.network !== descriptor.network) return 'mismatch'
@@ -34,6 +37,10 @@ async function verify(request: PoolCheckRequest): Promise<PoolCheckResult | Posi
       const verified = await withCurrentPoolHistory(client, descriptor, snapshot,
         () => verifyAdmissionRecovery(client, request.admissionRecovery))
       return verified ? 'verified' : 'mismatch'
+    }
+    if ('checkedAdmissionAfter' in request) {
+      const receipts = await recoverCheckedAdmission(client, descriptor, snapshot, request.checkedAdmissionAfter)
+      return receipts?.length ? 'verified' : 'unavailable'
     }
     if ('lots' in request) return await readPoolLotCosts(client, descriptor, snapshot, request.lots)
     if ('ticket' in request) {

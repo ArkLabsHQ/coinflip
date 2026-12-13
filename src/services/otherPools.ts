@@ -3,7 +3,10 @@ import { maxBeaconStake } from 'arkade-coinflip/beacon-market'
 import { poolId, validPool } from './arcadeLane'
 import { acceptsDeployment } from './mutinynet'
 import type { TableStatus } from './beaconMarket'
-import { requestAdmissionRecoveryCheck, requestBatchRecoveryCheck, type PoolCheckResult, type RejectedBatch } from './poolCheck'
+import {
+  requestAdmissionRecoveryCheck, requestBatchRecoveryCheck, requestCheckedAdmissionCheck,
+  type PoolCheckResult, type RejectedBatch,
+} from './poolCheck'
 
 export type OtherPools = Record<string, TableStatus>
 export const otherPoolsKey: InjectionKey<OtherPools> = Symbol('Other pools')
@@ -14,10 +17,11 @@ type Refusal = {
   operator: string
   batch?: RejectedBatch
   batchVerified?: boolean
-  admission?: { rejectedAt?: number; verified?: boolean }
+  admission?: { identity: string; rejectedAt?: number; verified?: boolean }
   unbound?: boolean
   retryAt: number
-  checking?: { head: string; marker?: string; cancel?: () => void }
+  autoRetryAt?: number
+  checking?: { head: string; marker?: string | number; cancel?: () => void }
 }
 const refusedOperators = new WeakMap<OtherPools, Map<string, Refusal>>()
 const RECOVERY_RETRY_MS = 30_000
@@ -72,9 +76,11 @@ export function observePoolOperator(pools: OtherPools, table: TableStatus) {
   if (!key || !operator) return
   const records = refusals(pools)
   const prior = records.get(key)
+  const identity = JSON.stringify([receiptVault.operatorUrl, receiptVault.bootstrapTxid, receiptVault.shareAssetId])
   const evidence = poolEvidence && vaultKey(poolEvidence.descriptor) === key &&
     poolEvidence.descriptor.operatorUrl === receiptVault.operatorUrl &&
-    poolEvidence.descriptor.bootstrapTxid === receiptVault.bootstrapTxid ? poolEvidence : undefined
+    poolEvidence.descriptor.bootstrapTxid === receiptVault.bootstrapTxid &&
+    poolEvidence.descriptor.shareAssetId === receiptVault.shareAssetId ? poolEvidence : undefined
   const snapshot = evidence?.snapshot
   const head = snapshot?.outpoint.vout === 0 && txidPattern.test(snapshot.outpoint.txid) ? snapshot.outpoint.txid : undefined
 
@@ -96,10 +102,11 @@ export function observePoolOperator(pools: OtherPools, table: TableStatus) {
       const isAdmission = table.admissionPause === 'unsupported-proof' && (rejectedAt !== undefined || snapshot?.phase === 'idle')
       const old = prior?.admission
       if (isAdmission && rejectedAt !== undefined && old?.rejectedAt !== undefined &&
-          (rejectedAt < old.rejectedAt || (old.verified && rejectedAt === old.rejectedAt))) return
+          (rejectedAt < old.rejectedAt ||
+            (old.verified && rejectedAt === old.rejectedAt))) return
       if (prior) cancelRecovery(prior)
       if (isAdmission) {
-        records.set(key, { ...prior, operator, admission: { rejectedAt }, unbound: false, retryAt: prior?.retryAt ?? 0 })
+        records.set(key, { ...prior, operator, admission: { identity, rejectedAt }, unbound: false, retryAt: prior?.retryAt ?? 0 })
       } else if (!prior || !unresolved(prior)) {
         records.set(key, { ...prior, operator, unbound: true, retryAt: 0 })
       }
@@ -109,28 +116,33 @@ export function observePoolOperator(pools: OtherPools, table: TableStatus) {
 
   if (!prior || !unresolved(prior)) return
   const batch = !prior.batchVerified && prior.batch ? prior.batch : undefined
-  const recovery = !batch && prior.admission && !prior.admission.verified && prior.admission.rejectedAt !== undefined &&
-    table.admissionRecovery && table.admissionRecovery.rejectedAt >= prior.admission.rejectedAt &&
+  const recoveryCutoff = !batch && prior.admission?.identity === identity && !prior.admission.verified &&
     receiptVault.beacon.admissionProof === 1 && evidence?.descriptor.beacon.admissionProof === 1 &&
-    table.available && !table.admissionPause ? table.admissionRecovery : undefined
-  const marker = recovery && JSON.stringify(recovery)
+    table.available && !table.admissionPause ? prior.admission.rejectedAt : undefined
+  const recovery = recoveryCutoff !== undefined && table.admissionRecovery &&
+    table.admissionRecovery.rejectedAt >= recoveryCutoff ? table.admissionRecovery : undefined
+  const automatic = table.admissionRecoveryReady && !recovery ? recoveryCutoff : undefined
+  const marker = recovery ? JSON.stringify(recovery) : automatic
+  const retryAt = automatic === undefined ? prior.retryAt : prior.autoRetryAt ?? 0
   if (prior.checking && (prior.checking.head !== head || prior.checking.marker !== marker)) cancelRecovery(prior)
   if (!evidence || snapshot?.phase !== 'idle' || !head || head === batch?.txid ||
-      prior.checking || Date.now() < prior.retryAt || (!batch && !recovery)) return
+      prior.checking || Date.now() < retryAt || (!batch && !recovery && automatic === undefined)) return
 
   const checking: NonNullable<Refusal['checking']> = { head, marker }
   prior.checking = checking
-  prior.retryAt = Date.now() + RECOVERY_RETRY_MS
+  if (automatic === undefined) prior.retryAt = Date.now() + RECOVERY_RETRY_MS
+  else prior.autoRetryAt = Date.now() + RECOVERY_RETRY_MS
   const done = (result: PoolCheckResult) => {
     if (records.get(key) !== prior || prior.checking !== checking) return
     prior.checking = undefined
     if (result !== 'verified') return
     records.set(key, batch
       ? { ...prior, batchVerified: true, retryAt: 0 }
-      : { ...prior, admission: { rejectedAt: recovery?.rejectedAt, verified: true }, retryAt: 0 })
+      : { ...prior, admission: { identity, rejectedAt: recovery?.rejectedAt ?? automatic, verified: true }, retryAt: 0 })
   }
   if (batch) checking.cancel = requestBatchRecoveryCheck(evidence, batch, done)
   else if (recovery) checking.cancel = requestAdmissionRecoveryCheck(evidence, recovery, done)
+  else if (automatic !== undefined) checking.cancel = requestCheckedAdmissionCheck(evidence, automatic, done)
 }
 
 export function operatorRefused(pools: OtherPools, table?: TableStatus) {

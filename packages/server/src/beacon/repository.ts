@@ -17,6 +17,7 @@ CREATE TABLE IF NOT EXISTS beacon_admission_holds (
   control_asset TEXT PRIMARY KEY,
   rejected_txid TEXT,
   rejected_round INTEGER,
+  rejected_at_ms INTEGER,
   resumed_json TEXT
 );
 CREATE TABLE IF NOT EXISTS beacon_last_rejection (
@@ -115,19 +116,35 @@ export class SQLiteBeaconReceipts {
     return { outpoint, rejectedAt, fundedAt, resumedAt }
   }
 
-  async setAdmissionHeld(controlAssetId: string, held: boolean, failed?: RejectedBatch, recovery?: AdmissionRecovery): Promise<void> {
+  async admissionRejectedAt(controlAssetId: string): Promise<number | undefined> {
+    const row = await this.db.get<{ rejected_at_ms: number | null }>(
+      'SELECT rejected_at_ms FROM beacon_admission_holds WHERE control_asset = ? AND resumed_json IS NULL AND rejected_txid IS NULL AND rejected_round IS NULL',
+      [controlAssetId])
+    return row?.rejected_at_ms ?? undefined
+  }
+
+  async clearReplayedAdmission(controlAssetId: string, rejectedAt: number): Promise<boolean> {
+    return !!await this.db.get(
+      'DELETE FROM beacon_admission_holds WHERE control_asset = ? AND rejected_at_ms = ? AND rejected_txid IS NULL AND rejected_round IS NULL AND resumed_json IS NULL RETURNING control_asset',
+      [controlAssetId, rejectedAt])
+  }
+
+  async setAdmissionHeld(controlAssetId: string, held: boolean, failed?: RejectedBatch | { rejectedAt: number }, recovery?: AdmissionRecovery): Promise<void> {
     if (!held && recovery) {
       const updated = await this.db.get(
-        'UPDATE beacon_admission_holds SET resumed_json = ? WHERE control_asset = ? AND resumed_json IS NULL AND rejected_txid IS NULL AND rejected_round IS NULL RETURNING control_asset',
-        [JSON.stringify(recovery), controlAssetId])
+        'UPDATE beacon_admission_holds SET resumed_json = ? WHERE control_asset = ? AND resumed_json IS NULL AND rejected_txid IS NULL AND rejected_round IS NULL AND (rejected_at_ms IS NULL OR rejected_at_ms = ?) RETURNING control_asset',
+        [JSON.stringify(recovery), controlAssetId, recovery.rejectedAt])
       if (!updated) throw new Error('Pool admission hold changed')
       return
     }
     if (!held) return this.db.run('DELETE FROM beacon_admission_holds WHERE control_asset = ?', [controlAssetId])
-    if (failed && !validHead({ ...failed, vout: 0 })) throw new Error('Invalid rejected batch')
+    const rejection = failed && 'rejectedAt' in failed ? failed.rejectedAt : null
+    const batch = failed && 'txid' in failed ? failed : undefined
+    if (rejection !== null && !validTime(rejection)) throw new Error('Invalid admission rejection time')
+    if (batch && !validHead({ ...batch, vout: 0 })) throw new Error('Invalid rejected batch')
     await this.db.run(
-      'INSERT OR REPLACE INTO beacon_admission_holds (control_asset, rejected_txid, rejected_round) VALUES (?,?,?)',
-      [controlAssetId, failed?.txid ?? null, failed?.round ?? null])
+      'INSERT OR REPLACE INTO beacon_admission_holds (control_asset, rejected_txid, rejected_round, rejected_at_ms) VALUES (?,?,?,?)',
+      [controlAssetId, batch?.txid ?? null, batch?.round ?? null, rejection])
   }
 
   async recordSettlementAttempt(attempt: BeaconSettlementAttempt, at: number): Promise<void> {

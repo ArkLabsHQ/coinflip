@@ -34,6 +34,7 @@ export interface TableStatus {
   admissionPause?: 'unsupported-proof' | 'recovery-only' | 'keeper-delayed'
   admissionRejectedAt?: number
   admissionRecovery?: AdmissionRecovery
+  admissionRecoveryReady?: boolean
   rejectedBatch?: RejectedBatch
   settlementDelayed?: boolean
   draw?: {
@@ -153,8 +154,9 @@ export function projectTable(state: PublicState, snapshot = state.snapshot, acco
   const checked = approved && !direct && descriptor.beacon.admissionProof === 1
   const admissionRejectedAt = checked && !rejectedBatch && admissionPause === 'unsupported-proof' && validTime(state.admissionRejectedAt)
     ? state.admissionRejectedAt : undefined
-  const admissionRecovery = checked && !admissionPause && state.status === 'ready' && snapshot?.phase === 'idle'
-    ? reportedAdmissionRecovery(state.admissionRecovery) : undefined
+  const admissionRecoveryReady = checked && !admissionPause && state.status === 'ready' &&
+    snapshot?.phase === 'idle' && snapshot.readyForOperations
+  const admissionRecovery = admissionRecoveryReady ? reportedAdmissionRecovery(state.admissionRecovery) : undefined
   if (!snapshot) return { ...unavailable, pending, admissionPause, admissionRejectedAt, rejectedBatch, liquidityPending, receiptVault: descriptor, shareAssetId: descriptor.shareAssetId,
     edgeBps: descriptor.minHouseEdgeBps, missingSnapshot: 'indexing', reason: 'Waiting for the indexed vault.' }
   const navSats = Number(snapshot.navSats), maxStakeSats = maxBeaconStake(navSats, descriptor.maxStakeBps)
@@ -177,7 +179,7 @@ export function projectTable(state: PublicState, snapshot = state.snapshot, acco
     : issue === 'proof-unavailable' ? 'Waiting for a verified draw from Quicknet. The original round stays locked.'
       : 'Settlement is delayed. New wagers and pool transfers are paused. Saved tickets can still be checked.'
   return {
-    receiptVault: descriptor, admissionPause, admissionRejectedAt, admissionRecovery, rejectedBatch,
+    receiptVault: descriptor, admissionPause, admissionRejectedAt, admissionRecovery, admissionRecoveryReady, rejectedBatch,
     poolHead: snapshot.outpoint?.txid,
     renewal: inconsistent ? undefined : renewalInfo(snapshot, state),
     poolEvidence: snapshot.outpoint && !inconsistent ? { descriptor, snapshot } : undefined,

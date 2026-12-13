@@ -138,4 +138,13 @@ describe('pool verification worker', () => {
     worker.reply('verified')
     expect(done).toHaveBeenCalledExactlyOnceWith('verified')
   })
+
+  it('sends the observed rejection cutoff to the existing index worker', () => {
+    const done = vi.fn()
+    checks.requestCheckedAdmissionCheck(reactive(evidence), 1000, done)
+    const [worker] = CheckWorker.instances
+    expect(worker.latest.request).toEqual({ ...evidence, checkedAdmissionAfter: 1000 })
+    worker.reply('unavailable')
+    expect(done).toHaveBeenCalledExactlyOnceWith('unavailable')
+  })
 })

@@ -8,7 +8,7 @@ import * as receiptModule from 'arkade-coinflip/dist/beacon-receipt.js'
 import type { FlipReceipt } from 'arkade-coinflip/dist/beacon-receipt.js'
 import {
   beaconOrderContract, buildBeaconAdmission, createBeaconReceiptReader, discoverBeaconOrders, executeBeaconStep, fundedBeaconExposure, maxBeaconStake, quoteBeaconBet,
-  readIndexedPendingTicket, recoverBeaconReceipt, recoverIndexedBeaconBatch, stageBeaconOrder, verifyFlipReceipt, verifyIndexedBeaconReceipt,
+  readIndexedPendingTicket, recoverBeaconReceipt, recoverCheckedAdmission, recoverIndexedBeaconBatch, stageBeaconOrder, verifyFlipReceipt, verifyIndexedBeaconReceipt,
 } from 'arkade-coinflip/dist/beacon-vault'
 import { matchesPoolActivity, PoolHeadChanged, PoolReportMismatch, readPoolActivity } from 'arkade-coinflip/dist/pool-activity'
 import { futureRound, timeOfRound } from 'arkade-coinflip/dist/beacon'
@@ -81,6 +81,7 @@ it('settles six arcade games, isolates a stalled batch and recovers its original
       waitForIndexedResult(`receipt for ${order}`, () => recoverBeaconReceipt(client, descriptor, order))
     const idle = await head(snapshot.outpoint)
     expect(idle.state.navSats).toBe(BigInt(initialNav))
+    expect(await recoverCheckedAdmission(bettorB, descriptor, poolGameSnapshot(idle), Date.now() - 60_000)).toBeUndefined()
 
     const cap = maxBeaconStake(initialNav, exposureBps, 191, edgeBps)
     const limit = initialNav * exposureBps / 10_000
@@ -152,6 +153,9 @@ it('settles six arcade games, isolates a stalled batch and recovers its original
     expect(poolGameSnapshot(funded).admittedAt).toBeGreaterThan(0)
     expect(funded.coin.value).toBe(idle.coin.value + stakes)
     const pendingSnapshot = poolGameSnapshot(funded)
+    if (!pendingSnapshot.admittedAt) throw new Error('Missing indexed admission time')
+    const admittedAtMs = pendingSnapshot.admittedAt * 1000
+    expect(await recoverCheckedAdmission(bettorB, descriptor, pendingSnapshot, admittedAtMs - 1)).toBeUndefined()
     const pendingHistory = await readPoolActivity(keeper, descriptor, pendingSnapshot, { requireCurrent: true })
     expect(pendingHistory.lockedStakeSats).toBe(String(stakes))
     expect(matchesPoolActivity(pendingHistory, JSON.parse(JSON.stringify(pendingHistory)))).toBe(true)
@@ -331,6 +335,9 @@ it('settles six arcade games, isolates a stalled batch and recovers its original
     expect(current.state.supply).toBe(idle.state.supply)
     expect(current.state.phase).toBe('idle')
     const settledSnapshot = poolGameSnapshot(current)
+    expect(await recoverCheckedAdmission(bettorB, descriptor, settledSnapshot, admittedAtMs - 1)).toEqual(settled.receipts)
+    expect(await recoverCheckedAdmission(bettorB, descriptor, settledSnapshot, admittedAtMs)).toBeUndefined()
+    expect(await recoverCheckedAdmission(bettorB, descriptor, settledSnapshot, admittedAtMs + 1)).toBeUndefined()
     expect(await recoverIndexedBeaconBatch(bettorB, descriptor, settledSnapshot, { txid: accepted.txid, round: acceptedRound }))
       .toEqual(settled.receipts)
     if (activeHead !== accepted.txid) {
@@ -352,6 +359,8 @@ it('settles six arcade games, isolates a stalled batch and recovers its original
     expect(queuedHead.state.batch?.ticketsHex).toBe(queuedTicket)
     expect(queuedHead.coin.value).toBe(current.coin.value + queuedStake)
     expect(await recoverBeaconReceipt(bettorB, descriptor, expensive)).toBeUndefined()
+    await expect(recoverCheckedAdmission(bettorB, descriptor, settledSnapshot, admittedAtMs - 1))
+      .rejects.toBeInstanceOf(PoolHeadChanged)
 
     const queuedRound = queuedHead.state.batch!.round
     // Let this exact draw go overdue. Admission must stop before any more wallet inputs are staged.
@@ -439,6 +448,12 @@ it('settles six arcade games, isolates a stalled batch and recovers its original
       return evidence === 'unavailable' ? undefined : evidence
     })
     expect(verified).toMatchObject({ admissionTxid: spareAdmission.outpoint.txid, settlementTxid: spareReceipt.txid, round: spareRound })
+    const spareIdle = await waitForIndexedResult('settled independent vault', async () => {
+      const { snapshot } = await spareService.state(true)
+      return snapshot?.outpoint.txid === spareReceipt.txid ? snapshot : undefined
+    })
+    if (!spareAdmission.admittedAt) throw new Error('Missing indexed independent admission time')
+    expect(await recoverCheckedAdmission(bettorA, spare, spareIdle, spareAdmission.admittedAt * 1000 - 1)).toBeUndefined()
     await expect(spareService.receipt(queued)).rejects.toThrow('Not a vault order')
     expect((await head(queuedHead.coin)).state).toEqual(queuedHead.state)
     expect(await recoverIndexedBeaconBatch(bettorB, descriptor, poolGameSnapshot(queuedHead), attempted)).toBeUndefined()
@@ -508,6 +523,9 @@ it('settles six arcade games, isolates a stalled batch and recovers its original
     const settledHead = await head({ txid: queuedSettlement.txid!, vout: 0 })
     expect(settledHead.state.navSats).toBe(current.state.navSats + BigInt(queuedStake - queuedReceipt.payoutSats))
     const recoveredSnapshot = poolGameSnapshot(settledHead)
+    const queuedAdmittedAt = poolGameSnapshot(queuedHead).admittedAt
+    if (!queuedAdmittedAt) throw new Error('Missing indexed queued admission time')
+    expect(await recoverCheckedAdmission(bettorB, descriptor, recoveredSnapshot, queuedAdmittedAt * 1000 - 1)).toEqual([queuedReceipt])
     expect(await recoverIndexedBeaconBatch(bettorB, descriptor, recoveredSnapshot, attempted))
       .toEqual([queuedReceipt])
     expect(await recoverIndexedBeaconBatch(bettorB, descriptor, recoveredSnapshot, { ...attempted, round: queuedRound + 1 }))

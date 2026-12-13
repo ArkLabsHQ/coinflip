@@ -1,7 +1,7 @@
 import { QUICKNET } from '@arkade-os/spellbook/quicknet-clock'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { Wallet } from '@arkade-os/sdk'
-import { lookupBeaconReceipt } from './beaconReceiptLookup'
+import { lookupBeaconReceipt, ReceiptLookupUnavailable } from './beaconReceiptLookup'
 import { indexedTableReceipt } from './beaconTable'
 
 vi.mock('./beaconTable', () => ({ indexedTableReceipt: vi.fn() }))
@@ -16,6 +16,23 @@ afterEach(() => {
 })
 
 describe('pending receipt lookup', () => {
+  it('distinguishes transient transport failures from malformed receipt reports', async () => {
+    const fetch = vi.fn().mockResolvedValueOnce(new Response(null, { status: 502 }))
+      .mockRejectedValueOnce(new TypeError('network failed'))
+      .mockResolvedValueOnce(Response.json({ status: 'pending', admission: { ...admission, stakeSats: -1 } }))
+    vi.stubGlobal('fetch', fetch)
+    await expect(lookupBeaconReceipt(orderTxid)).rejects.toBeInstanceOf(ReceiptLookupUnavailable)
+    await expect(lookupBeaconReceipt(orderTxid)).rejects.toBeInstanceOf(ReceiptLookupUnavailable)
+    await expect(lookupBeaconReceipt(orderTxid)).rejects.not.toBeInstanceOf(ReceiptLookupUnavailable)
+  })
+
+  it('does not convert a cancelled receipt read into a transient error', async () => {
+    const controller = new AbortController()
+    controller.abort()
+    vi.stubGlobal('fetch', vi.fn(async (_input, options) => options.signal.throwIfAborted()))
+    await expect(lookupBeaconReceipt(orderTxid, null, controller.signal)).rejects.toMatchObject({ name: 'AbortError' })
+  })
+
   it('accepts a pending response without admission details and never surfaces a claimed win before settlement', async () => {
     const fetch = vi.fn().mockResolvedValueOnce(Response.json({ status: 'pending' }))
       .mockResolvedValueOnce(Response.json({ status: 'pending', receipt: { payoutSats: 1000 },

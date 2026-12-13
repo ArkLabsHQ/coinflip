@@ -9,6 +9,7 @@ const mocks = vi.hoisted(() => ({
   dispose: vi.fn(),
   inspectIndex: vi.fn(),
   verifyProof: vi.fn(),
+  recoverCheckedAdmission: vi.fn(),
 }))
 vi.mock('@arkade-os/sdk', async original => ({
   ...await original<object>(),
@@ -25,17 +26,18 @@ vi.mock('arkade-coinflip/dist/pool-activity.js', () => ({
   PoolReportMismatch: class extends Error {},
 }))
 vi.mock('arkade-coinflip/dist/quicknet-check.js', () => ({ verifyAdmissionRecovery: mocks.verifyProof }))
-vi.mock('arkade-coinflip/beacon-vault', () => ({}))
+vi.mock('arkade-coinflip/beacon-vault', () => ({ recoverCheckedAdmission: mocks.recoverCheckedAdmission }))
 vi.mock('arkade-coinflip/beacon-market', () => ({}))
 
 const outpoint = { txid: 'a'.repeat(64), vout: 0 }
 const evidence = {
   descriptor: { network: 'mutinynet', operatorUrl: policy.operator, bootstrapTxid: policy.activations.primary,
     beacon: { games: 2, admissionProof: 1 } },
-  snapshot: { phase: 'idle', outpoint },
+  snapshot: { phase: 'idle', outpoint, readyForOperations: true },
 } as PoolEvidence
 const admissionRecovery = { outpoint: outpoint.txid + ':0', rejectedAt: 1000, fundedAt: 2000, resumedAt: 3000 }
 const request = { ...evidence, admissionRecovery }
+const automatic = { ...evidence, checkedAdmissionAfter: admissionRecovery.rejectedAt }
 const client = { dispose: mocks.dispose }
 
 let worker: {
@@ -94,4 +96,33 @@ it('reports a changed vault when the requested head is no longer current', async
   mocks.inspectIndex.mockRejectedValue(new PoolHeadChanged())
   await check(request, 'changed')
   expect(mocks.dispose).toHaveBeenCalledTimes(1)
+})
+
+it('requires a verified settled admission after the exact observed cutoff', async () => {
+  mocks.recoverCheckedAdmission.mockResolvedValue([{ txid: outpoint.txid }])
+  await check(automatic, 'verified')
+  expect(mocks.operator).toHaveBeenCalledExactlyOnceWith(policy.operator)
+  expect(mocks.recoverCheckedAdmission).toHaveBeenCalledExactlyOnceWith(
+    client, evidence.descriptor, evidence.snapshot, automatic.checkedAdmissionAfter,
+  )
+  expect(mocks.verifyProof).not.toHaveBeenCalled()
+  expect(mocks.dispose).toHaveBeenCalledTimes(1)
+})
+
+it.each([[], undefined])('reports unavailable when indexed recovery has no receipts %#', async receipts => {
+  mocks.recoverCheckedAdmission.mockResolvedValue(receipts)
+  await check(automatic, 'unavailable')
+})
+
+it.each([
+  { ...automatic, descriptor: { ...evidence.descriptor, bootstrapTxid: 'b'.repeat(64) } },
+  { ...automatic, descriptor: { ...evidence.descriptor, beacon: { ...evidence.descriptor.beacon, admissionProof: undefined } } },
+  { ...automatic, snapshot: { ...evidence.snapshot, readyForOperations: false } },
+  { ...automatic, snapshot: { ...evidence.snapshot, phase: 'funded' as const } },
+  { ...automatic, checkedAdmissionAfter: 1.1 },
+  { ...automatic, checkedAdmissionAfter: 0 },
+])('rejects unusable automatic recovery claims before index reads %#', async candidate => {
+  await check(candidate, 'mismatch')
+  expect(mocks.getInfo).not.toHaveBeenCalled()
+  expect(mocks.recoverCheckedAdmission).not.toHaveBeenCalled()
 })

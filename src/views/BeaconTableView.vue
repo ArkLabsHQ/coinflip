@@ -262,7 +262,7 @@
       <p v-if="copied" class="casino-muted casino-copy-status" aria-live="polite">{{ copied }}</p>
       <details ref="lookupPanel" v-show="!personal" class="casino-lookup" @toggle="lookupExpanded = !!lookupPanel?.open">
         <summary>Find a receipt by transaction ID</summary>
-        <form @submit.prevent="lookup">
+        <form @submit.prevent="lookup()">
           <label for="wager-lookup">Wager transaction ID</label>
           <input id="wager-lookup" v-model="lookupInput" autocomplete="off" spellcheck="false" :disabled="lookupBusy" />
           <button type="submit" class="casino-secondary" :disabled="lookupBusy || !lookupInput.trim()">{{ lookupBusy ? 'Looking up…' : 'Find receipt' }}</button>
@@ -296,7 +296,7 @@ import type { BeaconAdmission, FlipReceipt } from '@/services/beaconTable'
 import RoundClock from '@/components/arcade/RoundClock.vue'
 import { useSettlementCheck } from '@/composables/useSettlementCheck'
 import SettlementTimeline from '@/components/arcade/SettlementTimeline.vue'
-import { lookupBeaconReceipt, type WagerTimelineData } from '@/services/beaconReceiptLookup'
+import { lookupBeaconReceipt, ReceiptLookupUnavailable, type WagerTimelineData } from '@/services/beaconReceiptLookup'
 import { usePracticeDraw } from '@/composables/usePracticeDraw'
 import { useWagerProof } from '@/composables/useWagerProof'
 import PendingIndexCheck from '@/components/arcade/PendingIndexCheck.vue'
@@ -611,16 +611,20 @@ function proofFields(item: FlipReceipt) {
 }
 
 let lookupRevision = 0
+let lookupController: AbortController | undefined
+let lookupTimer: ReturnType<typeof setTimeout> | undefined
+const receiptRetryDelays = [500, 1500]
 const lookupPanel = ref<HTMLDetailsElement>()
 const lookupExpanded = ref(false)
 const inspecting = computed(() => lookupExpanded.value && !personal.value)
 const timeline = shallowRef<WagerTimelineData>()
 const pendingAdmission = shallowRef<BeaconAdmission>()
+const lookupStale = ref(false)
 const proofRetry = ref(0)
 const roundProof = useWagerProof(timeline, inspecting, proofRetry)
 const receiptDraw = computed(() => {
   const { draw, poolHead } = status.value ?? {}
-  return timeline.value && draw?.round === timeline.value.round && timeline.value.headTxid === poolHead ? draw : undefined
+  return !lookupStale.value && timeline.value && draw?.round === timeline.value.round && timeline.value.headTxid === poolHead ? draw : undefined
 })
 const receiptHeadChanged = computed(() => !!timeline.value && !!status.value?.poolHead &&
   timeline.value.headTxid !== status.value.poolHead)
@@ -628,34 +632,56 @@ const receiptHeadChanged = computed(() => !!timeline.value && !!status.value?.po
 // Recheck on a new head, including renewal. Only a new receipt can replace
 // the pending state, even if the relay proof is already verified.
 watch([() => status.value?.poolHead, inspecting], ([head, open]) => {
-  if (open && head && timeline.value && head !== timeline.value.headTxid && !lookupBusy.value) void lookup()
+  if (!open) cancelLookup()
+  else if (head && timeline.value && head !== timeline.value.headTxid && !lookupBusy.value) void lookup()
 })
-watch(lookupInput, () => {
+
+function clearLookupEvidence() {
   if (lookedUp.value) {
     if (proofResult.value?.receipt === lookedUp.value) resetProof()
     lookedUp.value = undefined
   }
+  pendingAdmission.value = undefined
   timeline.value = undefined
+  lookupStale.value = false
+}
+
+function cancelLookup() {
+  lookupRevision++
+  clearTimeout(lookupTimer)
+  lookupController?.abort()
+  lookupController = undefined
+  lookupBusy.value = false
+}
+
+watch(lookupInput, () => {
+  cancelLookup()
+  clearLookupEvidence()
   lookupMessage.value = ''
   lookupFailed.value = false
 }, { flush: 'sync' })
-onBeforeUnmount(() => { lookupRevision++ })
+onBeforeUnmount(cancelLookup)
 watch([wallet, table.owner], ([active, owner], [previous, oldOwner]) => {
   if (active && !previous && owner && owner === oldOwner && !personal.value && lookupPanel.value?.open) {
     if (lookupBusy.value || lookupMessage.value) {
-      lookupBusy.value = false
+      cancelLookup()
       void lookup()
     }
     return
   }
-  lookupRevision++
+  cancelLookup()
+  clearLookupEvidence()
   lookupInput.value = lookupMessage.value = copied.value = ''
-  lookupBusy.value = lookupFailed.value = false
-  lookedUp.value = undefined
+  lookupFailed.value = false
   resetProof()
-  timeline.value = undefined
 })
 
+watch(() => router.currentRoute.value.fullPath, () => cancelLookup())
+watch(() => router.currentRoute.value.path, () => {
+  clearLookupEvidence()
+  lookupInput.value = lookupMessage.value = ''
+  lookupFailed.value = false
+})
 watch(() => router.currentRoute.value.hash, async hash => {
   const match = /^#receipt\/([a-f0-9]{64})$/i.exec(hash)
   if (!match) return
@@ -677,8 +703,7 @@ function viewReceipt() {
 
 async function inspectOrder(orderTxid: string) {
   if (!lookupPanel.value || !/^[a-f0-9]{64}$/.test(orderTxid)) return
-  lookupRevision++
-  lookupBusy.value = false
+  cancelLookup()
   personal.value = false
   lookupInput.value = orderTxid
   lookupPanel.value.open = true
@@ -688,52 +713,98 @@ async function inspectOrder(orderTxid: string) {
   await result
 }
 
-async function lookup() {
+async function lookup(attempt = 0) {
   if (lookupBusy.value) return
+  clearTimeout(lookupTimer)
   const revision = ++lookupRevision
-  pendingAdmission.value = undefined
-  resetProof()
-  lookupBusy.value = true
-  timeline.value = undefined
-  lookupMessage.value = ''
-  lookupFailed.value = false
-  lookedUp.value = undefined
-  const path = router.currentRoute.value.path
+  const path = router.currentRoute.value.fullPath
   const orderTxid = lookupInput.value.trim().toLowerCase()
-  const isCurrent = () => revision === lookupRevision && path === router.currentRoute.value.path &&
+  const connected = wallet.value
+  const owner = table.owner.value
+  const controller = connected ? undefined : new AbortController()
+  lookupController = controller
+  const previous = !connected && timeline.value && roundProof.value === 'verified' && pendingAdmission.value?.orderTxid === orderTxid
+    ? { admission: pendingAdmission.value, timeline: timeline.value } : undefined
+  if (!previous) {
+    clearLookupEvidence()
+    lookupMessage.value = ''
+  }
+  lookupBusy.value = true
+  lookupFailed.value = false
+  const isCurrent = () => revision === lookupRevision && path === router.currentRoute.value.fullPath &&
+    wallet.value === connected && table.owner.value === owner &&
     orderTxid === lookupInput.value.trim().toLowerCase()
-  let rechecking = false
+  const retryGuest = () => {
+    if (connected || !inspecting.value || document.hidden || attempt >= receiptRetryDelays.length) return
+    lookupTimer = setTimeout(() => {
+      if (isCurrent() && inspecting.value && !document.hidden) void lookup(attempt + 1)
+    }, receiptRetryDelays[attempt])
+  }
+  const agrees = (details: Pick<BeaconAdmission, 'round' | 'stakeSats' | 'code' | 'slot'>) => !previous ||
+    (details.round === previous.admission.round && details.stakeSats === previous.admission.stakeSats &&
+      details.code === previous.admission.code && details.slot === previous.admission.slot)
   try {
-    const connected = wallet.value
     const head = status.value?.poolHead
-    let result = await lookupBeaconReceipt(orderTxid, connected)
+    let result = await lookupBeaconReceipt(orderTxid, connected, controller?.signal)
     if (!isCurrent()) return
     const latest = status.value?.poolHead
-    // The head watcher has no timeline to refresh while a lookup is in flight.
     if (inspecting.value && latest && latest !== head && result.status === 'pending' &&
       result.timeline?.headTxid !== latest) {
-      rechecking = true
-      result = await lookupBeaconReceipt(orderTxid, connected)
+      result = await lookupBeaconReceipt(orderTxid, connected, controller?.signal)
       if (!isCurrent() || !inspecting.value) return
     }
     if (result.status === 'settled') {
+      if (!agrees(result.receipt)) throw new Error('The receipt conflicts with the earlier wager details.')
+      clearLookupEvidence()
       lookedUp.value = result.receipt
       if (connected) showSettlement(result.receipt, result.evidence)
       lookupMessage.value = connected ? 'Indexed settlement verified.' : 'Draw verified. Open the receipt to check settlement.'
-    } else if (result.status === 'pending' && result.admission?.orderTxid === orderTxid) {
-      pendingAdmission.value = result.admission
-      timeline.value = result.timeline
-      lookupMessage.value = 'Awaiting settlement · ' + admissionLabel(result.admission) +
-        (connected ? '' : ' (reported by the pool)')
+    } else if (result.status === 'pending') {
+      if (result.admission && !agrees(result.admission)) throw new Error('The pool reported conflicting wager details.')
+      const observed = result.timeline
+      if (previous && observed && (['orderedAt', 'admittedAt'] as const).some(field =>
+        previous.timeline[field] !== null && observed[field] !== null && previous.timeline[field] !== observed[field])) {
+        throw new Error('The pool reported conflicting wager times.')
+      }
+      if (previous && !observed) {
+        lookupStale.value = true
+        lookupMessage.value = 'The latest report has no wager details. Showing the last verified draw.'
+        retryGuest()
+      } else if (result.admission) {
+        lookupStale.value = false
+        pendingAdmission.value = result.admission
+        timeline.value = observed && previous ? {
+          ...observed,
+          orderedAt: observed.orderedAt ?? previous.timeline.orderedAt,
+          admittedAt: observed.admittedAt ?? previous.timeline.admittedAt,
+        } : observed
+        lookupMessage.value = 'Awaiting settlement · ' + admissionLabel(result.admission) +
+          (connected ? '' : ' (reported by the pool)')
+      } else {
+        clearLookupEvidence()
+        lookupMessage.value = 'No settled receipt is indexed for this ID yet.'
+      }
     } else {
-      lookupMessage.value = result.status === 'refunded' ? 'A stake refund was reported for this wager.' : 'No settled receipt is indexed for this ID yet.'
+      if (previous) throw new Error('The reported refund conflicts with the earlier admission.')
+      clearLookupEvidence()
+      lookupMessage.value = 'A stake refund was reported for this wager.'
     }
   } catch (error) {
-    if (!isCurrent() || (rechecking && !inspecting.value)) return
+    if (!isCurrent()) return
     lookupFailed.value = true
-    lookupMessage.value = error instanceof Error ? error.message : 'Receipt lookup failed. Try again shortly.'
+    if (error instanceof ReceiptLookupUnavailable) {
+      lookupStale.value = !!previous
+      lookupMessage.value = previous ? 'Receipt lookup is unavailable. Showing the last verified draw.' : error.message
+      retryGuest()
+    } else {
+      clearLookupEvidence()
+      lookupMessage.value = error instanceof Error ? error.message : 'Receipt lookup failed. Try again shortly.'
+    }
   } finally {
-    if (revision === lookupRevision) lookupBusy.value = false
+    if (revision === lookupRevision) {
+      lookupController = undefined
+      lookupBusy.value = false
+    }
   }
 }
 

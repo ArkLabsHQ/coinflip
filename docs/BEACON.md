@@ -213,6 +213,8 @@ After admission, the browser checks the index independently of settlement assist
 
 During active play or a manual resume, the browser can advance the queue directly through Arkade. Tabs on the same origin use a Web Lock for each vault and share a 3.5-second scan interval when browser storage is available. Each pending wager continues checking its own indexed outcome and can request its own refund. The original vault in the saved wager determines which queue to advance, including during a casino API outage. Separate browser profiles and the server keeper can still scan independently.
 
+A guest checking a pending receipt keeps the verified draw in view during a brief gateway outage. The browser retries the read twice and discards late replies if the ticket or pool changes. The draw alone cannot establish settlement or authorize another wager.
+
 An unfilled ticket can also be returned directly with `refundExpiredBeaconOrder(client, descriptor, orderTxid)` after its deadline. This returns the full stake to the ticket's original payout script without spending the vault.
 
 ### When a pool cannot verify Quicknet
@@ -229,7 +231,11 @@ If another keeper or a player settles the batch, this keeper can see an idle vau
 
 A browser that saw the rejection independently repeats the history check before recommending a pool on the same operator and network. Each affected vault must recover separately. Disappearing from the pool list or returning a different error cannot lift the warning.
 
-On a checked vault, an unsupported proof during admission leaves the tickets outside the vault. New funding pauses. The keeper can retry existing eligible tickets and process expired refunds even when a full batch fails. A successful checked admission or settlement clears this hold. When no eligible tickets remain, the admin console can verify a fresh check and resume that pool. The check must have been funded after the most recent rejection and after the keeper restored the hold. The server rechecks the idle vault, remaining lifetime, pending renewals and hold before resuming. This cannot reopen an original recovery-only vault.
+On a checked vault, an unsupported proof during admission leaves the tickets outside the vault. New funding pauses. The keeper can retry existing eligible tickets and process expired refunds even when a full batch fails. The keeper persists the time of the rejection, so it can also recognize a later batch completed by another keeper while it was offline.
+
+To reopen automatically, the keeper must see the vault idle and verify the latest settled batch from indexed history. The original checked admission must be strictly later than the rejection. A renewal of an older batch, a timestamp equal to the rejection or an admission without a settlement cannot reopen the pool. The keeper verifies the admission program, ticket checkpoints, Quicknet proof, payouts and vault continuation. It saves the receipts before clearing only the matching hold. An open browser tab checks the same history before recommending the vault again. A hold without a recorded rejection time needs a manual check.
+
+When no eligible tickets remain, the admin console can verify a fresh check and resume that pool. The check must have been funded after the most recent rejection and after the keeper restored the hold. The server rechecks the idle vault, remaining lifetime, pending renewals and hold before resuming. This cannot reopen an original recovery-only vault.
 
 For a manual resumption, the server replaces the admission hold with an `admissionRecovery` record in the same SQLite row. It includes the public compatibility check outpoint, the rejection cutoff, the indexed funding time and the resumption time in milliseconds. A new rejection replaces this record. The update cannot clear a row that identifies a rejected batch.
 

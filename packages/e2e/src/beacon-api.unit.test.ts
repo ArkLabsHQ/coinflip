@@ -4,7 +4,7 @@ import request from 'supertest'
 import { QUICKNET, timeOfRound } from '@arkade-os/spellbook/quicknet'
 import { arkade, type Wallet } from '@arkade-os/sdk'
 import type { PoolGameDescriptor, PoolGameSnapshot } from 'arkade-coinflip'
-import { executeBeaconStep, recoverIndexedBeaconBatch, recoverBeaconReceipt, refundNextBeaconOrder, type FlipReceipt } from 'arkade-coinflip/dist/beacon-vault.js'
+import { executeBeaconStep, recoverCheckedAdmission, recoverIndexedBeaconBatch, recoverBeaconReceipt, refundNextBeaconOrder, type FlipReceipt } from 'arkade-coinflip/dist/beacon-vault.js'
 import { registerBeaconRenewals } from 'arkade-coinflip/dist/beacon-executor.js'
 import { assertRecentQuicknetCheck } from 'arkade-coinflip/dist/quicknet-check.js'
 import { readPoolActivity } from 'arkade-coinflip/dist/pool-activity.js'
@@ -19,6 +19,7 @@ jest.mock('arkade-coinflip/dist/beacon-vault.js', () => ({
   ...jest.requireActual('arkade-coinflip/dist/beacon-vault.js'),
   executeBeaconStep: jest.fn(),
   recoverIndexedBeaconBatch: jest.fn(),
+  recoverCheckedAdmission: jest.fn(),
   recoverBeaconReceipt: jest.fn(),
   refundNextBeaconOrder: jest.fn(),
 }))
@@ -406,7 +407,8 @@ describe('Beacon server lifecycle', () => {
     })
   })
 
-  it('pauses only the rejecting guarded vault across restarts and clears it on a checked admission', async () => {
+  it('keeps an admission hold through restart and accepted submission until the indexed draw settles', async () => {
+    const clock = jest.spyOn(Date, 'now').mockReturnValue(50_000)
     await pool.beginBootstrap(setup)
     await pool.finishBootstrap(descriptor)
     const observe = (proof: 'accepted' | 'rejected') => jest.mocked(executeBeaconStep)
@@ -422,12 +424,13 @@ describe('Beacon server lifecycle', () => {
     expect(await beacon.state()).toMatchObject(paused)
     expect(await receipts.admissionHeld(descriptor.controlAssetId)).toBe(true)
     expect(await receipts.admissionHeld(descriptor.shareAssetId)).toBe(false)
+    clock.mockReturnValue(60_000)
     beacon.stop()
     serve()
     adapter.read.mockResolvedValue({ ...snapshot, outpoint: { txid: '22'.repeat(32), vout: 0 } })
     for (const [server, path] of [[publicApi, '/api/beacon'], [app, '/api/admin/beacon']] as const) {
       await request(server).get(path).expect(200).expect(({ body }) => {
-        expect(body).toMatchObject(paused)
+        expect(body).toMatchObject({ ...paused, admissionRejectedAt: 50_000 })
         expect(body).not.toHaveProperty('settlementIssue')
       })
     }
@@ -436,8 +439,64 @@ describe('Beacon server lifecycle', () => {
     expect(await beacon.state()).toMatchObject(paused)
     observe('accepted')
     await beacon.tick()
+    expect(await receipts.admissionHeld(descriptor.controlAssetId)).toBe(true)
+    const recover = jest.mocked(recoverCheckedAdmission).mockResolvedValueOnce([receipt])
+    jest.mocked(executeBeaconStep).mockImplementationOnce(async (_client, _descriptor, options) => {
+      options?.onIdle?.(snapshot)
+      return { action: 'waiting' }
+    })
+    await beacon.tick()
+    expect(recover).toHaveBeenLastCalledWith(expect.anything(), descriptor, snapshot, 50_000)
+    expect(await receipts.receipt(receipt.orderTxid)).toEqual(receipt)
     expect(await receipts.admissionHeld(descriptor.controlAssetId)).toBe(false)
     expect(await beacon.state()).not.toHaveProperty('admissionPause', expect.anything())
+  })
+
+  it('replays another keeper’s completed batch after restart and retries failed receipt persistence', async () => {
+    const clock = jest.spyOn(Date, 'now').mockReturnValue(100_000)
+    await pool.beginBootstrap(setup)
+    await pool.finishBootstrap(descriptor)
+    const id = descriptor.controlAssetId
+    const step = jest.mocked(executeBeaconStep)
+    step.mockImplementationOnce(async (_client, _descriptor, options) => {
+      options?.onAdmissionProof?.('rejected')
+      return { action: 'waiting' }
+    })
+    await beacon.tick()
+    clock.mockReturnValue(200_000)
+    beacon.stop()
+    serve()
+    const recover = jest.mocked(recoverCheckedAdmission)
+    const idle = async (txid: string) => {
+      step.mockImplementationOnce(async (_client, _descriptor, options) => {
+        options?.onIdle?.({ ...snapshot, outpoint: { txid, vout: 0 } })
+        return { action: 'waiting' }
+      })
+      await beacon.tick()
+    }
+    recover.mockResolvedValueOnce(undefined)
+    await idle(snapshot.outpoint.txid)
+    await idle(snapshot.outpoint.txid)
+    expect(recover).toHaveBeenCalledTimes(1)
+    clock.mockReturnValue(260_000)
+    recover.mockResolvedValueOnce(undefined)
+    await idle(snapshot.outpoint.txid)
+    expect(recover).toHaveBeenCalledTimes(2)
+    expect(await receipts.admissionHeld(id)).toBe(true)
+    recover.mockResolvedValueOnce([receipt]).mockResolvedValueOnce([receipt])
+    jest.spyOn(receipts, 'save').mockRejectedValueOnce(new Error('disk full'))
+    await expect(idle(receipt.txid)).rejects.toThrow('disk full')
+    expect(await receipts.admissionHeld(id)).toBe(true)
+    expect(await receipts.receipt(receipt.orderTxid)).toBeUndefined()
+    clock.mockReturnValue(265_001)
+    await idle(receipt.txid)
+    expect(recover).toHaveBeenLastCalledWith(expect.anything(), descriptor,
+      expect.objectContaining({ outpoint: { txid: receipt.txid, vout: 0 } }), 100_000)
+    expect(await receipts.admissionHeld(id)).toBe(false)
+    expect(await receipts.receipt(receipt.orderTxid)).toEqual(receipt)
+    beacon.stop()
+    serve()
+    expect((await beacon.state()).status).toBe('ready')
   })
 
   it('requires all local histories and a check newer than every operator rejection, even after restart', async () => {

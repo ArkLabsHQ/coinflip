@@ -327,11 +327,32 @@ async function receipts(client: Client, descriptor: PoolGameDescriptor, head: Po
 /** Recover every ticket when a different keeper settled a rejected batch, including through renewals. */
 export async function recoverIndexedBeaconBatch(client: Client, descriptor: PoolGameDescriptor,
   snapshot: PoolGameSnapshot, failed: { txid: string; round: number }): Promise<FlipReceipt[] | undefined> {
-  const sources = await settledBatchSources(client, descriptor, snapshot, failed)
+  return replaySettledBatch(client, descriptor, snapshot, failed)
+}
+
+/** A checked admission can resolve an earlier admission refusal only after its draw settles. */
+export async function recoverCheckedAdmission(client: Client, descriptor: PoolGameDescriptor,
+  snapshot: PoolGameSnapshot, rejectedAtMs: number): Promise<FlipReceipt[] | undefined> {
+  if (descriptor.beacon.admissionProof !== 1 || !Number.isSafeInteger(rejectedAtMs) ||
+      rejectedAtMs <= 0 || rejectedAtMs >= Date.now()) return
+  return replaySettledBatch(client, descriptor, snapshot, { admittedAfter: rejectedAtMs })
+}
+
+async function replaySettledBatch(client: Client, descriptor: PoolGameDescriptor, snapshot: PoolGameSnapshot,
+  target: { txid: string; round: number } | { admittedAfter: number }) {
+  const sources = await settledBatchSources(client, descriptor, snapshot, target)
   if (!sources) return
-  const { admission, head, settlement, read } = sources
-  const position = poolGamePositionFromSource(createPoolGameVault(client, descriptor), descriptor, { txid: head.id, vout: 0 }, head)
-  if (!position.state.batch || position.state.batch.round !== failed.round) return
+  const { admission, head, settlement, read, round, admittedAt } = sources
+  const vault = createPoolGameVault(client, descriptor)
+  const position = poolGamePositionFromSource(vault, descriptor, { txid: head.id, vout: 0 }, head)
+  if (!position.state.batch || position.state.batch.round !== round) return
+  if ('admittedAfter' in target) {
+    const draw = timeOfRound(round) * 1000
+    const entries = Extension.fromTx(admission).getEmulatorPacket()?.entries.filter(entry => entry.vin === 0)
+    const script = vault.unlock.admit({ arkadeScript: [round] }).fn.arkadeScript
+    if (admittedAt < draw - 12_000 || admittedAt >= draw || !script || entries?.length !== 1 ||
+        hex.encode(entries[0].script) !== hex.encode(script)) return
+  }
   const count = decodeBeaconBatch(hex.decode(position.state.batch.ticketsHex), MAX_BATCH).length
   if (!count || admission.inputsLength !== count + 1 || settlement.inputsLength !== 1) return
   const checkpoints = await readCheckpoints(admission, count, read)

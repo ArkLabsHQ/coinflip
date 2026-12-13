@@ -36,20 +36,27 @@ export async function withCurrentPoolHistory<T>(client: arkade.Arkade, descripto
 }
 
 export async function settledBatchSources(client: arkade.Arkade, descriptor: PoolGameDescriptor,
-  snapshot: PoolGameSnapshot, failed: { txid: string; round: number }) {
+  snapshot: PoolGameSnapshot, target: { txid: string; round: number } | { admittedAfter: number }) {
   if (snapshot.phase !== 'idle') return
-  const { points } = await poolHistory(client, descriptor, snapshot, { requireCurrent: true })
-  const at = points.findIndex(p => p.txid === failed.txid && p.phase === 'funded' && p.batch?.round === failed.round)
+  const { points, chain, read } = await poolHistory(client, descriptor, snapshot, { requireCurrent: true })
+  let at = points.length - 1
+  if ('txid' in target) at = points.findIndex(p => p.txid === target.txid && p.phase === 'funded' && p.batch?.round === target.round)
+  else while (at >= 0 && points[at].phase !== 'funded') at--
   if (at < 0) return
   let first = at, last = at
   while (points[first - 1]?.phase === 'funded') first--
   while (points[last + 1]?.phase === 'funded') last++
   if (!first || points[last + 1]?.phase !== 'idle') return
-  const read = createPoolTransactionReader(client.indexer!)
+  const round = points[first].batch?.round
+  if (!round) return
+  // A renewal has a new creation date even though the same tickets remain admitted.
+  const admittedAt = chain[first].createdAt?.getTime()
+  if ('admittedAfter' in target && (!Number.isSafeInteger(admittedAt) ||
+      admittedAt <= target.admittedAfter || admittedAt > Date.now())) return
   const ids = [points[last].txid, points[last + 1].txid]
   if (first !== last) ids.push(points[first].txid)
   const [head, settlement, admission = head] = await read.requireAll(ids)
-  return { admission, head, settlement, read }
+  return { admission, head, settlement, read, round, admittedAt }
 }
 
 async function poolHistory(client: arkade.Arkade, descriptor: PoolGameDescriptor, snapshot: PoolGameSnapshot,
@@ -150,7 +157,7 @@ async function poolHistory(client: arkade.Arkade, descriptor: PoolGameDescriptor
       round: (points[index].batch ?? points[index - 1]?.batch)?.round,
     })),
   }
-  return { report, points }
+  return { report, points, chain, read }
 }
 
 export interface PoolShareLot { txid: string; vout: number; shares: bigint }

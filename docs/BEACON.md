@@ -415,6 +415,36 @@ When the signer exports OpenTelemetry logs, inspect the matching warning’s `er
 
 The inspected arkd implementation attaches its own forwarded transaction to a rejection. The signer sends back only the inner error message. The configured v0.9.28 signer logged the outer error with the transaction ID in an isolated replay. Other builds can log less detail. A matching transaction in the response establishes which candidate arkd sent. It cannot identify a signer process or establish what binary it ran.
 
+### Compare a signer warning offline
+
+If you have the operator's private JSON export from `enclave log --json`,
+run the comparison locally. Use a single export covering the audit interval.
+Keep raw logs and signer requests on the operator's machine. Limit the input
+to 10,000 entries and 8 MiB.
+
+```sh
+node scripts/compare-signer-warning.mjs audit.json < signer-log.json
+```
+
+The check requires a current matched rejection in the audit. It compares
+the v0.9.28 signer’s exact application warning, candidate transaction ID,
+input, script, instruction, byte position and failure reason. It reads UTC
+RFC3339Nano timestamps and includes both endpoint milliseconds of
+`originalTicket.rejection.logLookup`. It applies no clock adjustment.
+
+| Exit | Interpretation |
+| --- | --- |
+| 0 | One candidate in this export. The result can include the timestamp and a reported version label. |
+| 2 | No matching warning or multiple matches. `outsideWindow` counts exact warnings for this transaction outside the interval. |
+| 1 | Invalid audit, malformed export or input outside the bounds. |
+
+Retries reuse the same transaction. An incomplete export, clock skew, a
+different log format or a signer without that warning can prevent a match.
+The command neither infers a serving peer nor authorizes restart. Even one
+candidate requires independent request correlation and measurement checks.
+The [bounded model](../spec/tla/README.md#distinguish-signer-warnings-from-serving-evidence)
+covers ambiguous, unrelated and delayed warnings.
+
 ### Correlate the serving verifier
 
 1. Use the audit's UTC interval and Cloudflare Ray ID, when present, to locate the arkd instance that handled `/ark.v1.ArkService/SubmitTx`. Follow its outgoing `/signer.v1.SignerService/SignOffchainTx` call to the actual peer. Match the signer warning by candidate transaction ID and time, or correlate the signer call through a shared trace. The same candidate can be retried, so retain the request window and destination.

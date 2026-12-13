@@ -19,11 +19,14 @@ export function describeSpend(tx) {
   return { txid: tx.id, spends: hex.encode(txid), spendPathSha256: hash(JSON.stringify(path)) }
 }
 
-function inspect(raw, expected) {
+function requireReconstruction(expected) {
   if (expected?.identical !== true || expected.rebuilt !== expected.observed || !digest(expected.observed) ||
       !digest(expected.spendPathSha256) || !digest(expected.txid) || !digest(expected.spends)) {
     throw Error('Incomplete audit')
   }
+}
+
+function inspect(raw, expected) {
   if (typeof raw !== 'string' || raw.length > 262144) throw Error('Invalid PSBT')
   const bytes = base64.decode(raw)
   const spend = describeSpend(Transaction.fromPSBT(bytes))
@@ -34,9 +37,7 @@ function inspect(raw, expected) {
   }
 }
 
-// Input is one protobuf-JSON SignOffchainTxRequest from an operator-controlled
-// capture. Do not mix the public arkd error (Ark PSBT only) with local inputs.
-export function compareSignerRequest(audit, request) {
+export function verifiedRejection(audit) {
   const ticket = audit.originalTicket
   const { rejection, renewal, headTxid } = ticket
   const { submission, candidateTxid } = rejection
@@ -48,6 +49,16 @@ export function compareSignerRequest(audit, request) {
       submission.ark.txid !== candidateTxid || submission.ark.spends !== submission.checkpoint.txid ||
       submission.checkpoint.spends !== headTxid || !Number.isSafeInteger(renewal.expiresAt) ||
       renewal.expiresAt <= 0 || renewal.expiresAt % 1000) throw Error('Missing verified pending settlement')
+  requireReconstruction(submission.ark)
+  requireReconstruction(submission.checkpoint)
+  return rejection
+}
+
+// Input is one protobuf-JSON SignOffchainTxRequest from an operator-controlled
+// capture. Do not mix the public arkd error (Ark PSBT only) with local inputs.
+export function compareSignerRequest(audit, request) {
+  const { submission } = verifiedRejection(audit)
+  const { headTxid, renewal } = audit.originalTicket
   if (!Array.isArray(request.checkpointTxs) || request.checkpointTxs.length !== 1 ||
       !Array.isArray(request.vtxos) || request.vtxos.length !== 1) throw Error('Invalid signer request')
   const [vtxo] = request.vtxos

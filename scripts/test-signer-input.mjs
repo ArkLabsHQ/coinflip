@@ -1,4 +1,10 @@
 import assert from 'node:assert/strict'
+import { spawnSync } from 'node:child_process'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { compareSignerWarnings } from './signer-warning.mjs'
 import { createHash } from 'node:crypto'
 import { test } from 'node:test'
 import { DefaultVtxo, SingleKey, Transaction } from '@arkade-os/sdk'
@@ -73,4 +79,80 @@ test('requires a complete fresh reconstruction, never a partial input or stored 
   const mismatch = structuredClone(audit)
   mismatch.originalTicket.rejection.submission.ark.identical = false
   assert.throws(() => compareSignerRequest(mismatch, request))
+})
+
+const windowed = structuredClone(audit)
+const lookup = windowed.originalTicket.rejection.logLookup = {
+  key: 'ark_txid=' + ark.id, from: '2026-12-13T12:15:07.569Z', to: '2026-12-13T12:15:12.355Z',
+}
+const warning = {
+  id: 'private-id', source: 'app', timestamp: '2026-12-13T12:15:09.634500123Z',
+  level: 'warn', message: 'emulator rejected the request',
+  attributes: {
+    'log.kind': 'app', logger: 'arkd.signer', 'service.version': 'v0.9.28', trace_id: 'private-trace',
+    error: 'emulate offchain tx ' + lookup.key +
+      ': input 0: failed to execute arkade script: script=1 opcode=OP_CHECKSIGFROMSTACK position=425: unsupported pubkey scheme',
+  },
+}
+const field = change => ({ ...warning, attributes: { ...warning.attributes, ...change } })
+const stamp = timestamp => ({ ...warning, timestamp })
+
+test('matches one supervisor warning to the current attempt without reporting a serving peer', () => {
+  const compared = compareSignerWarnings(windowed, [stamp('2026-12-13T12:15:07.568999999Z'), warning,
+    stamp('2026-12-13T12:15:12.356Z')])
+  assert.deepEqual(compared, {
+    result: 'one-candidate', matchingWarnings: 1, outsideWindow: 2, servingPeerVerified: false,
+    observedAt: warning.timestamp, reportedVersion: 'v0.9.28',
+  })
+  for (const ts of [lookup.from, lookup.to, '2026-12-13T12:15:12.355999999Z', '2026-12-13T12:15:08Z']) {
+    assert.equal(compareSignerWarnings(windowed, [stamp(ts)]).result, 'one-candidate')
+  }
+  assert.equal(compareSignerWarnings(windowed, [field({ 'service.version': 'private version' })]).reportedVersion, undefined)
+})
+
+test('does not count the public inner error, another input, opcode, process or adjacent retry', () => {
+  const text = warning.attributes.error
+  for (const entry of [
+    { ...warning, level: 'info' }, { ...warning, source: 'supervisor' }, { ...warning, message: 'not the rejection' },
+    field({ logger: 'arkd' }), field({ 'log.kind': 'trace' }), field({ error: text.slice(text.indexOf('input 0')) }),
+    field({ error: text.replace(ark.id, source) }), field({ error: text.replace('425', '222') }),
+    field({ error: text.replace('input 0', 'input 1') }), field({ error: text.replace('script=1', 'script=0') }),
+    field({ error: text.replace('OP_CHECKSIGFROMSTACK', 'OP_CHECKSIG') }),
+    field({ error: text.replace('unsupported pubkey scheme', 'signature verification failed') }),
+    field({ error: text + ' private-detail' }), stamp('2026-12-13T12:15:31.972Z'),
+  ]) assert.equal(compareSignerWarnings(windowed, [entry]).result, 'no-match')
+  assert.deepEqual(compareSignerWarnings(windowed, [warning, warning]), {
+    result: 'ambiguous', matchingWarnings: 2, outsideWindow: 0, servingPeerVerified: false,
+  })
+})
+
+test('rejects broken audit bindings and malformed warning exports', () => {
+  for (const change of [
+    { logLookup: undefined }, { logLookup: { ...lookup, key: 'ark_txid=' + source } },
+    { logLookup: { ...lookup, from: lookup.to, to: lookup.from } }, { logLookup: { ...lookup, from: 'bad' } },
+    { operatorEvidence: 'unverified' }, { submission: { ...audit.originalTicket.rejection.submission, checkpoint: {} } },
+    { failedCheck: { ...audit.originalTicket.rejection.failedCheck, position: '425' } },
+  ]) {
+    const changed = structuredClone(windowed)
+    Object.assign(changed.originalTicket.rejection, change)
+    assert.throws(() => compareSignerWarnings(changed, [warning]))
+  }
+  for (const batch of [null, {}, [null], Array(10001).fill(warning), [stamp('2026-02-31T12:15:08Z')], [warning, stamp('invalid')]]) {
+    assert.throws(() => compareSignerWarnings(windowed, batch))
+  }
+})
+
+test('the offline warning CLI returns distinct statuses and never prints untrusted fields', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'signer-warning-'))
+  const file = join(dir, 'audit.json')
+  try {
+    writeFileSync(file, JSON.stringify(windowed))
+    for (const [input, status] of [[JSON.stringify([warning]), 0], [JSON.stringify([warning, warning]), 2],
+      ['[]', 2], ['{"private-incomplete":', 1], ['private'.repeat(1200000), 1]]) {
+      const result = spawnSync(process.execPath, [fileURLToPath(new URL('./compare-signer-warning.mjs', import.meta.url)), file],
+        { input, encoding: 'utf8' })
+      assert.equal(result.status, status)
+      assert.doesNotMatch(result.stdout + result.stderr, /private|ark_txid|OP_CHECKSIGFROMSTACK|trace_id/)
+    }
+  } finally { rmSync(dir, { recursive: true, force: true }) }
 })

@@ -20,6 +20,8 @@ Run `npm run test:models` with Node 22+ and Java 21. It runs the same checks as 
 | [ProofResume](ProofResume.tla) | 581,416 | Separate keeper restart from lazy hold loading. Check freshness and operator history across two vaults before manually resuming. |
 | [AuditWindow](AuditWindow.tla) | 2,064 | Reject a restart audit spanning a registry restart, an incomplete history or an outdated compatibility check. |
 | [ProofHistory](ProofHistory.tla) | 694 | Keep matched diagnostic evidence separate from the current attempt, the admission hold and renewal. Recheck the exact funded output after restart. |
+| [RenewalGeneration](RenewalGeneration.tla) | 11 | A stale confirmation cannot release a newer renewal of the same coins. |
+| [SignerWarning](SignerWarning.tla) | 20 | Report a single matching warning without treating it as proof of the serving peer. |
 | [RenewalWindow](RenewalWindow.tla) | 345 | Executor handoff, unresolved registration, keeper priority and a conflicting renewal under a time-based expiry. |
 | [PoolRenewal](PoolRenewal.tla) | 70 | Journal persistence, sponsor hold and competing claims on the same head. |
 | [ReceiptRead](ReceiptRead.tla) | 532 | Preserve verified guest receipt evidence across failed and superseded reads. Return within the retry budget and keep a healthy lookup independent of one stalled order. |
@@ -398,6 +400,65 @@ node <tla-model>/scripts/tla.mjs check spec/tla/FinalizationCleanup --coverage
 node <tla-model>/scripts/tla.mjs trace spec/tla/FinalizationCleanup --cfg FinalizationCleanup_OldGuard.cfg
 node <tla-model>/scripts/tla.mjs sim spec/tla/FinalizationCleanup --cfg FinalizationCleanup_Sim.cfg --num 20000 --depth 100 --seed 34757129
 ```
+
+## Reuse a coin after an abandoned renewal
+
+[RenewalGeneration](RenewalGeneration.tla) follows a share coin and its
+sponsor through two reviews using the same inputs. `owned` is the wallet's
+actual reservation. `cached` identifies the handle remembered by the library.
+
+```mermaid
+stateDiagram-v2
+  [*] --> Unknown: Registration reply lost
+  Unknown --> Unknown: Check status
+  Unknown --> Retired: Terminal record and owner release
+  Retired --> Draft: Review the same coins
+  Draft --> Saved: Save a new signed proof
+  Saved --> Unknown: Register
+  Draft --> Done: Abort before registration
+  Saved --> Done: Abort before registration
+```
+
+- **Retire** assumes a correct terminal decision. A timeout alone cannot
+  release a reservation. The [browser](../../src/services/fundedPoolInputRenewal.ts)
+  remembers successful registration marker writes through a missing read.
+- **Review** must acquire a new exclusive SDK reservation. **Save** binds
+  it to the digest of the signed proof in [pool-input-renewal.ts](../../packages/lib/src/pool-input-renewal.ts).
+  A delayed confirmation (**Late**) must match that digest. **Abort** checks
+  the in-memory handle before clearing a reservation. Repeating the same
+  restore preserves the original handle.
+- Weak fairness of review assumes a willing caller and an available SDK.
+  It permits a new review after retirement. The model cannot force an
+  operator response or a terminal decision. Six mutations remove the fresh
+  handle, proof or draft check, treat uncertainty as release, strand a draft
+  or withhold review. [Unit regressions](../../packages/e2e/src/pool-input-renewal.unit.test.ts)
+  and the [funded test](../../packages/e2e/src/beacon-input-renewal.test.ts)
+  exercise signed proofs and same-input reuse.
+
+## Distinguish signer warnings from serving evidence
+
+[SignerWarning](SignerWarning.tla) scans up to three records. Each **Observe**
+classifies an exact warning, a different source, a different transaction,
+a different script failure or a different attempt. **Finish** can report
+one candidate only when exactly one record matches.
+
+```mermaid
+stateDiagram-v2
+  [*] --> Scan: Verified pending audit
+  Scan --> Scan: Inspect a warning
+  Scan --> None: No match
+  Scan --> Candidate: Exactly one match
+  Scan --> Ambiguous: Repeated matches
+```
+
+[The offline comparison](../../scripts/signer-warning.mjs) implements this
+decision. The model assumes a finite parsed export and fair completion of
+the scan. It makes no claim about completeness, clock synchronization,
+authenticity of logs, measurement of a process or admission. Seven mutations
+ignore one of the four match dimensions, accept duplicates, treat a match as
+proof of the serving peer or remove the finish step's fairness.
+[The parser and CLI tests](../../scripts/test-signer-input.mjs) also cover
+malformed records, endpoint timestamps, output privacy and bounded input.
 
 ## Check a consistent restart window
 

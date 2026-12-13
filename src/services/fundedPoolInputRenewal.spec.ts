@@ -135,6 +135,23 @@ describe('reviewed wallet input renewal', () => {
     await expect(f.service.confirm(quote)).rejects.toThrow('proof storage failed')
     expect(f.sign).toHaveBeenCalledOnce(); expect(f.registerIntent).not.toHaveBeenCalled(); expect(f.releases[0]).toHaveBeenCalledOnce()
   })
+  it('does not release after a lost registration response and an empty journal read', async () => {
+    const f = await fixture(), quote = await f.service.prepare()
+    const original = IDBObjectStore.prototype.getAll
+    f.registerIntent.mockImplementationOnce(async () => {
+      vi.spyOn(IDBObjectStore.prototype, 'getAll').mockImplementationOnce(function (this: IDBObjectStore) {
+        return original.call(this, 'unrelated-record')
+      })
+      throw new Error('registration response lost')
+    })
+    await expect(f.service.confirm(quote)).rejects.toThrow('registration response lost')
+    expect(f.releases[0]).not.toHaveBeenCalled()
+    expect(f.states.at(-1)?.status).toBe('recovery')
+    await f.service.refresh()
+    expect(f.states.at(-1)?.status).toBe('recovery')
+    expect(f.registerIntent).toHaveBeenCalledOnce()
+  })
+
   it('retains a lost registration response through restart and never signs from refresh', async () => {
     const f = await fixture(), quote = await f.service.prepare(); f.registerIntent.mockRejectedValueOnce(new Error('response lost'))
     await expect(f.service.confirm(quote)).rejects.toThrow('response lost'); f.service.dispose()

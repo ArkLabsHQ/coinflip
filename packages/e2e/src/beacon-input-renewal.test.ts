@@ -7,7 +7,7 @@ import { base64, hex } from '@scure/base'
 import { ArkAddress, Estimator, Extension, RestOperatorProvider, SettlementEventType, SingleKey, Transaction, toOffchainInputFeeParams,
   type NormalizedExtendedVirtualCoin, type Wallet } from '@arkade-os/sdk'
 import { bootstrapPool, readPoolState, type PoolBootstrapJournal } from 'arkade-coinflip/dist/pool-game-vault'
-import { readPoolInputRenewalReceipt, renewPoolInputs, type PoolInputRenewalJournal, type PoolInputRenewalPersistence } from 'arkade-coinflip/dist/pool-input-renewal'
+import { readPoolInputRenewalReceipt, renewPoolInputs, restorePoolInputRenewalHolds, type PoolInputRenewalJournal, type PoolInputRenewalPersistence } from 'arkade-coinflip/dist/pool-input-renewal'
 import type { PoolRenewalSessionJournal } from 'arkade-coinflip/dist/pool-renewal-session'
 import type { PoolBatchReplayJournal } from 'arkade-coinflip/dist/pool-batch-replay'
 import { createTestWallet, fundWallet, regtest, sleep } from './helpers'
@@ -61,9 +61,36 @@ it('renews real wallet-owned shares without issuance and returns its sponsor as 
       fee = next
     }
     const initialRegister = jest.spyOn(wallet.arkProvider, 'registerIntent')
-    await expect(renewPoolInputs(wallet, persistence, { plan: { inputs, address, outputSats: total - fee, maximumFeeSats: fee } })).rejects.toThrow('Lost prepared renewal journal acknowledgement')
+    const plan = { inputs, address, outputSats: total - fee, maximumFeeSats: fee }
+    // A previous review signed these exact inputs, but never registered.
+    // Its owner releases the SDK reservation outside the renewal library.
+    const abandoned: PoolInputRenewalPersistence = {
+      ...persistence,
+      load: async () => load<PoolInputRenewalJournal>('abandoned.json'),
+      save: async value => {
+        if (value.registrationAttempted) throw new Error('Review cancelled before registration')
+        save('abandoned.json', value)
+      },
+      loadSession: async () => load<PoolRenewalSessionJournal>('abandoned-session.json'),
+      saveSession: async (value, expected) => revision('abandoned-session.json', value, expected),
+    }
+    await expect(renewPoolInputs(wallet, abandoned, { plan })).rejects.toThrow('Review cancelled before registration')
+    const prior = (await abandoned.load())!
+    const points = inputs.map(({ txid, vout }) => ({ txid, vout }))
+    const retired = wallet.reserveVtxos(points)
+    restorePoolInputRenewalHolds(wallet, prior, retired)
+    retired.release()
+
+    const replacement = wallet.reserveVtxos(points)
+    const released = jest.spyOn(replacement, 'release')
+    await expect(renewPoolInputs(wallet, persistence, { plan, reservation: replacement })).rejects.toThrow('Lost prepared renewal journal acknowledgement')
     expect(initialRegister).not.toHaveBeenCalled()
-    const preparedTxid = Transaction.fromPSBT(base64.decode((await persistence.load())!.proof)).id
+    expect(released).toHaveBeenCalledTimes(1)
+    const current = (await persistence.load())!
+    expect(current.proof).not.toBe(prior.proof)
+    const preparedTxid = Transaction.fromPSBT(base64.decode(current.proof)).id
+    const available = wallet.reserveVtxos(points)
+    available.release()
     await wallet.dispose(); wallets.splice(wallets.indexOf(wallet), 1)
     wallet = await createTestWallet(identity); wallets.push(wallet)
     await waitCoin(wallet, coin => coin.txid === member.txid && coin.vout === member.vout)

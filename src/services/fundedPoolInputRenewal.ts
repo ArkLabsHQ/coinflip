@@ -106,7 +106,12 @@ export function createFundedPoolInputRenewal(options: {
   function persistence(record: SavedRenewal): PoolInputRenewalPersistence {
     return {
       load: async () => (await records(context)).find(value => value.key === record.key)?.journal,
-      save: async journal => { assertCurrent(); await save({ ...record, journal, state: journal.status === 'confirmed' ? 'confirmed' : 'pending' }) },
+      save: async journal => {
+        assertCurrent()
+        await save({ ...record, journal, state: journal.status === 'confirmed' ? 'confirmed' : 'pending' })
+        // A later missing read cannot undo a persisted registration attempt.
+        record.journal = journal
+      },
       loadSession: () => loadRevision<PoolRenewalSessionJournal>(SESSIONS, record.key),
       saveSession: (next, revision) => saveRevision(SESSIONS, record.key, next, revision),
       loadReplay: () => loadRevision<PoolBatchReplayJournal>(REPLAY, record.key),
@@ -231,11 +236,12 @@ export function createFundedPoolInputRenewal(options: {
         if (stored.state === 'confirmed') return
         throw error
       }
-      if (held && !stored?.journal?.registrationAttempted) {
+      const attempted = stored?.journal?.registrationAttempted || record?.journal?.registrationAttempted
+      if (held && !attempted) {
         if (stored) await save({ ...stored, state: 'aborted' })
         release(wallet, quote)
       }
-      publish(stored?.journal?.registrationAttempted ? 'recovery' : 'needed', error instanceof Error ? error.message : String(error))
+      publish(attempted ? 'recovery' : 'needed', error instanceof Error ? error.message : String(error))
       throw error
     } finally { busy = false; if (active === controller) active = undefined }
   }

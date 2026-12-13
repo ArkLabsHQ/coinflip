@@ -19,6 +19,7 @@ import checkedArtifact from './artifact/beacon_arcade_checked.json'
 import orderArtifact from './artifact/beacon_order.json'
 import memberArtifact from './artifact/beacon_member.json'
 import { assertVaultFundingAllowed, POOL_RESERVE_SATS, POOL_SHARE_UNITS_PER_SAT, validateBeaconVaultPolicy, type BeaconVaultPolicy, type PoolBootstrapRequest } from './pool-protocol'
+import { renewalReads, type RenewalReads } from './pool-renewal-reads'
 import { openRenewalTransport, recoveredRenewalIntent } from './pool-renewal-transport'
 import { createDurablePoolRenewalSession, PoolRenewalAbandonedError, renewalAbandonable, withIndexedState, type PoolRenewalSessionPersistence } from './pool-renewal-session'
 import { createDurablePoolBatchReplay, createPoolTreeNonceReplayGuard, type PoolBatchReplayPersistence } from './pool-batch-replay'
@@ -373,8 +374,9 @@ export function buildPoolShareCashRelease(member: NormalizedExtendedVirtualCoin,
   return { ...buildOffchainTx(inputs, outputs, serverUnrollScript), inputs, outputs, cashSats }
 }
 
-async function walletClient(wallet: Wallet): Promise<arkade.Arkade> {
-  const info = await wallet.getArkadeInfo({ requireLive: true })
+async function walletClient(wallet: Wallet, reads?: RenewalReads): Promise<arkade.Arkade> {
+  const getInfo = () => wallet.getArkadeInfo({ requireLive: true })
+  const info = await (reads ? reads.read('info', getInfo) : getInfo())
   return arkade.Arkade.connect({ arkade: { getInfo: async () => info }, indexer: wallet.indexerProvider, network: wallet.network })
 }
 
@@ -784,9 +786,10 @@ function samePoolPackets(first: Transaction, second: Transaction): boolean {
 }
 
 export async function buildPoolRenewalIntent(wallet: Wallet, contract: Contract, descriptor: PoolGameDescriptor, position: PoolGamePosition,
-  options: { sponsor?: NormalizedExtendedVirtualCoin; validSeconds?: number; session?: SignerSession } = {}): Promise<PoolRenewalDraft> {
+  options: { sponsor?: NormalizedExtendedVirtualCoin; validSeconds?: number; session?: SignerSession; signal?: AbortSignal } = {}): Promise<PoolRenewalDraft> {
   assertPosition(contract, descriptor, position)
-  const indexed = (await wallet.indexerProvider.getVtxos({ outpoints: [{ txid: position.coin.txid, vout: position.coin.vout }], spendableOnly: false })).vtxos
+  const { read, indexer } = renewalReads(wallet, 'vault', descriptor.controlAssetId, options.signal)
+  const indexed = (await indexer.getVtxos({ outpoints: [{ txid: position.coin.txid, vout: position.coin.vout }], spendableOnly: false })).vtxos
   if (indexed.length !== 1 || isVtxoSpent(indexed[0]) || indexed[0].isUnrolled || indexed[0].value !== position.coin.value || indexed[0].script !== hex.encode(contract.pkScript)) throw new Error('Pool renewal head is unavailable')
   const sponsor = options.sponsor, unlocker = contract.unlock.renew()
   if (!unlocker.fn.arkadeScript) throw new Error('Pool renewal covenant is unavailable')
@@ -798,11 +801,11 @@ export async function buildPoolRenewalIntent(wallet: Wallet, contract: Contract,
   if (sponsor) {
     sponsorScript = memberInput(contract, sponsor).script
     if (sponsor.assets?.length) throw new Error('Pool renewal sponsor must be a plain coin')
-    const found = (await wallet.indexerProvider.getVtxos({ outpoints: [{ txid: sponsor.txid, vout: sponsor.vout }], spendableOnly: false })).vtxos
+    const found = (await indexer.getVtxos({ outpoints: [{ txid: sponsor.txid, vout: sponsor.vout }], spendableOnly: false })).vtxos
     if (found.length !== 1 || isVtxoSpent(found[0]) || found[0].value !== sponsor.value || found[0].script !== sponsor.script) throw new Error('Pool renewal sponsor is unavailable')
     inputs.push({ ...sponsor, isSwept: found[0].isSwept, isSpent: found[0].isSpent, isUnrolled: found[0].isUnrolled, arkadeScriptBytes: new Uint8Array() })
   }
-  const info = await wallet.getArkadeInfo({ requireLive: true }), estimator = new Estimator(info.fees.intentFee)
+  const info = await read('info', () => wallet.getArkadeInfo({ requireLive: true })), estimator = new Estimator(info.fees.intentFee)
   let feeSats = 0n
   const outputs = () => [{ script: contract.pkScript, amount: BigInt(position.coin.value) },
     ...(sponsor ? [{ script: sponsorScript!, amount: BigInt(sponsor.value) - feeSats }] : [])]
@@ -825,7 +828,8 @@ export async function buildPoolRenewalIntent(wallet: Wallet, contract: Contract,
   const packets: ExtensionPacket[] = [Packet.create([AssetGroup.create(ids(descriptor).control, null, [AssetInput.create(1, 1n)], [AssetOutput.create(0, 1n)], [])]),
     EmulatorPacket.create([{ vin: 1, script: unlocker.fn.arkadeScript, witness: new Uint8Array([0]) }]),
     ...preservedPoolPackets(Transaction.fromRaw(position.sourceTx))]
-  const proofInputs = await withPrevTxs(inputs.map(input => ({ ...input, prevTx: input.txid === position.coin.txid && input.vout === position.coin.vout ? position.sourceTx : undefined })), wallet.indexerProvider, wallet.onchainProvider)
+  const proofInputs = await read('parents', () => withPrevTxs(inputs.map(input => ({ ...input, prevTx: input.txid === position.coin.txid && input.vout === position.coin.vout ? position.sourceTx : undefined })), wallet.indexerProvider, wallet.onchainProvider))
+  options.signal?.throwIfAborted()
   let proof = Proof.create(message, proofInputs, [...outputs(), Extension.create(packets).txOut()])
   if (proof.getInput(0).witnessUtxo?.amount !== 0n || !same(proof.getInput(0).witnessUtxo?.script, contract.pkScript) ||
       !same(proof.getInput(1).witnessUtxo?.script, contract.pkScript)) throw new Error('Pool renewal synthetic ownership input changed')
@@ -885,15 +889,15 @@ export function restorePoolRenewalHolds(wallet: Wallet, journal: PoolRenewalJour
   }
 }
 
-async function restoreRenewalDraft(wallet: Wallet, contract: Contract, descriptor: PoolGameDescriptor, journal: PoolRenewalJournal, session: SignerSession): Promise<PoolRenewalDraft> {
-  const proof = Transaction.fromPSBT(base64.decode(journal.proof)), position = await readPoolGamePositionAt(contract, descriptor, journal.expectedHead, wallet.indexerProvider)
+async function restoreRenewalDraft(wallet: Wallet, contract: Contract, descriptor: PoolGameDescriptor, journal: PoolRenewalJournal, session: SignerSession, reads: RenewalReads): Promise<PoolRenewalDraft> {
+  const proof = Transaction.fromPSBT(base64.decode(journal.proof)), position = await readPoolGamePositionAt(contract, descriptor, journal.expectedHead, reads.indexer)
   if (proof.inputsLength < 2 || proof.inputsLength > 3 || journal.message.cosigners_public_keys.length !== 1 ||
       !same(toXOnly(hex.decode(journal.message.cosigners_public_keys[0])), toXOnly(await session.getPublicKey()))) {
     throw new Error('Saved pool renewal does not match its durable signing session')
   }
   const input = proof.getInput(1)
   if (hex.encode(input.txid!) !== journal.expectedHead.txid || input.index !== journal.expectedHead.vout) throw new Error('Saved pool renewal changed its original head')
-  const indexed = (await wallet.indexerProvider.getVtxos({ outpoints: [journal.expectedHead], spendableOnly: false })).vtxos
+  const indexed = (await reads.indexer.getVtxos({ outpoints: [journal.expectedHead], spendableOnly: false })).vtxos
   const coin = indexed.find(value => value.txid === journal.expectedHead.txid && value.vout === journal.expectedHead.vout)
   if (!coin || isVtxoSpent(coin) || coin.isUnrolled || coin.value !== position.coin.value || coin.script !== hex.encode(contract.pkScript)) {
     throw new Error('Saved pool renewal head is unavailable or changed')
@@ -903,9 +907,9 @@ async function restoreRenewalDraft(wallet: Wallet, contract: Contract, descripto
     forfeitTapLeafScript: unlocker.fn.tapLeafScript, proofTapLeafScript: unlocker.fn.tapLeafScript, arkadeScriptBytes: unlocker.fn.arkadeScript!,
     operatorKeyTweaks: contract.vtxoScript.operatorKeyTweaks(unlocker.fn) }]
   if (proof.inputsLength === 3) {
-    const point = proof.getInput(2), coins = await wallet.getVtxos({ withRecoverable: true })
+    const point = proof.getInput(2), coins = await reads.read('owned', () => wallet.getVtxos({ withRecoverable: true }))
     const stored = coins.find(coin => coin.txid === hex.encode(point.txid!) && coin.vout === point.index)
-    const [sponsor] = stored ? await withIndexedState(wallet.indexerProvider, [stored]) : []
+    const [sponsor] = stored ? await withIndexedState(reads.indexer, [stored]) : []
     if (!sponsor || isVtxoSpent(sponsor) || sponsor.assets?.length || point.witnessUtxo?.amount !== BigInt(sponsor.value) ||
         hex.encode(point.witnessUtxo.script) !== sponsor.script) throw new Error('Saved pool renewal sponsor is unavailable or changed')
     inputs.push({ ...sponsor, arkadeScriptBytes: new Uint8Array() })
@@ -919,15 +923,16 @@ export async function renewPool(wallet: Wallet, descriptor: PoolGameDescriptor, 
   renewalRunning.add(wallet)
   let client: arkade.Arkade | undefined
   try {
-    client = await walletClient(wallet)
+    const reads = renewalReads(wallet, 'vault', descriptor.controlAssetId, options.signal)
+    client = await walletClient(wallet, reads)
     const contract = createPoolGameVault(client, descriptor)
     let journal = await persistence.load(), draft: PoolRenewalDraft | undefined, durableSession: SignerSession | undefined
     if (journal && (journal.version !== 1 || journal.contractScript !== hex.encode(contract.pkScript) || journal.rescue !== true)) throw new Error('Saved pool renewal belongs to another contract or path')
-    if (persistence.loadSession && persistence.saveSession && (!journal || await persistence.loadSession())) {
+    if (!journal && persistence.loadSession && persistence.saveSession) {
       durableSession = await createDurablePoolRenewalSession({ load: persistence.loadSession, save: persistence.saveSession })
     }
     if (!journal) {
-      const position = await readPoolGamePosition(contract, descriptor, wallet.indexerProvider, { includeExpired: true })
+      const position = await readPoolGamePosition(contract, descriptor, reads.indexer, { includeExpired: true })
       if (!position) throw new Error('Pool has no canonical control output to renew')
       draft = await buildPoolRenewalIntent(wallet, contract, descriptor, position, { ...options, session: durableSession })
       journal = { version: 1, contractScript: hex.encode(contract.pkScript), expectedHead: draft.expectedHead,
@@ -946,23 +951,27 @@ export async function renewPool(wallet: Wallet, descriptor: PoolGameDescriptor, 
       return reference?.type === asset.AssetInputType.Proof ? hex.encode(reference.txid) : undefined
     }
     const renewedHead = async (): Promise<PoolGamePosition | undefined> => {
-      if (journal!.nextHead) return readPoolGamePositionAt(contract, descriptor, journal!.nextHead, wallet.indexerProvider)
-      const current = await readPoolGamePosition(contract, descriptor, wallet.indexerProvider, { includeExpired: true })
-      if (current && lineage(current) === proofId) return current
-      const consumed = (await wallet.indexerProvider.getVtxos({ outpoints: [journal!.expectedHead], spendableOnly: false })).vtxos
+      if (journal!.nextHead) return readPoolGamePositionAt(contract, descriptor, journal!.nextHead, reads.indexer)
+      // A newer head may be unavailable, unrolled or already retired. Follow
+      // the committed transaction directly once we know it completed.
+      if (!journal!.commitmentTxid) {
+        const current = await readPoolGamePosition(contract, descriptor, reads.indexer, { includeExpired: true })
+        if (current && lineage(current) === proofId) return current
+      }
+      const consumed = (await reads.indexer.getVtxos({ outpoints: [journal!.expectedHead], spendableOnly: false })).vtxos
         .find(coin => coin.txid === journal!.expectedHead.txid && coin.vout === journal!.expectedHead.vout)
       if (!consumed?.settledBy) return undefined
-      const history = await getAllNormalizedVtxos(wallet.indexerProvider, [hex.encode(contract.pkScript)], { spendableOnly: false })
+      const history = await getAllNormalizedVtxos(reads.indexer, [hex.encode(contract.pkScript)], { spendableOnly: false })
       for (const coin of history.filter(value => value.commitmentTxIds.includes(consumed.settledBy!) && value.assets?.length === 1 &&
         value.assets[0].assetId === descriptor.controlAssetId && value.assets[0].amount === 1n)) {
-        const next = await readPoolGamePositionAt(contract, descriptor, coin, wallet.indexerProvider)
+        const next = await readPoolGamePositionAt(contract, descriptor, coin, reads.indexer)
         if (lineage(next) === proofId) return next
       }
     }
     const confirm = async (): Promise<PoolRenewalReceipt | undefined> => {
       const next = await renewedHead()
       if (!next || next.coin.txid === journal!.expectedHead.txid && next.coin.vout === journal!.expectedHead.vout || lineage(next) !== proofId) return undefined
-      const previous = await readPoolRenewalPredecessor(contract, descriptor, next, wallet.indexerProvider, async id => {
+      const previous = await readPoolRenewalPredecessor(contract, descriptor, next, reads.indexer, async id => {
         if (id !== proofId) throw new Error('Unexpected pool renewal proof')
         return journal!.proof
       })
@@ -978,6 +987,9 @@ export async function renewPool(wallet: Wallet, descriptor: PoolGameDescriptor, 
     }
     const completed = await confirm()
     if (completed) return completed
+    // Once the batch has committed, the only remaining operation is indexed
+    // reconciliation. A slow index cannot authorize a new join or abandonment.
+    if (journal.commitmentTxid || journal.status === 'confirmed') throw new Error('Pool renewal awaits its indexed successor')
     if (renewalAbandonable(journal.message)) {
       renewalHolds.get(wallet)?.get(proofId)?.release(); renewalHolds.get(wallet)?.delete(proofId)
       renewalSessions.get(wallet)?.delete(proofId)
@@ -987,7 +999,10 @@ export async function renewPool(wallet: Wallet, descriptor: PoolGameDescriptor, 
     if (!hold) throw new Error('Pool renewal has no active reservation')
     const recovered = recoveredRenewalIntent(hold, journal)
     if (journal.registrationAttempted && !journal.intentId && !recovered) throw new Error('Pool renewal registration result is unknown; retain this exact intent until completion or a proven abort')
-    if (!draft && durableSession) draft = await restoreRenewalDraft(wallet, contract, descriptor, journal, durableSession)
+    if (!draft && persistence.loadSession && persistence.saveSession && await persistence.loadSession()) {
+      durableSession = await createDurablePoolRenewalSession({ load: persistence.loadSession, save: persistence.saveSession })
+    }
+    if (!draft && durableSession) draft = await restoreRenewalDraft(wallet, contract, descriptor, journal, durableSession, reads)
     if (!draft) throw new Error('Pool renewal needs recovery: the saved batch signing session is unavailable; reservations remain held')
     if (journal.message.expire_at <= Math.floor(Date.now() / 1000)) throw new Error('Pool renewal intent expired; reconcile its exact batch before starting another attempt')
     if (journal.status === 'prepared') {

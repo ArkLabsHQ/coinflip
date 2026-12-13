@@ -10,7 +10,7 @@ import { bootstrapPool, readPoolState, type PoolBootstrapJournal } from 'arkade-
 import { readPoolInputRenewalReceipt, renewPoolInputs, restorePoolInputRenewalHolds, type PoolInputRenewalJournal, type PoolInputRenewalPersistence } from 'arkade-coinflip/dist/pool-input-renewal'
 import type { PoolRenewalSessionJournal } from 'arkade-coinflip/dist/pool-renewal-session'
 import type { PoolBatchReplayJournal } from 'arkade-coinflip/dist/pool-batch-replay'
-import { createTestWallet, fundWallet, regtest, sleep } from './helpers'
+import { createTestWallet, fundWallet, nextRegistrationWindow, regtest, sleep } from './helpers'
 
 const { ark: ARK, prefix, project } = regtest
 it('renews real wallet-owned shares without issuance and returns its sponsor as separate spendable bitcoin', async () => {
@@ -101,6 +101,7 @@ it('renews real wallet-owned shares without issuance and returns its sponsor as 
     let deliver!: () => void, acceptedId: string | undefined
     const delayed = new Promise<void>(resolve => { deliver = resolve })
     const submitted = jest.spyOn(provider, 'registerIntent').mockImplementationOnce(async intent => {
+      await nextRegistrationWindow()
       acceptedId = await register(intent)
       timeout.abort(new Error('Registration reply delayed'))
       await delayed
@@ -126,7 +127,42 @@ it('renews real wallet-owned shares without issuance and returns its sponsor as 
     wallet = await createTestWallet(identity); wallets.push(wallet)
     const resumedRegistration = jest.spyOn(wallet.arkProvider, 'registerIntent')
     await waitCoin(wallet, coin => coin.txid === member.txid && coin.vout === member.vout)
-    const receipt = await renewPoolInputs(wallet, persistence)
+    // Delay the real commitment read after the batch handler has finished.
+    // The next observer must finish with the very same registration and proof.
+    const index = wallet.indexerProvider, getCommitment = index.getCommitmentTx.bind(index)
+    const observer = new AbortController()
+    let releaseIndex!: () => void
+    const blocked = new Promise<void>(resolve => { releaseIndex = resolve })
+    const lag = jest.spyOn(index, 'getCommitmentTx')
+    const afterCommit: PoolInputRenewalPersistence = { ...persistence, save: async value => {
+      await persistence.save(value)
+      if (value.commitmentTxid && value.status === 'pending') {
+        lag.mockImplementationOnce(async id => {
+          const result = await getCommitment(id)
+          observer.abort(new Error('Delayed wallet commitment read'))
+          await blocked
+          return result
+        })
+      }
+    } }
+    try {
+      await expect(renewPoolInputs(wallet, afterCommit, { signal: observer.signal })).rejects.toThrow('Delayed wallet commitment read')
+      const committed = (await persistence.load())!
+      expect(committed.status).toBe('pending')
+      expect(committed.commitmentTxid).toBeTruthy()
+      expect(committed.intentId).toBe(registeredId)
+      expect(() => wallet.reserveVtxos(points)).toThrow()
+      const receipt = await renewPoolInputs(wallet, persistence)
+      expect(receipt.commitmentTxid).toBe(committed.commitmentTxid)
+      expect((await persistence.load())!.status).toBe('confirmed')
+      expect(resumedRegistration).not.toHaveBeenCalled()
+    } finally {
+      releaseIndex()
+      await Promise.all(lag.mock.results.map(call => call.value))
+      lag.mockRestore()
+    }
+    const receipt = await readPoolInputRenewalReceipt(wallet, (await persistence.load())!)
+    if (!receipt) throw new Error('Missing wallet renewal after the delayed index returned')
     expect(resumedRegistration).not.toHaveBeenCalled(); expect(receipt.intentId).toBe(registeredId)
     expect(Object.values(load<PoolRenewalSessionJournal>('session.json')!.nonces).map(value => value.publicNonce)).toEqual(savedNonces)
     expect(receipt.proofTxid).toBe(preparedTxid)

@@ -96,7 +96,10 @@ export function saveRenewal(record: SavedRenewal) {
     const before = rows.find(row => row.key === record.key)
     if (!before && record.state === 'pending') checkInputs(record.context, rows, record.quote.inputs.map(input => input.outpoint))
     if (before && (before.state === 'confirmed' && record.state !== 'confirmed' || before.state === 'aborted' && record.state === 'pending' || before.journal && (!record.journal ||
-      before.journal.proof !== record.journal.proof || before.journal.registrationAttempted && !record.journal.registrationAttempted))) {
+      before.journal.proof !== record.journal.proof || JSON.stringify(before.journal.message) !== JSON.stringify(record.journal.message) ||
+      before.journal.registrationAttempted && !record.journal.registrationAttempted ||
+      before.journal.intentId && before.journal.intentId !== record.journal.intentId ||
+      before.journal.commitmentTxid && (before.journal.commitmentTxid !== record.journal.commitmentTxid || record.state === 'aborted')))) {
       throw new Error('Wallet renewal recovery cannot discard its saved intent')
     }
     if (before?.journal?.registrationAttempted && record.state === 'pending' && !record.journal?.intentId) {

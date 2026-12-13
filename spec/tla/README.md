@@ -20,6 +20,7 @@ Run `npm run test:models` with Node 22+ and Java 21. It runs the same checks as 
 | [ProofResume](ProofResume.tla) | 581,416 | Separate keeper restart from lazy hold loading. Check freshness and operator history across two vaults before manually resuming. |
 | [AuditWindow](AuditWindow.tla) | 2,064 | Reject a restart audit spanning a registry restart, an incomplete history or an outdated compatibility check. |
 | [ProofHistory](ProofHistory.tla) | 694 | Keep matched diagnostic evidence separate from the current attempt, the admission hold and renewal. Recheck the exact funded output after restart. |
+| [RenewalEvidence](RenewalEvidence.tla) | 28 | Preserve committed renewals across index failure, expiry and delayed storage writes. |
 | [RenewalTransport](RenewalTransport.tla) | 29 | Resume inspection despite a lost registration reply, event or iterator close. Protect the original reservation. |
 | [RenewalGeneration](RenewalGeneration.tla) | 11 | A stale confirmation cannot release a newer renewal of the same coins. |
 | [SignerWarning](SignerWarning.tla) | 20 | Report a single matching warning without treating it as proof of the serving peer. |
@@ -435,6 +436,20 @@ stateDiagram-v2
   or withhold review. [Unit regressions](../../packages/e2e/src/pool-input-renewal.unit.test.ts)
   and the [funded test](../../packages/e2e/src/beacon-input-renewal.test.ts)
   exercise signed proofs and same-input reuse.
+
+## A commitment survives an unavailable index
+
+[RenewalEvidence](RenewalEvidence.tla) starts after the keeper or wallet has saved the commitment returned by the batch handler. A saved commitment is enough to prevent another join or abandonment. Only the exact indexed successor can complete a renewal. The model treats index validation as one observation. Real vault validation checks the lineage of the control asset, the proof and the predecessor's commitment. The wallet verifies the original spent outpoints, their common commitment, outputs and asset amounts.
+
+| Step | Implementation and regression |
+| --- | --- |
+| Start, Lose, Deadline, Late | [Read budgets](../../packages/lib/src/pool-renewal-reads.ts) use [shared read limits](../../packages/lib/src/pool-reads.ts). A caller that times out gives up its observation. A physical provider call retains its slot until it returns, including on failure. [Wallet regressions](../../packages/e2e/src/pool-input-renewal.unit.test.ts) exercise two lost replies and a cancelled draft. |
+| OldWriter, Expire | The [SQLite repository](../../packages/server/src/pool/repository.ts) compares the saved journal and blocks abandonment after commitment. [IndexedDB](../../src/services/poolInputClaims.ts) rejects a stale registration, commitment or abort in one transaction. The wallet must record its expiry decision before releasing the corresponding hold. |
+| Index, Observe | [Vault recovery](../../packages/lib/src/pool-game-vault.ts) follows the saved commitment into indexed history. [Wallet recovery](../../packages/lib/src/pool-input-renewal.ts) can inspect the output without rejoining or reopening the signing session. A failed receipt read does not skip the next disjoint record during browser refresh. |
+
+The initial check found a repeating trace where the index was ready but every read timed out and only then replied. The model keeps that case as the **Timely** counterexample. Completion requires an eventually informative index, a fairly scheduled observer and at least one timely read among repeated opportunities. The progress case allows up to one of two slots to remain occupied indefinitely. The noisy case can exhaust both slots and checks safety only. It also assumes functioning local storage, operator information and the ability to reconstruct the contract. The model makes no claim that a permanently unavailable index can establish payment.
+
+The check covered 28 states and 11 negative controls. A simulation with five slots visited 332,493 states in 20,000 traces at depth 100, seed 34757129. See the [funded vault](../../packages/e2e/src/beacon-mixed.test.ts), [funded wallet](../../packages/e2e/src/beacon-input-renewal.test.ts), [SQLite](../../packages/e2e/src/beacon-storage.unit.test.ts) and [browser](../../src/services/fundedPoolInputRenewal.spec.ts) tests.
 
 ## Renewal after a delayed operator response
 

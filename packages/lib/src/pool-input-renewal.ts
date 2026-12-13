@@ -2,6 +2,7 @@ import { ArkAddress, asset, Batch, Estimator, Extension, isVtxoSpent, Proof, Tra
   toOffchainInputFeeParams, type NormalizedExtendedVirtualCoin, type SignerSession, type VtxoReservation, type Wallet } from '@arkade-os/sdk'
 import { base64, hex } from '@scure/base'
 import { sha256 } from '@scure/btc-signer/utils.js'
+import { renewalReads } from './pool-renewal-reads'
 import { openRenewalTransport, recoveredRenewalIntent } from './pool-renewal-transport'
 import { createDurablePoolRenewalSession, PoolRenewalAbandonedError, renewalAbandonable, withIndexedState, type PoolRenewalSessionPersistence } from './pool-renewal-session'
 export { isPoolRenewalAbandoned, renewalAbandonable } from './pool-renewal-session'
@@ -25,6 +26,8 @@ export interface PoolInputRenewalJournal {
 export interface PoolInputRenewalPersistence {
   load(): Promise<PoolInputRenewalJournal | undefined>
   save(journal: PoolInputRenewalJournal): Promise<void>
+  // Shared stores must reject a stale expiry before the SDK hold is released.
+  abandon?(journal: PoolInputRenewalJournal): Promise<void>
   loadSession: PoolRenewalSessionPersistence['load']
   saveSession: PoolRenewalSessionPersistence['save']
   loadReplay: PoolBatchReplayPersistence['load']
@@ -98,18 +101,19 @@ function restore(wallet: Wallet, journal: PoolInputRenewalJournal, reservation?:
 export function restorePoolInputRenewalHolds(wallet: Wallet, journal: PoolInputRenewalJournal, reservation?: VtxoReservation): void {
   restore(wallet, journal, reservation)
 }
-export async function readPoolInputRenewalReceipt(wallet: Wallet, journal: PoolInputRenewalJournal): Promise<PoolInputRenewalReceipt | undefined> {
-  const proof = validate(journal), indexed = (await wallet.indexerProvider.getVtxos({ outpoints: journal.sources.map(({ txid, vout }) => ({ txid, vout })), spendableOnly: false })).vtxos
+export async function readPoolInputRenewalReceipt(wallet: Wallet, journal: PoolInputRenewalJournal, signal?: AbortSignal): Promise<PoolInputRenewalReceipt | undefined> {
+  const { indexer } = renewalReads(wallet, 'wallet', sourceId(journal.sources), signal)
+  const proof = validate(journal), indexed = (await indexer.getVtxos({ outpoints: journal.sources.map(({ txid, vout }) => ({ txid, vout })), spendableOnly: false })).vtxos
   const exact = journal.sources.map(source => indexed.filter(coin => key(coin) === key(source)))
   if (exact.some((matches, i) => matches.length !== 1 || !equal({ txid: matches[0].txid, vout: matches[0].vout, value: matches[0].value, script: matches[0].script, assets: holdings(matches[0].assets) }, journal.sources[i]))) return undefined
   const commitment = journal.commitmentTxid ?? exact[0][0].settledBy
   if (!commitment || !exact.every(matches => isVtxoSpent(matches[0]) && matches[0].settledBy === commitment)) return undefined
   const script = hex.encode(ArkAddress.decode(journal.address).pkScript), expected = holdings(assetsFor(journal)), found: PoolInputRenewalReceipt['outputs'] = []
-  const outputs = (await wallet.indexerProvider.getVtxos({ scripts: [script], spendableOnly: false })).vtxos
+  const outputs = (await indexer.getVtxos({ scripts: [script], spendableOnly: false })).vtxos
   for (const wanted of recipientsFor(journal)) {
    for (const coin of outputs) {
     if (found.some(value => key(value.outpoint) === key(coin)) || coin.value !== Number(wanted.amount) || coin.script !== script || !coin.commitmentTxIds?.includes(commitment) || !equal(holdings(coin.assets), holdings(wanted.assets))) continue
-    const raw = (await wallet.indexerProvider.getVirtualTxs([coin.txid])).txs.map(value => Transaction.fromPSBT(base64.decode(value)))
+    const raw = (await indexer.getVirtualTxs([coin.txid])).txs.map(value => Transaction.fromPSBT(base64.decode(value)))
     const source = raw.find(value => value.id === coin.txid), output = source?.getOutput(coin.vout)
     if (!source || output?.amount !== wanted.amount || hex.encode(output.script!) !== script) continue
     const extension = Array.from({ length: source.outputsLength }, (_, i) => source.getOutput(i)).some(value => value.script && Extension.isExtension(value.script)) ? Extension.fromTx(source) : undefined
@@ -120,29 +124,30 @@ export async function readPoolInputRenewalReceipt(wallet: Wallet, journal: PoolI
    }
   }
   if (found.length === recipientsFor(journal).length) {
-    await wallet.indexerProvider.getCommitmentTx(commitment)
+    await indexer.getCommitmentTx(commitment)
     return { proofTxid: proof.id, intentId: journal.intentId ?? null, commitmentTxid: commitment, output: found[0].outpoint, outputSats: journal.outputSats, assets: expected, outputs: found }
   }
   return undefined
 }
 async function prepare(wallet: Wallet, plan: PoolInputRenewalPlan, session: SignerSession, signal?: AbortSignal): Promise<PoolInputRenewalJournal> {
   if (!plan.inputs.length || plan.inputs.length > 100 || new Set(plan.inputs.map(key)).size !== plan.inputs.length || plan.outputSats < 330n || plan.maximumFeeSats < 0n || plan.maximumFeeSats > 100_000n) throw new Error('Invalid wallet input renewal plan')
-  const address = await wallet.getAddress()
+  const { indexer, read } = renewalReads(wallet, 'wallet', sourceId(plan.inputs), signal)
+  const address = await read('address', () => wallet.getAddress())
   if (address !== plan.address) throw new Error('Wallet input renewal must pay the current wallet address')
-  const owned = await wallet.getVtxos({ withRecoverable: true })
+  const owned = await read('owned', () => wallet.getVtxos({ withRecoverable: true }))
   if (plan.inputs.some(input => !owned.some(coin => key(coin) === key(input) && !isVtxoSpent(coin) && !coin.isUnrolled && equal(sourcesFor([coin]), sourcesFor([input]))) || isVtxoSpent(input) || input.isUnrolled || hex.encode(VtxoScript.decode(input.tapTree).pkScript) !== input.script)) throw new Error('Wallet input renewal source is unavailable or changed')
-  const indexed = (await wallet.indexerProvider.getVtxos({ outpoints: plan.inputs.map(({ txid, vout }) => ({ txid, vout })), spendableOnly: false })).vtxos
+  const indexed = (await indexer.getVtxos({ outpoints: plan.inputs.map(({ txid, vout }) => ({ txid, vout })), spendableOnly: false })).vtxos
   if (plan.inputs.some(input => !indexed.some(coin => key(coin) === key(input) && !isVtxoSpent(coin) && !coin.isUnrolled))) throw new Error('Wallet input renewal source was already spent; refresh the wallet before renewing')
   const total = plan.inputs.reduce((sum, input) => sum + BigInt(input.value), 0n), paid = total - plan.outputSats
   const sources = sourcesFor(plan.inputs), partial = { sources, outputSats: String(plan.outputSats) } as PoolInputRenewalJournal
-  const info = await wallet.getArkadeInfo({ requireLive: true }), script = ArkAddress.decode(address).pkScript
+  const info = await read('info', () => wallet.getArkadeInfo({ requireLive: true })), script = ArkAddress.decode(address).pkScript
   const fee = BigInt(new Estimator(info.fees.intentFee).evaluate(plan.inputs.map(toOffchainInputFeeParams), [], recipientsFor(partial).map(value => ({ amount: value.amount, script: hex.encode(script) })), []).satoshis)
   if (fee < 0n || paid < fee || paid < 0n || paid > plan.maximumFeeSats) throw new Error('The batch fee increased; review a new maximum fee')
   const now = Math.floor(Date.now() / 1000), message: Proof.RegisterMessage = { type: 'register', onchain_output_indexes: [], valid_at: now - 1, expire_at: now + 120, cosigners_public_keys: [hex.encode(await session.getPublicKey())] }
   const assets = assetsFor(partial), outputs = recipientsFor(partial).map(value => ({ script, amount: value.amount }))
   if (assets.length) outputs.push(Extension.create([asset.Packet.create(assets.map(value => asset.AssetGroup.create(asset.AssetId.fromString(value.assetId), null,
     sources.flatMap((source, index) => source.assets.filter(entry => entry.assetId === value.assetId).map(entry => asset.AssetInput.create(index + 1, BigInt(entry.amount)))), [asset.AssetOutput.create(0, value.amount)], [])))]).txOut())
-  const inputs = await withPrevTxs(plan.inputs, wallet.indexerProvider, wallet.onchainProvider), unsigned = Proof.create(message, inputs, outputs)
+  const inputs = await read('parents', () => withPrevTxs(plan.inputs, wallet.indexerProvider, wallet.onchainProvider)), unsigned = Proof.create(message, inputs, outputs)
   signal?.throwIfAborted()
   const signed = await wallet.signInputsByWitnessScript(unsigned)
   if (signed.id !== unsigned.id) throw new Error('Wallet renewal signer changed the reviewed transaction')
@@ -161,13 +166,15 @@ export async function renewPoolInputs(wallet: Wallet, persistence: PoolInputRene
     if (journal) hold = restore(wallet, journal, options.reservation)
     else if (options.plan) hold = reserve(wallet, options.plan.inputs, options.reservation)
     else throw new Error('No saved wallet input renewal is available')
-    const confirm = async () => {
-      const receipt = await readPoolInputRenewalReceipt(wallet, journal!)
+    const confirm = async (signal = options.signal) => {
+      const receipt = await readPoolInputRenewalReceipt(wallet, journal!, signal)
       if (receipt) { journal = { ...journal!, status: 'confirmed', commitmentTxid: receipt.commitmentTxid }; await persistence.save(journal); release(wallet, hold) }
       return receipt
     }
     if (journal) { const receipt = await confirm(); if (receipt) return receipt }
+    if (journal?.commitmentTxid || journal?.status === 'confirmed') throw new Error('Wallet renewal awaits its indexed outputs')
     if (journal && renewalAbandonable(journal.message)) {
+      await persistence.abandon?.(journal)
       release(wallet, hold)
       throw new PoolRenewalAbandonedError('Saved wallet input renewal lapsed without a batch outcome; its inputs are released')
     }
@@ -185,9 +192,10 @@ export async function renewPoolInputs(wallet: Wallet, persistence: PoolInputRene
     if (journal.registrationAttempted && !journal.intentId && !recovered) throw new Error('Wallet renewal registration is unknown; retain its exact intent and inputs for operator recovery')
     if (journal.message.expire_at <= Math.floor(Date.now() / 1000)) throw new Error('The saved wallet input renewal expired without a proven batch outcome')
     if (journal.message.cosigners_public_keys[0] !== hex.encode(await session.getPublicKey())) throw new Error('Wallet renewal signing session does not match its saved proof')
-    const coins = await wallet.getVtxos({ withRecoverable: true })
+    const { read, indexer } = renewalReads(wallet, 'wallet', hold.id, options.signal)
+    const coins = await read('owned', () => wallet.getVtxos({ withRecoverable: true }))
     const stored = journal.sources.map(source => coins.find(coin => key(coin) === key(source) && equal(sourcesFor([coin])[0], source)))
-    const inputs = stored.some(input => !input) ? [] : await withIndexedState(wallet.indexerProvider, stored as NormalizedExtendedVirtualCoin[])
+    const inputs = stored.some(input => !input) ? [] : await withIndexedState(indexer, stored as NormalizedExtendedVirtualCoin[])
     if (!inputs.length || inputs.some(input => isVtxoSpent(input) || input.isUnrolled)) throw new Error('Wallet renewal inputs are unavailable; reconcile the exact saved intent')
     const topics = [...journal.message.cosigners_public_keys, ...journal.sources.map(key)]
     const transport = openRenewalTransport(wallet.arkProvider, topics, options.signal)
@@ -213,7 +221,7 @@ export async function renewPoolInputs(wallet: Wallet, persistence: PoolInputRene
       journal = { ...journal, commitmentTxid }; await persistence.save(journal)
       for (let attempt = 0; attempt < 60; attempt++) {
         controller.signal.throwIfAborted()
-        const receipt = await confirm(); if (receipt) return receipt
+        const receipt = await confirm(controller.signal); if (receipt) return receipt
         await new Promise(resolve => setTimeout(resolve, 1000))
       }
       throw new Error('Wallet renewal awaits exact returned bitcoin and asset evidence')

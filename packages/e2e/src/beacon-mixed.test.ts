@@ -22,7 +22,7 @@ import {
   type PoolBootstrapJournal, type PoolRenewalReceipt,
 } from 'arkade-coinflip/dist/pool-game-vault'
 import { waitForIndexedResult, waitForVaultHead } from './test-helpers/await-beacon-index'
-import { createTestWallet, fundWallet, regtest, sleep } from './helpers'
+import { createTestWallet, fundWallet, nextRegistrationWindow, regtest, sleep } from './helpers'
 
 const freshRound = () => futureRound(Math.floor(Date.now() / 1000), 6)
 const ownerScript = (payout: Uint8Array) => '5120' + hex.encode(payout)
@@ -216,6 +216,7 @@ it('commits LP deposits and withdrawals with wagers, leaves rejected requests re
         let deliver!: () => void, acceptedId: string | undefined
         const delayed = new Promise<void>(resolve => { deliver = resolve })
         const submitted = jest.spyOn(provider, 'registerIntent').mockImplementationOnce(async intent => {
+          await nextRegistrationWindow()
           acceptedId = await register(intent)
           deadline.abort(new Error('Vault registration reply delayed'))
           await delayed
@@ -235,14 +236,47 @@ it('commits LP deposits and withdrawals with wagers, leaves rejected requests re
         } finally { deliver() }
         await submitted.mock.results[0].value
         expect(JSON.parse((await repo.activeRenewal())!.renewal_journal_json!).intentId).toBeUndefined()
-        await supervisor.maintain(async () => true)
+        // Keep one physical scan in flight beyond its deadline. Do not
+        // deliver it until the second scan has verified the real successor.
+        const index = founder.indexerProvider, getCoins = index.getVtxos.bind(index)
+        const delayedRead = jest.spyOn(index, 'getVtxos')
+        let deliverRead!: () => void
+        const lag = new Promise<void>(resolve => { deliverRead = resolve })
+        renew.mockImplementationOnce((policy, persistence, sponsor, signal, reservation) =>
+          perform(policy, { ...persistence, save: async value => {
+            await persistence.save(value)
+            if (value.commitmentTxid && value.status !== 'confirmed') {
+              delayedRead.mockImplementationOnce(async options => {
+                const result = await getCoins(options)
+                await lag
+                return result
+              })
+            }
+          } }, sponsor, signal, reservation))
+        try {
+          await expect(supervisor.maintain(async () => true)).rejects.toThrow(/deadline/)
+          const pending = await repo.activeRenewal()
+          expect(pending?.status).toBe('unknown')
+          const saved = JSON.parse(pending!.renewal_journal_json!)
+          expect(saved.commitmentTxid).toBeTruthy()
+          expect(saved.intentId).toBe(acceptedId)
+          expect(await repo.abandonMaintenance(pending!.operation_id, 'stale expiry')).toBe(false)
+          await supervisor.maintain(async () => true)
+          const completed = await repo.operation(pending!.operation_id)
+          expect(completed?.status).toBe('confirmed')
+          expect(JSON.parse(completed!.renewal_journal_json!).commitmentTxid).toBe(saved.commitmentTxid)
+        } finally {
+          deliverRead()
+          await Promise.all(delayedRead.mock.results.map(call => call.value))
+          delayedRead.mockRestore()
+        }
         expect(submitted).toHaveBeenCalledTimes(1)
         submitted.mockRestore()
       } finally { release() }
       await Promise.all(discovery.mock.results.map(call => call.value))
       expect(discovery).toHaveBeenCalledTimes(2)
       expect(reserve).toHaveBeenCalledTimes(1)
-      expect(renew).toHaveBeenCalledTimes(3)
+      expect(renew).toHaveBeenCalledTimes(4)
       expect(await repo.activeRenewal()).toBeUndefined()
       const rows = db.prepare('SELECT status,renewal_receipt_json FROM arcade_renewals ORDER BY rowid').all() as
         { status: string; renewal_receipt_json: string | null }[]

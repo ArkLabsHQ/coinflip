@@ -1,4 +1,5 @@
 import Database from 'better-sqlite3'
+import type { PoolRenewalJournal } from 'arkade-coinflip/dist/pool-game-vault.js'
 import { POOL_SCHEMA, SQLitePoolRepository, migrateArcadePool } from 'arkade-coinflip-server/dist/pool/repository.js'
 
 const vault = { beacon: { games: 2, depositFeeBps: 50, withdrawalFeeBps: 75 } }
@@ -98,6 +99,82 @@ describe('Arcade storage upgrade', () => {
       expect(await repo.resumeBootstrap()).toBe(true)
       await migrate()
       expect(await repo.bootstrap()).toMatchObject({ status: 'creating', journal_json: JSON.stringify(journal) })
+    }),
+  )
+})
+
+describe('durable Arcade renewal evidence', () => {
+  const operationId = 'renewal'
+  const proofTxid = '22'.repeat(32)
+  const registered: PoolRenewalJournal = {
+    version: 1,
+    contractScript: '5120' + '33'.repeat(32),
+    expectedHead: { txid: '11'.repeat(32), vout: 0 },
+    proof: 'original signed proof',
+    message: {
+      type: 'register',
+      onchain_output_indexes: [],
+      valid_at: 1,
+      expire_at: 120,
+      cosigners_public_keys: ['02' + '44'.repeat(32)],
+    },
+    feeSats: '0',
+    intentId: 'original-intent',
+    registrationAttempted: true,
+    status: 'registered',
+    rescue: true,
+  }
+  const committed = { ...registered, commitmentTxid: '55'.repeat(32) }
+
+  async function saveCommitment(repo: SQLitePoolRepository) {
+    expect(await repo.claimRenewal(operationId, registered.expectedHead)).toBe(true)
+    await repo.saveRenewalJournal(operationId, registered, proofTxid)
+    await repo.saveRenewalJournal(operationId, committed, proofTxid)
+  }
+
+  it.each([
+    ['missing commitment', { commitmentTxid: undefined }],
+    ['changed commitment', { commitmentTxid: '66'.repeat(32) }],
+    ['changed signed proof bytes with the same transaction ID', { proof: 'replacement signed proof' }],
+  ] as const)('rejects %s and preserves the saved journal', async (_label, change) =>
+    withStorage(async (_db, repo) => {
+      await saveCommitment(repo)
+      await expect(repo.saveRenewalJournal(operationId, { ...committed, ...change }, proofTxid)).rejects.toThrow()
+      expect(await repo.activeRenewal()).toMatchObject({
+        operation_id: operationId,
+        ark_txid: proofTxid,
+        renewal_journal_json: JSON.stringify(committed),
+      })
+    }),
+  )
+
+  it('accepts equivalent journal writes after commitment and subsequent indexed confirmation', async () =>
+    withStorage(async (_db, repo) => {
+      await saveCommitment(repo)
+      await repo.saveRenewalJournal(operationId, structuredClone(committed), proofTxid)
+      const confirmed: PoolRenewalJournal = {
+        ...committed,
+        status: 'confirmed',
+        nextHead: { txid: '77'.repeat(32), vout: 0 },
+      }
+      await repo.saveRenewalJournal(operationId, confirmed, proofTxid)
+      expect(await repo.activeRenewal()).toMatchObject({
+        operation_id: operationId,
+        renewal_journal_json: JSON.stringify(confirmed),
+      })
+    }),
+  )
+
+  it('keeps a renewal with a saved commitment active after attempted abandonment', async () =>
+    withStorage(async (_db, repo) => {
+      await saveCommitment(repo)
+      await repo.updateOperation(operationId, 'unknown', 'Waiting for index evidence')
+      expect(await repo.abandonMaintenance(operationId, 'Indexed expiry')).toBe(false)
+      expect(await repo.activeRenewal()).toMatchObject({
+        operation_id: operationId,
+        status: 'unknown',
+        renewal_journal_json: JSON.stringify(committed),
+      })
     }),
   )
 })

@@ -103,6 +103,88 @@ describe('reviewed wallet input renewal', () => {
     } finally { now.mockRestore() }
   })
 
+  it('keeps the local hold if a second tab commits during the expiry inspection', async () => {
+    const f = await fixture()
+    await expect(f.service.confirm(await f.service.prepare())).rejects.toThrow('batch stream interrupted')
+    const [active] = await savedRenewals(f.context)
+    const committed = { ...active, journal: { ...active.journal!, commitmentTxid: 'cc'.repeat(32) } }
+    const now = vi.spyOn(Date, 'now').mockReturnValue((active.journal!.message.expire_at + 601) * 1000)
+    vi.mocked(f.wallet.indexerProvider.getVtxos).mockImplementationOnce(async () => {
+      await saveRenewal(committed)
+      return { vtxos: f.coins }
+    })
+    try {
+      await expect(f.service.recover()).rejects.toThrow('cannot discard')
+      expect(await savedRenewals(f.context)).toEqual([committed])
+      expect(f.releases[0]).not.toHaveBeenCalled()
+      expect(f.registerIntent).toHaveBeenCalledOnce()
+    } finally { now.mockRestore() }
+  })
+
+  it('checks a second disjoint renewal when the first index lookup fails', async () => {
+    const f = await fixture([{ value: 10000 }, { value: 2200, shares: 500n }])
+    const shares = await f.service.prepare({ kind: 'shares', amount: 500n })
+    await expect(f.service.confirm(shares)).rejects.toThrow('batch stream interrupted')
+    const plain = createFundedPoolInputRenewal({ ...f.options, shareAssetId: undefined })
+    await expect(plain.confirm(await plain.prepare())).rejects.toThrow('batch stream interrupted')
+    const rows = await savedRenewals(f.context)
+    expect(rows).toHaveLength(2)
+    const index = vi.mocked(f.wallet.indexerProvider.getVtxos)
+    index.mockClear()
+    index.mockRejectedValueOnce(new Error('Read deadline'))
+    await expect(f.service.refresh()).rejects.toThrow('Read deadline')
+    expect(index).toHaveBeenCalledTimes(2)
+    expect(index.mock.calls[0][0]).not.toEqual(index.mock.calls[1][0])
+    expect(await savedRenewals(f.context)).toEqual(rows)
+    expect(f.registerIntent).toHaveBeenCalledTimes(2)
+  })
+
+  async function committedRenewal() {
+    const f = await fixture()
+    await expect(f.service.confirm(await f.service.prepare())).rejects.toThrow('batch stream interrupted')
+    const [active] = await savedRenewals(f.context)
+    const journal = { ...active.journal!, commitmentTxid: 'cc'.repeat(32) }
+    const committed = { ...active, journal }
+    await saveRenewal(committed)
+    expect(await savedRenewals(f.context)).toEqual([committed])
+    return { f, committed, journal }
+  }
+
+  it.each([
+    ['commitmentTxid', undefined],
+    ['commitmentTxid', 'dd'.repeat(32)],
+    ['intentId', undefined],
+    ['intentId', 'replaced-registration'],
+  ] as const)('rejects a stale IndexedDB writer changing committed %s to %s', async (field, value) => {
+    const { f, committed, journal } = await committedRenewal()
+    await expect(saveRenewal({ ...committed, journal: { ...journal, [field]: value } })).rejects.toThrow()
+    expect(await savedRenewals(f.context)).toEqual([committed])
+    expect(f.releases[0]).not.toHaveBeenCalled()
+  })
+
+  it('rejects a stale IndexedDB writer aborting a committed renewal', async () => {
+    const { f, committed } = await committedRenewal()
+    await expect(saveRenewal({ ...committed, state: 'aborted' })).rejects.toThrow()
+    expect(await savedRenewals(f.context)).toEqual([committed])
+    expect(f.releases[0]).not.toHaveBeenCalled()
+  })
+
+  it.each(['refresh', 'recover'] as const)('keeps a committed renewal in recovery during %s beyond the expiry margin', async action => {
+    const { f, committed, journal } = await committedRenewal()
+    const now = vi.spyOn(Date, 'now').mockReturnValue((journal.message.expire_at + 601) * 1000)
+    try {
+      if (action === 'refresh') await f.service.refresh()
+      else await f.service.recover().catch(() => undefined)
+      const pending = await savedRenewals(f.context)
+      expect(pending).toHaveLength(1)
+      expect(pending[0]).toEqual(committed)
+      expect(f.states.at(-1)?.status).toBe('recovery')
+      expect(f.releases[0]).not.toHaveBeenCalled()
+      expect(f.join).toHaveBeenCalledOnce()
+      expect(f.registerIntent).toHaveBeenCalledOnce()
+    } finally { now.mockRestore() }
+  })
+
   it('persists only the three context strings when the runtime context also owns a callback-bearing wallet', async () => {
     const f = await fixture(), runtimeContext = { ...f.context, wallet: f.wallet, eventCallback: (txs: Transaction[]) => txs }
     expect(() => structuredClone(runtimeContext)).toThrow()

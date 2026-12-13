@@ -1,4 +1,4 @@
-import { execFileSync } from 'node:child_process'
+import { execFileSync, spawn } from 'node:child_process'
 import path from 'node:path'
 import { readFileSync } from 'node:fs'
 import { parseEnv } from 'node:util'
@@ -16,6 +16,26 @@ export const regtest = {
   executorAdmin: config.EXECUTOR_ADMIN_URL || endpoint('EXECUTOR_ADMIN_PORT'),
   prefix: config.REGTEST_CONTAINER_PREFIX,
   project: config.REGTEST_PROJECT,
+}
+
+// The delayed-acknowledgement fixtures must reconnect before BatchStarted.
+// Observe an actual new registration window on the local debug regtest stack.
+// No event is synthesized or replayed. Other log formats can run unassisted.
+export async function nextRegistrationWindow(): Promise<void> {
+  const name = regtest.prefix + 'arkd'
+  if (!/^[\w.-]+$/.test(name) || !['localhost', '127.0.0.1', '[::1]'].includes(new URL(regtest.ark).hostname)) {
+    throw new Error('Registration timing requires a local regtest stack')
+  }
+  await new Promise<void>((resolve, reject) => {
+    const logs = spawn('docker', ['logs', '--follow', '--tail', '0', name], { windowsHide: true })
+    const timer = setTimeout(finish, 5000)
+    function finish() { clearTimeout(timer); logs.kill(); resolve() }
+    logs.once('error', error => { clearTimeout(timer); reject(error) })
+    logs.once('exit', () => { clearTimeout(timer); resolve() })
+    for (const stream of [logs.stdout, logs.stderr]) {
+      stream.on('data', data => { if (data.toString().includes('started registration stage for new round')) finish() })
+    }
+  })
 }
 
 export function createTestWallet(

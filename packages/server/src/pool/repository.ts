@@ -144,7 +144,11 @@ export class SQLitePoolRepository {
     if (row.renewal_journal_json) {
       const previous = JSON.parse(row.renewal_journal_json) as PoolRenewalJournal
       if (JSON.stringify(previous.message) !== JSON.stringify(journal.message) || previous.contractScript !== journal.contractScript ||
-          previous.intentId && previous.intentId !== journal.intentId || previous.registrationAttempted && !journal.registrationAttempted) throw new Error('Pool renewal changed its saved intent')
+          previous.proof !== journal.proof || previous.feeSats !== journal.feeSats || previous.rescue !== journal.rescue ||
+          previous.intentId && previous.intentId !== journal.intentId || previous.registrationAttempted && !journal.registrationAttempted ||
+          previous.commitmentTxid && previous.commitmentTxid !== journal.commitmentTxid ||
+          previous.nextHead && (previous.nextHead.txid !== journal.nextHead?.txid || previous.nextHead.vout !== journal.nextHead?.vout) ||
+          previous.status === 'confirmed' && journal.status !== 'confirmed') throw new Error('Pool renewal changed its saved intent')
     }
     const result = await this.db.get(`UPDATE arcade_renewals SET renewal_journal_json=?,ark_txid=?,updated_at=?
       WHERE operation_id=? AND status IN ('submitting','pending','unknown')
@@ -188,7 +192,10 @@ export class SQLitePoolRepository {
   }
   async abandonMaintenance(operationId: string, reason: string): Promise<boolean> {
     return !!await this.db.get(`UPDATE arcade_renewals SET status='rejected',error=?,updated_at=?
-      WHERE operation_id=? AND status IN ('submitting','pending','unknown') RETURNING operation_id`, [reason, Date.now(), operationId])
+      WHERE operation_id=? AND status IN ('submitting','pending','unknown')
+        AND json_extract(renewal_journal_json,'$.commitmentTxid') IS NULL
+        AND json_extract(renewal_journal_json,'$.status') IS NOT 'confirmed'
+      RETURNING operation_id`, [reason, Date.now(), operationId])
   }
   async updateOperation(id: string, status: 'pending' | 'unknown', error?: string): Promise<void> {
     await this.db.run(`UPDATE arcade_renewals SET status=?,error=?,updated_at=?

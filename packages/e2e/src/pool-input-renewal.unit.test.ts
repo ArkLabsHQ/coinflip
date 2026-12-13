@@ -253,3 +253,80 @@ it('will not send after cancellation during the write of the registration marker
   expect(registerIntent).not.toHaveBeenCalled()
   await expect(renewPoolInputs(wallet, persistence)).rejects.toThrow('registration is unknown')
 })
+
+it('retains the exact committed inputs through index lag and resumes without another batch join', async () => {
+  const { wallet, plan, reserve, outpoints, registerIntent } = await fixture()
+  const journal = await prepare(wallet, plan)
+  const pending = { ...journal, registrationAttempted: true, intentId: 'original', commitmentTxid: 'cc'.repeat(32) }
+  const persistence = pendingRegistration()
+  await persistence.save(pending)
+  const held = reserve(outpoints)
+  const readSession = jest.spyOn(persistence, 'loadSession')
+  await expect(renewPoolInputs(wallet, persistence, { reservation: held })).rejects.toThrow('indexed outputs')
+  const now = jest.spyOn(Date, 'now').mockReturnValue((journal.message.expire_at + 601) * 1000)
+  try {
+    await expect(renewPoolInputs(wallet, persistence)).rejects.toThrow('indexed outputs')
+    expect(held.release).not.toHaveBeenCalled()
+    expect(await persistence.load()).toEqual(pending)
+    expect(registerIntent).not.toHaveBeenCalled()
+    expect(readSession).not.toHaveBeenCalled()
+  } finally { now.mockRestore() }
+})
+
+it('bounds abandoned index reads, ignores their late results and permits a fresh observation', async () => {
+  const { wallet, plan, reserve, outpoints, registerIntent } = await fixture()
+  const original = await prepare(wallet, plan)
+  const journal = { ...original, registrationAttempted: true, intentId: 'original', commitmentTxid: 'cc'.repeat(32) }
+  const persistence = pendingRegistration()
+  await persistence.save(journal)
+  const save = jest.spyOn(persistence, 'save')
+  const held = reserve(outpoints)
+  restorePoolInputRenewalHolds(wallet, journal, held)
+  const provider = wallet.indexerProvider, get = provider.getVtxos.bind(provider)
+  let release!: () => void
+  const stuck = new Promise<void>(resolve => { release = resolve })
+  const reads = jest.spyOn(provider, 'getVtxos')
+  for (let i = 0; i < 2; i++) {
+    const controller = new AbortController()
+    reads.mockImplementationOnce(async opts => {
+      controller.abort(new Error('Read interrupted'))
+      await stuck
+      return get(opts)
+    })
+    await expect(within(renewPoolInputs(wallet, persistence, { signal: controller.signal }))).rejects.toThrow('Read interrupted')
+  }
+  await expect(renewPoolInputs(wallet, persistence)).rejects.toThrow('Pool reads are busy')
+  expect(reads).toHaveBeenCalledTimes(2)
+  release()
+  await Promise.all(reads.mock.results.map(call => call.value))
+  await expect(renewPoolInputs(wallet, persistence)).rejects.toThrow('indexed outputs')
+  expect(reads).toHaveBeenCalledTimes(3)
+  expect(registerIntent).not.toHaveBeenCalled()
+  expect(save).not.toHaveBeenCalled()
+  expect(held.release).not.toHaveBeenCalled()
+})
+
+it('stops an unsubmitted renewal at a lost index read before signing and releases only its draft', async () => {
+  const { wallet, plan, reserve, outpoints, registerIntent } = await fixture()
+  const persistence = pendingRegistration()
+  const controller = new AbortController(), held = reserve(outpoints)
+  const sign = jest.spyOn(wallet, 'signInputsByWitnessScript')
+  let release!: () => void
+  const pending = new Promise<void>(resolve => { release = resolve })
+  const read = jest.spyOn(wallet.indexerProvider, 'getVtxos').mockImplementationOnce(async () => {
+    controller.abort(new Error('Index offline'))
+    await pending
+    return { vtxos: plan.inputs }
+  })
+  try {
+    await expect(within(renewPoolInputs(wallet, persistence, { reservation: held, plan, signal: controller.signal }))).rejects.toThrow('Index offline')
+    expect(held.release).toHaveBeenCalledTimes(1)
+    const replacement = reserve(outpoints)
+    release()
+    await read.mock.results[0].value
+    expect(sign).not.toHaveBeenCalled()
+    expect(registerIntent).not.toHaveBeenCalled()
+    expect(replacement.release).not.toHaveBeenCalled()
+    expect(await persistence.load()).toBeUndefined()
+  } finally { release() }
+})

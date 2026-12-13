@@ -312,6 +312,30 @@ it('will not send after cancellation during the write of the registration marker
   await expect(renewPoolInputs(wallet, persistence)).rejects.toThrow('registration is unknown')
 })
 
+it('requires durable permission before releasing an expired registration', async () => {
+  const { wallet, plan, reserve, outpoints, registerIntent } = await fixture()
+  const original = await prepare(wallet, plan)
+  const journal = { ...original, registrationAttempted: true, intentId: 'original' }
+  const persistence = pendingRegistration()
+  await persistence.save(journal)
+  const held = reserve(outpoints)
+  restorePoolInputRenewalHolds(wallet, journal, held)
+  const clock = jest.spyOn(Date, 'now').mockReturnValue((journal.message.expire_at + 601) * 1000)
+  try {
+    await expect(renewPoolInputs(wallet, persistence)).rejects.toThrow('durable abandonment')
+    expect(held.release).not.toHaveBeenCalled()
+    const denied = jest.fn(async () => { throw new Error('Finalization won the write') })
+    await expect(renewPoolInputs(wallet, { ...persistence, abandon: denied })).rejects.toThrow('Finalization won')
+    expect(denied).toHaveBeenCalledWith(journal)
+    expect(held.release).not.toHaveBeenCalled()
+    const abandon = jest.fn(async () => { expect(held.release).not.toHaveBeenCalled() })
+    await expect(renewPoolInputs(wallet, { ...persistence, abandon })).rejects.toThrow('lapsed')
+    expect(abandon).toHaveBeenCalledWith(journal)
+    expect(held.release).toHaveBeenCalledTimes(1)
+    expect(registerIntent).not.toHaveBeenCalled()
+  } finally { clock.mockRestore() }
+})
+
 it('retains the exact committed inputs through index lag and resumes without another batch join', async () => {
   const { wallet, plan, reserve, outpoints, registerIntent } = await fixture()
   const journal = await prepare(wallet, plan)

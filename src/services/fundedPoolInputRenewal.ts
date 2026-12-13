@@ -2,11 +2,12 @@ import { ArkAddress, Estimator, isVtxoSpent, toOffchainInputFeeParams,
   type NormalizedExtendedVirtualCoin, type VtxoReservation, type Wallet } from '@arkade-os/sdk'
 import { hex } from '@scure/base'
 import type { PoolRenewalSessionJournal } from 'arkade-coinflip/dist/pool-renewal-session.js'
-import type { PoolBatchReplayJournal } from 'arkade-coinflip/dist/pool-batch-replay.js'
+import { hasPoolBatchFinalization, type PoolBatchReplayJournal } from 'arkade-coinflip/dist/pool-batch-replay.js'
 import type { PoolInputRenewalJournal, PoolInputRenewalPersistence } from 'arkade-coinflip/dist/pool-input-renewal.js'
 import { fundedPoolContextKey, refreshPoolHolds, releaseFundedPoolInput, reserveFundedPoolInputs, type FundedPoolContext } from './fundedPoolJournal'
 import type { FundedPoolInputRenewalDisplay, FundedPoolInputRenewalQuote } from './fundedPoolTypes'
-import { availablePoolInputs, database, pointKey, REPLAY, saveRenewal as save, SESSIONS, STORE, type SavedRenewal } from './poolInputClaims'
+import { abandonRenewal, ambiguousReplay, availablePoolInputs, database, pointKey, renewalSnapshot, REPLAY, saveRenewal as save, saveRenewalReplay, SESSIONS, STORE,
+  type SavedRenewal } from './poolInputClaims'
 
 type Requirement = { kind: 'plain' | 'shares'; amount: bigint }
 interface Plan { quote: FundedPoolInputRenewalQuote; address: string; coins: NormalizedExtendedVirtualCoin[] }
@@ -33,17 +34,26 @@ function hold(wallet: Wallet, quote: FundedPoolInputRenewalQuote): VtxoReservati
 function release(wallet: Wallet, quote: FundedPoolInputRenewalQuote): void {
   releaseFundedPoolInput(wallet, `wallet-renew:${quote.id}`)
 }
-export async function releaseTerminalRenewals(wallet: Wallet, context: FundedPoolContext): Promise<SavedRenewal[]> {
-  const rows = await records(context)
+const finalizationPending = 'Batch reached finalization. Waiting for the index to verify your renewed coins.'
+const savedReplay = (key: string) => loadRevision<PoolBatchReplayJournal>(REPLAY, key)
+async function retainedTerminal(record: SavedRenewal): Promise<boolean> {
+  return record.state === 'aborted' && ambiguousReplay(await savedReplay(record.key), record)
+}
+export async function releaseTerminalRenewals(wallet: Wallet, context: FundedPoolContext) {
+  const { rows, ambiguous } = await renewalSnapshot(context)
   for (const record of rows) {
     if (record.version !== 3 || record.key !== `${fundedPoolContextKey(context)}:${record.quote.id}`) throw new Error('Invalid wallet renewal recovery context')
     if (!['confirmed', 'aborted', 'pending'].includes(record.state)) throw new Error('Invalid wallet renewal recovery state')
   }
-  for (const row of rows) if (row.state !== 'pending') release(wallet, row.quote)
-  return rows
+  const retained = new Set(ambiguous)
+  for (const row of rows) {
+    if (retained.has(row)) hold(wallet, row.quote)
+    else if (row.state !== 'pending') release(wallet, row.quote)
+  }
+  return { rows, ambiguous }
 }
 export async function restorePoolInputRenewalHolds(wallet: Wallet, context: FundedPoolContext): Promise<void> {
-  const rows = await releaseTerminalRenewals(wallet, context)
+  const { rows } = await releaseTerminalRenewals(wallet, context)
   for (const row of rows) if (row.state === 'pending') hold(wallet, row.quote)
 }
 async function loadRevision<T>(store: string, key: string): Promise<T | undefined> {
@@ -125,51 +135,60 @@ export function createFundedPoolInputRenewal(options: {
       },
       loadSession: () => loadRevision<PoolRenewalSessionJournal>(SESSIONS, record.key),
       saveSession: (next, revision) => saveRevision(SESSIONS, record.key, next, revision),
-      loadReplay: () => loadRevision<PoolBatchReplayJournal>(REPLAY, record.key),
-      saveReplay: (next, revision) => saveRevision(REPLAY, record.key, next, revision),
+      loadReplay: () => savedReplay(record.key),
+      saveReplay: (next, revision) => { assertCurrent(); return saveRenewalReplay(record, next, revision) },
     }
   }
   async function pendingHere() {
-    const rows = await releaseTerminalRenewals(wallet, context)
+    const { rows, ambiguous } = await releaseTerminalRenewals(wallet, context)
     assertCurrent()
-    return rows.filter(row => row.state === 'pending' && row.quote.inputs.every(input =>
-      input.assets.every(asset => asset.assetId === options.shareAssetId)))
+    const relevant = (row: SavedRenewal) => row.quote.inputs.every(input =>
+      input.assets.every(asset => asset.assetId === options.shareAssetId))
+    return { pending: rows.filter(row => row.state === 'pending' && relevant(row)), ambiguous: ambiguous.filter(relevant) }
   }
   async function publishRemaining(fallback: 'idle' | 'needed', error: string | null = null) {
-    const [remaining] = await pendingHere()
+    const { pending: [remaining], ambiguous: [contradiction] } = await pendingHere()
+    if (!remaining && contradiction) { publish('recovery', finalizationPending, contradiction.journal?.intentId ?? null); return }
     if (!remaining) { publish(fallback, error); return }
     const journal = remaining.journal
+    const finalized = hasPoolBatchFinalization(await savedReplay(remaining.key))
     publish('recovery', journal?.commitmentTxid ? 'Batch committed. Waiting for the index to verify your renewed coins.' :
-      journal?.registrationAttempted && !journal.intentId ?
+      finalized ? finalizationPending : journal?.registrationAttempted && !journal.intentId ?
       'Wallet renewal registration is unknown; its exact inputs remain reserved for operator recovery' :
       'Resume the saved wallet renewal; its exact inputs remain reserved', journal?.intentId ?? null)
   }
   async function refresh(): Promise<void> {
     if (busy) return
-    const pending = await pendingHere()
+    const { pending, ambiguous: [contradiction] } = await pendingHere()
     let released = false, failure: unknown
-    if (!pending.length) { if (!busy) publish('idle'); return }
+    if (!pending.length) {
+      if (!busy) publish(contradiction ? 'recovery' : 'idle', contradiction ? finalizationPending : null, contradiction?.journal?.intentId ?? null)
+      return
+    }
     const core = await import('arkade-coinflip/dist/pool-input-renewal.js'); assertCurrent()
     for (const record of pending) {
-      if (record.version !== 3) throw new Error('Unsupported wallet renewal recovery data')
-      hold(wallet, record.quote)
-      if (!record.journal) { await save({ ...record, state: 'aborted' }); release(wallet, record.quote); released = true; continue }
-      let receipt
-      try { receipt = await core.readPoolInputRenewalReceipt(wallet, record.journal) }
-      catch (error) {
-        assertCurrent()
-        failure ??= error
-        continue
-      }
       assertCurrent()
-      if (receipt) {
-        const confirmed: PoolInputRenewalJournal = { ...record.journal, status: 'confirmed', commitmentTxid: receipt.commitmentTxid }
-        await persistence(record).save(confirmed); core.restorePoolInputRenewalHolds(wallet, confirmed)
-        release(wallet, record.quote); continue
-      }
-      if (!record.journal.commitmentTxid && core.renewalAbandonable(record.journal.message)) {
-        await save({ ...record, state: 'aborted' }); release(wallet, record.quote)
-        released = true
+      try {
+        hold(wallet, record.quote)
+        if (!record.journal) {
+          if (await abandonRenewal(record)) { release(wallet, record.quote); released = true }
+          continue
+        }
+        const replay = await savedReplay(record.key)
+        assertCurrent()
+        const receipt = await core.readPoolInputRenewalReceipt(wallet, record.journal, undefined, replay)
+        assertCurrent()
+        if (receipt) {
+          const confirmed: PoolInputRenewalJournal = { ...record.journal, status: 'confirmed', commitmentTxid: receipt.commitmentTxid }
+          await persistence(record).save(confirmed)
+          core.restorePoolInputRenewalHolds(wallet, confirmed)
+          release(wallet, record.quote)
+        } else if (!record.journal.commitmentTxid && core.renewalAbandonable(record.journal.message) && await abandonRenewal(record)) {
+          release(wallet, record.quote)
+          released = true
+        }
+      } catch (error) {
+        failure ??= error
       }
     }
     if (!busy) await publishRemaining(released ? 'needed' : 'idle', released ?
@@ -251,7 +270,8 @@ export function createFundedPoolInputRenewal(options: {
     } catch (error) {
       const stored = record ? (await records(context)).find(value => value.key === record!.key) : undefined
       if (stored && stored.state !== 'pending') {
-        plans.delete(quote.id); release(wallet, quote)
+        plans.delete(quote.id)
+        if (!await retainedTerminal(stored)) release(wallet, quote)
         if (current()) await publishRemaining(stored.state === 'confirmed' ? 'idle' : 'needed')
         if (stored.state === 'confirmed') return
         throw error
@@ -273,20 +293,27 @@ export function createFundedPoolInputRenewal(options: {
     try {
       const core = await import('arkade-coinflip/dist/pool-input-renewal.js'); assertCurrent()
       let failure: unknown, released: string | null = null
-      for (const record of await pendingHere()) {
+      for (const record of (await pendingHere()).pending) {
         assertCurrent()
-        if (!record.journal) throw new Error('No saved wallet renewal intent is available; refresh its recovery state')
+        if (!record.journal) {
+          failure ??= new Error('No saved wallet renewal intent is available; refresh its recovery state')
+          continue
+        }
         const reservation = hold(wallet, record.quote); publish('renewing', null, record.journal.intentId ?? null)
         try { await core.renewPoolInputs(wallet, persistence(record), { signal: controller.signal, reservation }); assertCurrent() }
         catch (error) {
           const latest = (await records(context)).find(value => value.key === record.key), lapsed = core.isPoolRenewalAbandoned(error)
           if (latest && latest.state !== 'pending') {
-            release(wallet, record.quote)
+            if (!await retainedTerminal(latest)) release(wallet, record.quote)
             continue
           }
           if (latest?.journal && !latest.journal.commitmentTxid && (lapsed || !latest.journal.registrationAttempted && latest.journal.message.expire_at <= Math.floor(Date.now() / 1000))) {
-            await save({ ...latest, state: 'aborted' }); release(wallet, latest.quote)
-            released = lapsed ? (error as Error).message : 'The unsubmitted wallet renewal expired; review a new quote'
+            try {
+              if (await abandonRenewal(latest)) {
+                release(wallet, latest.quote)
+                released = lapsed ? (error as Error).message : 'The unsubmitted wallet renewal expired; review a new quote'
+              } else failure ??= new Error(finalizationPending)
+            } catch (cause) { failure ??= cause }
           } else failure ??= error
           continue
         }

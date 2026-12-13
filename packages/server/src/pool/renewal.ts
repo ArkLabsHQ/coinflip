@@ -4,7 +4,6 @@ import { Transaction } from '@arkade-os/sdk'
 import { base64 } from '@scure/base'
 import type { PoolGameDescriptor, PoolGameSnapshot } from 'arkade-coinflip'
 import type { PoolRenewalJournal } from 'arkade-coinflip/dist/pool-game-vault.js'
-import { isPoolRenewalAbandoned } from 'arkade-coinflip/dist/pool-renewal-session.js'
 import type { PoolAdapter, PoolInputReservation } from './adapter.js'
 import type { PoolOperationRow, SQLitePoolRepository } from './repository.js'
 
@@ -20,6 +19,7 @@ export class PoolRenewalSupervisor {
   constructor(private readonly repo: SQLitePoolRepository, private readonly adapter: PoolAdapter) {}
 
   async restore(): Promise<void> {
+    await this.repo.restoreInterruptedFinalizations()
     for (const row of await this.repo.activeRenewals()) {
       if (!row.renewal_journal_json) await this.repo.rejectUnpreparedRenewal(row.operation_id)
       else this.adapter.restoreRenewalHolds(JSON.parse(row.renewal_journal_json) as PoolRenewalJournal)
@@ -89,6 +89,11 @@ export class PoolRenewalSupervisor {
           await this.repo.saveRenewalJournal(operationId, journal, proof.id)
           await this.repo.updateOperation(operationId, 'pending')
         },
+        abandon: async journal => {
+          if (!await this.repo.abandonMaintenance(operationId, 'Pool renewal intent lapsed before finalization', journal)) {
+            throw new Error('Pool renewal changed before abandonment. Retain its inputs for reconciliation.')
+          }
+        },
         loadSession: async () => {
           const saved = (await this.repo.operation(operationId))?.renewal_session_json
           return saved ? JSON.parse(saved) : undefined
@@ -108,9 +113,7 @@ export class PoolRenewalSupervisor {
       if (!await this.repo.finishRenewal(operationId, receipt)) throw new Error('Pool renewal lost its completion permission')
       this.sponsorHolds.get(operationId)?.release(); this.sponsorHolds.delete(operationId)
     } catch (error) {
-      if (claimed && isPoolRenewalAbandoned(error) && await this.repo.abandonMaintenance(claimed.operation_id, (error as Error).message)) {
-        this.sponsorHolds.get(claimed.operation_id)?.release(); this.sponsorHolds.delete(claimed.operation_id)
-      } else if (claimed) {
+      if (claimed) {
         const current = await this.repo.operation(claimed.operation_id)
         if (current && ['confirmed', 'rejected', 'conflict'].includes(current.status)) {
           this.sponsorHolds.get(claimed.operation_id)?.release(); this.sponsorHolds.delete(claimed.operation_id)

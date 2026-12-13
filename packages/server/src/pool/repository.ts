@@ -1,3 +1,5 @@
+import { SettlementEventType as EventType } from '@arkade-os/sdk'
+import { poolBatchFinalizationId } from 'arkade-coinflip/dist/pool-batch-replay.js'
 import type { PoolGameDescriptor } from 'arkade-coinflip'
 import type { PoolBootstrapJournal, PoolRenewalJournal, PoolRenewalReceipt } from 'arkade-coinflip/dist/pool-game-vault.js'
 import type { SQLExecutor } from '../db.js'
@@ -126,6 +128,20 @@ export class SQLitePoolRepository {
   activeRenewal(): Promise<PoolOperationRow | undefined> {
     return this.db.get<PoolOperationRow>("SELECT * FROM arcade_renewals WHERE status IN ('submitting','pending','unknown') ORDER BY created_at LIMIT 1")
   }
+  async restoreInterruptedFinalizations(): Promise<void> {
+    // Older writers could mark an expired finalization rejected before the
+    // index caught up. Preserve its evidence and never override a later owner.
+    await this.db.run(`UPDATE arcade_renewals AS old SET status='unknown',updated_at=?
+      WHERE status='rejected' AND error=? AND renewal_receipt_json IS NULL
+        AND NOT EXISTS (SELECT 1 FROM arcade_renewals AS later WHERE later.status IN ('submitting','pending','unknown')
+          OR (later.status='confirmed' AND later.created_at >= old.created_at))
+        AND json_valid(renewal_journal_json) AND json_valid(renewal_replay_json)
+        AND EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid(old.renewal_replay_json) THEN old.renewal_replay_json END,'$.events') AS event
+          WHERE CASE WHEN event.type='object' THEN json_extract(event.value,'$.type') IN (?,?) ELSE 0 END)
+        AND rowid=(SELECT rowid FROM arcade_renewals ORDER BY created_at DESC,rowid DESC LIMIT 1)`,
+    [Date.now(), 'Saved pool renewal intent lapsed without a batch outcome; a fresh renewal may start',
+      EventType.BatchFinalization, EventType.BatchFinalized])
+  }
   activeRenewals(): Promise<PoolOperationRow[]> {
     return this.db.all<PoolOperationRow>("SELECT * FROM arcade_renewals WHERE status IN ('submitting','pending','unknown') ORDER BY created_at")
   }
@@ -150,9 +166,14 @@ export class SQLitePoolRepository {
           previous.nextHead && (previous.nextHead.txid !== journal.nextHead?.txid || previous.nextHead.vout !== journal.nextHead?.vout) ||
           previous.status === 'confirmed' && journal.status !== 'confirmed') throw new Error('Pool renewal changed its saved intent')
     }
+    if (journal.commitmentTxid && row.renewal_replay_json) {
+      const candidate = poolBatchFinalizationId(JSON.parse(row.renewal_replay_json), journal.intentId)
+      if (candidate && candidate !== journal.commitmentTxid) throw new Error('Pool commitment differs from its finalization transaction')
+    }
     const result = await this.db.get(`UPDATE arcade_renewals SET renewal_journal_json=?,ark_txid=?,updated_at=?
       WHERE operation_id=? AND status IN ('submitting','pending','unknown')
-      AND renewal_journal_json IS ? RETURNING operation_id`, [JSON.stringify(journal), proofTxid, Date.now(), operationId, row.renewal_journal_json])
+      AND renewal_journal_json IS ? AND renewal_replay_json IS ? RETURNING operation_id`,
+    [JSON.stringify(journal), proofTxid, Date.now(), operationId, row.renewal_journal_json, row.renewal_replay_json])
     if (!result) throw new Error('Pool renewal lost its durable journal permission')
   }
   async saveRenewalSession(operationId: string, session: unknown, expectedRevision: number | null): Promise<boolean> {
@@ -169,33 +190,71 @@ export class SQLitePoolRepository {
   }
   async finishRenewal(operationId: string, receipt: PoolRenewalReceipt): Promise<boolean> {
     return !!await this.db.get(`UPDATE arcade_renewals SET status='confirmed',renewal_receipt_json=?,error=NULL,updated_at=?
-      WHERE operation_id=? AND ark_txid=? AND status IN ('submitting','pending','unknown') RETURNING operation_id`,
-    [JSON.stringify(receipt), Date.now(), operationId, receipt.proofTxid])
+      WHERE operation_id=? AND ark_txid=? AND status IN ('submitting','pending','unknown')
+        AND json_extract(renewal_journal_json,'$.status')='confirmed'
+        AND json_extract(renewal_journal_json,'$.intentId') IS ?
+        AND json_extract(renewal_journal_json,'$.commitmentTxid')=?
+        AND json_extract(renewal_journal_json,'$.nextHead.txid')=?
+        AND json_extract(renewal_journal_json,'$.nextHead.vout')=?
+        AND json_extract(renewal_journal_json,'$.feeSats')=?
+      RETURNING operation_id`, [JSON.stringify(receipt), Date.now(), operationId, receipt.proofTxid, receipt.intentId,
+      receipt.commitmentTxid, receipt.nextHead.txid, receipt.nextHead.vout, receipt.feeSats])
   }
   async saveRenewalReplay(operationId: string, replay: unknown, expectedRevision: number | null): Promise<boolean> {
     const next = replay as { version?: unknown; revision?: unknown; intentId?: unknown; events?: unknown[] }
-    if (!next || next.version !== 1 || next.revision !== (expectedRevision === null ? 0 : expectedRevision + 1) || !Array.isArray(next.events)) throw new Error('Invalid pool batch replay revision')
+    if (!next || next.version !== 1 || next.revision !== (expectedRevision === null ? 0 : expectedRevision + 1) ||
+        typeof next.intentId !== 'string' || !next.intentId || !Array.isArray(next.events) || next.events.length !== next.revision) {
+      throw new Error('Invalid pool batch replay revision or intent')
+    }
     const row = await this.operation(operationId), saved = row?.renewal_replay_json ?? null
     if (!row?.renewal_journal_json || JSON.parse(row.renewal_journal_json).intentId !== next.intentId) throw new Error('Pool batch replay changed its registered intent')
     if (saved) {
-      const previous = JSON.parse(saved) as { events: unknown[] }
-      if (previous.events.some((event, index) => JSON.stringify(event) !== JSON.stringify(next.events![index]))) throw new Error('Pool batch replay discarded its saved history')
+      const previous = JSON.parse(saved) as { events: unknown[]; intentId: string }
+      if (previous.intentId !== next.intentId || !Array.isArray(previous.events) ||
+          previous.events.some((event, index) => JSON.stringify(event) !== JSON.stringify(next.events![index]))) {
+        throw new Error('Pool batch replay discarded its saved history')
+      }
     }
     return !!await this.db.get(`UPDATE arcade_renewals SET renewal_replay_json=?,updated_at=? WHERE operation_id=?
       AND status IN ('submitting','pending','unknown') AND renewal_replay_json IS ?
+      AND renewal_journal_json IS ?
+      AND json_extract(renewal_journal_json,'$.commitmentTxid') IS NULL
+      AND json_extract(renewal_journal_json,'$.status') IS NOT 'confirmed'
       AND ((? IS NULL AND renewal_replay_json IS NULL) OR (? IS NOT NULL AND json_extract(renewal_replay_json,'$.revision')=?))
-      RETURNING operation_id`, [JSON.stringify(replay), Date.now(), operationId, saved, expectedRevision, expectedRevision, expectedRevision])
+      RETURNING operation_id`, [JSON.stringify(replay), Date.now(), operationId, saved, row.renewal_journal_json,
+      expectedRevision, expectedRevision, expectedRevision])
   }
   async rejectUnpreparedRenewal(operationId: string): Promise<boolean> {
     return !!await this.db.get(`UPDATE arcade_renewals SET status='rejected',error='Interrupted before a renewal intent was saved',updated_at=?
-      WHERE operation_id=? AND renewal_journal_json IS NULL AND status IN ('submitting','pending','unknown') RETURNING operation_id`, [Date.now(), operationId])
+      WHERE operation_id=? AND renewal_journal_json IS NULL AND renewal_replay_json IS NULL
+        AND status IN ('submitting','pending','unknown') RETURNING operation_id`, [Date.now(), operationId])
   }
-  async abandonMaintenance(operationId: string, reason: string): Promise<boolean> {
+  async abandonMaintenance(operationId: string, reason: string, expected?: PoolRenewalJournal): Promise<boolean> {
+    const journal = expected ? JSON.stringify(expected) : null
     return !!await this.db.get(`UPDATE arcade_renewals SET status='rejected',error=?,updated_at=?
       WHERE operation_id=? AND status IN ('submitting','pending','unknown')
-        AND json_extract(renewal_journal_json,'$.commitmentTxid') IS NULL
-        AND json_extract(renewal_journal_json,'$.status') IS NOT 'confirmed'
-      RETURNING operation_id`, [reason, Date.now(), operationId])
+        AND (? IS NULL OR renewal_journal_json IS ?)
+        AND CASE
+          WHEN renewal_journal_json IS NOT NULL AND NOT json_valid(renewal_journal_json) THEN 0
+          WHEN json_extract(renewal_journal_json,'$.commitmentTxid') IS NOT NULL THEN 0
+          WHEN json_extract(renewal_journal_json,'$.status') IS 'confirmed' THEN 0
+          WHEN renewal_replay_json IS NULL THEN 1
+          WHEN NOT json_valid(renewal_replay_json) THEN 0
+          WHEN json_type(renewal_replay_json,'$.events') IS NOT 'array' THEN 0
+          WHEN json_extract(renewal_replay_json,'$.version') IS NOT 1 OR json_extract(renewal_replay_json,'$.revision') IS NOT json_array_length(renewal_replay_json,'$.events') THEN 0
+          WHEN json_type(renewal_replay_json,'$.intentId') IS NOT 'text'
+            OR json_extract(renewal_replay_json,'$.intentId') IS NOT json_extract(renewal_journal_json,'$.intentId') THEN 0
+          ELSE NOT EXISTS (
+            SELECT 1 FROM json_each(renewal_replay_json,'$.events') AS event
+            WHERE CASE
+              WHEN event.type!='object' THEN 1
+              WHEN json_type(event.value,'$.type') IS NOT 'text' THEN 1
+              ELSE json_extract(event.value,'$.type') NOT IN (?,?,?,?,?,?)
+            END
+          )
+        END
+      RETURNING operation_id`, [reason, Date.now(), operationId, journal, journal, EventType.BatchStarted, EventType.TreeTx,
+      EventType.TreeSigningStarted, EventType.TreeNonces, EventType.TreeSignature, EventType.BatchFailed])
   }
   async updateOperation(id: string, status: 'pending' | 'unknown', error?: string): Promise<void> {
     await this.db.run(`UPDATE arcade_renewals SET status=?,error=?,updated_at=?

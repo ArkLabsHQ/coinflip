@@ -5,7 +5,7 @@ import { Script } from '@scure/btc-signer/script.js'
 import { sha256 } from '@scure/btc-signer/utils.js'
 import { schnorr } from '@noble/curves/secp256k1.js'
 import { createDurablePoolBatchReplay, createPoolTreeNonceReplayGuard, decodePoolBatchReplayEvent, encodePoolBatchReplayEvent, hasSavedPoolTreeNonces,
-  type PoolBatchReplayJournal, type PoolBatchReplayPersistence } from 'arkade-coinflip/dist/pool-batch-replay'
+  hasPoolBatchFinalization, poolBatchFinalizationId, poolBatchTerminal, type PoolBatchReplayJournal, type PoolBatchReplayPersistence } from 'arkade-coinflip/dist/pool-batch-replay'
 
 const clone = <T>(value: T): T => JSON.parse(JSON.stringify(value))
 type PublicEvent = Exclude<SettlementEvent, { type: Type.StreamStarted }>
@@ -71,6 +71,30 @@ function fixture(filtered = false) {
   return { events, commitment, root, child, sibling, connector, expected: new Map([[child.id, { pubNonce: nonce }], [root.id, { pubNonce: nonce }]]) as TreeNonces }
 }
 describe('durable public batch event replay', () => {
+  it('pins the exact candidate through lost acknowledgement or a later failure', async () => {
+    const { events, commitment } = fixture(), store = storage()
+    const replay = await createDurablePoolBatchReplay(store.persistence, { intentId })
+    await collect(replay.stream(source(events.slice(0, -2))))
+    expect(hasPoolBatchFinalization(store.read())).toBe(false)
+    expect(poolBatchFinalizationId(store.read(), intentId)).toBeUndefined()
+    await collect(replay.stream(source(events.slice(-2, -1))))
+    const candidate = store.read()
+    expect(hasPoolBatchFinalization(candidate)).toBe(true)
+    expect(poolBatchTerminal(candidate)).toBe(false)
+    expect(poolBatchFinalizationId(candidate, intentId)).toBe(commitment.id)
+    expect(() => poolBatchFinalizationId(candidate, 'other-intent')).toThrow('Invalid batch replay journal')
+    expect(() => poolBatchFinalizationId({ ...candidate, revision: 0 }, intentId)).toThrow('Invalid batch replay journal')
+    for (const terminal of [events[events.length - 1], { type: Type.BatchFailed, id: batchId, reason: 'ambiguous broadcast' } as const]) {
+      const completed = { ...candidate, revision: candidate.revision + 1,
+        events: [...candidate.events, encodePoolBatchReplayEvent(terminal)] }
+      expect(poolBatchTerminal(completed)).toBe(true)
+      expect(poolBatchFinalizationId(completed, intentId)).toBe(commitment.id)
+    }
+    const bogus = clone(candidate)
+    bogus.events.push({ type: Type.BatchFinalized, id: batchId, commitmentTxid: 'ee'.repeat(32) })
+    bogus.revision++
+    expect(() => poolBatchFinalizationId(bogus, intentId)).toThrow('Discontinuous batch replay completion')
+  })
   it('round-trips every public event with bigint, Map nonce bytes and exact tree PSBTs', () => {
     const { events } = fixture()
     for (const event of events) {

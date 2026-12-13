@@ -1,8 +1,9 @@
 import type { Wallet } from '@arkade-os/sdk'
 import { hex } from '@scure/base'
+import { hasPoolBatchFinalization, poolBatchFinalizationId, type PoolBatchReplayJournal } from 'arkade-coinflip/dist/pool-batch-replay.js'
 import type { PoolBootstrapStage } from 'arkade-coinflip/dist/pool-game-vault.js'
 import type { PoolInputRenewalJournal } from 'arkade-coinflip/dist/pool-input-renewal.js'
-import type { FundedPoolContext } from './fundedPoolJournal'
+import { fundedPoolContextKey, type FundedPoolContext } from './fundedPoolJournal'
 import type { FundedPoolInputRenewalQuote, PoolOutpoint } from './fundedPoolTypes'
 
 type Owner = Pick<FundedPoolContext, 'network' | 'publicKey'>
@@ -15,7 +16,8 @@ export const DATABASE = 'coinflip-pool-input-renewal-v1', STORE = 'renewals', SE
 let connection: Promise<IDBDatabase> | undefined
 export async function database(): Promise<IDBDatabase> {
   if (!connection) connection = new Promise<IDBDatabase>((resolve, reject) => {
-    const request = indexedDB.open(DATABASE, 2)
+    // Close older writers that could abandon a renewal without checking replay.
+    const request = indexedDB.open(DATABASE, 3)
     request.onupgradeneeded = () => {
       for (const name of [STORE, SESSIONS, REPLAY]) if (!request.result.objectStoreNames.contains(name)) request.result.createObjectStore(name, { keyPath: 'key' })
     }
@@ -28,7 +30,12 @@ export async function database(): Promise<IDBDatabase> {
 export const pointKey = (point: PoolOutpoint) => `${point.txid}:${point.vout}`
 const conflict = 'These wallet inputs are already reserved by another wager, transfer or renewal. Refresh and try again.'
 
-function heldInputs({ network, publicKey }: Owner, renewals: SavedRenewal[]) {
+export function ambiguousReplay(replay: PoolBatchReplayJournal | undefined, row: SavedRenewal) {
+  if (replay && (!row.journal?.intentId || replay.intentId !== row.journal.intentId)) return true
+  try { return hasPoolBatchFinalization(replay) } catch { return true }
+}
+
+function heldInputs({ network, publicKey }: Owner, renewals: SavedRenewal[], replay: ReadonlyMap<string, PoolBatchReplayJournal>) {
   const claimed = new Set<string>()
   const wager = 'coinflip:beacon-order:v1:' + network + ':' + publicKey
   const lane = wager + ':lane:'
@@ -40,7 +47,7 @@ function heldInputs({ network, publicKey }: Owner, renewals: SavedRenewal[]) {
     claimed.add(pointKey(point))
   }
   for (const renewal of renewals) {
-    if (renewal.state !== 'pending') continue
+    if (renewal.state !== 'pending' && !(renewal.state === 'aborted' && ambiguousReplay(replay.get(renewal.key), renewal))) continue
     for (const input of renewal.quote.inputs) add(input.outpoint)
   }
   for (const key of Object.keys(localStorage)) {
@@ -64,49 +71,124 @@ function heldInputs({ network, publicKey }: Owner, renewals: SavedRenewal[]) {
 // A failed IDB transaction cannot undo localStorage. Leave a saved stage for
 // explicit recovery and do not send until transaction completion.
 async function inputTurn<T>(owner: Owner, mode: IDBTransactionMode,
-  run: (rows: SavedRenewal[], table: IDBObjectStore) => T): Promise<T> {
+  run: (rows: SavedRenewal[], table: IDBObjectStore, replay: ReadonlyMap<string, PoolBatchReplayJournal>, replayTable: IDBObjectStore) => T,
+  replayKey?: string): Promise<T> {
   const db = await database()
   // The key begins with JSON [publicKey,network,operatorUrl]. A URL alias
   // must not allow the same wallet to spend the same outpoint twice.
   const prefix = JSON.stringify([owner.publicKey, owner.network]).slice(0, -1) + ','
   return new Promise((resolve, reject) => {
-    const tx = db.transaction(STORE, mode), table = tx.objectStore(STORE)
+    const tx = db.transaction([STORE, REPLAY], mode, { durability: 'strict' })
+    const table = tx.objectStore(STORE), replayTable = tx.objectStore(REPLAY)
     const request = table.getAll(IDBKeyRange.bound(prefix, prefix + '\uffff'))
     let result: T, error: unknown
     request.onsuccess = () => {
-      try { result = run(request.result, table) }
-      catch (cause) { error = cause; tx.abort() }
+      const rows = request.result as SavedRenewal[], replay = new Map<string, PoolBatchReplayJournal>()
+      const keys = new Set(rows.filter(row => row.state === 'aborted').map(row => row.key))
+      if (replayKey !== undefined) keys.add(replayKey)
+      const finish = () => {
+        try { result = run(rows, table, replay, replayTable) }
+        catch (cause) { error = cause; tx.abort() }
+      }
+      if (!keys.size) finish()
+      let outstanding = keys.size
+      for (const key of keys) {
+        const get = replayTable.get(key)
+        get.onsuccess = () => {
+          if (get.result) replay.set(key, get.result.value ?? null)
+          if (--outstanding === 0) finish()
+        }
+      }
     }
     tx.oncomplete = () => resolve(result)
     tx.onabort = () => reject(error ?? tx.error ?? new Error('Could not check reserved wallet inputs'))
   })
 }
 
+export function renewalSnapshot(context: FundedPoolContext) {
+  const identity = fundedPoolContextKey(context)
+  return inputTurn(context, 'readonly', (all, _, replay) => {
+    const rows = all.filter(row => fundedPoolContextKey(row.context) === identity)
+    return { rows, ambiguous: rows.filter(row => row.state === 'aborted' && ambiguousReplay(replay.get(row.key), row)) }
+  })
+}
+
 export function availablePoolInputs(owner: Owner) {
-  return inputTurn(owner, 'readonly', rows => heldInputs(owner, rows))
+  return inputTurn(owner, 'readonly', (rows, _, replay) => heldInputs(owner, rows, replay))
 }
 
-function checkInputs(owner: Owner, rows: SavedRenewal[], inputs: readonly PoolOutpoint[]) {
+function checkInputs(owner: Owner, rows: SavedRenewal[], replay: ReadonlyMap<string, PoolBatchReplayJournal>, inputs: readonly PoolOutpoint[]) {
   if (!inputs.length || new Set(inputs.map(pointKey)).size !== inputs.length ||
-      !inputs.every(heldInputs(owner, rows))) throw new Error(conflict)
+      !inputs.every(heldInputs(owner, rows, replay))) throw new Error(conflict)
 }
 
-export function saveRenewal(record: SavedRenewal) {
-  return inputTurn(record.context, 'readwrite', (rows, table) => {
+function sameRenewal(before: SavedRenewal, after: SavedRenewal) {
+  return before.version === after.version && fundedPoolContextKey(before.context) === fundedPoolContextKey(after.context) &&
+    JSON.stringify(before.quote) === JSON.stringify(after.quote)
+}
+
+function sameIntent(before: PoolInputRenewalJournal, after?: PoolInputRenewalJournal) {
+  return after && before.proof === after.proof && JSON.stringify(before.message) === JSON.stringify(after.message)
+}
+
+const changedRenewal = 'Wallet renewal recovery cannot discard its saved intent or change its reservation'
+
+function writeRenewal(record: SavedRenewal): Promise<boolean> {
+  return inputTurn(record.context, 'readwrite', (rows, table, replay) => {
     const before = rows.find(row => row.key === record.key)
-    if (!before && record.state === 'pending') checkInputs(record.context, rows, record.quote.inputs.map(input => input.outpoint))
-    if (before && (before.state === 'confirmed' && record.state !== 'confirmed' || before.state === 'aborted' && record.state === 'pending' || before.journal && (!record.journal ||
-      before.journal.proof !== record.journal.proof || JSON.stringify(before.journal.message) !== JSON.stringify(record.journal.message) ||
+    if (record.key !== `${fundedPoolContextKey(record.context)}:${record.quote.id}`) throw new Error(changedRenewal)
+    if (!before) {
+      if (record.state !== 'pending') throw new Error(changedRenewal)
+      checkInputs(record.context, rows, replay, record.quote.inputs.map(input => input.outpoint))
+    } else if (!sameRenewal(before, record)) {
+      throw new Error(changedRenewal)
+    } else if (before.state !== 'pending') {
+      if (record.state === 'aborted' && ambiguousReplay(replay.get(record.key), before)) return false
+      if (JSON.stringify(before) !== JSON.stringify(record)) throw new Error(changedRenewal)
+      return true
+    }
+    if (before?.journal && (!sameIntent(before.journal, record.journal) || !record.journal ||
       before.journal.registrationAttempted && !record.journal.registrationAttempted ||
       before.journal.intentId && before.journal.intentId !== record.journal.intentId ||
-      before.journal.commitmentTxid && (before.journal.commitmentTxid !== record.journal.commitmentTxid || record.state === 'aborted')))) {
-      throw new Error('Wallet renewal recovery cannot discard its saved intent')
+      before.journal.commitmentTxid && (before.journal.commitmentTxid !== record.journal.commitmentTxid || record.state === 'aborted'))) {
+      throw new Error(changedRenewal)
+    }
+    const savedReplay = replay.get(record.key)
+    if (record.state === 'aborted' && ambiguousReplay(savedReplay, record)) return false
+    if (record.journal?.commitmentTxid) {
+      const candidate = poolBatchFinalizationId(savedReplay, record.journal.intentId)
+      if (candidate && candidate !== record.journal.commitmentTxid) throw new Error('Wallet renewal commitment differs from the saved finalization')
     }
     if (before?.journal?.registrationAttempted && record.state === 'pending' && !record.journal?.intentId) {
       throw new Error('Wallet renewal registration is already in progress. Resume the saved renewal.')
     }
     table.put(record)
-  })
+    return true
+  }, record.state === 'aborted' || record.journal?.commitmentTxid ? record.key : undefined)
+}
+
+export async function saveRenewal(record: SavedRenewal): Promise<void> {
+  if (!await writeRenewal(record)) throw new Error('Batch reached finalization. Waiting for the index to verify your renewed coins.')
+}
+
+export function abandonRenewal(record: SavedRenewal): Promise<boolean> {
+  return writeRenewal({ ...record, state: 'aborted' })
+}
+
+export function saveRenewalReplay(record: SavedRenewal, next: PoolBatchReplayJournal, expected: number | null): Promise<boolean> {
+  return inputTurn(record.context, 'readwrite', (rows, _, replay, table) => {
+    const owner = rows.find(row => row.key === record.key), original = record.journal
+    if (!owner || !sameRenewal(owner, record) || owner.state !== 'pending' || !owner.journal?.registrationAttempted ||
+      owner.journal.commitmentTxid || !sameIntent(owner.journal, original) || !original?.intentId ||
+      owner.journal.intentId !== original.intentId || next.intentId !== original.intentId) return false
+    const before = replay.get(record.key)
+    if ((before?.revision ?? null) !== expected || next.version !== 1 || next.revision !== (expected ?? -1) + 1 ||
+      next.events.length !== next.revision) return false
+    if (before && (before.intentId !== next.intentId || before.events.length !== expected ||
+      before.events.some((event, index) => JSON.stringify(event) !== JSON.stringify(next.events[index])))) return false
+    table.put({ key: record.key, value: next })
+    return true
+  }, record.key)
 }
 
 export async function walletInputOwner(wallet: Wallet): Promise<Owner> {
@@ -116,8 +198,8 @@ export async function walletInputOwner(wallet: Wallet): Promise<Owner> {
 }
 
 export function claimPoolInputs(owner: Owner, inputs: readonly PoolOutpoint[], persist: () => void) {
-  return inputTurn(owner, 'readwrite', rows => {
-    checkInputs(owner, rows, inputs)
+  return inputTurn(owner, 'readwrite', (rows, _, replay) => {
+    checkInputs(owner, rows, replay, inputs)
     persist()
   })
 }

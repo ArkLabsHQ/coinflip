@@ -1,5 +1,6 @@
 import Database from 'better-sqlite3'
-import type { PoolRenewalJournal } from 'arkade-coinflip/dist/pool-game-vault.js'
+import { SettlementEventType as EventType } from '@arkade-os/sdk'
+import type { PoolRenewalJournal, PoolRenewalReceipt } from 'arkade-coinflip/dist/pool-game-vault.js'
 import { POOL_SCHEMA, SQLitePoolRepository, migrateArcadePool } from 'arkade-coinflip-server/dist/pool/repository.js'
 
 const vault = { beacon: { games: 2, depositFeeBps: 50, withdrawalFeeBps: 75 } }
@@ -71,7 +72,7 @@ describe('Arcade storage upgrade', () => {
       const descriptor = { name: plan.name, controlAssetId: `${'01'.repeat(32)}:0`, ...vault }
       putBootstrap(db, plan, 'ready', descriptor)
       const signerSession = { version: 1, revision: 1, nonces: { obligation: { publicNonce: 'recorded-public-nonce' } } }
-      const replay = { version: 1, revision: 2, intentId: 'original-intent', events: [{ type: 'TreeNonces' }] }
+      const replay = { version: 1, revision: 2, intentId: 'original-intent', events: [{ type: EventType.BatchStarted }, { type: EventType.TreeNonces }] }
       const renew = JSON.stringify({ proof: 'already signed', intentId: replay.intentId })
       const operation = db.prepare("INSERT INTO pool_operations VALUES (?, ?, ?, 0, ?, ?, ?, ?, ?, NULL, NULL, 43, 44)")
       operation.run('renew-head', 'renewal', '11'.repeat(32), '22'.repeat(32), 'pending',
@@ -126,11 +127,122 @@ describe('durable Arcade renewal evidence', () => {
   }
   const committed = { ...registered, commitmentTxid: '55'.repeat(32) }
 
-  async function saveCommitment(repo: SQLitePoolRepository) {
+  async function saveRegistration(repo: SQLitePoolRepository) {
     expect(await repo.claimRenewal(operationId, registered.expectedHead)).toBe(true)
     await repo.saveRenewalJournal(operationId, registered, proofTxid)
+  }
+
+  async function saveCommitment(repo: SQLitePoolRepository) {
+    await saveRegistration(repo)
     await repo.saveRenewalJournal(operationId, committed, proofTxid)
   }
+
+  const start = { type: EventType.BatchStarted, id: 'batch' }
+  const finalization = { type: EventType.BatchFinalization, id: 'batch', commitmentTx: 'candidate PSBT' }
+  const finalized = { type: EventType.BatchFinalized, id: 'batch', commitmentTxid: committed.commitmentTxid }
+  const failed = { type: EventType.BatchFailed, id: 'batch', reason: 'Batch outcome unavailable' }
+  const replay = (...events: object[]) => ({ version: 1, revision: events.length, intentId: registered.intentId, events })
+
+  it.each([[finalization, failed], [finalization, finalized], [finalized, failed]])(
+    'keeps the sponsor claim and replay when an expiry worker races %j followed by %j',
+    async (penultimate, terminal) => withStorage(async (_db, repo) => {
+      await saveRegistration(repo)
+      expect(await repo.saveRenewalReplay(operationId, replay(), null)).toBe(true)
+      expect(await repo.saveRenewalReplay(operationId, replay(start), 0)).toBe(true)
+      expect(await repo.saveRenewalReplay(operationId, replay(start, penultimate), 1)).toBe(true)
+      expect(await repo.saveRenewalReplay(operationId, replay(start, penultimate, terminal), 2)).toBe(true)
+
+      expect(await repo.abandonMaintenance(operationId, 'Stale expiry check')).toBe(false)
+      expect(await repo.claimRenewal('replacement', registered.expectedHead)).toBe(false)
+      await expect(repo.saveRenewalJournal(operationId, { ...registered, intentId: 'replacement' }, proofTxid)).rejects.toThrow('saved intent')
+      await expect(repo.saveRenewalReplay(operationId, replay(start, failed, terminal, finalized), 3)).rejects.toThrow('saved history')
+      expect(await repo.activeRenewal()).toMatchObject({
+        operation_id: operationId,
+        renewal_journal_json: JSON.stringify(registered),
+        renewal_replay_json: JSON.stringify(replay(start, penultimate, terminal)),
+      })
+    }),
+  )
+
+  it.each([true, false])('reconciles an older automatic expiry with finalization=%s on restart', async finalized => withStorage(async (db, repo) => {
+    await saveRegistration(repo)
+    const evidence = JSON.stringify(finalized ? replay(start, finalization, failed) : replay(start, failed))
+    db.prepare("UPDATE arcade_renewals SET status='rejected',error=?,renewal_replay_json=? WHERE operation_id=?")
+      .run('Saved pool renewal intent lapsed without a batch outcome; a fresh renewal may start', evidence, operationId)
+    await repo.restoreInterruptedFinalizations()
+    await repo.restoreInterruptedFinalizations()
+    expect(await repo.operation(operationId)).toMatchObject({
+      status: finalized ? 'unknown' : 'rejected', renewal_replay_json: evidence, renewal_journal_json: JSON.stringify(registered),
+    })
+    expect(await repo.claimRenewal('replacement', registered.expectedHead)).toBe(!finalized)
+  }))
+
+  it('requires the current saved registration at expiry', async () =>
+    withStorage(async (_db, repo) => {
+      await saveRegistration(repo)
+      expect(await repo.abandonMaintenance(operationId, 'older view', { ...registered, intentId: undefined })).toBe(false)
+      expect((await repo.activeRenewal())?.operation_id).toBe(operationId)
+      expect(await repo.abandonMaintenance(operationId, 'matching view', registered)).toBe(true)
+    }),
+  )
+
+  it('lets a pre-finalization expiry win and rejects the stale replay append', async () =>
+    withStorage(async (_db, repo) => {
+      await saveRegistration(repo)
+      expect(await repo.saveRenewalReplay(operationId, replay(), null)).toBe(true)
+      expect(await repo.saveRenewalReplay(operationId, replay(start), 0)).toBe(true)
+      const staleAppend = repo.saveRenewalReplay(operationId, replay(start, finalization), 1)
+      expect(await repo.abandonMaintenance(operationId, 'Intent expired before finalization')).toBe(true)
+      expect(await staleAppend).toBe(false)
+      expect(await repo.claimRenewal('replacement', registered.expectedHead)).toBe(true)
+      expect(await repo.operation(operationId)).toMatchObject({
+        status: 'rejected',
+        renewal_journal_json: JSON.stringify(registered),
+        renewal_replay_json: JSON.stringify(replay(start)),
+      })
+      expect(await repo.activeRenewal()).toMatchObject({ operation_id: 'replacement', renewal_replay_json: null })
+    }),
+  )
+
+  it('rejects replay data for a different intent or before the intent ID is saved', async () =>
+    withStorage(async (_db, repo) => {
+      expect(await repo.claimRenewal(operationId, registered.expectedHead)).toBe(true)
+      await repo.saveRenewalJournal(operationId, { ...registered, status: 'authorized', intentId: undefined }, proofTxid)
+      await expect(repo.saveRenewalReplay(operationId, { ...replay(), intentId: undefined }, null)).rejects.toThrow()
+      await expect(repo.saveRenewalReplay(operationId, replay(), null)).rejects.toThrow()
+      await repo.saveRenewalJournal(operationId, registered, proofTxid)
+      await expect(repo.saveRenewalReplay(operationId, { ...replay(), intentId: 'different' }, null)).rejects.toThrow()
+      expect(await repo.activeRenewal()).toMatchObject({ renewal_replay_json: null })
+    }),
+  )
+
+  it('keeps malformed replay evidence active rather than releasing an ambiguous sponsor claim', async () =>
+    withStorage(async (db, repo) => {
+      await saveRegistration(repo)
+      for (const damaged of [{ ...replay(start), events: ['unknown'] }, { ...replay(start), revision: 2 }, replay({ type: 'unknown' })]) {
+        db.prepare('UPDATE arcade_renewals SET renewal_replay_json=? WHERE operation_id=?').run(JSON.stringify(damaged), operationId)
+        expect(await repo.abandonMaintenance(operationId, 'Stale expiry check')).toBe(false)
+        expect(await repo.activeRenewal()).toMatchObject({ operation_id: operationId })
+      }
+    }),
+  )
+
+  it('releases the claim only after the receipt matches the saved indexed confirmation', async () =>
+    withStorage(async (_db, repo) => {
+      await saveCommitment(repo)
+      const nextHead = { txid: '77'.repeat(32), vout: 0 }
+      const receipt: PoolRenewalReceipt = { intentId: registered.intentId!, proofTxid, commitmentTxid: committed.commitmentTxid,
+        nextHead, snapshot: {} as PoolRenewalReceipt['snapshot'], feeSats: registered.feeSats }
+      expect(await repo.saveRenewalReplay(operationId, replay(), null)).toBe(false)
+      expect(await repo.finishRenewal(operationId, receipt)).toBe(false)
+      await repo.saveRenewalJournal(operationId, { ...committed, status: 'confirmed', nextHead }, proofTxid)
+      expect(await repo.finishRenewal(operationId, { ...receipt, intentId: 'different' })).toBe(false)
+      expect(await repo.finishRenewal(operationId, { ...receipt, nextHead: { ...nextHead, vout: 1 } })).toBe(false)
+      expect(await repo.finishRenewal(operationId, { ...receipt, commitmentTxid: '88'.repeat(32) })).toBe(false)
+      expect(await repo.finishRenewal(operationId, receipt)).toBe(true)
+      expect(await repo.activeRenewal()).toBeUndefined()
+    }),
+  )
 
   it.each([
     ['missing commitment', { commitmentTxid: undefined }],

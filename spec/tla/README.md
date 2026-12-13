@@ -720,3 +720,32 @@ The implementation is in `packages/lib/src/pool-renewal-transport.ts`, called by
 `CanJoin` means eventually joining or reaching the handoff deadline. While that deadline is not reached, progress assumes a working subscription, eventual ID and start delivery, a scheduled owner and successful persistence. Confirmation also requires the owner to reach arkd within its actual confirmation window. The model abstracts the RPC and stream down to one matching start, bounded handoffs, the availability of the saved ID and fair actions. A stopped process, late confirmation, connection loss, journal failure, signature checks and final settlement are outside this property. Closing the handoff never releases funds.
 
 The nine variants remove subscription readiness, stream retention, exact matching, event delivery, acknowledgement, adoption, bounded lifetime, one-time registration or passive receipt. A lost-start trace is `Ready → Register → Cancel → Publish → Reply`. Without retention the connection has already closed and the start is lost.
+
+## Finalization before commitment acknowledgement
+
+The server and a browser can each see an expired renewal before a different observer saves the finalization transaction. The batch replay journal is persisted before the SDK receives each event. Expiry and appending that journal must have one order, even when either observer has stale information.
+
+```mermaid
+stateDiagram-v2
+  Open --> ExpiryRead: time margin elapsed
+  ExpiryRead --> Aborted: durable close before finalization
+  ExpiryRead --> Finalizing: finalization saved first
+  Open --> Finalizing: journal before forfeit handler
+  Finalizing --> Uncertain: reply lost or BatchFailed
+  Uncertain --> Uncertain: missing or mismatched index
+  Uncertain --> Verified: exact indexed successor
+  Finalizing --> Verified: exact indexed successor
+  Aborted --> Released: acknowledge durable close
+  Verified --> Released: acknowledge saved receipt
+```
+
+`RenewalFinalization.tla` models one registration with concurrent expiry reads and a second independent request. The finalization action covers the first irreversible point the observer must conservatively assume. The candidate transaction is not evidence of success. `Fail` can occur after submission, before the index is updated. Without the expiry guard, TLC finds `Lapse → Read → Append → Abort`. Without the owner check it finds `Lapse → Read → Abort → Append`. Neither history is legal in the fixed model.
+
+| Promise | Code and test |
+| --- | --- |
+| Persist before invoking the handler | `createDurablePoolBatchReplay` in `pool-batch-replay.ts` validates the intent hash, tree, signing transaction and finalization before yielding. The replay tests retain that candidate across a failed batch. |
+| Only one write can win | `SQLitePoolRepository` uses conditional updates against the same operation. `poolInputClaims.ts` reads and writes reservations and replay records in one IndexedDB transaction. The storage and browser tests cover both orderings. |
+| Do not release a possibly spent input | `renewPool` and `renewPoolInputs` wait for the storage acknowledgement before releasing the hold. `beacon-mixed.test.ts` tries stale expiry before the real commitment save. `beacon-input-renewal.test.ts` exercises the missing acknowledgement with the index withheld past expiry. |
+| Verify the exact outcome | The proposed transaction ID must match the indexed consumption and renewed outputs. A different transaction, missing index entry, or a late failure does not release the reservation. |
+
+`VisibleCompletes` assumes that submission eventually produces exact, readable index evidence, with fair confirmation and release steps. Removing index availability or scheduling gives counterexamples. A transaction that was never broadcast after finalization may need authoritative reconciliation indefinitely. The model proves independent scheduling of a disjoint request and cleanup of an unfinished registration under fairness. It abstracts the transaction checks as an exact-match predicate. A shared physical vault output, failed operator, storage outage or stopped executor cannot be made live by these guards. The wider simulation uses six expiry observers.

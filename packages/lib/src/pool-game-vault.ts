@@ -22,7 +22,7 @@ import { assertVaultFundingAllowed, POOL_RESERVE_SATS, POOL_SHARE_UNITS_PER_SAT,
 import { renewalReads, type RenewalReads } from './pool-renewal-reads'
 import { openRenewalTransport, recoveredRenewalIntent } from './pool-renewal-transport'
 import { createDurablePoolRenewalSession, PoolRenewalAbandonedError, renewalAbandonable, withIndexedState, type PoolRenewalSessionPersistence } from './pool-renewal-session'
-import { createDurablePoolBatchReplay, createPoolTreeNonceReplayGuard, type PoolBatchReplayPersistence } from './pool-batch-replay'
+import { createDurablePoolBatchReplay, createPoolTreeNonceReplayGuard, poolBatchFinalizationId, poolBatchTerminal, type PoolBatchReplayPersistence } from './pool-batch-replay'
 import { assetFields, POOL_FRESH_MIN_TTL, poolFreshInputContext, poolInputPolicy, type PoolFreshAuthorization } from './fresh-pool-input'
 import { quoteVaultDeposit, quoteVaultWithdrawal } from './token-vault'
 export * from './fresh-pool-input'
@@ -761,6 +761,7 @@ export interface PoolRenewalJournal {
 export interface PoolRenewalPersistence {
   load(): Promise<PoolRenewalJournal | undefined>
   save(journal: PoolRenewalJournal): Promise<void>
+  abandon?(journal: PoolRenewalJournal): Promise<void>
   loadSession?: PoolRenewalSessionPersistence['load']
   saveSession?: PoolRenewalSessionPersistence['save']
   loadReplay?: PoolBatchReplayPersistence['load']
@@ -950,17 +951,20 @@ export async function renewPool(wallet: Wallet, descriptor: PoolGameDescriptor, 
       const reference = group?.inputs[0]?.input
       return reference?.type === asset.AssetInputType.Proof ? hex.encode(reference.txid) : undefined
     }
+    const history = !journal.commitmentTxid ? await persistence.loadReplay?.() : undefined
+    const candidate = poolBatchFinalizationId(history, journal.intentId)
     const renewedHead = async (): Promise<PoolGamePosition | undefined> => {
       if (journal!.nextHead) return readPoolGamePositionAt(contract, descriptor, journal!.nextHead, reads.indexer)
       // A newer head may be unavailable, unrolled or already retired. Follow
       // the committed transaction directly once we know it completed.
-      if (!journal!.commitmentTxid) {
+      if (!journal!.commitmentTxid && !candidate) {
         const current = await readPoolGamePosition(contract, descriptor, reads.indexer, { includeExpired: true })
         if (current && lineage(current) === proofId) return current
       }
       const consumed = (await reads.indexer.getVtxos({ outpoints: [journal!.expectedHead], spendableOnly: false })).vtxos
         .find(coin => coin.txid === journal!.expectedHead.txid && coin.vout === journal!.expectedHead.vout)
       if (!consumed?.settledBy) return undefined
+      if (candidate && candidate !== consumed.settledBy) throw new Error('Finalization transaction differs from the indexed pool renewal')
       const history = await getAllNormalizedVtxos(reads.indexer, [hex.encode(contract.pkScript)], { spendableOnly: false })
       for (const coin of history.filter(value => value.commitmentTxIds.includes(consumed.settledBy!) && value.assets?.length === 1 &&
         value.assets[0].assetId === descriptor.controlAssetId && value.assets[0].amount === 1n)) {
@@ -978,7 +982,7 @@ export async function renewPool(wallet: Wallet, descriptor: PoolGameDescriptor, 
       const commitments = (next.coin as VirtualCoin).commitmentTxIds
       const commitmentTxid = (previous?.coin as VirtualCoin | undefined)?.settledBy
       if (!commitmentTxid || !commitments?.includes(commitmentTxid)) return undefined
-      if (journal!.commitmentTxid && journal!.commitmentTxid !== commitmentTxid) throw new Error('Saved pool renewal commitment differs from the indexed consumed head')
+      if ((journal!.commitmentTxid ?? candidate) && (journal!.commitmentTxid ?? candidate) !== commitmentTxid) throw new Error('Saved pool renewal commitment differs from the indexed consumed head')
       journal = { ...journal!, status: 'confirmed', commitmentTxid, nextHead: { txid: next.coin.txid, vout: next.coin.vout } }
       await persistence.save(journal)
       renewalHolds.get(wallet)?.get(proofId)?.release(); renewalHolds.get(wallet)?.delete(proofId)
@@ -990,7 +994,14 @@ export async function renewPool(wallet: Wallet, descriptor: PoolGameDescriptor, 
     // Once the batch has committed, the only remaining operation is indexed
     // reconciliation. A slow index cannot authorize a new join or abandonment.
     if (journal.commitmentTxid || journal.status === 'confirmed') throw new Error('Pool renewal awaits its indexed successor')
+    if (candidate && history && (poolBatchTerminal(history) || journal.message.expire_at * 1000 <= Date.now())) {
+      throw new Error('Pool renewal reached finalization and awaits its indexed successor')
+    }
     if (renewalAbandonable(journal.message)) {
+      if ((journal.registrationAttempted || journal.intentId) && (!persistence.abandon || !persistence.loadReplay || !persistence.saveReplay)) {
+        throw new Error('Pool renewal requires durable abandonment before releasing its inputs')
+      }
+      await persistence.abandon?.(journal)
       renewalHolds.get(wallet)?.get(proofId)?.release(); renewalHolds.get(wallet)?.delete(proofId)
       renewalSessions.get(wallet)?.delete(proofId)
       throw new PoolRenewalAbandonedError('Saved pool renewal intent lapsed without a batch outcome; a fresh renewal may start')

@@ -9,7 +9,7 @@ import { ArkAddress, Estimator, Extension, RestOperatorProvider, SettlementEvent
 import { bootstrapPool, readPoolState, type PoolBootstrapJournal } from 'arkade-coinflip/dist/pool-game-vault'
 import { readPoolInputRenewalReceipt, renewPoolInputs, restorePoolInputRenewalHolds, type PoolInputRenewalJournal, type PoolInputRenewalPersistence } from 'arkade-coinflip/dist/pool-input-renewal'
 import type { PoolRenewalSessionJournal } from 'arkade-coinflip/dist/pool-renewal-session'
-import type { PoolBatchReplayJournal } from 'arkade-coinflip/dist/pool-batch-replay'
+import { poolBatchFinalizationId, type PoolBatchReplayJournal } from 'arkade-coinflip/dist/pool-batch-replay'
 import { delayRegistrationThroughBatchStart } from './delayed-registration'
 import { createTestWallet, fundWallet, regtest, sleep } from './helpers'
 
@@ -122,7 +122,9 @@ it('renews real wallet-owned shares without issuance and returns its sponsor as 
     let releaseIndex!: () => void
     const blocked = new Promise<void>(resolve => { releaseIndex = resolve })
     const lag = jest.spyOn(index, 'getCommitmentTx')
+    let pendingBeforeAck: PoolInputRenewalJournal | undefined
     const afterCommit: PoolInputRenewalPersistence = { ...persistence, save: async value => {
+      if (value.commitmentTxid && value.status === 'pending') pendingBeforeAck = await persistence.load()
       await persistence.save(value)
       if (value.commitmentTxid && value.status === 'pending') {
         lag.mockImplementationOnce(async id => {
@@ -176,6 +178,32 @@ it('renews real wallet-owned shares without issuance and returns its sponsor as 
     const spy = jest.spyOn(restored.arkProvider, 'registerIntent')
     expect(await renewPoolInputs(restored, persistence)).toEqual(receipt)
     expect(await readPoolInputRenewalReceipt(restored, journal)).toEqual(receipt)
+    expect(spy).not.toHaveBeenCalled()
+    const afterFinalization = (await persistence.loadReplay())!
+    expect(poolBatchFinalizationId(afterFinalization, registeredId)).toBe(receipt.commitmentTxid)
+    const beforeAck = afterFinalization.events.filter(event => event.type !== SettlementEventType.BatchFinalized)
+    expect(beforeAck[beforeAck.length - 1]?.type).toBe(SettlementEventType.BatchFinalization)
+    const unknown = { ...afterFinalization, revision: beforeAck.length, events: beforeAck }
+    const abandon = jest.fn(async () => {})
+    let old = pendingBeforeAck!
+    expect(old.commitmentTxid).toBeUndefined()
+    const interrupted: PoolInputRenewalPersistence = { ...persistence, load: async () => old, loadReplay: async () => unknown,
+      save: async value => { old = structuredClone(value) }, abandon }
+    const walletIndex = restored.indexerProvider.getVtxos.bind(restored.indexerProvider)
+    const hidden = jest.spyOn(restored.indexerProvider, 'getVtxos')
+    const clock = jest.spyOn(Date, 'now').mockReturnValue((old.message.expire_at + 601) * 1000)
+    try {
+      hidden.mockImplementationOnce(async opts => {
+        const result = await walletIndex(opts)
+        return { ...result, vtxos: [] }
+      })
+      await expect(renewPoolInputs(restored, interrupted)).rejects.toThrow('reached finalization')
+      expect(() => restored.reserveVtxos(points)).toThrow()
+      expect(abandon).not.toHaveBeenCalled()
+      expect(old.commitmentTxid).toBeUndefined()
+    } finally { clock.mockRestore(); hidden.mockRestore() }
+    expect(await renewPoolInputs(restored, interrupted)).toEqual(receipt)
+    expect(old.status).toBe('confirmed')
     expect(spy).not.toHaveBeenCalled()
     console.info('[pool-input-renewal-proof]', JSON.stringify({ proofTxid: receipt.proofTxid, commitmentTxid: receipt.commitmentTxid,
       returnedSats: receipt.outputSats, shares: String(sourceShares), carrier: receipt.outputs[0].valueSats, plainSats: receipt.outputs[1].valueSats,

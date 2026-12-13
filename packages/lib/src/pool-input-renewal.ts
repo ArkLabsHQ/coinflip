@@ -6,7 +6,7 @@ import { renewalReads } from './pool-renewal-reads'
 import { openRenewalTransport, recoveredRenewalIntent } from './pool-renewal-transport'
 import { createDurablePoolRenewalSession, PoolRenewalAbandonedError, renewalAbandonable, withIndexedState, type PoolRenewalSessionPersistence } from './pool-renewal-session'
 export { isPoolRenewalAbandoned, renewalAbandonable } from './pool-renewal-session'
-import { createDurablePoolBatchReplay, createPoolTreeNonceReplayGuard, type PoolBatchReplayPersistence } from './pool-batch-replay'
+import { createDurablePoolBatchReplay, createPoolTreeNonceReplayGuard, poolBatchFinalizationId, poolBatchTerminal, hasPoolBatchFinalization, type PoolBatchReplayJournal, type PoolBatchReplayPersistence } from './pool-batch-replay'
 
 export interface PoolInputRenewalPlan { inputs: NormalizedExtendedVirtualCoin[]; address: string; outputSats: bigint; maximumFeeSats: bigint }
 export interface PoolInputRenewalSource { txid: string; vout: number; value: number; script: string; assets: Array<{ assetId: string; amount: string }> }
@@ -101,13 +101,14 @@ function restore(wallet: Wallet, journal: PoolInputRenewalJournal, reservation?:
 export function restorePoolInputRenewalHolds(wallet: Wallet, journal: PoolInputRenewalJournal, reservation?: VtxoReservation): void {
   restore(wallet, journal, reservation)
 }
-export async function readPoolInputRenewalReceipt(wallet: Wallet, journal: PoolInputRenewalJournal, signal?: AbortSignal): Promise<PoolInputRenewalReceipt | undefined> {
+export async function readPoolInputRenewalReceipt(wallet: Wallet, journal: PoolInputRenewalJournal, signal?: AbortSignal, replay?: PoolBatchReplayJournal): Promise<PoolInputRenewalReceipt | undefined> {
+  const candidate = poolBatchFinalizationId(replay, journal.intentId)
   const { indexer } = renewalReads(wallet, 'wallet', sourceId(journal.sources), signal)
   const proof = validate(journal), indexed = (await indexer.getVtxos({ outpoints: journal.sources.map(({ txid, vout }) => ({ txid, vout })), spendableOnly: false })).vtxos
   const exact = journal.sources.map(source => indexed.filter(coin => key(coin) === key(source)))
   if (exact.some((matches, i) => matches.length !== 1 || !equal({ txid: matches[0].txid, vout: matches[0].vout, value: matches[0].value, script: matches[0].script, assets: holdings(matches[0].assets) }, journal.sources[i]))) return undefined
   const commitment = journal.commitmentTxid ?? exact[0][0].settledBy
-  if (!commitment || !exact.every(matches => isVtxoSpent(matches[0]) && matches[0].settledBy === commitment)) return undefined
+  if (!commitment || candidate && candidate !== commitment || !exact.every(matches => isVtxoSpent(matches[0]) && matches[0].settledBy === commitment)) return undefined
   const script = hex.encode(ArkAddress.decode(journal.address).pkScript), expected = holdings(assetsFor(journal)), found: PoolInputRenewalReceipt['outputs'] = []
   const outputs = (await indexer.getVtxos({ scripts: [script], spendableOnly: false })).vtxos
   for (const wanted of recipientsFor(journal)) {
@@ -166,14 +167,20 @@ export async function renewPoolInputs(wallet: Wallet, persistence: PoolInputRene
     if (journal) hold = restore(wallet, journal, options.reservation)
     else if (options.plan) hold = reserve(wallet, options.plan.inputs, options.reservation)
     else throw new Error('No saved wallet input renewal is available')
+    const history = journal && !journal.commitmentTxid ? await persistence.loadReplay() : undefined
     const confirm = async (signal = options.signal) => {
-      const receipt = await readPoolInputRenewalReceipt(wallet, journal!, signal)
+      const receipt = await readPoolInputRenewalReceipt(wallet, journal!, signal, history)
       if (receipt) { journal = { ...journal!, status: 'confirmed', commitmentTxid: receipt.commitmentTxid }; await persistence.save(journal); release(wallet, hold) }
       return receipt
     }
     if (journal) { const receipt = await confirm(); if (receipt) return receipt }
     if (journal?.commitmentTxid || journal?.status === 'confirmed') throw new Error('Wallet renewal awaits its indexed outputs')
+    if (journal && history && hasPoolBatchFinalization(history) &&
+        (poolBatchTerminal(history) || journal.message.expire_at * 1000 <= Date.now())) {
+      throw new Error('Wallet renewal reached finalization and awaits its indexed outputs')
+    }
     if (journal && renewalAbandonable(journal.message)) {
+      if ((journal.registrationAttempted || journal.intentId) && !persistence.abandon) throw new Error('Wallet renewal requires durable abandonment before releasing its inputs')
       await persistence.abandon?.(journal)
       release(wallet, hold)
       throw new PoolRenewalAbandonedError('Saved wallet input renewal lapsed without a batch outcome; its inputs are released')

@@ -1,10 +1,12 @@
 import 'fake-indexeddb/auto'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { ArkAddress, asset, Batch, DefaultVtxo, Extension, SettlementEventType, SingleKey, Transaction,
+import { ArkAddress, asset, Batch, DefaultVtxo, Extension, P2A, SettlementEventType, SingleKey, Transaction,
   type NormalizedExtendedVirtualCoin, type SettlementEvent, type Wallet } from '@arkade-os/sdk'
 import { base64, hex } from '@scure/base'
+import { sha256 } from '@scure/btc-signer/utils.js'
+import type { PoolBatchReplayJournal } from 'arkade-coinflip/dist/pool-batch-replay.js'
 import { createFundedPoolInputRenewal, restorePoolInputRenewalHolds } from './fundedPoolInputRenewal'
-import { saveRenewal, type SavedRenewal } from './poolInputClaims'
+import { abandonRenewal, availablePoolInputs, database, REPLAY, saveRenewal, saveRenewalReplay, type SavedRenewal } from './poolInputClaims'
 import { refreshPoolHolds, restorePoolHolds, type FundedPoolContext } from './fundedPoolJournal'
 import type { FundedPoolInputRenewalDisplay } from './fundedPoolTypes'
 
@@ -66,6 +68,30 @@ async function savedRenewals(context: FundedPoolContext): Promise<SavedRenewal[]
   } finally { db.close() }
 }
 
+function finalizationReplay(row: SavedRenewal) {
+  const { proof, intentId } = row.journal!
+  const script = Transaction.fromPSBT(base64.decode(proof)).getOutput(0).script!, id = 'batch-1'
+  const commitment = new Transaction({ version: 3 }), root = new Transaction({ version: 3 })
+  const make = (tx: Transaction, txid: string, value: bigint) => {
+    tx.addInput({ txid, index: 0, witnessUtxo: { script, amount: value } })
+    tx.addOutput({ script, amount: 10_000n })
+    tx.addOutput({ script: P2A.script, amount: 0n })
+    return base64.encode(tx.toPSBT())
+  }
+  const commitmentTx = make(commitment, '66'.repeat(32), 10_000n)
+  const rootTx = make(root, commitment.id, 10_000n), key = new Uint8Array([2, ...script.slice(-32)])
+  const events: PoolBatchReplayJournal['events'] = [
+    { type: SettlementEventType.BatchStarted, id, intentIdHashes: [hex.encode(sha256(new TextEncoder().encode(intentId!)))], batchExpiry: '86400' },
+    { type: SettlementEventType.TreeTx, id, topic: [], batchIndex: 0, chunk: { txid: root.id, tx: rootTx, children: {} } },
+    { type: SettlementEventType.TreeSigningStarted, id, cosignersPublicKeys: [hex.encode(key)], unsignedCommitmentTx: commitmentTx },
+    { type: SettlementEventType.TreeNonces, id, topic: [], txid: root.id, nonces: [[hex.encode(key), hex.encode(Uint8Array.from([...key, ...key]))]] },
+    { type: SettlementEventType.BatchFinalization, id, commitmentTx },
+    { type: SettlementEventType.BatchFailed, id, reason: 'Batch final response lost' },
+  ]
+  const replay = (revision: number): PoolBatchReplayJournal => ({ version: 1, revision, intentId: intentId!, events: events.slice(0, revision) })
+  return { replay, finalization: events.length - 1, candidate: commitment.id }
+}
+
 describe('reviewed wallet input renewal', () => {
   it('recovers a delayed registration after controller disposal using the same two held inputs', async () => {
     const f = await fixture([{ value: 330, shares: 500n }, { value: 1000 }])
@@ -119,6 +145,105 @@ describe('reviewed wallet input renewal', () => {
       expect(f.releases[0]).not.toHaveBeenCalled()
       expect(f.registerIntent).toHaveBeenCalledOnce()
     } finally { now.mockRestore() }
+  })
+
+  it('keeps a finalized batch reserved when a second tab refreshes stale expiry and later reloads', async () => {
+    const f = await fixture()
+    await expect(f.service.confirm(await f.service.prepare())).rejects.toThrow('batch stream interrupted')
+    const [active] = await savedRenewals(f.context)
+    const { replay, finalization, candidate } = finalizationReplay(active)
+    for (let revision = 1; revision < finalization; revision++) {
+      expect(await saveRenewalReplay(active, replay(revision), revision - 1)).toBe(true)
+    }
+    const now = vi.spyOn(Date, 'now').mockReturnValue((active.journal!.message.expire_at + 601) * 1000)
+    vi.mocked(f.wallet.indexerProvider.getVtxos).mockImplementationOnce(async () => {
+      expect(await saveRenewalReplay(active, replay(finalization), finalization - 1)).toBe(true)
+      expect(await saveRenewalReplay(active, replay(finalization + 1), finalization)).toBe(true)
+      return { vtxos: f.coins }
+    })
+    try {
+      await f.service.refresh()
+      expect(await abandonRenewal(active)).toBe(false)
+      await expect(saveRenewal({ ...active, journal: { ...active.journal!, commitmentTxid: 'cc'.repeat(32) } })).rejects.toThrow('differs')
+      expect(candidate).not.toBe('cc'.repeat(32))
+      expect(await savedRenewals(f.context)).toEqual([active])
+      expect(f.states.at(-1)).toMatchObject({ status: 'recovery', error: expect.stringContaining('finalization') })
+      expect(f.releases[0]).not.toHaveBeenCalled()
+      const restarted = await fixture()
+      await restorePoolInputRenewalHolds(restarted.wallet, f.context)
+      const resumed = createFundedPoolInputRenewal({ ...restarted.options, context: f.context })
+      await resumed.refresh()
+      await expect(resumed.recover()).rejects.toThrow(/finalization|indexed/i)
+      expect(await savedRenewals(f.context)).toEqual([active])
+      expect(restarted.reserveVtxos).toHaveBeenCalledOnce()
+      expect(restarted.releases[0]).not.toHaveBeenCalled()
+      expect(restarted.registerIntent).not.toHaveBeenCalled()
+    } finally { now.mockRestore() }
+  })
+
+  it('rejects a finalization replay append after expiry has closed its exact reservation', async () => {
+    const f = await fixture()
+    await expect(f.service.confirm(await f.service.prepare())).rejects.toThrow('batch stream interrupted')
+    const [active] = await savedRenewals(f.context), { replay, finalization } = finalizationReplay(active)
+    for (let revision = 1; revision < finalization; revision++) {
+      expect(await saveRenewalReplay(active, replay(revision), revision - 1)).toBe(true)
+    }
+    const otherOwner = { ...active, quote: { ...active.quote, estimatedFeeSats: '999' } }
+    expect(await saveRenewalReplay(otherOwner, replay(finalization), finalization - 1)).toBe(false)
+    expect(await abandonRenewal(active)).toBe(true)
+    expect(await saveRenewalReplay(active, replay(finalization), finalization - 1)).toBe(false)
+    await expect(saveRenewal(active)).rejects.toThrow('cannot discard')
+    await f.service.refresh()
+    expect(await savedRenewals(f.context)).toHaveLength(0)
+    expect(f.releases[0]).toHaveBeenCalledOnce()
+  })
+
+  it('prevents an older tab from reopening the reservation store with pre-finalization write rules', async () => {
+    const db = await database()
+    expect(db.version).toBe(3)
+    const opened = new Promise<string>((resolve, reject) => {
+      const request = indexedDB.open(db.name, 2)
+      request.onerror = () => resolve(request.error?.name ?? '')
+      request.onsuccess = () => { request.result.close(); reject(new Error('Older writer opened the reservation store')) }
+    })
+    await expect(opened).resolves.toBe('VersionError')
+  })
+
+  it('retains the specific inputs of a renewal whose replay belongs to a different registration', async () => {
+    const f = await fixture([{ value: 10_000 }, { value: 2200 }])
+    await expect(f.service.confirm(await f.service.prepare())).rejects.toThrow('batch stream interrupted')
+    const [active] = await savedRenewals(f.context)
+    const db = await database()
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(REPLAY, 'readwrite')
+      tx.objectStore(REPLAY).put({ key: active.key, value: { ...finalizationReplay(active).replay(1), intentId: 'stale' } })
+      tx.oncomplete = () => resolve()
+      tx.onabort = () => reject(tx.error)
+    })
+    expect(await abandonRenewal(active)).toBe(false)
+    expect(f.coins.map(await availablePoolInputs(f.context))).toEqual([false, true])
+  })
+
+  it('retains a historical aborted row that already contains finalization evidence without blocking disjoint inputs', async () => {
+    const f = await fixture([{ value: 10_000 }, { value: 2200 }])
+    await expect(f.service.confirm(await f.service.prepare())).rejects.toThrow('batch stream interrupted')
+    const [active] = await savedRenewals(f.context), { replay, finalization } = finalizationReplay(active)
+    expect(await abandonRenewal(active)).toBe(true)
+    const db = await database()
+    const tx = db.transaction(REPLAY, 'readwrite')
+    await new Promise<void>((resolve, reject) => {
+      tx.objectStore(REPLAY).put({ key: active.key, value: replay(finalization) })
+      tx.oncomplete = () => resolve()
+      tx.onabort = () => reject(tx.error)
+    })
+    const available = await availablePoolInputs(f.context)
+    expect(f.coins.map(available)).toEqual([false, true])
+    await f.service.refresh()
+    expect(f.states.at(-1)?.status).toBe('recovery')
+    expect(f.releases[0]).not.toHaveBeenCalled()
+    expect(await savedRenewals(f.context)).toHaveLength(0)
+    const independent = await f.service.prepare()
+    expect(independent.inputs[0].outpoint.txid).toBe(f.coins[1].txid)
   })
 
   it('checks a second disjoint renewal when the first index lookup fails', async () => {

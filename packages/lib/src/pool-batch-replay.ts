@@ -193,6 +193,37 @@ function validateJournal(value: unknown, intentId: string): PoolBatchReplayJourn
   }
   return clone(value as PoolBatchReplayJournal)
 }
+/** A finalization event precedes the SDK's forfeit handler. Even a later
+ * BatchFailed cannot prove that the operator never broadcast the transaction. */
+export function hasPoolBatchFinalization(replay?: PoolBatchReplayJournal): boolean {
+  if (replay === undefined) return false
+  if (replay.version !== 1 || !Array.isArray(replay.events) || replay.revision !== replay.events.length) {
+    throw new Error('Invalid batch replay journal')
+  }
+  return replay.events.some(event => {
+    switch (event?.type) {
+      case EventType.BatchFinalization: case EventType.BatchFinalized: return true
+      case EventType.BatchStarted: case EventType.TreeTx: case EventType.TreeSigningStarted:
+      case EventType.TreeNonces: case EventType.TreeSignature: case EventType.BatchFailed: return false
+      default: throw new Error('Invalid batch replay journal')
+    }
+  })
+}
+
+/** A candidate constrains indexed recovery. It is not a receipt. */
+export function poolBatchFinalizationId(replay: PoolBatchReplayJournal | undefined, intentId: string | undefined): string | undefined {
+  if (replay && (!intentId || replay.intentId !== intentId)) throw new Error('Invalid batch replay journal for this intent')
+  if (!hasPoolBatchFinalization(replay)) return
+  const journal = validateJournal(replay, text(intentId, 128))
+  const finalization = journal.events.find(event => event.type === EventType.BatchFinalization)
+  if (finalization?.type !== EventType.BatchFinalization) throw new Error('Missing batch finalization transaction')
+  return Transaction.fromPSBT(base64.decode(finalization.commitmentTx)).id
+}
+
+export function poolBatchTerminal(replay: PoolBatchReplayJournal): boolean {
+  return replay.events.some(event => event.type === EventType.BatchFinalized || event.type === EventType.BatchFailed)
+}
+
 export function hasSavedPoolTreeNonces(events: readonly SettlementEvent[], publicKey: Uint8Array, expected: TreeNonces): boolean {
   const ours = hex.encode(toXOnly(publicKey)), found = new Set<string>()
   if (!expected.size) return false

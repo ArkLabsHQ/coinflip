@@ -22,6 +22,7 @@ import {
   type PoolBootstrapJournal, type PoolRenewalReceipt,
 } from 'arkade-coinflip/dist/pool-game-vault'
 import { waitForIndexedResult, waitForVaultHead } from './test-helpers/await-beacon-index'
+import { poolBatchFinalizationId } from 'arkade-coinflip/dist/pool-batch-replay'
 import { delayRegistrationThroughBatchStart } from './delayed-registration'
 import { createTestWallet, fundWallet, regtest, sleep } from './helpers'
 
@@ -231,6 +232,13 @@ it('commits LP deposits and withdrawals with wagers, leaves rejected requests re
         const lag = new Promise<void>(resolve => { deliverRead = resolve })
         renew.mockImplementationOnce((policy, persistence, sponsor, signal, reservation) =>
           perform(policy, { ...persistence, save: async value => {
+            if (value.commitmentTxid && value.status !== 'confirmed') {
+              const preCommit = (await repo.activeRenewal())!
+              const original = JSON.parse(preCommit.renewal_journal_json!)
+              expect(original.commitmentTxid).toBeUndefined()
+              expect(poolBatchFinalizationId(JSON.parse(preCommit.renewal_replay_json!), acceptedId)).toBe(value.commitmentTxid)
+              expect(await repo.abandonMaintenance(preCommit.operation_id, 'stale expiry before commitment save', original)).toBe(false)
+            }
             await persistence.save(value)
             if (value.commitmentTxid && value.status !== 'confirmed') {
               delayedRead.mockImplementationOnce(async options => {

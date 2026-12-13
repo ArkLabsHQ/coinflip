@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs'
 import { parseArgs } from 'node:util'
 import { arkade, RestIndexerProvider, RestOperatorProvider } from '@arkade-os/sdk'
 import { PoolHeadChanged } from 'arkade-coinflip/dist/pool-activity.js'
-import { inspectPoolReadiness, reportedProofRejection, summarizePoolReadiness } from 'arkade-coinflip/dist/pool-readiness.js'
+import { inspectPoolReadiness, inspectRetiredPool, reportedProofRejection, summarizePoolReadiness } from 'arkade-coinflip/dist/pool-readiness.js'
 import { assertRecentQuicknetCheck } from 'arkade-coinflip/dist/quicknet-check.js'
 import { inspectLiveWager } from './inspect-live-wager.mjs'
 
@@ -45,7 +45,7 @@ async function withIndexer(run) {
   try { return await run(client) } finally { await client.dispose() }
 }
 
-async function inspect(id) {
+async function inspect(id, originalTicket) {
   const path = (id === 'primary' ? '' : '/lanes/' + id) + '/api/beacon'
   let observedRejection
   const result = details => ({ id, ...details, ...(observedRejection && { reportedProofRejection: observedRejection }) })
@@ -61,7 +61,17 @@ async function inspect(id) {
     }
     const rejection = values.regtest ? undefined : reportedProofRejection(state)
     if (rejection) observedRejection = { ...observedRejection, ...rejection }
-    if (!snapshot) return result({ failure: state.status === 'unconfigured' ? 'unfunded' : 'no-snapshot' })
+    if (!snapshot) {
+      if (state.status === 'unconfigured') return result({ failure: 'unfunded' })
+      const ticket = id === 'primary' && !values.regtest ? await originalTicket : undefined
+      if (id === 'primary' && !values.regtest && (ticket?.status !== 'settled' || ticket.proof !== 'verified-in-settlement')) {
+        return result({ failure: 'no-snapshot' })
+      }
+      try {
+        const retired = await withIndexer(client => inspectRetiredPool(client, descriptor, ticket))
+        return result({ retired })
+      } catch { return result({ failure: 'no-snapshot' }) }
+    }
     try {
       const indexed = await withIndexer(client => inspectPoolReadiness(client, state, report))
       return result({ indexed })
@@ -76,9 +86,10 @@ const registry = '/api/lanes?proofHistory=true'
 const { lanes } = await json(registry)
 assert(Array.isArray(lanes) && lanes.includes('primary') && new Set(lanes).size === lanes.length &&
   lanes.every(id => typeof id === 'string' && /^[a-z][a-z0-9-]{0,23}$/.exec(id)?.[0] === id), 'Invalid public pool registry')
+const originalTicket = values.regtest ? undefined : inspectLiveWager(original, { traceRejection: true }).catch(() => undefined)
 const [rows, ticket, proofAt] = await Promise.all([
-  Promise.all(lanes.map(id => inspect(id).catch(() => ({ id, failure: 'unavailable' })))),
-  values.regtest ? undefined : inspectLiveWager(original, { traceRejection: true }).catch(() => undefined),
+  Promise.all(lanes.map(id => inspect(id, originalTicket).catch(() => ({ id, failure: 'unavailable' })))),
+  originalTicket,
   values.check === undefined ? undefined : withIndexer(client => assertRecentQuicknetCheck(client, values.check)).catch(() => null),
 ])
 const summary = summarizePoolReadiness(rows, Date.now(), values.regtest ? undefined : mutinynet.activations)
@@ -93,17 +104,18 @@ if (!values.regtest) {
     blockers.push('operator-history-unconfirmed')
   } else if (proofAt && proofAt <= proofHistory.lastRejectedAtMs) blockers.push('check-predates-rejection')
 }
-const primary = summary.pools.find(row => row.id === 'primary')?.indexed
+const { indexed: primary, retired } = summary.pools.find(row => row.id === 'primary')
 if (!values.regtest) {
-  if (!primary || !ticket || ticket.orderTxid !== original || ticket.round !== 34757129 || ticket.stakeSats !== 500 ||
-      (ticket.status === 'pending' && (ticket.proof !== 'verified-from-relay' || ticket.headTxid !== primary.head || ticket.round !== primary.round)) ||
+  if (ticket?.status === 'pending') blockers.push('original-settlement-pending')
+  if ((!primary && !retired) || !ticket || ticket.orderTxid !== original || ticket.round !== 34757129 || ticket.stakeSats !== 500 ||
+      (ticket.status === 'pending' && (ticket.proof !== 'verified-from-relay' || ticket.headTxid !== primary?.head || ticket.round !== primary?.round)) ||
       (ticket.status === 'settled' && ticket.proof !== 'verified-in-settlement') ||
       !['settled', 'pending'].includes(ticket.status)) blockers.push('original-ticket-unconfirmed')
-  if (!primary || primary.blockers.includes('renewal-unconfirmed')) blockers.push('original-watch-unconfirmed')
-  if (primary?.blockers.some(reason => ['shared-vault', 'terms-differ', 'activity-unavailable', 'activity-mismatch'].includes(reason))) {
+  if (!retired && (!primary || primary.blockers.includes('renewal-unconfirmed'))) blockers.push('original-watch-unconfirmed')
+  if (retired?.blockers.length || primary?.blockers.some(reason => ['shared-vault', 'terms-differ', 'activity-unavailable', 'activity-mismatch'].includes(reason))) {
     blockers.push('original-pool-unconfirmed')
   }
-  if (primary?.admissionPause !== 'recovery-only') blockers.push('recovery-hold-unconfirmed')
+  if (!retired && primary?.admissionPause !== 'recovery-only') blockers.push('recovery-hold-unconfirmed')
 }
 if (summary.reportingProofRejection.length || proofHistory?.rejectedBatches > 0) blockers.push('operator-proof-rejection')
 if (summary.checkedIdle.length < 2) blockers.push('fewer-than-two-independent-checked-vaults')

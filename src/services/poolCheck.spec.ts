@@ -165,6 +165,23 @@ describe('pool verification worker', () => {
     expect(done).toHaveBeenCalledExactlyOnceWith('unavailable')
   })
 
+  it('requires explicit indexed aliases for retirement without a current snapshot', () => {
+    const retiredBatch = { txid: 'c'.repeat(64), round: 45 }
+    const done = vi.fn()
+    checks.requestRetiredBatchRecoveryCheck(reactive(evidence.descriptor), retiredBatch, done)
+    const [first] = CheckWorker.instances
+    expect(first.latest.request).toEqual({ descriptor: evidence.descriptor, retiredBatch })
+    first.reply('verified')
+    expect(done).toHaveBeenCalledExactlyOnceWith('unavailable')
+    expect(first.terminate).toHaveBeenCalledTimes(1)
+
+    done.mockClear()
+    checks.requestRetiredBatchRecoveryCheck(evidence.descriptor, retiredBatch, done)
+    const result = { verifiedBatchTxids: [head, retiredBatch.txid] }
+    CheckWorker.instances[1].reply(result)
+    expect(done).toHaveBeenCalledExactlyOnceWith('verified', result.verifiedBatchTxids)
+  })
+
   it('sends the observed rejection cutoff to the existing index worker', () => {
     const done = vi.fn()
     checks.requestCheckedAdmissionCheck(reactive(evidence), 1000, done)

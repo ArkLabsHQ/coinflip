@@ -17,7 +17,8 @@ export interface RejectedBatch { txid: string; round: number }
 type PublicCheck = { activity: PoolActivityReport } | { ticket: PendingTicket } | { rejectedBatch: RejectedBatch } |
   { admissionRecovery: AdmissionRecovery } | { checkedAdmissionAfter: number }
 type Query = PublicCheck | { lots: PoolShareLot[] }
-export type PoolCheckRequest = (PoolEvidence & Query) | { descriptor: PoolGameDescriptor; receipt: FlipReceipt }
+export type PoolCheckRequest = (PoolEvidence & Query) | { descriptor: PoolGameDescriptor; receipt: FlipReceipt } |
+  { descriptor: PoolGameDescriptor; retiredBatch: RejectedBatch }
 export type SettlementCheck = BeaconReceiptEvidence | 'unavailable' | 'mismatch'
 export type PositionCosts = (bigint | undefined)[] | 'changed' | 'unavailable'
 export interface VerifiedBatchCheck { verifiedBatchTxids: string[] }
@@ -52,6 +53,14 @@ export function requestBatchRecoveryCheck(evidence: PoolEvidence, rejectedBatch:
   return requestIndexCheck({ ...evidence, rejectedBatch }, data => {
     if (isVerifiedBatchCheck(data, rejectedBatch.txid)) return done('verified', data.verifiedBatchTxids)
     done(data === 'verified' || data === 'changed' || data === 'mismatch' ? data : 'unavailable')
+  })
+}
+
+export function requestRetiredBatchRecoveryCheck(descriptor: PoolGameDescriptor, retiredBatch: RejectedBatch,
+  done: (result: PoolCheckResult, aliases?: string[]) => void) {
+  return requestIndexCheck({ descriptor, retiredBatch }, data => {
+    if (isVerifiedBatchCheck(data, retiredBatch.txid)) return done('verified', data.verifiedBatchTxids)
+    done(data === 'changed' || data === 'mismatch' ? data : 'unavailable')
   })
 }
 
@@ -132,7 +141,8 @@ function requestIndexCheck(request: PoolCheckRequest, done: (data: unknown) => v
   }
   function finish(result: unknown) {
     if (!active) return
-    stop(result === 'verified' || ('rejectedBatch' in request && isVerifiedBatchCheck(result, request.rejectedBatch.txid)))
+    const batch = 'rejectedBatch' in request ? request.rejectedBatch : 'retiredBatch' in request ? request.retiredBatch : undefined
+    stop((result === 'verified' && !('retiredBatch' in request)) || !!batch && isVerifiedBatchCheck(result, batch.txid))
     done(result)
   }
   try {

@@ -2,7 +2,7 @@ import { arkade, RestOperatorProvider } from '@arkade-os/sdk'
 import { canReplayRejectedBatch } from 'arkade-coinflip/dist/pool-protocol.js'
 import { PoolIndexer } from 'arkade-coinflip/dist/pool-indexer.js'
 import { matchesPoolActivity, PoolHeadChanged, PoolReportMismatch, readPoolActivity, readPoolLotCosts, withCurrentPoolHistory } from 'arkade-coinflip/dist/pool-activity.js'
-import { readIndexedPendingTicket, recoverCheckedAdmission, recoverIndexedBeaconBatch, verifyIndexedBeaconReceipt } from 'arkade-coinflip/beacon-vault'
+import { readIndexedPendingTicket, recoverCheckedAdmission, recoverIndexedBeaconBatch, recoverRetiredBeaconBatch, verifyIndexedBeaconReceipt } from 'arkade-coinflip/beacon-vault'
 import { matchesPendingTicket } from './pendingTicket'
 import { fundedBeaconExposure } from 'arkade-coinflip/beacon-market'
 import type { PoolCheckRequest, PoolCheckResult, PositionCosts, SettlementCheck, VerifiedBatchCheck } from './poolCheck'
@@ -15,6 +15,9 @@ async function verify(request: PoolCheckRequest): Promise<PoolCheckResult | Posi
   const url = poolIndexTarget(descriptor, self.location.hostname)
   if (!url || descriptor.beacon.games !== 2 || ('snapshot' in request && request.snapshot.outpoint.vout !== 0) ||
       ('rejectedBatch' in request && !canReplayRejectedBatch(request.snapshot, request.rejectedBatch)) ||
+      ('retiredBatch' in request && (typeof request.retiredBatch?.txid !== 'string' || request.retiredBatch.txid.length !== 64 ||
+        !/^[a-f0-9]{64}$/.test(request.retiredBatch.txid) || !Number.isSafeInteger(request.retiredBatch.round) ||
+        request.retiredBatch.round < 1 || request.retiredBatch.round > 0xffffffff)) ||
       (('admissionRecovery' in request || 'checkedAdmissionAfter' in request) &&
         (request.snapshot.phase !== 'idle' || descriptor.beacon.admissionProof !== 1)) ||
       ('checkedAdmissionAfter' in request && (!request.snapshot.readyForOperations ||
@@ -28,6 +31,13 @@ async function verify(request: PoolCheckRequest): Promise<PoolCheckResult | Posi
   })
   try {
     if ('receipt' in request) return await verifyIndexedBeaconReceipt(client, descriptor, request.receipt)
+    if ('retiredBatch' in request) {
+      let verifiedBatchTxids: string[] | undefined
+      const receipts = await recoverRetiredBeaconBatch(client, descriptor, request.retiredBatch, txids => {
+        verifiedBatchTxids = txids
+      })
+      return receipts?.length && verifiedBatchTxids?.includes(request.retiredBatch.txid) ? { verifiedBatchTxids } : 'unavailable'
+    }
     const { snapshot } = request
     if ('rejectedBatch' in request) {
       let verifiedBatchTxids: string[] | undefined

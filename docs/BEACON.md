@@ -55,6 +55,12 @@ When the transaction IDs match, `rejectedSettlement.emulationContext` compares t
 | `submission-failed` | Check operator availability and whether a competing keeper has already spent this output. |
 | `submitted` | Submission returned. Wait for indexed settlement and verify the receipt. |
 
+### If the last LP withdraws after settlement
+
+A keeper may restart after someone else has already settled the draw and the final LP has redeemed all shares. In that case there is no current vault output. Recovery traces every control output from activation to the last idle balance, checks the original draw and all payouts, then verifies that the final transaction burned the control asset and every remaining share. Both indexed checkpoints, the LP’s signed destination, the full balance plus its share carrier and the separate reserve return must agree.
+
+The keeper saves every ticket before it clears that exact rejection. The check can run during a pending renewal without changing the renewal journal. Missing transactions, a missing checkpoint or an ambiguous history leave the hold in place. An open browser tab checks retirement independently before removing a warning from other pools. No recovery path turns a redeemed vault back into available liquidity.
+
 ## Why a delayed batch holds one pool
 
 An accepted ticket no longer has a separate order output. Admission combines the balance, control asset and accepted stakes in one funded output. Settlement needs the original signed round. Renewal preserves the same commitments. A depositor or another player cannot split out the remaining balance while the batch is pending. The 20% exposure limit caps game risk but leaves the whole output committed.
@@ -288,7 +294,9 @@ The site, wallet, receipt worker and audit share the deployment settings in `src
 
 The audit checks `/api/lanes?proofHistory=true` after inspecting each lane. A newer rejection, an unresolved batch or unread history prevents a successful result. A reported rejection can block readiness even if the index is unavailable, but only indexed evidence can establish a pool's readiness.
 
-For this MutinyNet recovery the audit also checks the original bootstrap, the 500-sat ticket for round 34,757,129, its proof, the original renewal watch and the recovery hold. An observed proof rejection or a missing, invalid or stale compatibility check blocks readiness. A verified relay signature can coexist with a pending ticket. Only an indexed settlement proves that the wager completed.
+For this MutinyNet recovery the audit also checks the original bootstrap, the 500-sat ticket for round 34,757,129, its proof, the original renewal watch and the recovery hold. An observed proof rejection or a missing, invalid or stale compatibility check blocks readiness. A verified relay signature can coexist with a pending ticket. The audit reports `original-settlement-pending` until that ticket settles, even if the latest error disappears.
+
+When the entire original share supply was redeemed, a verified `retired` record replaces the need for a live renewal watch and recovery hold on the closed vault. The audit binds the original receipt to the same history and reports the final withdrawal, total withdrawals, realized game result and zero outstanding equity and shares. Withdrawal totals exclude the share carrier and reserve. The retired vault never counts toward the two independently funded idle pools. An absent snapshot by itself does not establish retirement.
 
 Exit code 0 means the observed conditions passed at the time of the audit. Exit code 2 includes the outstanding blockers. A failed command without a report gives no readiness verdict. For the isolated regtest preview, set `REGTEST_ENV` and `COINFLIP_BEACON_PORT` and run `node scripts/audit-pools.mjs --regtest`. That mode skips the original MutinyNet ticket and the requirement for a separate compatibility check.
 

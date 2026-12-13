@@ -5,7 +5,7 @@ import { readPoolActivity } from 'arkade-coinflip/dist/pool-activity.js'
 import { poolKeeperPriorityAt, poolRenewalSchedule, WATCH_REFRESH_MS, type PoolRenewalWatch, type PoolGameDescriptor, type PoolGameSnapshot } from 'arkade-coinflip'
 import { canReplayRejectedBatch } from 'arkade-coinflip/dist/pool-protocol.js'
 import type { OperatorProofGate } from './operator-proof.js'
-import { BeaconOrderRetries, executeBeaconStep, refundNextBeaconOrder, recoverCheckedAdmission, recoverIndexedBeaconBatch, recoverBeaconReceipt, settlementDelayed, type BeaconAdmission, type BeaconReceiptEvidence, type BeaconSettlementAttempt, type FlipReceipt } from 'arkade-coinflip/dist/beacon-vault.js'
+import { BeaconOrderRetries, executeBeaconStep, refundNextBeaconOrder, recoverCheckedAdmission, recoverIndexedBeaconBatch, recoverRetiredBeaconBatch, recoverBeaconReceipt, settlementDelayed, type BeaconAdmission, type BeaconReceiptEvidence, type BeaconSettlementAttempt, type FlipReceipt } from 'arkade-coinflip/dist/beacon-vault.js'
 import { registerBeaconRenewals, type BeaconExecutorConfig } from 'arkade-coinflip/dist/beacon-executor.js'
 import { TABLE_RESPONSE_TIMEOUT_MS, INDEX_RESPONSE_TIMEOUT_MS, PoolReads } from '../pool/reads.js'
 import type { PoolAdapter } from '../pool/adapter.js'
@@ -304,9 +304,13 @@ export class BeaconService {
     return !!await this.pool.activeRenewal()
   }
 
-  private async refundOnly(descriptor: PoolGameDescriptor) {
-    const result = await refundNextBeaconOrder(await this.connect(), descriptor, this.retries)
-    return result.action === 'refunded'
+  private async duringMaintenance(descriptor: PoolGameDescriptor) {
+    // Renewal reserves the vault for spending. Indexed payouts and independent refunds can still progress.
+    const replay = this.recoverRejectedBatch(descriptor, 'inspect').catch(error => this.logError(error))
+    try {
+      const result = await refundNextBeaconOrder(await this.connect(), descriptor, this.retries)
+      return result.action === 'refunded'
+    } finally { await replay }
   }
 
   private async recoverAdmission(descriptor: PoolGameDescriptor, snapshot: PoolGameSnapshot) {
@@ -337,14 +341,18 @@ export class BeaconService {
     } finally { hold.dirty = false }
   }
 
-  private async recoverRejectedBatch(descriptor: PoolGameDescriptor, snapshot: PoolGameSnapshot) {
+  private async recoverRejectedBatch(descriptor: PoolGameDescriptor, view: PoolGameSnapshot | 'inspect' | undefined) {
     const hold = this.admissionHold
     if (!hold?.failed || hold.dirty || hold.id !== descriptor.controlAssetId ||
         !this.receipts.clearReplayedBatch || (hold.retryAt ?? 0) > Date.now()) return
     hold.retryAt = Date.now() + 5000
     const failed = hold.failed
-    const recovered = await this.batchRecovery.run(failed.txid, async () =>
-      recoverIndexedBeaconBatch(await this.connect(), descriptor, snapshot, failed))
+    const recovered = await this.batchRecovery.run(failed.txid, async () => {
+      const snapshot = view === 'inspect' ? await this.reader.read(descriptor) : view
+      const client = await this.connect()
+      return snapshot ? recoverIndexedBeaconBatch(client, descriptor, snapshot, failed)
+        : recoverRetiredBeaconBatch(client, descriptor, failed)
+    })
     if (!recovered?.length || this.admissionHold !== hold) return
     await this.receipts.save(recovered)
     if (this.admissionHold !== hold) return
@@ -372,27 +380,30 @@ export class BeaconService {
     try {
       const descriptor = await this.descriptor()
       if (!descriptor) return false
+      const pause = await this.admissionPause(descriptor)
+      if (this.admissionHold?.retryWrite && this.admissionHold.id === descriptor.controlAssetId) this.persistHold(this.admissionHold)
       let busy
       try { busy = await this.renewalBusy() }
       catch (error) {
         if (this.executor) this.registerRenewals(descriptor, this.executor)
-        await this.refundOnly(descriptor).catch(refundError => this.logError(refundError))
+        await this.duringMaintenance(descriptor).catch(refundError => this.logError(refundError))
         throw error
       }
       if (this.executor) this.registerRenewals(descriptor, this.executor)
-      if (busy) return await this.refundOnly(descriptor)
-      const pause = await this.admissionPause(descriptor)
-      if (this.admissionHold?.retryWrite && this.admissionHold.id === descriptor.controlAssetId) this.persistHold(this.admissionHold)
+      if (busy) return await this.duringMaintenance(descriptor)
       const failed = this.admissionHold?.id === descriptor.controlAssetId && this.admissionHold.failed
       let replay: Promise<void> | undefined
-      const reconcile = (snapshot: PoolGameSnapshot) => {
+      const reconcile = (snapshot?: PoolGameSnapshot) => {
         if (replay) return
         // The next order scan can fail independently of an already indexed payout.
-        replay = failed ? this.recoverRejectedBatch(descriptor, snapshot) : this.recoverAdmission(descriptor, snapshot)
+        if (failed) replay = this.recoverRejectedBatch(descriptor, snapshot)
+        else if (snapshot) replay = this.recoverAdmission(descriptor, snapshot)
+        else return
         void replay.catch(error => this.logError(error))
       }
       const result = await executeBeaconStep(await this.connect(), descriptor, {
         recoveryOnly: pause === 'recovery-only' || !!failed,
+        onMissingHead: failed ? reconcile : undefined,
         onIdle: failed || pause === 'unsupported-proof' ? reconcile : undefined,
         onFunded: failed ? snapshot => {
           if (canReplayRejectedBatch(snapshot, failed)) reconcile(snapshot)

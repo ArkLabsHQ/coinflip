@@ -46,8 +46,8 @@ export function createPoolFreshInput(client: arkade.Arkade, descriptor: Pick<Poo
   })
 }
 
-function sourceFields(gate: arkade.ArkadeContract, descriptor: Pick<PoolGameDescriptor, 'shareAssetId'>,
-  coin: NormalizedExtendedVirtualCoin & { sourceTx?: Uint8Array }): { owner: Uint8Array; script: Uint8Array; sourceTx: Uint8Array } {
+export function poolFreshSourceFields(gate: arkade.ArkadeContract, descriptor: Pick<PoolGameDescriptor, 'shareAssetId'>,
+  coin: Pick<NormalizedExtendedVirtualCoin, 'txid' | 'vout' | 'value' | 'script' | 'assets'> & { sourceTx?: Uint8Array }): { owner: Uint8Array; script: Uint8Array; sourceTx: Uint8Array } {
   if (!coin.sourceTx) throw new Error('Fresh pool input source is missing')
   const source = Transaction.fromRaw(coin.sourceTx), output = source.getOutput(coin.vout), extension = Extension.fromTx(source)
   const owner = extension.getPacketByType(42)?.serialize(), target = extension.getPacketByType(43)?.serialize()
@@ -64,7 +64,7 @@ function sourceFields(gate: arkade.ArkadeContract, descriptor: Pick<PoolGameDesc
 
 export function poolFreshInputContext(client: arkade.Arkade, descriptor: PoolGameDescriptor, input: NormalizedExtendedVirtualCoin,
   authorization?: PoolFreshAuthorization): { gate: arkade.ArkadeContract; owner: Uint8Array; script: Uint8Array; sourceTx: Uint8Array; authorization: PoolFreshAuthorization; unlocker: arkade.ArkadeUnlocker } {
-  const gate = createPoolFreshInput(client, descriptor), fields = sourceFields(gate, descriptor, input)
+  const gate = createPoolFreshInput(client, descriptor), fields = poolFreshSourceFields(gate, descriptor, input)
   const policy = poolInputPolicy(client)
   const auth = authorization ?? { validUntil: Math.floor(Date.now() / 1000) + 60, minTTL: policy.minTTL }
   if (!Number.isSafeInteger(auth.validUntil) || auth.validUntil <= Math.floor(Date.now() / 1000) || auth.validUntil > 0xffffffff ||
@@ -104,14 +104,14 @@ export async function readPoolFreshInput(gate: arkade.ArkadeContract, descriptor
   const sources = (await indexer.getVirtualTxs([outpoint.txid])).txs.map(value => Transaction.fromPSBT(base64.decode(value))).filter(tx => tx.id === outpoint.txid)
   if (sources.length !== 1) throw new Error('Fresh pool input source is not indexed')
   const coin = { ...coins[0], sourceTx: sources[0].toBytes() } as PoolFreshInput
-  const fields = sourceFields(gate, descriptor, coin)
+  const fields = poolFreshSourceFields(gate, descriptor, coin)
   const leaf = gate.unlock.authorize({ arkadeScript: [fields.owner, new Uint8Array(64), 0xffffffff, POOL_FRESH_MIN_TTL] }).fn.tapLeafScript
   return { ...coin, tapTree: gate.tapTree, forfeitTapLeafScript: leaf, proofTapLeafScript: leaf, freshOwner: fields.owner, freshPayout: fields.script }
 }
 
 export function buildPoolFreshRefund(gate: arkade.ArkadeContract, descriptor: PoolGameDescriptor, input: PoolFreshInput,
   authorization: PoolFreshAuthorization): arkade.ArkadeTransactionBuilder {
-  const fields = sourceFields(gate, descriptor, input)
+  const fields = poolFreshSourceFields(gate, descriptor, input)
   const builder = gate.functions.refund({ arkadeScript: [fields.owner, authorization.ownerSig ?? new Uint8Array(64), authorization.validUntil] })
     .from(input).to(fields.script, BigInt(input.value))
   const held = input.assets?.[0]

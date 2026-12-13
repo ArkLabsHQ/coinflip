@@ -1,7 +1,7 @@
 import type { arkade } from '@arkade-os/sdk'
 import { hex } from '@scure/base'
 import { fundedBeaconExposure, gameForBet, maxBeaconStake, MIN_STAKE } from './beacon-market'
-import { matchesPoolActivity, PoolHeadChanged, readPoolActivity, type PoolActivityReport } from './pool-activity'
+import { matchesPoolActivity, PoolHeadChanged, readPoolActivity, readRetiredPoolActivity, type PoolActivityReport } from './pool-activity'
 import { createPoolGameVault, readPoolSnapshot, type PoolGameDescriptor, type PoolGameSnapshot } from './pool-game-vault'
 import { poolKeeperPriorityAt, poolRenewalSchedule, reportedPoolWatch, WATCH_REFRESH_MS, type PoolRenewalWatch } from './pool-protocol'
 
@@ -49,6 +49,23 @@ function sameHead(claim: PoolGameSnapshot, actual: PoolGameSnapshot) {
     claim.batch?.ticketsHex === actual.batch?.ticketsHex
 }
 
+function poolIdentity(contract: arkade.ArkadeContract, descriptor: PoolGameDescriptor) {
+  const { minHouseEdgeBps, maxStakeBps, operatorFeeBps, beacon, controlAssetId, shareAssetId } = descriptor
+  const terms = { minHouseEdgeBps, maxStakeBps, operatorFeeBps, depositFeeBps: beacon.depositFeeBps, withdrawalFeeBps: beacon.withdrawalFeeBps }
+  const termsMatch = minHouseEdgeBps === 100 && maxStakeBps === 2000 && operatorFeeBps === 0 &&
+    beacon.depositFeeBps === 50 && beacon.withdrawalFeeBps === 75
+  return {
+    controlAssetId, shareAssetId, script: hex.encode(contract.pkScript), bootstrapTxid: descriptor.bootstrapTxid,
+    terms, checkedAdmission: beacon.admissionProof === 1, blockers: termsMatch ? [] : ['terms-differ'],
+  }
+}
+
+export async function inspectRetiredPool(client: arkade.Arkade, descriptor: PoolGameDescriptor,
+  receipt?: Parameters<typeof readRetiredPoolActivity>[2]) {
+  const identity = poolIdentity(createPoolGameVault(client, descriptor), descriptor)
+  return { ...identity, ...await readRetiredPoolActivity(client, descriptor, receipt) }
+}
+
 /** Verify the independent indexed position and history before grading public readiness claims. */
 export async function inspectPoolReadiness(client: arkade.Arkade, state: PoolReadinessClaim, activity?: PoolActivityReport) {
   const { descriptor, snapshot } = state
@@ -60,14 +77,11 @@ export async function inspectPoolReadiness(client: arkade.Arkade, state: PoolRea
   if (!sameHead(snapshot, current)) throw new Error('Indexed state differs from public pool')
   const indexed = await readPoolActivity(client, descriptor, current, { requireCurrent: true })
   const { events, ...totals } = indexed
-  const { minHouseEdgeBps, maxStakeBps, operatorFeeBps, beacon, controlAssetId, shareAssetId } = descriptor
-  const terms = { minHouseEdgeBps, maxStakeBps, operatorFeeBps, depositFeeBps: beacon.depositFeeBps, withdrawalFeeBps: beacon.withdrawalFeeBps }
+  const identity = poolIdentity(contract, descriptor)
   const watch = reportedPoolWatch(state, current)
   const renewal = poolRenewalSchedule(current)
-  const blockers: string[] = []
-  if (beacon.admissionProof !== 1) blockers.push('unchecked-admission')
-  if (minHouseEdgeBps !== 100 || maxStakeBps !== 2000 || operatorFeeBps !== 0 ||
-      beacon.depositFeeBps !== 50 || beacon.withdrawalFeeBps !== 75) blockers.push('terms-differ')
+  const { blockers } = identity
+  if (!identity.checkedAdmission) blockers.unshift('unchecked-admission')
   if (current.phase === 'funded') blockers.push('funded-batch')
   if (state.status !== 'ready' || state.admissionPause || state.settlementIssue || state.rejectedBatch) blockers.push('keeper-not-ready')
   if (!current.readyForOperations || !current.admissionClosesAt || current.admissionClosesAt <= Date.now()) blockers.push('short-lifetime')
@@ -76,8 +90,7 @@ export async function inspectPoolReadiness(client: arkade.Arkade, state: PoolRea
   else if (!matchesPoolActivity(indexed, activity)) blockers.push('activity-mismatch')
   const exposure = current.phase === 'funded' ? fundedBeaconExposure(descriptor, current) : undefined
   return {
-    controlAssetId, shareAssetId, script: hex.encode(contract.pkScript), bootstrapTxid: descriptor.bootstrapTxid,
-    terms, checkedAdmission: beacon.admissionProof === 1,
+    ...identity,
     phase: current.phase, outpoint: current.outpoint, equitySats: current.navSats, totalSats: current.valueSats,
     ...totals, eventCountShown: events.length, renewal, reportedWatch: watch,
     keeperPriorityAt: renewal.kind === 'time' && watch?.status !== 'keeper-only' ? poolKeeperPriorityAt(renewal) : undefined,
@@ -90,7 +103,7 @@ export async function inspectPoolReadiness(client: arkade.Arkade, state: PoolRea
 
 export type IndexedPool = Awaited<ReturnType<typeof inspectPoolReadiness>>
 export type PoolInspection = { id: string; reportedProofRejection?: RejectionClaim } &
-  ({ indexed: IndexedPool } | { failure: string })
+  ({ indexed: IndexedPool } | { retired: Awaited<ReturnType<typeof inspectRetiredPool>> } | { failure: string })
 
 export function summarizePoolReadiness(inspections: PoolInspection[], now = Date.now(), activations?: Readonly<Record<string, string>>) {
   const ids = new Set<string>()
@@ -98,9 +111,10 @@ export function summarizePoolReadiness(inspections: PoolInspection[], now = Date
   for (const row of inspections) {
     if (ids.has(row.id)) throw new Error('Duplicate pool ID')
     ids.add(row.id)
-    if (!('indexed' in row)) continue
-    const pool = row.indexed
-    for (const identity of [pool.controlAssetId, pool.shareAssetId, pool.script, pool.bootstrapTxid, pool.outpoint.txid]) {
+    if ('failure' in row) continue
+    const pool = 'indexed' in row ? row.indexed : row.retired
+    const point = 'outpoint' in pool ? pool.outpoint.txid : pool.lastIdleTxid
+    for (const identity of [pool.controlAssetId, pool.shareAssetId, pool.script, pool.bootstrapTxid, point]) {
       const key = identity.toLowerCase()
       const seen = owners.get(key) ?? new Set<string>()
       seen.add(row.id)
@@ -109,14 +123,16 @@ export function summarizePoolReadiness(inspections: PoolInspection[], now = Date
   }
   const repeated = new Set([...owners.values()].filter(set => set.size > 1).flatMap(set => [...set]))
   const pools = inspections.map(row => {
-    if (!('indexed' in row)) return row
-    const pool = row.indexed
-    const blockers = new Set(pool.blockers)
-    if (activations && (!Object.hasOwn(activations, row.id) || activations[row.id] !== pool.bootstrapTxid)) {
+    if ('failure' in row) return row
+    const identity = 'indexed' in row ? row.indexed : row.retired
+    const blockers = new Set(identity.blockers)
+    if (activations && (!Object.hasOwn(activations, row.id) || activations[row.id] !== identity.bootstrapTxid)) {
       blockers.add('unapproved-activation')
     }
     if (row.reportedProofRejection) blockers.add('keeper-not-ready')
     if (repeated.has(row.id)) blockers.add('shared-vault')
+    if ('retired' in row) return { ...row, retired: { ...row.retired, blockers: [...blockers] } }
+    const pool = row.indexed
     if (!pool.admissionClosesAt || pool.admissionClosesAt <= now) blockers.add('short-lifetime')
     if (pool.reportedWatch?.status !== 'registered' || !pool.reportedWatch.checkedAt ||
         now - pool.reportedWatch.checkedAt >= WATCH_REFRESH_MS) blockers.add('renewal-unconfirmed')

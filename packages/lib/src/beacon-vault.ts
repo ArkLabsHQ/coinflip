@@ -331,6 +331,12 @@ export async function recoverIndexedBeaconBatch(client: Client, descriptor: Pool
   return replaySettledBatch(client, descriptor, snapshot, failed, onVerified)
 }
 
+/** Replay an exact rejection after the final LP redeemed every share and burned the vault control asset. */
+export async function recoverRetiredBeaconBatch(client: Client, descriptor: PoolGameDescriptor,
+  failed: { txid: string; round: number }, onVerified?: (txids: string[]) => void): Promise<FlipReceipt[] | undefined> {
+  return replaySettledBatch(client, descriptor, 'retired', failed, onVerified)
+}
+
 /** A checked admission can resolve an earlier admission refusal only after its draw settles. */
 export async function recoverCheckedAdmission(client: Client, descriptor: PoolGameDescriptor,
   snapshot: PoolGameSnapshot, rejectedAtMs: number): Promise<FlipReceipt[] | undefined> {
@@ -339,7 +345,7 @@ export async function recoverCheckedAdmission(client: Client, descriptor: PoolGa
   return replaySettledBatch(client, descriptor, snapshot, { admittedAfter: rejectedAtMs })
 }
 
-async function replaySettledBatch(client: Client, descriptor: PoolGameDescriptor, snapshot: PoolGameSnapshot,
+async function replaySettledBatch(client: Client, descriptor: PoolGameDescriptor, snapshot: PoolGameSnapshot | 'retired',
   target: { txid: string; round: number } | { admittedAfter: number }, onVerified?: (txids: string[]) => void) {
   const sources = await settledBatchSources(client, descriptor, snapshot, target)
   if (!sources) return
@@ -569,6 +575,7 @@ export async function executeBeaconStep(client: Client, descriptor: PoolGameDesc
     /** Browser helpers refund only the ticket held by their own order lock. */
     refundOrders?: boolean
     retries?: BeaconOrderRetries
+    onMissingHead?: () => void
     onIdle?: (snapshot: PoolGameSnapshot) => void
     onFunded?: (snapshot: PoolGameSnapshot) => void
     onAdmissionProof?: (outcome: 'accepted' | 'rejected') => void
@@ -626,7 +633,8 @@ export async function executeBeaconStep(client: Client, descriptor: PoolGameDesc
   }
   if (expected !== undefined) return { action: 'waiting', drawAtMs }
   let expired: BeaconOrder | undefined
-  if (head && !batch) relayOptions?.onIdle?.(poolGameSnapshot(head))
+  if (!head) relayOptions?.onMissingHead?.()
+  else if (!batch) relayOptions?.onIdle?.(poolGameSnapshot(head))
   if (head && !batch && !relayOptions?.recoveryOnly && poolGameSnapshot(head).readyForOperations) {
     const plan = await chooseOrders(client, descriptor, Number(head.state.navSats), retries)
     relayOptions?.signal?.throwIfAborted()

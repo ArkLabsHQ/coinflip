@@ -321,6 +321,11 @@ export function buildPoolSubscription(contract: Contract, descriptor: PoolGameDe
   return { builder, mintedShares, nextSupply, feeSats }
 }
 
+export function poolRedemptionPacket(descriptor: PoolGameDescriptor, held: bigint, remaining: bigint, retire: boolean): ExtensionPacket {
+  return Packet.create([controlGroup(descriptor, retire),
+    AssetGroup.create(ids(descriptor).shares, null, [AssetInput.create(1, held)], remaining ? [AssetOutput.create(1, remaining)] : [], [])])
+}
+
 export function buildPoolRedemption(contract: Contract, descriptor: PoolGameDescriptor, position: PoolGamePosition,
   member: NormalizedExtendedVirtualCoin, burnShares: bigint, minSats?: bigint, authorization?: PoolFreshAuthorization): PoolRedemptionBuild {
   assertPosition(contract, descriptor, position); idle(position)
@@ -332,8 +337,7 @@ export function buildPoolRedemption(contract: Contract, descriptor: PoolGameDesc
   bound(minimum, 1n, payoutSats, 'minimum redemption')
   const remaining = held - burnShares
   const builder = contract.functions.redeem({ arkadeScript: [burnShares, minimum] }).from({ ...position.coin, sourceTx: position.sourceTx }).from(coin, unlocker)
-    .withPacket(Packet.create([controlGroup(descriptor, nextSupply === 0n),
-      AssetGroup.create(ids(descriptor).shares, null, [AssetInput.create(1, held)], remaining ? [AssetOutput.create(1, remaining)] : [], [])]))
+    .withPacket(poolRedemptionPacket(descriptor, held, remaining, nextSupply === 0n))
   if (nextSupply === 0n) {
     builder.to([{ script, amount: BigInt(member.value) + state.navSats }, { script: policy(descriptor), amount: POOL_RESERVE_SATS }])
   } else {

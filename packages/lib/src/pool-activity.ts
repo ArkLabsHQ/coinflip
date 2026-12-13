@@ -1,6 +1,7 @@
 import { asset, Extension, getAllNormalizedVtxos, isVtxoSpent, type arkade } from '@arkade-os/sdk'
 import { canReplayRejectedBatch } from './pool-protocol'
 import { poolInputPolicy } from './fresh-pool-input'
+import { verifyPoolRetirement } from './pool-retirement'
 import { pinVaultLineage, summarizeVaultActivity, traceVaultLineage } from '@arkade-os/spellbook/token-vault'
 import { hex } from '@scure/base'
 import {
@@ -37,19 +38,14 @@ export async function withCurrentPoolHistory<T>(client: arkade.Arkade, descripto
 }
 
 export async function settledBatchSources(client: arkade.Arkade, descriptor: PoolGameDescriptor,
-  snapshot: PoolGameSnapshot, target: { txid: string; round: number } | { admittedAfter: number }) {
-  if ('txid' in target ? !canReplayRejectedBatch(snapshot, target) : snapshot.phase !== 'idle') return
+  snapshot: PoolGameSnapshot | 'retired', target: { txid: string; round: number } | { admittedAfter: number }) {
+  if (snapshot === 'retired') {
+    if (!('txid' in target)) return
+  } else if ('txid' in target ? !canReplayRejectedBatch(snapshot, target) : snapshot.phase !== 'idle') return
   const { points, chain, read } = await poolHistory(client, descriptor, snapshot, { requireCurrent: true })
-  let at = points.length - 1
-  if ('txid' in target) at = points.findIndex(p => p.txid === target.txid && p.phase === 'funded' && p.batch?.round === target.round)
-  else while (at >= 0 && points[at].phase !== 'funded') at--
-  if (at < 0) return
-  let first = at, last = at
-  while (points[first - 1]?.phase === 'funded') first--
-  while (points[last + 1]?.phase === 'funded') last++
-  if (!first || points[last + 1]?.phase !== 'idle') return
-  const round = points[first].batch?.round
-  if (!round) return
+  const batch = settledRun(points, 'txid' in target ? target : undefined)
+  if (!batch) return
+  const { first, last, round } = batch
   // A renewal has a new creation date even though the same tickets remain admitted.
   const admittedAt = chain[first].createdAt?.getTime()
   if ('admittedAfter' in target && (!Number.isSafeInteger(admittedAt) ||
@@ -61,23 +57,61 @@ export async function settledBatchSources(client: arkade.Arkade, descriptor: Poo
   return { admission, head, settlement, read, round, admittedAt, fundedTxids }
 }
 
-async function poolHistory(client: arkade.Arkade, descriptor: PoolGameDescriptor, snapshot: PoolGameSnapshot,
+function settledRun(points: Point[], target?: { txid: string; round: number }) {
+  let at = points.length - 1
+  if (target) at = points.findIndex(p => p.txid === target.txid && p.phase === 'funded' && p.batch?.round === target.round)
+  else while (at >= 0 && points[at].phase !== 'funded') at--
+  if (at < 0) return
+  let first = at, last = at
+  while (points[first - 1]?.phase === 'funded') first--
+  while (points[last + 1]?.phase === 'funded') last++
+  if (!first || points[last + 1]?.phase !== 'idle') return
+  const round = points[first].batch?.round
+  if (round) return { first, last, round }
+}
+
+/** Reconcile the closing withdrawal, optionally binding a separately verified receipt to this history. */
+export async function readRetiredPoolActivity(client: arkade.Arkade, descriptor: PoolGameDescriptor,
+  receipt?: { admissionTxid: string; headTxid: string; settlementTxid: string; round: number }) {
+  const { report, points, chain } = await poolHistory(client, descriptor, 'retired', {})
+  if (receipt) {
+    const run = settledRun(points, { txid: receipt.admissionTxid, round: receipt.round })
+    if (!run || points[run.first].txid !== receipt.admissionTxid || points[run.last].txid !== receipt.headTxid ||
+        points[run.last + 1].txid !== receipt.settlementTxid) throw new PoolReportMismatch('Receipt is outside the retired vault history')
+  }
+  const last = points[points.length - 1], burnTxid = chain[chain.length - 1].arkTxId
+  if (!burnTxid || report.lockedStakeSats !== '0') throw new PoolReportMismatch('Incomplete final redemption')
+  const { head, supply, events: _events, ...totals } = report
+  return {
+    ...totals, lastIdleTxid: head, burnTxid, sharesBurned: supply, finalWithdrawalSats: last.navSats.toString(),
+    withdrawalsSats: (BigInt(report.withdrawalsSats) + last.navSats).toString(), supply: '0', equitySats: '0',
+  }
+}
+
+async function poolHistory(client: arkade.Arkade, descriptor: PoolGameDescriptor, snapshot: PoolGameSnapshot | 'retired',
   options: { requireCurrent?: boolean }, shared?: SourceReader) {
   const indexer = client.indexer
-  if (!indexer || snapshot.outpoint.vout !== 0) throw new Error('Missing pool index')
+  if (!indexer || snapshot !== 'retired' && snapshot.outpoint.vout !== 0) throw new Error('Missing pool index')
   const vault = createPoolGameVault(client, descriptor)
   const script = hex.encode(vault.pkScript)
-  const head = snapshot.outpoint.txid
+  const requested = snapshot === 'retired' ? undefined : snapshot.outpoint.txid
   const cached = verified.get(indexer), policy = JSON.stringify([descriptor, script])
-  const knownHead = cached?.policy === policy && cached.pin.headTxid === head
+  const knownHead = cached?.policy === policy && cached.pin.headTxid === requested
   const read = shared ?? createPoolTransactionReader(indexer)
   const [bootstrap, coins] = await Promise.all([
-    readPoolBootstrapSources(vault, descriptor, read, knownHead ? undefined : head),
+    readPoolBootstrapSources(vault, descriptor, read, knownHead ? undefined : requested),
     getAllNormalizedVtxos(indexer, [script], { spendableOnly: false }),
   ])
   const outputs = coins.filter(c => c.vout === 0 && c.script === script && c.assets?.length === 1 &&
     c.assets[0].assetId === descriptor.controlAssetId && c.assets[0].amount === 1n)
-  if (options.requireCurrent) {
+  let head: string
+  if (snapshot === 'retired') {
+    const ids = new Set(outputs.map(c => c.txid))
+    const last = outputs.filter(c => c.arkTxId && !ids.has(c.arkTxId))
+    if (last.length !== 1 || outputs.some(c => !isVtxoSpent(c))) throw new Error('No unique final vault spend')
+    head = last[0].txid
+  } else head = snapshot.outpoint.txid
+  if (options.requireCurrent && snapshot !== 'retired') {
     const current = outputs.filter(c => !isVtxoSpent(c))
     if (current.length !== 1) throw new Error('No unique unspent vault output')
     if (current[0].txid !== head) throw new PoolHeadChanged('The indexed vault has moved')
@@ -90,6 +124,7 @@ async function poolHistory(client: arkade.Arkade, descriptor: PoolGameDescriptor
   }
   const chain = traceVaultLineage(outputs, descriptor.bootstrapTxid, head)
 
+  if (snapshot === 'retired' && chain.length !== outputs.length) throw new Error('Incomplete final vault history')
   const prefix = cached?.policy === policy && cached.pin.matchesPrefix(chain) ? cached.points : []
   const start = Math.max(1, prefix.length)
   const end = chain.length - (bootstrap.headSource ? 1 : 0)
@@ -105,8 +140,12 @@ async function poolHistory(client: arkade.Arkade, descriptor: PoolGameDescriptor
     return groups
   }) : []
   const tip = points[points.length - 1]
-  if (points[0].navSats !== bootstrap.navSats || points[0].supply !== bootstrap.supply ||
-      tip.navSats.toString() !== snapshot.navSats || tip.supply.toString() !== snapshot.supply ||
+  if (points[0].navSats !== bootstrap.navSats || points[0].supply !== bootstrap.supply) {
+    throw new PoolReportMismatch('Pool history does not reconcile to activation')
+  }
+  if (snapshot === 'retired') {
+    await verifyPoolRetirement(vault, descriptor, chain[chain.length - 1], tip, read)
+  } else if (tip.navSats.toString() !== snapshot.navSats || tip.supply.toString() !== snapshot.supply ||
       tip.phase !== snapshot.phase || tip.batch?.round !== snapshot.batch?.round ||
       tip.batch?.ticketsHex !== snapshot.batch?.ticketsHex || String(chain[chain.length - 1].value) !== snapshot.valueSats) {
     throw new PoolReportMismatch('Pool history does not reconcile to the current snapshot')

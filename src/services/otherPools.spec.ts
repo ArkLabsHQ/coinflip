@@ -2,14 +2,16 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { computed, effectScope, shallowRef } from 'vue'
 import { projectTable, unavailable, type TableStatus } from './beaconMarket'
 import { observePoolOperator, openPoolFor, operatorRefused, usePoolReview } from './otherPools'
-import { requestAdmissionRecoveryCheck, requestBatchRecoveryCheck, requestCheckedAdmissionCheck, type PoolCheckResult } from './poolCheck'
+import { requestAdmissionRecoveryCheck, requestBatchRecoveryCheck, requestCheckedAdmissionCheck, requestRetiredBatchRecoveryCheck, type PoolCheckResult } from './poolCheck'
 
 vi.mock('./poolCheck', () => ({
   requestBatchRecoveryCheck: vi.fn(), requestAdmissionRecoveryCheck: vi.fn(), requestCheckedAdmissionCheck: vi.fn(),
+  requestRetiredBatchRecoveryCheck: vi.fn(),
 }))
 const check = vi.mocked(requestBatchRecoveryCheck)
 const admissionCheck = vi.mocked(requestAdmissionRecoveryCheck)
 const automaticCheck = vi.mocked(requestCheckedAdmissionCheck)
+const retiredCheck = vi.mocked(requestRetiredBatchRecoveryCheck)
 const round = 34_757_129
 const failed = 'a'.repeat(64)
 const renewed = 'b'.repeat(64)
@@ -43,14 +45,21 @@ function table(id: string, txid = successor, fundedRound?: number): TableStatus 
 let attempts: { done: (result: PoolCheckResult, aliases?: string[]) => void; cancel: ReturnType<typeof vi.fn> }[]
 let admissions: typeof attempts
 let automaticAdmissions: typeof attempts
+let retired: typeof attempts
 beforeEach(() => {
   vi.useFakeTimers()
   attempts = []
   admissions = []
   automaticAdmissions = []
+  retired = []
   check.mockReset().mockImplementation((_evidence, _batch, done) => {
     const cancel = vi.fn()
     attempts.push({ done, cancel })
+    return cancel
+  })
+  retiredCheck.mockReset().mockImplementation((_descriptor, _batch, done) => {
+    const cancel = vi.fn()
+    retired.push({ done, cancel })
     return cancel
   })
   admissionCheck.mockReset().mockImplementation((_evidence, _recovery, done) => {
@@ -67,6 +76,56 @@ beforeEach(() => {
 afterEach(() => vi.useRealTimers())
 
 describe('shared operator recovery', () => {
+  it('clears a retired vault refusal only after proving the exact batch and its final withdrawal', () => {
+    const pools = { west: table('west') }
+    const original = table('main', failed, round)
+    const descriptor = original.receiptVault!
+    const noHead = projectTable({ descriptor, snapshot: null, recent: [], status: 'unavailable' })
+    const unknownIdentity = projectTable({
+      descriptor: { ...descriptor, bootstrapTxid: successor }, snapshot: null, recent: [], status: 'unavailable',
+    })
+    observePoolOperator(pools, noHead)
+    expect(retiredCheck).not.toHaveBeenCalled()
+    observePoolOperator(pools, original)
+    observePoolOperator(pools, unknownIdentity)
+    expect(retiredCheck).not.toHaveBeenCalled()
+    observePoolOperator(pools, noHead)
+    observePoolOperator(pools, noHead)
+    expect(retiredCheck).toHaveBeenCalledExactlyOnceWith(descriptor, { txid: failed, round }, expect.any(Function))
+    expect(check).not.toHaveBeenCalled()
+    retired[0].done('unavailable')
+    expect(operatorRefused(pools, pools.west)).toBe(true)
+    vi.advanceTimersByTime(29_999)
+    observePoolOperator(pools, noHead)
+    expect(retiredCheck).toHaveBeenCalledTimes(1)
+    vi.advanceTimersByTime(1)
+    observePoolOperator(pools, noHead)
+    retired[1].done('verified')
+    expect(operatorRefused(pools, pools.west)).toBe(true)
+    vi.advanceTimersByTime(30_000)
+    observePoolOperator(pools, noHead)
+    retired[2].done('verified', [failed, renewed])
+    expect(operatorRefused(pools, pools.west)).toBe(false)
+    observePoolOperator(pools, table('main', renewed, round))
+    expect(operatorRefused(pools, pools.west)).toBe(false)
+  })
+
+  it('ignores a terminal recovery result after a newer refusal was observed', () => {
+    const pools = { west: table('west') }
+    const original = table('main', failed, round)
+    const noHead = projectTable({ descriptor: original.receiptVault!, snapshot: null, recent: [], status: 'unavailable' })
+    observePoolOperator(pools, original)
+    observePoolOperator(pools, noHead)
+    observePoolOperator(pools, original)
+    expect(retired[0].cancel).not.toHaveBeenCalled()
+    observePoolOperator(pools, table('main', renewed, round + 1))
+    expect(retired[0].cancel).toHaveBeenCalledTimes(1)
+    retired[0].done('verified', [failed])
+    expect(operatorRefused(pools, pools.west)).toBe(true)
+    observePoolOperator(pools, noHead)
+    expect(retiredCheck).toHaveBeenLastCalledWith(original.receiptVault, { txid: renewed, round: round + 1 }, expect.any(Function))
+  })
+
   it('updates recommendations only after the indexed proof for the rejected batch', () => {
     const pools = { east: table('east') }
     const refused = table('main', failed, round)

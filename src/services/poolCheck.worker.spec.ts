@@ -11,6 +11,7 @@ const mocks = vi.hoisted(() => ({
   verifyProof: vi.fn(),
   recoverCheckedAdmission: vi.fn(),
   recoverIndexedBeaconBatch: vi.fn(),
+  recoverRetiredBeaconBatch: vi.fn(),
 }))
 vi.mock('@arkade-os/sdk', async original => ({
   ...await original<object>(),
@@ -30,6 +31,7 @@ vi.mock('arkade-coinflip/dist/quicknet-check.js', () => ({ verifyAdmissionRecove
 vi.mock('arkade-coinflip/beacon-vault', () => ({
   recoverCheckedAdmission: mocks.recoverCheckedAdmission,
   recoverIndexedBeaconBatch: mocks.recoverIndexedBeaconBatch,
+  recoverRetiredBeaconBatch: mocks.recoverRetiredBeaconBatch,
 }))
 vi.mock('arkade-coinflip/beacon-market', () => ({}))
 
@@ -139,6 +141,51 @@ it('does not forward aliases when replay returns no receipts', async () => {
 it.each([[], undefined])('keeps the rejection when the later funded vault lacks verified receipts %#', async receipts => {
   mocks.recoverIndexedBeaconBatch.mockResolvedValue(receipts)
   await check({ ...fundedEvidence, rejectedBatch }, 'unavailable')
+})
+
+it('requires a canonical retirement and verifies the rejected batch without a snapshot', async () => {
+  const aliases = ['b'.repeat(64), rejectedBatch.txid]
+  mocks.recoverRetiredBeaconBatch.mockImplementation(async (_client, _descriptor, _batch, verified) => {
+    verified?.(aliases)
+    return [{ txid: 'd'.repeat(64), round: rejectedBatch.round }]
+  })
+  await check({ descriptor: evidence.descriptor, retiredBatch: rejectedBatch }, { verifiedBatchTxids: aliases })
+  expect(mocks.recoverRetiredBeaconBatch).toHaveBeenCalledExactlyOnceWith(
+    client, evidence.descriptor, rejectedBatch, expect.any(Function),
+  )
+  expect(mocks.recoverIndexedBeaconBatch).not.toHaveBeenCalled()
+  expect(mocks.dispose).toHaveBeenCalledTimes(1)
+})
+
+it.each([{ aliases: [] }, { aliases: ['b'.repeat(64)] }, { aliases: undefined }])('discards incomplete terminal batch evidence %#', async ({ aliases }) => {
+  mocks.recoverRetiredBeaconBatch.mockImplementation(async (_client, _descriptor, _batch, verified) => {
+    if (aliases) verified?.(aliases)
+    return [{ txid: 'd'.repeat(64), round: rejectedBatch.round }]
+  })
+  await check({ descriptor: evidence.descriptor, retiredBatch: rejectedBatch }, 'unavailable')
+})
+
+it('discards terminal aliases when no receipts verify', async () => {
+  mocks.recoverRetiredBeaconBatch.mockImplementation(async (_client, _descriptor, _batch, verified) => {
+    verified?.([rejectedBatch.txid])
+    return []
+  })
+  await check({ descriptor: evidence.descriptor, retiredBatch: rejectedBatch }, 'unavailable')
+})
+
+it.each([
+  { descriptor: { ...evidence.descriptor, operatorUrl: 'https://other.invalid' }, retiredBatch: rejectedBatch },
+  { descriptor: { ...evidence.descriptor, bootstrapTxid: 'b'.repeat(64) }, retiredBatch: rejectedBatch },
+  ...[
+    { ...rejectedBatch, txid: rejectedBatch.txid + '\n' },
+    { ...rejectedBatch, txid: 'bad' },
+    { ...rejectedBatch, round: 0x100000000 },
+    { ...rejectedBatch, round: 0 },
+  ].map(retiredBatch => ({ descriptor: evidence.descriptor, retiredBatch })),
+])('rejects invalid retired batch requests before connecting %#', async candidate => {
+  await check(candidate, 'mismatch')
+  expect(mocks.getInfo).not.toHaveBeenCalled()
+  expect(mocks.recoverRetiredBeaconBatch).not.toHaveBeenCalled()
 })
 
 it('does not verify a stale funded head', async () => {

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { verifyFlipReceipt } from 'arkade-coinflip/beacon-vault'
 import { chromium } from 'playwright-core'
-import { isQuicknetProofRequest, playVerifiedPractice } from './test-arcade-draws.mjs'
+import { isEvmnetProofRequest, playVerifiedPractice } from './test-arcade-draws.mjs'
 
 function loopback(value) {
   const port = Number(value)
@@ -29,7 +29,8 @@ async function localApi(origin, path) {
 
 function fixture(state) {
   const edgeBps = state.descriptor?.minHouseEdgeBps
-  const originals = state.recent?.filter(item => item.edgeBps === edgeBps && verifyFlipReceipt(item)) ?? []
+  const drand = state.descriptor?.beacon.drand
+  const originals = state.recent?.filter(item => item.drand === drand && item.edgeBps === edgeBps && verifyFlipReceipt(item)) ?? []
   assert(originals.length >= 8, 'Run the funded Arcade smoke to populate at least eight receipts in the local preview')
   const loser = originals.find(item => item.payoutSats === 0)
   assert(loser, 'The fixture needs one losing wager')
@@ -87,7 +88,7 @@ async function verifyFeed(browser, fixture, width) {
   await context.route('**/*', async route => {
     const request = route.request()
     const url = new URL(request.url())
-    if (url.origin !== app && !isQuicknetProofRequest(url)) return route.abort()
+    if (url.origin !== app && !isEvmnetProofRequest(url)) return route.abort()
     if (request.method() !== 'GET') {
       writes.push(request.method())
       return route.abort()

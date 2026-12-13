@@ -3,5 +3,8 @@
   "operator": "https://mutinynet.arkade.sh",
   "activations": {
     "primary": "b9ee504c7b6dfe5771ed8e83ebcb19e7c63e2c545be10041fad0be7a30206c78"
-  }
+  },
+  "historical": [
+    "b9ee504c7b6dfe5771ed8e83ebcb19e7c63e2c545be10041fad0be7a30206c78"
+  ]
 }

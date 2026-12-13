@@ -26,7 +26,8 @@ export function useRecentPlays(status: Ref<TableStatus | undefined>) {
 
   watch(status, table => {
     const rows = table?.recent ?? []
-    const snapshot = JSON.stringify([table?.shareAssetId, table?.edgeBps, rows])
+    const drand = table?.receiptVault?.beacon?.drand
+    const snapshot = JSON.stringify([table?.shareAssetId, table?.edgeBps, drand, rows])
     if (snapshot === previous) return
     previous = snapshot
     revision++
@@ -42,7 +43,7 @@ export function useRecentPlays(status: Ref<TableStatus | undefined>) {
     const accepted = new Map<string, FlipReceipt>()
     if (vault === table.shareAssetId) {
       for (const row of plays.value) {
-        if (row.edgeBps === table.edgeBps) accepted.set(JSON.stringify(row), row)
+        if (row.edgeBps === table.edgeBps && row.drand === drand) accepted.set(JSON.stringify(row), row)
       }
     }
     vault = table.shareAssetId
@@ -71,7 +72,7 @@ export function useRecentPlays(status: Ref<TableStatus | undefined>) {
       }
       active.onerror = active.onmessageerror = () => { if (worker === active) unavailable() }
       timer = setTimeout(unavailable, 30_000)
-      active.postMessage({ revision, edgeBps: table.edgeBps, rows: unchecked } satisfies ReceiptCheck)
+      active.postMessage({ revision, edgeBps: table.edgeBps, rows: unchecked, ...(drand && { drand }) } satisfies ReceiptCheck)
     } catch { unavailable() }
   }, { immediate: true })
   return { plays, phase }

@@ -1,5 +1,5 @@
 import { arkade, asset, RestOperatorProvider } from '@arkade-os/sdk'
-import { QUICKNET, verifyStoredQuicknetProof } from '@arkade-os/spellbook/quicknet'
+import { beaconChainHash, verifyBeaconProofRecord } from './proof.js'
 import { validateBeaconVaultPolicy, type PoolGameDescriptor } from 'arkade-coinflip'
 import { verifyTableReceipt, type FlipReceipt } from 'arkade-coinflip/beacon-receipt'
 import { createPoolGameVault, verifyPoolBootstrap } from 'arkade-coinflip/dist/pool-game-vault.js'
@@ -44,9 +44,9 @@ function publicVault(raw: string): PoolGameDescriptor {
 function savedReceipt(row: RecordRow, orderTxid: string, descriptor: PoolGameDescriptor): FlipReceipt {
   const r = JSON.parse(row.receipt!) as FlipReceipt
   if (r.orderTxid !== orderTxid || r.txid !== row.txid || r.round !== row.round || r.slot !== row.slot ||
-      !verifyTableReceipt(r, descriptor.minHouseEdgeBps)) throw new Error('Invalid stored receipt')
-  const { txid, round, slot, signature, randomness, ticketHex, edgeBps, stakeSats, payoutSats, code, roll, side, result } = r
-  return { orderTxid, txid, round, slot, signature, randomness, ticketHex, edgeBps, stakeSats, payoutSats, code, roll, side, result }
+      !verifyTableReceipt(r, descriptor.minHouseEdgeBps, descriptor.beacon.drand)) throw new Error('Invalid stored receipt')
+  const { txid, round, slot, signature, randomness, ticketHex, edgeBps, stakeSats, payoutSats, code, roll, side, result, drand } = r
+  return { orderTxid, txid, round, slot, signature, randomness, ticketHex, edgeBps, stakeSats, payoutSats, code, roll, side, result, ...(drand && { drand }) }
 }
 
 export class OfflineReceipts {
@@ -85,8 +85,8 @@ export class OfflineReceipts {
       await verifyPoolBootstrap(createPoolGameVault(client, descriptor), descriptor, indexer)
       const result = await readIndexedReceipt(client, descriptor, orderTxid, (_, round) => {
         const { version, chainHash, proofRound, signature } = row
-        const proof = verifyStoredQuicknetProof(round, { version, chainHash, round: proofRound, signature })
-        if (proof) return { version: 1, chainHash: QUICKNET.chainHash, round, signature: proof.signature }
+        const proof = verifyBeaconProofRecord(round, { version, chainHash, round: proofRound, signature }, descriptor.beacon.drand)
+        if (proof) return { version: 1, chainHash: beaconChainHash(descriptor.beacon.drand), round, signature: proof.signature }
       })
       if (result.status === 'pending' && !result.timeline) throw new Error('No indexed admission')
       return result.status === 'settled' ? { ...result, receiptVault: descriptor } : result

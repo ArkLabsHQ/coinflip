@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createApp, h, nextTick, ref } from 'vue'
+import { EVMNET, timeOfRound as evmnetTimeOfRound } from '@arkade-os/spellbook/evmnet-clock'
 import LiveDrawStatus from './LiveDrawStatus.vue'
 
 const requestProof = vi.hoisted(() => vi.fn<typeof import('@/services/roundProof').requestRoundProof>(() => vi.fn()))
@@ -29,6 +30,22 @@ afterEach(() => {
 })
 
 describe('Live draw status', () => {
+  it('uses the pinned evmnet schedule, verification and proof link for an evmnet vault', async () => {
+    const round = 22_936_000
+    const drawAt = evmnetTimeOfRound(round) * 1000
+    vi.spyOn(document, 'hidden', 'get').mockReturnValue(false)
+    vi.spyOn(Date, 'now').mockReturnValue(drawAt + 500)
+    const { view } = mount({ round, drand: 'evmnet', delayed: false })
+    expect(view.querySelector('time')?.dateTime).toBe(new Date(drawAt).toISOString())
+    expect(requestProof).toHaveBeenCalledExactlyOnceWith(round, expect.any(Function), undefined, 'evmnet')
+    requestProof.mock.calls[0][1]('ab'.repeat(32))
+    await nextTick()
+    expect(view.textContent).toContain('evmnet proof verified')
+    expect(view.querySelector('.batch-proof a')?.getAttribute('href')).toBe(
+      `https://api.drand.sh/${EVMNET.chainHash}/public/${round}`,
+    )
+  })
+
   it('checks a newly supplied signature after a relay failure without retriggering on an identical refresh', async () => {
     const { draw, view } = mount({ round, delayed: true })
     requestProof.mock.calls[0][1]()

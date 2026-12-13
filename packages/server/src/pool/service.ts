@@ -55,6 +55,7 @@ export class PoolService {
     const unresolved = genesis && !genesis.confirmed && !genesis.finalizeCheckpointTxs && !activation
     return {
       batchedLiquidity: beacon.atomicLiquidity === 1,
+      ...(beacon.drand && { bootstrapDrand: beacon.drand }),
       ...(unresolved && (genesis.submitted ? { reconcilingGenesis: true } : { awaitingGenesisCheck: true })),
     }
   }
@@ -101,7 +102,7 @@ export class PoolService {
           return saved ? JSON.parse(saved) as PoolBootstrapJournal : undefined
         },
         save: journal => this.repo.saveBootstrapJournal(journal),
-        assertProofCurrent: fundedAt => this.proofGate?.assertCurrent(fundedAt),
+        assertProofCurrent: fundedAt => this.proofGate?.assertCurrent(fundedAt, request.beacon.drand),
       })
       if (JSON.stringify(descriptor.beacon) !== JSON.stringify(request.beacon)) throw new Error('Vault fee policy changed')
       const verified = await this.adapter.read(descriptor)

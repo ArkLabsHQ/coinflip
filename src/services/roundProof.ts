@@ -1,5 +1,6 @@
 import type { QuicknetProofRecord } from '@arkade-os/spellbook/quicknet'
 import { drawProofFor } from './drawProof'
+import type { DrandChain } from './drandChain'
 
 type Listener = (randomness?: string) => void
 interface PendingProof {
@@ -7,35 +8,36 @@ interface PendingProof {
   stop: () => void
 }
 
-const recent = new Map<number, string>()
-const pending = new Map<number, PendingProof>()
+const recent = new Map<string, string>()
+const pending = new Map<string, PendingProof>()
 const capacity = 32
 
-function remember(round: number, randomness: string) {
-  recent.delete(round)
-  recent.set(round, randomness)
+function remember(key: string, randomness: string) {
+  recent.delete(key)
+  recent.set(key, randomness)
   if (recent.size > capacity) recent.delete(recent.keys().next().value!)
 }
 
 /** Only a public round and an optional signature record go to the verifier. */
-export function requestRoundProof(round: number, done: Listener, proofRecord?: QuicknetProofRecord) {
+export function requestRoundProof(round: number, done: Listener, proofRecord?: QuicknetProofRecord, drand?: DrandChain) {
+  const key = `${drand ?? 'quicknet'}/${round}`
   let active = true
   const notify: Listener = randomness => {
     if (!active) return
     active = false
     done(randomness)
   }
-  const cached = recent.get(round)
+  const cached = recent.get(key)
   if (cached !== undefined) {
-    remember(round, cached)
+    remember(key, cached)
     queueMicrotask(() => notify(cached))
     return () => { active = false }
   }
 
-  let request = pending.get(round)
+  let request = pending.get(key)
   if (!request) {
     const listeners = new Set([notify])
-    request = startRoundProof(round, listeners, proofRecord)
+    request = startRoundProof(key, round, listeners, proofRecord, drand)
   } else {
     request.listeners.add(notify)
   }
@@ -46,23 +48,24 @@ export function requestRoundProof(round: number, done: Listener, proofRecord?: Q
   }
 }
 
-function startRoundProof(round: number, listeners: Set<Listener>, proofRecord?: QuicknetProofRecord): PendingProof {
+function startRoundProof(key: string, round: number, listeners: Set<Listener>,
+  proofRecord: QuicknetProofRecord | undefined, drand: DrandChain): PendingProof {
   let worker: Worker | undefined
   const request = { listeners, stop }
-  pending.set(round, request)
+  pending.set(key, request)
   const timer = setTimeout(() => finish(), 12_000)
 
   function stop() {
-    if (pending.get(round) !== request) return
-    pending.delete(round)
+    if (pending.get(key) !== request) return
+    pending.delete(key)
     clearTimeout(timer)
     worker?.terminate()
   }
 
   function finish(randomness?: string) {
-    if (pending.get(round) !== request) return
+    if (pending.get(key) !== request) return
     stop()
-    if (randomness !== undefined) remember(round, randomness)
+    if (randomness !== undefined) remember(key, randomness)
     for (const listener of listeners) {
       listeners.delete(listener)
       try {
@@ -76,13 +79,13 @@ function startRoundProof(round: number, listeners: Set<Listener>, proofRecord?: 
   try {
     worker = new Worker(new URL('./wagerProof.worker.ts', import.meta.url), { type: 'module' })
     worker.onmessage = ({ data }) => {
-      if (data?.round === round && data.verified === true && typeof data.randomness === 'string' &&
+      if (data?.round === round && data.drand === drand && data.verified === true && typeof data.randomness === 'string' &&
         /^[0-9a-f]{64}$/.test(data.randomness)) finish(data.randomness)
       else finish()
     }
     worker.onerror = worker.onmessageerror = () => finish()
-    const record = drawProofFor(round, proofRecord)
-    worker.postMessage(record ? { round, proofRecord: record } : round)
+    const record = drawProofFor(round, proofRecord, drand)
+    worker.postMessage(drand || record ? { round, ...(drand && { drand }), ...(record && { proofRecord: record }) } : round)
   } catch {
     queueMicrotask(() => finish())
   }

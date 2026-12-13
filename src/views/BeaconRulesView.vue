@@ -11,11 +11,11 @@
       <h2>From wager to result</h2>
       <ol>
         <li><strong>Choose a game and stake.</strong> Your wallet signs a ticket that fixes your selection, stake and payout destination.</li>
-        <li><strong>Your ticket joins the queue.</strong> The pool can accept up to six wagers together. When it accepts a batch, it locks in the tickets and a future drand Quicknet round.</li>
-        <li><strong>Quicknet publishes its signed round.</strong> The compiled Arkade contract checks the signature and calculates the result and payout for each accepted wager.</li>
+        <li><strong>Your ticket joins the queue.</strong> The pool can accept up to six wagers together. When it accepts a batch, it locks in the tickets and a future round from the vault’s drand chain.</li>
+        <li><strong>drand publishes its signed round.</strong> The compiled Arkade contract checks the signature and calculates the result and payout for each accepted wager.</li>
       </ol>
       <p>The table shows the gross payout including your stake. If you lose, the pool keeps your stake.</p>
-      <p>Practice uses the next live Quicknet round and spends no sats. Your browser checks the signature before showing a result. Open the numbered link beside the result to see the proof. If verification fails, Retry same draw checks the original round.</p>
+      <p>Practice uses the next live evmnet round and spends no sats. Your browser checks the signature before showing a result. Open the numbered link beside the result to see the proof. If verification fails, Retry same draw checks the original round.</p>
       <p>While a funded wager settles, select Practice or another game to keep playing. The live ticket stays above the game. Select View result to see its verified outcome.</p>
     </section>
 
@@ -49,8 +49,8 @@
     <section class="casino-docs-section">
       <h2>Verify a draw</h2>
       <p>Choose <strong>Your wagers</strong> under Recent plays to check the last 12 completed wagers saved by this wallet in this browser. The browser saves their IDs and checks the actual payments against Arkade when you open the list.</p>
-      <p>Open a receipt below the table or find it by wager transaction ID. Your browser can check the Quicknet signature and reproduce the draw and quoted payout from the round, signature, wager ticket and batch slot.</p>
-      <p>For an independent check, get the round from a Quicknet relay and verify its BLS12-381 signature against the Quicknet group key. The round randomness is the SHA-256 hash of those signature bytes. Choose Verify settlement on a receipt to check the admission checkpoints and payout outputs directly with Arkade. Anyone can do this without a wallet.</p>
+      <p>Open a receipt below the table or find it by wager transaction ID. Your browser can verify the drand signature and reproduce the draw and quoted payout from the round, signature, wager ticket and batch slot.</p>
+      <p>Follow the receipt’s beacon link for the original proof. Verify an evmnet signature with BLS on BN254 or a Quicknet signature with BLS12-381, using the corresponding drand group key. The round randomness is the SHA-256 hash of those signature bytes. Choose Verify settlement on a receipt to check admission checkpoints and payout outputs directly with Arkade. Anyone can do this without a wallet.</p>
     </section>
 
     <section class="casino-docs-section">
@@ -64,8 +64,8 @@
       <h2>Renewal and recovery</h2>
       <p>If a wager does not finish, open the table in the same browser with the original wallet to resume the pending order. Accepted orders must settle against the chosen round. Keep the wallet’s recovery phrase backed up.</p>
       <p>Your own coins and share lots may need a new Arkade batch before they can fund a wager or withdrawal. Review the fee, the amount returning to your wallet and any share units, then sign. To renew a share lot, open the pool and choose Withdraw. Renewal never places a wager or sells your shares.</p>
-      <p>After checking the vault, your browser saves its rules so the wallet can recover pending transfers and redeem shares directly through Arkade if the casino API is down. The casino’s keeper can submit batches. A client can also submit a permitted contract transition. Quicknet supplies the draw, and the contract fixes where the payout goes.</p>
-      <p>The Arkade operator’s key is used for both contract emulation and Arkade cosigning. Correct enforcement depends on that signer running the contract checks. The Arkade operator and executor must remain available for offchain recovery and timely renewal of virtual outputs. Settlement also depends on Quicknet publishing the chosen round.</p>
+      <p>After checking the vault, your browser saves its rules so the wallet can recover pending transfers and redeem shares directly through Arkade if the casino API is down. The casino’s keeper can submit batches. A client can also submit a permitted contract transition. The vault selects the drand chain and fixes where the payout goes.</p>
+      <p>The Arkade operator’s key is used for both contract emulation and Arkade cosigning. Correct enforcement depends on that signer running the contract checks. The Arkade operator and executor must remain available for offchain recovery and timely renewal of virtual outputs. Settlement also depends on the vault’s drand chain publishing the chosen round.</p>
     </section>
   </main>
 </template>

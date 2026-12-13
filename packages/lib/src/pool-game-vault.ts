@@ -12,6 +12,7 @@ import { createPoolTransactionReader, indexedPoolSpend, PoolSpendConflict, readP
 import { assertRecentQuicknetCheck } from './quicknet-check'
 import { sha256 } from '@scure/btc-signer/utils.js'
 import arcadeArtifact from './artifact/beacon_arcade.json'
+import evmnetArtifact from './artifact/beacon_arcade_evmnet.json'
 import atomicArtifact from './artifact/beacon_arcade_atomic.json'
 import wagerArtifact from './artifact/beacon_wager.json'
 import liquidityArtifact from './artifact/beacon_liquidity.json'
@@ -120,12 +121,13 @@ function policy(descriptor: PoolGameDescriptor): Uint8Array {
 const programOptions = { singleOperatorKey: true, contracts: [memberArtifact, orderArtifact] }
 const arcadeProgram = arkade.programFromArtifact(arcadeArtifact, programOptions)
 const checkedProgram = arkade.programFromArtifact(checkedArtifact, programOptions)
-const atomicProgram = arkade.programFromArtifact(atomicArtifact, {
-  singleOperatorKey: true, contracts: [memberArtifact, wagerArtifact, liquidityArtifact],
-})
+const atomicOptions = { singleOperatorKey: true, contracts: [memberArtifact, wagerArtifact, liquidityArtifact] }
+const atomicProgram = arkade.programFromArtifact(atomicArtifact, atomicOptions)
+const evmnetProgram = arkade.programFromArtifact(evmnetArtifact, atomicOptions)
 
 export function beaconVaultArtifact(policy: BeaconVaultPolicy) {
   validateBeaconVaultPolicy(policy)
+  if (policy.drand === 'evmnet') return evmnetArtifact
   if (policy.atomicLiquidity === 1) return atomicArtifact
   return policy.admissionProof === 1 ? checkedArtifact : arcadeArtifact
 }
@@ -134,7 +136,11 @@ export function createPoolGameVault(client: arkade.Arkade, descriptor: PoolGameD
   const payout = policy(descriptor)
   const { depositFeeBps, withdrawalFeeBps } = validateBeaconVaultPolicy(descriptor.beacon)
   if (descriptor.operatorFeeBps !== 0) throw new Error('Beacon vault requires zero operator fees')
-  const program = descriptor.beacon.atomicLiquidity === 1 ? atomicProgram : descriptor.beacon.admissionProof === 1 ? checkedProgram : arcadeProgram
+  if (descriptor.beacon.drand && !['mutinynet', 'regtest'].includes(descriptor.network)) {
+    throw new Error('The BN254 vault is only available for MutinyNet and regtest')
+  }
+  const program = descriptor.beacon.drand === 'evmnet' ? evmnetProgram
+    : descriptor.beacon.atomicLiquidity === 1 ? atomicProgram : descriptor.beacon.admissionProof === 1 ? checkedProgram : arcadeProgram
   return new arkade.ArkadeContract(client, program, {
     operatorKey: client.operatorKey,
     controlId: assetFields(descriptor.controlAssetId), shareId: assetFields(descriptor.shareAssetId),
@@ -586,6 +592,9 @@ export async function bootstrapPool(wallet: Wallet, options: PoolBootstrapReques
     if (info.network === 'mutinynet' && !journal?.genesis && preview.beacon.atomicLiquidity !== 1) {
       throw new Error('New MutinyNet vaults require batched liquidity transfers')
     }
+    if (info.network === 'mutinynet' && !journal?.genesis && preview.beacon.drand !== 'evmnet') {
+      throw new Error('New MutinyNet vaults require drand evmnet')
+    }
     if (journal && (journal.version !== 1 || journal.optionsHash !== optionsHash)) throw new Error('Saved pool bootstrap belongs to different options, wallet or compiler artifact')
     if (journal?.descriptor && canonical({ ...journal.descriptor, controlAssetId: preview.controlAssetId, shareAssetId: preview.shareAssetId,
       bootstrapTxid: '', checkpointPsbts: ['', ''] }) !== canonical(preview)) throw new Error('Saved bootstrap descriptor changed its constructor policy')
@@ -599,13 +608,13 @@ export async function bootstrapPool(wallet: Wallet, options: PoolBootstrapReques
     const assertCurrent = () => {
       if (proofAt === undefined) return
       const age = Date.now() - proofAt
-      if (age < 0 || age > 15 * 60_000) throw new Error('Quicknet check funding must be from the last 15 minutes')
+      if (age < 0 || age > 15 * 60_000) throw new Error('Beacon check funding must be from the last 15 minutes')
       persistence.assertProofCurrent?.(proofAt)
     }
     const checkFunding = async () => {
       if (info.network !== 'mutinynet' && options.quicknetCheck === undefined) return
-      if (preview.beacon.admissionProof !== 1) throw new Error('A Quicknet admission check is required for new vaults')
-      proofAt = await assertRecentQuicknetCheck(client!, options.quicknetCheck)
+      if (preview.beacon.admissionProof !== 1) throw new Error('A beacon admission check is required for new vaults')
+      proofAt = await assertRecentQuicknetCheck(client!, options.quicknetCheck, preview.beacon.drand)
       assertCurrent()
     }
     const confirm = async (name: 'genesis' | 'activation') => {

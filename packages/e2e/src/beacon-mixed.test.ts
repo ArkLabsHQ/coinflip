@@ -8,10 +8,11 @@ import { hex } from '@scure/base'
 import * as liquidity from 'arkade-coinflip/dist/liquidity-input.js'
 import { encodeBeaconBatch } from '@arkade-os/spellbook/beacon-order'
 import { quoteVaultDeposit, quoteVaultWithdrawal } from 'arkade-coinflip'
-import { QUICKNET, futureRound, timeOfRound } from 'arkade-coinflip/dist/beacon'
+import { QUICKNET } from 'arkade-coinflip/dist/beacon'
+import { verifyTableReceipt } from 'arkade-coinflip/dist/beacon-receipt'
 import {
   BeaconOrderRetries, beaconOrderContract, buildBeaconAdmission, discoverBeaconOrders, executeBeaconStep, refundNextBeaconOrder, recoverBeaconReceipt, recoverCheckedAdmission, stageBeaconOrder,
-  verifyFlipReceipt,
+  futureBeaconRound, timeOfBeaconRound, verifyFlipReceipt,
 } from 'arkade-coinflip/dist/beacon-vault'
 import {
   liquidityOrderContract, readLiquidityOrder, recoverLiquidityOutcome, refundLiquidityOrder, stageLiquidityOrder,
@@ -26,10 +27,14 @@ import { poolBatchFinalizationId } from 'arkade-coinflip/dist/pool-batch-replay'
 import { delayRegistrationThroughBatchStart } from './delayed-registration'
 import { createTestWallet, fundWallet, regtest, sleep } from './helpers'
 
-const freshRound = () => futureRound(Math.floor(Date.now() / 1000), 6)
 const ownerScript = (payout: Uint8Array) => '5120' + hex.encode(payout)
 
-it('commits LP deposits and withdrawals with wagers, leaves rejected requests refundable and settles through renewal', async () => {
+it.each([
+  { scheme: 'Quicknet', drand: undefined },
+  { scheme: 'drand evmnet', drand: 'evmnet' },
+] as const)('commits $scheme deposits and withdrawals with wagers, refunds expired requests and settles through renewal', async ({ drand }) => {
+  const alternate = drand === 'evmnet' ? undefined : 'evmnet'
+  const freshRound = () => futureBeaconRound(Math.floor(Date.now() / 1000), 6, drand)
   const url = regtest.ark
   expect(['localhost', '127.0.0.1', '[::1]']).toContain(new URL(url).hostname)
   const db = new Database(':memory:')
@@ -53,9 +58,10 @@ it('commits LP deposits and withdrawals with wagers, leaves rejected requests re
     const { descriptor, snapshot } = await bootstrapPool(founder, {
       name: 'Atomic liquidity regtest', network: 'regtest', operatorUrl: url, initialNavSats: '100000',
       operatorFeeBps: 0, minHouseEdgeBps: 100, maxStakeBps: 2000,
-      beacon: { games: 2, admissionProof: 1, atomicLiquidity: 1, depositFeeBps: 50, withdrawalFeeBps: 75 },
+      beacon: { games: 2, admissionProof: 1, atomicLiquidity: 1, depositFeeBps: 50, withdrawalFeeBps: 75, ...(drand && { drand }) },
     }, { load: async () => journal, save: async j => { journal = structuredClone(j) } })
     expect(descriptor.beacon.atomicLiquidity).toBe(1)
+    expect(descriptor.beacon.drand).toBe(drand)
     const vault = createPoolGameVault(keeper, descriptor)
     const request = liquidityOrderContract(keeper, descriptor)
     const ticket = beaconOrderContract(keeper, descriptor)
@@ -112,21 +118,23 @@ it('commits LP deposits and withdrawals with wagers, leaves rejected requests re
     expect(isVtxoSpent(await vtxo(depositId, 0))).toBe(false)
 
     const retries = new BeaconOrderRetries()
-    const signatureCheck = '4c6113' + QUICKNET.publicKey + '7b58d7d9a87b7b7b7ccc'
-    const script = hex.encode(vault.unlock.admit({ arkadeScript: [round] }).fn.arkadeScript!)
-    const start = script.indexOf(signatureCheck)
-    expect(start).toBeGreaterThanOrEqual(0)
-    const offset = (start + signatureCheck.length) / 2 - 1
-    const refusal = new Error('INVALID_ARK_PSBT (1): input 0: failed to execute arkade script: script=1 opcode=OP_CHECKSIGFROMSTACK position=' +
-      offset + ': unsupported pubkey scheme')
     const onAdmissionProof = jest.fn()
-    const reject = jest.spyOn(founder.arkProvider, 'submitTx').mockRejectedValueOnce(refusal)
-    try {
-      await expect(executeBeaconStep(keeper, descriptor, { retries, onAdmissionProof, refundOrders: false })).rejects.toThrow(refusal)
-    } finally { reject.mockRestore() }
-    expect(onAdmissionProof.mock.calls).toEqual([['rejected']])
-    expect((await head(idle.coin)).state).toEqual(idle.state)
-    expect(isVtxoSpent(await vtxo(depositId, 0))).toBe(false)
+    if (drand === undefined) {
+      const signatureCheck = '4c6113' + QUICKNET.publicKey + '7b58d7d9a87b7b7b7ccc'
+      const script = hex.encode(vault.unlock.admit({ arkadeScript: [round] }).fn.arkadeScript!)
+      const start = script.indexOf(signatureCheck)
+      expect(start).toBeGreaterThanOrEqual(0)
+      const offset = (start + signatureCheck.length) / 2 - 1
+      const refusal = new Error('INVALID_ARK_PSBT (1): input 0: failed to execute arkade script: script=1 opcode=OP_CHECKSIGFROMSTACK position=' +
+        offset + ': unsupported pubkey scheme')
+      const reject = jest.spyOn(founder.arkProvider, 'submitTx').mockRejectedValueOnce(refusal)
+      try {
+        await expect(executeBeaconStep(keeper, descriptor, { retries, onAdmissionProof, refundOrders: false })).rejects.toThrow(refusal)
+      } finally { reject.mockRestore() }
+      expect(onAdmissionProof.mock.calls).toEqual([['rejected']])
+      expect((await head(idle.coin)).state).toEqual(idle.state)
+      expect(isVtxoSpent(await vtxo(depositId, 0))).toBe(false)
+    }
     // A provider can reject an entire page when one of the source rows is unavailable.
     // The healthy deposit still participates in this real mixed admission.
     const sources = keeper.indexer!.getVirtualTxs.bind(keeper.indexer!)
@@ -151,7 +159,7 @@ it('commits LP deposits and withdrawals with wagers, leaves rejected requests re
     const blockedDeposit = unreadable(badId)
     const admitted = await executeBeaconStep(keeper, descriptor, { retries, onAdmissionProof })
       .finally(() => { blockedDeposit.mockRestore(); interrupted.mockRestore() })
-    expect(onAdmissionProof.mock.calls).toEqual([['rejected'], ['accepted']])
+    expect(onAdmissionProof.mock.calls).toEqual(drand === undefined ? [['rejected'], ['accepted']] : [['accepted']])
     expect(admitted.action).toBe('admitted')
     const admission = { txid: admitted.txid! }
     const funded = await head({ txid: admission.txid, vout: 0 })
@@ -288,13 +296,16 @@ it('commits LP deposits and withdrawals with wagers, leaves rejected requests re
 
     const settle = async (position: typeof funded, tickets: string[]) => {
       const round = position.state.batch!.round
-      const wait = timeOfRound(round) * 1000 + 1_000 - Date.now()
+      const wait = timeOfBeaconRound(round, drand) * 1000 + 1_000 - Date.now()
       if (wait > 0) await sleep(wait)
       const result = await executeBeaconStep(keeper, descriptor, { expectedRound: round })
       expect(result.action).toBe('settled')
       expect(result.receipts?.map(r => r.orderTxid).sort()).toEqual([...tickets].sort())
       for (const receipt of result.receipts!) {
-        expect(verifyFlipReceipt(receipt)).toBe(true)
+        expect(receipt.drand).toBe(drand)
+        expect(verifyTableReceipt(receipt, descriptor.minHouseEdgeBps, drand)).toBe(true)
+        expect(verifyTableReceipt(receipt, descriptor.minHouseEdgeBps, alternate)).toBe(false)
+        expect(verifyFlipReceipt({ ...receipt, drand: alternate })).toBe(false)
         const indexed = await waitForIndexedResult('mixed admission receipt', () => recoverBeaconReceipt(playerClient, descriptor, receipt.orderTxid))
         expect(indexed).toEqual(receipt)
       }

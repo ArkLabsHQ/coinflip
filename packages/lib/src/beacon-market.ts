@@ -1,6 +1,7 @@
 // Shared by the read-only market and the signing path. Keep the wallet SDK out of this module.
 import { selectFunding, maxFundingAmount } from '@arkade-os/spellbook/funding'
-import { timeOfRound } from '@arkade-os/spellbook/quicknet-clock'
+import { futureRound as futureQuicknetRound, timeOfRound as timeOfQuicknetRound } from '@arkade-os/spellbook/quicknet-clock'
+import { futureRound as futureEvmnetRound, timeOfRound as timeOfEvmnetRound } from '@arkade-os/spellbook/evmnet-clock'
 import { hex } from '@scure/base'
 import { BEACON_TICKET_SIZE, decodeBeaconBatch } from '@arkade-os/spellbook/beacon-order'
 import { summarizeWagerBatch } from '@arkade-os/spellbook/odds'
@@ -58,9 +59,28 @@ export function fundedBeaconExposure(policy: BatchPolicy, snapshot: Pick<PoolGam
   return batch
 }
 
+export type BeaconDrand = PoolGameDescriptor['beacon']['drand']
+
+const quicknetClock = { timeOfRound: timeOfQuicknetRound, futureRound: futureQuicknetRound }
+const evmnetClock = { timeOfRound: timeOfEvmnetRound, futureRound: futureEvmnetRound }
+
+function beaconClock(drand?: BeaconDrand) {
+  if (drand === undefined) return quicknetClock
+  if (drand === 'evmnet') return evmnetClock
+  throw new Error('Unsupported drand chain')
+}
+
+export function timeOfBeaconRound(round: number, drand?: BeaconDrand) {
+  return beaconClock(drand).timeOfRound(round)
+}
+
+export function futureBeaconRound(seconds: number, lead: number, drand?: BeaconDrand) {
+  return beaconClock(drand).futureRound(seconds, lead)
+}
+
 // An admitted ticket must settle. Only an unfilled order can take the refund path.
-export function settlementDelayed(round: number, now = Date.now()) {
-  return now >= timeOfRound(round) * 1000 + 12_000
+export function settlementDelayed(round: number, now = Date.now(), drand?: BeaconDrand) {
+  return now >= timeOfBeaconRound(round, drand) * 1000 + 12_000
 }
 
 const fundingPolicy = { maxInputs: MAX_BEACON_FUNDING_INPUTS, minChange: MIN_CHANGE }

@@ -64,7 +64,7 @@ export function createBeaconAdminRoutes(pool: Pick<PoolService, 'bootstrap' | 'b
       const state = await beacon.state(true)
       const status = bootstrapStatus === 'creating' || bootstrapStatus === 'unknown' ? 'initializing' : state.status
       const [proofRecovery, settlementAttempts] = await Promise.all([
-        beacon.proofRecovery(state.snapshot), beacon.settlementAttempts(state.snapshot),
+        beacon.proofRecovery(state.snapshot, state.descriptor?.beacon.drand), beacon.settlementAttempts(state.snapshot),
       ])
       const review = status === 'initializing' ? await pool.bootstrapReview?.() : undefined
       res.json({ ...state, status, bootstrapStatus, ...review, executor: beacon.executorStatus(), proofRecovery, settlementAttempts })
@@ -80,7 +80,7 @@ export function createBeaconAdminRoutes(pool: Pick<PoolService, 'bootstrap' | 'b
         res.status(409).json({ error: 'Use a paused, idle checked vault and a proof funded after the latest rejection and keeper restart.' })
       }
     } catch {
-      res.status(503).json({ error: 'Could not verify a recent Quicknet check. Confirm the funding outpoint and indexed proof.' })
+      res.status(503).json({ error: 'Could not verify a recent beacon check. Confirm the funding outpoint and indexed proof.' })
     }
   }))
   router.post('/api/admin/beacon/bootstrap', work.handle(async (req, res) => {

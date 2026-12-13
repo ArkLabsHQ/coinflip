@@ -1,7 +1,8 @@
 import { computed, onScopeDispose, shallowRef } from 'vue'
-import { futureRound, QUICKNET, QUICKNET_RELAYS } from '@arkade-os/spellbook/quicknet-clock'
+import { futureRound } from '@arkade-os/spellbook/evmnet-clock'
 import { winsBeaconBet } from 'arkade-coinflip/beacon-market'
 import { requestRoundProof } from '@/services/roundProof'
+import { drandProofUrl } from '@/services/drandChain'
 
 interface Selection {
   round: number
@@ -47,9 +48,9 @@ export function usePracticeDraw() {
       draw.value = {
         ...selection, state: 'verified', roll,
         payout: winsBeaconBet(code, roll) ? selection.gross : 0,
-        proofUrl: `${QUICKNET_RELAYS[0]}/${QUICKNET.chainHash}/public/${selection.round}`,
+        proofUrl: drandProofUrl(selection.round, 'evmnet'),
       }
-    })
+    }, undefined, 'evmnet')
   }
   return { draw, pending, result, play, reset }
 }

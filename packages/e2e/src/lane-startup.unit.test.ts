@@ -186,6 +186,11 @@ it.each(['unsupported-proof', 'settled'] as const)('saves a late %s after shutdo
         expect(body.proofHistory).toMatchObject({ complete: true, rejectedBatches: 1 })
         expect(body.proofHistory.lastRejectedAtMs).toBeGreaterThanOrEqual(observedAt)
       })
+      const evmnetHistory = await request(restarted.api).get('/api/lanes?proofHistory=true&drand=evmnet').expect(200)
+      expect(evmnetHistory.body.proofHistory).toEqual({ complete: true, rejectedBatches: 0, lastRejectedAtMs: 0, drand: 'evmnet' })
+      const quicknetHistory = await request(restarted.api).get('/api/lanes?proofHistory=true&drand=quicknet').expect(200)
+      expect(quicknetHistory.body.proofHistory).toMatchObject({ complete: true, rejectedBatches: 1, drand: 'quicknet' })
+      expect(quicknetHistory.body.proofHistory.lastRejectedAtMs).toBeGreaterThanOrEqual(observedAt)
       const disk = await storage.openPrimaryDb()
       try {
         const receipts = new server.SQLiteBeaconReceipts(disk.executor)
@@ -451,7 +456,7 @@ it('keeps vault recovery online when a saved operator check cannot be restored',
   try {
     expect((await readWhenReady(runtime.api, '/api/beacon')).status).toBe(200)
     expect(await readWhenReady(runtime.api, green + '/api/network')).toMatchObject({ status: 200, body: network })
-    expect(warning).toHaveBeenCalledWith(expect.stringContaining('Cannot restore Quicknet check'))
+    expect(warning).toHaveBeenCalledWith(expect.stringContaining('Cannot restore beacon check'))
     await request(runtime.admin).get('/api/admin/quicknet').expect(401)
     await request(runtime.admin).post('/api/admin/quicknet').send({}).expect(401)
     await request(runtime.admin).get('/api/admin/quicknet').auth(adminUser, adminPassword).expect(503)

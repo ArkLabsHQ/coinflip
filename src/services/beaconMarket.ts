@@ -1,6 +1,7 @@
 import { arcadeApi, poolId } from './arcadeLane'
 import { acceptsDeployment } from './mutinynet'
 import { drawProofFor } from './drawProof'
+import { drandLabel, type DrandChain } from './drandChain'
 import { guestRequest } from './guestRequest'
 import { isRecoveryOnlyVault, poolRenewalSchedule, reportedPoolWatch, type PoolRenewalWatch } from 'arkade-coinflip'
 import { fundedBeaconExposure, gameForBet, maxBeaconStake, MIN_STAKE, settlementDelayed, type FlipReceipt } from 'arkade-coinflip/beacon-market'
@@ -41,6 +42,7 @@ export interface TableStatus {
   settlementDelayed?: boolean
   draw?: {
     round: number
+    drand?: DrandChain
     admittedAt?: number
     drawProof?: ReturnType<typeof drawProofFor>
     issue?: BeaconSettlementIssue
@@ -100,12 +102,13 @@ function validTime(value: unknown): value is number {
 }
 
 function reportedAdmissionRecovery(value?: AdmissionRecovery): AdmissionRecovery | undefined {
-  const { outpoint, fundedAt, rejectedAt, resumedAt } = value ?? {}
+  const { outpoint, fundedAt, rejectedAt, resumedAt, drand } = value ?? {}
   const match = typeof outpoint === 'string' && /^[a-f0-9]{64}:(0|[1-9][0-9]{0,9})$/.exec(outpoint)
   if (!match || match[0] !== outpoint || Number(match[1]) > 0xffffffff ||
+      (drand !== undefined && drand !== 'evmnet') ||
       !validTime(fundedAt) || !validTime(rejectedAt) || !validTime(resumedAt) ||
       fundedAt <= rejectedAt || resumedAt < fundedAt || resumedAt - fundedAt > 15 * 60_000) return
-  return { outpoint, fundedAt, rejectedAt, resumedAt }
+  return { outpoint, fundedAt, rejectedAt, resumedAt, ...(drand && { drand }) }
 }
 
 function readableReceipt(receipt: FlipReceipt) {
@@ -150,6 +153,8 @@ export function projectTable(state: PublicState, snapshot = state.snapshot, acco
     return { ...unavailable, pending, reason: 'No Arcade vault is open on this network.' }
   }
   const approved = acceptsDeployment(descriptor, lane)
+  const { drand } = descriptor.beacon
+  if (drand !== undefined && drand !== 'evmnet') return { ...unavailable, pending, reason: 'Unsupported drand chain.' }
   const rejectedBatch = reportedRejection(state.rejectedBatch)
   if (!approved && !direct) return { ...unavailable, pending, reason: 'This vault does not match the approved pool.' }
   const recoveryOnly = direct || isRecoveryOnlyVault(descriptor)
@@ -162,7 +167,7 @@ export function projectTable(state: PublicState, snapshot = state.snapshot, acco
   const admissionRecoveryReady = checked && !admissionPause && state.status === 'ready' &&
     snapshot?.phase === 'idle' && snapshot.readyForOperations
   const admissionRecovery = admissionRecoveryReady ? reportedAdmissionRecovery(state.admissionRecovery) : undefined
-  const plays = Array.isArray(recent) ? recent.slice(0, 30).filter(readableReceipt) : []
+  const plays = Array.isArray(recent) ? recent.slice(0, 30).filter(row => readableReceipt(row) && row.drand === drand) : []
   if (!snapshot) return { ...unavailable, recent: plays, pending, admissionPause, admissionRejectedAt, rejectedBatch, liquidityPending, receiptVault: descriptor, shareAssetId: descriptor.shareAssetId,
     edgeBps: descriptor.minHouseEdgeBps, missingSnapshot: 'indexing', reason: 'Waiting for the indexed vault.' }
   const navSats = Number(snapshot.navSats), maxStakeSats = maxBeaconStake(navSats, descriptor.maxStakeBps)
@@ -180,18 +185,19 @@ export function projectTable(state: PublicState, snapshot = state.snapshot, acco
     try { exposure = fundedBeaconExposure(descriptor, snapshot) } catch { /* Preserve recovery while the head is inconsistent. */ }
   }
   const inconsistent = snapshot.phase === 'funded' && !exposure
-  const delayed = !!round && (settlementDelayed(round) || (state.status === 'delayed' && !!sameBatch))
+  const delayed = !!round && (settlementDelayed(round, undefined, drand) || (state.status === 'delayed' && !!sameBatch))
   const reason = issue === 'unsupported-proof' ? 'The operator could not verify the draw signature. The original round stays locked while settlement retries.'
-    : issue === 'proof-unavailable' ? 'Waiting for a verified draw from Quicknet. The original round stays locked.'
+    : issue === 'proof-unavailable' ? `Waiting for a verified draw from ${drandLabel(drand)}. The original round stays locked.`
       : 'Settlement is delayed. New wagers and pool transfers are paused. Saved tickets can still be checked.'
   return {
-    receiptVault: descriptor, admissionPause, admissionRejectedAt, admissionRecovery, admissionRecoveryReady, rejectedBatch,
+    receiptVault: descriptor, admissionPause, admissionRejectedAt,
+    admissionRecovery: admissionRecovery?.drand === drand ? admissionRecovery : undefined, admissionRecoveryReady, rejectedBatch,
     poolHead: snapshot.outpoint?.txid,
     renewal: inconsistent ? undefined : renewalInfo(snapshot, state),
     poolEvidence: snapshot.outpoint && !inconsistent ? { descriptor, snapshot } : undefined,
     available: snapshot.readyForOperations && !delayed && !inconsistent, settlementDelayed: delayed,
-    draw: round ? { round, admittedAt: snapshot.admittedAt, issue, issueAt, delayed, exposure,
-      drawProof: sameBatch && snapshot.outpoint?.vout === 0 ? drawProofFor(round, state.drawProof) : undefined } : undefined,
+    draw: round ? { round, ...(drand && { drand }), admittedAt: snapshot.admittedAt, issue, issueAt, delayed, exposure,
+      drawProof: sameBatch && snapshot.outpoint?.vout === 0 ? drawProofFor(round, state.drawProof, drand) : undefined } : undefined,
     reason: inconsistent ? 'The pending stakes could not be reconciled. Saved wagers can still be checked.'
       : delayed ? reason : snapshot.recoveryReason ??
       (direct ? 'Using your saved vault. Your wallet connects directly to Arkade.' : undefined),

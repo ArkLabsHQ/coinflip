@@ -45,7 +45,7 @@ async function openPool(db: SQLExecutor, close: () => void, id: string, proofs: 
       let last = Math.max(stored, hold?.observedAt ?? 0, hold?.rejectedAt ?? 0, hold?.recovery?.rejectedAt ?? 0)
       if (!last && (hold?.failed || hold?.held && descriptor.beacon.admissionProof === 1)) last = Date.now()
       if (last > stored) await receipts.recordRejection(last)
-      if (!closed && !lifetime.aborted) proofs.restored(id, last, hold?.failed ? asset : undefined)
+      if (!closed && !lifetime.aborted) proofs.restored(id, last, hold?.failed ? asset : undefined, descriptor?.beacon?.drand)
     } catch (error) {
       if (closed || lifetime.aborted) return
       if (!retry) console.error('Cannot verify proof history for new liquidity', id, error)
@@ -123,8 +123,15 @@ export async function bootstrap() {
     app.get('/api/lanes', (req, res) => {
       res.set('X-CoinFlip-Instance', instance)
       if (buildFingerprint) res.set('X-CoinFlip-Build', buildFingerprint)
-      res.set('Cache-Control', 'no-store').json({ lanes: ids,
-        ...(req.query.proofHistory === 'true' && { proofHistory: proofs.status() }) })
+      res.set('Cache-Control', 'no-store')
+      if (req.query.proofHistory !== 'true') { res.json({ lanes: ids }); return }
+      const drand = req.query.drand
+      if (drand !== undefined && drand !== 'quicknet' && drand !== 'evmnet') {
+        res.status(400).json({ error: 'Unsupported drand chain' }); return
+      }
+      const proofHistory = drand === undefined ? proofs.status()
+        : { ...proofs.chainStatus(drand === 'evmnet' ? drand : undefined), drand }
+      res.json({ lanes: ids, proofHistory })
     })
   }
   const offline = (res: express.Response) => res.status(503).set('Cache-Control', 'no-store').json({ error: 'Pool is offline' })

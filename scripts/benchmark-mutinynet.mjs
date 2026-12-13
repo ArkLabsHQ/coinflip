@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict'
 import { chromium } from 'playwright-core'
 import { assertVaultActivityTotals } from '@arkade-os/spellbook/token-vault'
-import { QUICKNET, QUICKNET_RELAYS } from '@arkade-os/spellbook/quicknet'
+import { QUICKNET, QUICKNET_RELAYS } from '@arkade-os/spellbook/quicknet-clock'
+import { EVMNET, EVMNET_RELAYS } from '@arkade-os/spellbook/evmnet-clock'
 import { inspectLiveWager } from './inspect-live-wager.mjs'
 import { observePublicReads } from './public-read.mjs'
 
@@ -15,6 +16,12 @@ const equity = '.casino-pool-hero > p'
 const activity = '.pool-performance .performance-result'
 const notice = '.casino-lookup > .casino-message[role=status]'
 const noOverflow = page => page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)
+
+function drawSource(wager) {
+  return wager.drand === 'evmnet'
+    ? { name: 'evmnet', chainHash: EVMNET.chainHash, relays: EVMNET_RELAYS }
+    : { name: 'Quicknet', chainHash: QUICKNET.chainHash, relays: QUICKNET_RELAYS }
+}
 
 function installMeasurements(direct) {
   window.observeTargets = (selectors, start, proofSelector) => {
@@ -110,6 +117,7 @@ async function readReceipt(page, wager, mobile) {
   const message = await page.locator(notice).innerText()
   if (status === 'settled') {
     assert.equal(receipt.orderTxid, orderTxid)
+    assert.equal(receipt.drand, wager.drand)
     assert.match(message, /Draw verified/i)
     if (wager.settlementTxid) {
       assert.equal(receipt.txid, wager.settlementTxid)
@@ -131,6 +139,7 @@ async function readReceipt(page, wager, mobile) {
     assert.match(message, /refund was reported/i)
   } else if (admission) {
     assert.equal(admission.orderTxid, orderTxid)
+    assert.equal(admission.drand, wager.drand, 'Admission differs at drand')
     for (const field of ['round', 'stakeSats', 'slot', 'code']) {
       if (wager[field] !== undefined) assert.equal(admission[field], wager[field], 'Admission differs at ' + field)
     }
@@ -148,12 +157,13 @@ async function readReceipt(page, wager, mobile) {
       const indexed = [wager.orderedAt, wager.admittedAt, wager.drawAt].filter(t => t !== null)
       assert.deepEqual(displayed, indexed.map(t => new Date(t * 1000).toISOString()))
       if (Date.now() >= wager.drawAt * 1000) {
-        const label = card.getByText(/^Quicknet proof (verified|unavailable)$/)
+        const { name, relays, chainHash } = drawSource(wager)
+        const label = card.getByText(new RegExp(`^${name} proof (verified|unavailable)$`))
         await label.waitFor({ timeout })
         browserProof = await label.innerText()
-        if (browserProof === 'Quicknet proof verified') {
+        if (browserProof === `${name} proof verified`) {
           const proof = await card.getByRole('link', { name: /View proof/ }).getAttribute('href')
-          assert.equal(proof, QUICKNET_RELAYS[0] + '/' + QUICKNET.chainHash + '/public/' + wager.round)
+          assert.equal(proof, relays[0] + '/' + chainHash + '/public/' + wager.round)
         }
       } else browserProof = 'scheduled'
       if (timeline.headTxid === wager.headTxid && wager.renewal?.kind === 'time') {
@@ -374,7 +384,8 @@ async function benchmark(browser, wager, mobile) {
       ...load, beaconMs: await resourceMs(page, stateUrl), poolState: state.status,
       settlementIssue: state.settlementIssue, settlementIssueAt: state.settlementIssueAt, guestLiveBlocked: liveBlocked,
     }
-    const relays = new Set(QUICKNET_RELAYS.map(base => `${base}/${QUICKNET.chainHash}/public/${wager.round}`))
+    const source = drawSource(wager)
+    const relays = new Set(source.relays.map(base => `${base}/${source.chainHash}/public/${wager.round}`))
     let reads = 0, workers = 0, indexWorkers = 0, infoReads = 0, outputReads = 0
     const batches = []
     const countReads = request => {
@@ -403,7 +414,7 @@ async function benchmark(browser, wager, mobile) {
     context.off('request', countReads)
     pool.indexBatchSizes = batches
     pool.indexReads = { indexWorkers, infoReads, outputReads }
-    const proofReads = receipt.browserProof === 'Quicknet proof verified' &&
+    const proofReads = receipt.browserProof === `${source.name} proof verified` &&
       pool.batch?.round === wager.round && pool.batch.browserProof === receipt.browserProof
       ? { round: wager.round, receiptReads, receiptWorkers, poolReads: reads - receiptReads, poolWorkers: workers - receiptWorkers }
       : undefined

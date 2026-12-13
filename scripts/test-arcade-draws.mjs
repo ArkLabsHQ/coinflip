@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { pathToFileURL } from 'node:url'
 import { createHash } from 'node:crypto'
-import { QUICKNET, QUICKNET_RELAYS, timeOfRound, fetchRound } from '@arkade-os/spellbook/quicknet'
+import { EVMNET, EVMNET_RELAYS, timeOfRound, fetchRound } from '@arkade-os/spellbook/evmnet'
 import { chromium } from 'playwright-core'
 
 const games = [
@@ -17,9 +17,9 @@ function button(page, name) {
   return page.getByRole('button', { name, exact: true })
 }
 
-export function isQuicknetProofRequest(url) {
-  const prefix = '/' + QUICKNET.chainHash + '/public/'
-  return QUICKNET_RELAYS.includes(url.origin) &&
+export function isEvmnetProofRequest(url) {
+  const prefix = '/' + EVMNET.chainHash + '/public/'
+  return EVMNET_RELAYS.includes(url.origin) &&
     url.pathname.startsWith(prefix) && /^[1-9]\d*$/.test(url.pathname.slice(prefix.length))
 }
 
@@ -29,8 +29,8 @@ async function startPracticeDraw(page, action) {
   const pending = page.locator('[data-practice-round]')
   await pending.waitFor({ timeout: 5_000 })
   const round = Number(await pending.getAttribute('data-practice-round'))
-  assert(Number.isSafeInteger(round) && round > 0, 'Practice should select a Quicknet round')
-  assert(timeOfRound(round) * 1000 > requestedAt, 'Practice should select an unpublished Quicknet round')
+  assert(Number.isSafeInteger(round) && round > 0, 'Practice should select an evmnet round')
+  assert(timeOfRound(round) * 1000 > requestedAt, 'Practice should select an unpublished evmnet round')
   assert.equal(await page.locator('[data-practice-verified]').count(), 0, 'Proof appeared before verification')
   assert.equal(await page.locator('.arcade-stage.is-settled').count(), 0, 'Outcome appeared before verification')
   return round
@@ -41,7 +41,7 @@ export async function playVerifiedPractice(page, action) {
   const proof = page.locator('a[data-practice-verified="' + round + '"]')
   await proof.waitFor({ timeout: 20_000 })
   const url = new URL(await proof.getAttribute('href'))
-  assert(isQuicknetProofRequest(url) && url.pathname.endsWith('/' + round), 'Expected the pinned chain and selected round')
+  assert(isEvmnetProofRequest(url) && url.pathname.endsWith('/' + round), 'Expected the pinned chain and selected round')
   await page.locator('.casino-result strong + span').waitFor({ timeout: 5_000 })
   assert.equal(await page.locator('[data-practice-round]').count(), 0, 'Verified Practice remained pending')
   return round
@@ -52,13 +52,13 @@ async function checkFailedProof(page) {
   // Supply an invalid signature and a plausible randomness value on every relay.
   const invalid = route => route.fulfill({
     headers: { 'Access-Control-Allow-Origin': '*' },
-    json: { round: Number(route.request().url().split('/').at(-1)), signature: '00'.repeat(48), randomness: 'ab'.repeat(32) },
+    json: { round: Number(route.request().url().split('/').at(-1)), signature: '00'.repeat(64), randomness: 'ab'.repeat(32) },
   })
-  await page.route(isQuicknetProofRequest, invalid)
+  await page.route(isEvmnetProofRequest, invalid)
   const round = await startPracticeDraw(page, 'Roll dice')
   await button(page, 'Retry same draw').waitFor({ timeout: 16_000 })
   assert.equal(await page.locator('[data-practice-verified], .casino-result strong + span').count(), 0)
-  await page.unroute(isQuicknetProofRequest, invalid)
+  await page.unroute(isEvmnetProofRequest, invalid)
   await button(page, 'Retry same draw').click()
   await page.locator('a[data-practice-verified="' + round + '"]').waitFor({ timeout: 16_000 })
   const { signature } = await fetchRound(round, { timeoutMs: 6000, retryNotFound: true })
@@ -77,13 +77,13 @@ async function practice(browser, app, width) {
   await page.route('**/*', route => {
     const request = route.request()
     const url = new URL(request.url())
-    const quicknet = isQuicknetProofRequest(url)
-    if (url.origin !== app && !quicknet) return route.abort()
+    const proofRequest = isEvmnetProofRequest(url)
+    if (url.origin !== app && !proofRequest) return route.abort()
     if (request.method() !== 'GET') {
       writes.push(request.method())
       return route.abort()
     }
-    if (quicknet) requestedRounds.add(Number(url.pathname.split('/').at(-1)))
+    if (proofRequest) requestedRounds.add(Number(url.pathname.split('/').at(-1)))
     if (url.pathname === '/api/beacon' || url.pathname.startsWith('/api/beacon/')) {
       // Hold the request open. The game must work before the server replies.
       beaconRequests += 1
@@ -105,7 +105,7 @@ async function practice(browser, app, width) {
       await button(page, game).click()
       requestedRounds.clear()
       const round = await playVerifiedPractice(page, action)
-      assert(requestedRounds.has(round), game + ' never requested its Quicknet proof')
+      assert(requestedRounds.has(round), game + ' never requested its evmnet proof')
       assert(
         await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth),
         game + ' overflows at ' + width + ' px',
@@ -115,7 +115,7 @@ async function practice(browser, app, width) {
     assert(beaconRequests > 0, 'Expected a stalled beacon request')
     assert.deepEqual(errors, [], 'Browser errors during practice')
     assert.deepEqual(writes, [], 'Practice attempted a write')
-    console.log(width + ' px passed all six Quicknet draws, invalid signature and same-round recovery with the table API held open.')
+    console.log(width + ' px passed all six evmnet draws, invalid signature and same-round recovery with the table API held open.')
   } finally {
     await page.close()
   }

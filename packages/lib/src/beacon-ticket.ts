@@ -6,7 +6,7 @@ export const MAX_BATCH = 6
 export const MIN_STAKE = 500
 
 export function sameFlipReceipt(a: FlipReceipt, b: FlipReceipt) {
-  return a.orderTxid === b.orderTxid && a.txid === b.txid && a.round === b.round && a.slot === b.slot &&
+  return a.drand === b.drand && a.orderTxid === b.orderTxid && a.txid === b.txid && a.round === b.round && a.slot === b.slot &&
     a.ticketHex === b.ticketHex && a.code === b.code && a.stakeSats === b.stakeSats && a.edgeBps === b.edgeBps &&
     a.signature === b.signature && a.randomness === b.randomness && a.roll === b.roll &&
     a.payoutSats === b.payoutSats && a.side === b.side && a.result === b.result

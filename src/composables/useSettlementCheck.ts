@@ -43,8 +43,9 @@ export function useSettlementCheck(wallet: Ref<Wallet | null>, status: Ref<Table
     const connected = wallet.value
     if (!connected) {
       const saved = lookup?.value
-      const descriptor = status.value?.receiptVault ?? (saved?.receipt === receipt ? saved.receiptVault : undefined)
+      const descriptor = (saved?.receipt === receipt ? saved.receiptVault : undefined) ?? status.value?.receiptVault
       if (!descriptor) return finish(unavailable)
+      if (descriptor.beacon.drand !== receipt.drand) return finish(mismatch)
       cancel = requestSettlementCheck(descriptor, receipt, result => {
         if (result === 'unavailable') finish(unavailable)
         else if (result === 'mismatch') finish(mismatch)

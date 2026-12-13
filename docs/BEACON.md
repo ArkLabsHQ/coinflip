@@ -1,12 +1,14 @@
 # Beacon table
 
-CoinFlip’s open table uses a future [drand Quicknet](https://docs.drand.love/developer/) round and a circulating Arkade asset for claims on the pool. The game has no house secret, player reveal, or casino signing key. The [Heroes beacon](https://github.com/Kukks/Arkade-Heroes/tree/main/packages/beacon) inspired the design. This implementation uses Quicknet’s three-second BLS12-381 rounds, with a group key pinned in Spellbook's `lib/quicknet.ark` and `quicknet` TypeScript export. See the [contract layout](../contracts/README.md#beacon).
+CoinFlip uses the public [drand evmnet mainnet](https://docs.drand.love/developer/API-v2/drand-http-api/) for new MutinyNet vaults. Bitcoin funds remain on MutinyNet. The group key, three-second period and genesis time (1727521075) match the [Arkade Heroes beacon](https://github.com/Kukks/Arkade-Heroes/tree/2085b0491125616b007b511ddabd83534e138f88/packages/beacon). The [BN254 advisory](https://blog.ethereum.org/en/2026/12/06/bn254-security-warning) advises treating this curve as insecure. Only use test funds.
+
+A vault with `beacon.drand = "evmnet"` uses the atomic [evmnet program](../contracts/beacon_arcade_evmnet.ark). The program hashes the committed round to a BN254 point and verifies a pairing on the signer. Each verified admission and settlement uses a single proof irrespective of the number of tickets. Descriptors without a chain field keep their original Quicknet program. Changing the descriptor changes the script and fails the indexed address check. Rejections and proof records are tracked separately for each chain.
 
 The [Arcade vault](ARCADE.md) supports mixed batches across six games.
 
-The component running the Arkade script VM must support BLS12-381 in `OP_CHECKSIGFROMSTACK`. For a separate arkd signer, check the signer's compiled `github.com/arkade-os/emulator/pkg/arkade` dependency. Version v0.2.2 supports the Quicknet key. Both v0.2.0 and v0.2.1 reject it. A healthy operator and successful admission alone do not prove settlement works. Verify an entire funded round on regtest.
+For Quicknet vaults, the Arkade script VM must support BLS12-381 in `OP_CHECKSIGFROMSTACK`. For a separate arkd signer, check the signer's compiled `github.com/arkade-os/emulator/pkg/arkade` dependency. Version v0.2.2 supports the Quicknet key. Both v0.2.0 and v0.2.1 reject it. A healthy operator and successful admission alone do not prove settlement works. Verify an entire funded round on regtest.
 
-New server-created vaults pin `beacon.admissionProof = 1`. Every admission verifies the published signature for Quicknet round 34,757,129 using the settlement key and opcode. An operator that cannot verify this key rejects the spend while the vault is still idle. The player's separate order can be refunded after its deadline. This fixed test vector never determines a payout. The contract still commits to a future round and requires its own valid signature to settle.
+New server-created vaults pin `beacon.admissionProof = 1`. Every admission verifies the published signature for evmnet round 22,936,000 (Quicknet round 34,757,129 on earlier checked vaults) using the settlement verifier. An operator that cannot verify this key rejects the spend while the vault is still idle. The player's separate order can be refunded after its deadline. This fixed test vector never determines a payout. The contract still commits to a future round and requires its own valid signature to settle.
 
 A successful check covers the operator that accepted that batch. A subsequent operator change or outage can still delay settlement. Keep independent pools funded separately. Existing descriptors without this field use the original compiled contract, including during recovery and renewal. Changing a descriptor or clearing storage cannot release a funded output.
 
@@ -81,7 +83,7 @@ Each keeper saves the rejected batch and advances the operator’s last rejectio
 
 When another keeper settles a batch, the browser checks the admission, intervening renewals and settlement against the index. Only after verifying every receipt can it disregard an older refusal for one of those exact funded outputs. Another transaction with the same draw number still needs its own verification.
 
-Before a keeper submits a settlement, it saves the verified public Quicknet signature for that pool in SQLite. The store holds one versioned record per pool. On restart, the keeper reads the funded output from Arkade again. Spellbook checks the stored signature against that exact round and the pinned chain, verifies BLS and derives randomness again. A missing or damaged record sends the reader back to the relays. A slow or unavailable store does not prevent normal settlement. The record contains no wallet keys or proposed payout.
+Before a keeper submits a settlement, it saves the verified public drand signature for that pool in SQLite. The store holds one versioned record per pool. On restart, the keeper reads the funded output from Arkade again. Spellbook checks the stored signature against that exact round and the pinned chain, verifies BLS and derives randomness again. A missing or damaged record sends the reader back to the relays. A slow or unavailable store does not prevent normal settlement. The record contains no wallet keys or proposed payout.
 
 For a funded round, the protected operator console checks the copy on disk independently of the in-memory verifier. `GET /api/admin/beacon` returns the following `proofRecovery` values.
 
@@ -114,7 +116,7 @@ Use the UTC window and the opcode error to correlate `/ark.v1.ArkService/SubmitT
 
 | Latest outcome | What to check |
 | --- | --- |
-| `proof-unavailable` or `proof-failed` | Check the stored signature and Quicknet relays for this exact round. |
+| `proof-unavailable` or `proof-failed` | Check the stored signature and the selected drand relays for this exact round. |
 | `build-failed` | Check the funded state, ticket bytes and settlement construction. |
 | `unsupported-proof` | The operator rejected the signature scheme during submission. Check the VM serving this request. |
 | `submission-failed` | Check operator availability and whether a competing keeper has already spent this output. |
@@ -170,12 +172,12 @@ The constructor fixes the asset IDs, reserve destination, deposit and withdrawal
 
 The order extension’s packet 44 has 58 bytes. The SDK places the payout witness program in bytes 0–31, stake in 32–35, selection in 36 (0 heads, 1 tails, or an [Arcade code](ARCADE.md)), and the Unix order deadline in 37–41. Bytes 42–57 distinguish tickets. Integer fields are little-endian. The ID is committed before the draw and needs no reveal.
 
-Admission records the ordered tickets in packet 36 and the four-byte round in 37. Packet 32 is outstanding supply, 33 and 34 remain zero, and 35 is the idle or funded flag. The operator’s clock must be inside the twelve seconds preceding the round and more than one second before its scheduled time. The keeper selects the first scheduled round strictly after the current whole Unix second plus two seconds. On Quicknet this is three to five whole seconds ahead. A late submission still has to pass the operator’s time check. The SDK places an order for 45 seconds. Unaccepted orders can be refunded after that time. A funded order cannot be cancelled.
+Admission records the ordered tickets in packet 36 and the four-byte round in 37. Packet 32 is outstanding supply, 33 and 34 remain zero, and 35 is the idle or funded flag. The operator’s clock must be inside the twelve seconds preceding the round and more than one second before its scheduled time. The keeper selects the first scheduled round strictly after the current whole Unix second plus two seconds. On both chains this is three to five whole seconds ahead. A late submission still has to pass the operator’s time check. The SDK places an order for 45 seconds. Unaccepted orders can be refunded after that time. A funded order cannot be cancelled.
 
-The contract verifies the compressed 48-byte signature against the pinned key and the SHA-256 digest of the eight-byte big-endian round. Packet 45 on settlement publishes the same signature. The round randomness is SHA-256 of the signature. Each ticket gets its own draw. For coinflip, the result uses the low bit of the first digest byte.
+The evmnet contract checks a 64-byte G1 signature using Keccak-256 and the pinned 128-byte G2 group key. Earlier Quicknet vaults check a compressed 48-byte BLS12-381 signature over the SHA-256 digest of the eight-byte big-endian round. Their draw domain remains `coinflip/quicknet/v1`. Packet 45 on settlement publishes the same signature. The round randomness is SHA-256 of the signature. Each ticket gets its own draw. For coinflip, the result uses the low bit of the first digest byte.
 
 ```text
-digest = SHA256(UTF8("coinflip/quicknet/v1") || signature || ticket || uint8(slot))
+digest = SHA256(UTF8("coinflip/evmnet/v1") || signature || ticket || uint8(slot))
 result = digest[0] & 1
 payout = result == side ? floor(stake * 2 * (10000 - edgeBps) / 10000) : 0
 nextVault = priorVault + sum(stakes) - sum(payouts)
@@ -189,8 +191,8 @@ Applications can use the `@arkade-os/spellbook` subpaths below without importing
 
 | Subpath | Purpose |
 | --- | --- |
-| `/quicknet-clock` | The pinned network, relay URLs, round schedule and indexed order timing without BLS dependencies |
-| `/quicknet` | The same clock plus signature verification, proof retrieval and draw hashing |
+| `/evmnet-clock` or `/quicknet-clock` | The pinned network, relay URLs, round schedule and indexed order timing without BLS dependencies |
+| `/evmnet` or `/quicknet` | The same clock plus signature verification, proof retrieval and draw hashing |
 | `/beacon-order` | Ticket and batch encoding |
 | `/token-vault` | Integer deposit and redemption quotes |
 | `/odds` | Integer payouts and maximum stakes for fixed odds |
@@ -340,13 +342,13 @@ An open browser that saw `admissionRejectedAt` can verify this recovery without 
 
 ### MutinyNet compatibility check
 
-Use **Quicknet compatibility** in the authenticated operator console when creating a MutinyNet vault or resuming wagers on an eligible paused vault. Select **Run Quicknet check**, then **Send 1,000 sats for check**. The operator wallet needs 1,000 fresh, asset-free sats and spendable change. CoinFlip funds a separate test contract and submits the fixed Quicknet proof for round 34,757,129. The test contract returns the full 1,000 sats to the operator wallet after successful verification.
+Use **drand evmnet (BN254) compatibility** in the authenticated operator console for a new MutinyNet vault. Select **Run drand evmnet (BN254) check**, then **Send 1,000 sats for check**. The operator wallet needs 1,000 fresh, asset-free sats and spendable change. CoinFlip funds a separate test contract and submits the published evmnet proof for round 22,936,000. The test contract returns the full 1,000 sats to the operator wallet after successful verification.
 
 If the browser closes or a response is lost, reopen the same console and select **Refresh check**. It reads the saved transaction and index without moving funds. A pending spend stays pending until the exact return output is indexed. If the check is funded and its output is available after a proof failure, select **Retry check** to use the original funding or **Refund check** to return the same amount to the operator wallet. A refund leaves the compatibility requirement in place.
 
-If MutinyNet rejects the Quicknet signature scheme, expand **Check transactions** to see the attempted return transaction ID, script position and time. The console reports this only when the operator echoed the same submitted transaction and identified the Quicknet verification instruction. The funding output remains separate. A failed check cannot open a vault.
+When checking an older Quicknet vault, if MutinyNet rejects the Quicknet signature scheme, expand **Check transactions** to see the attempted return transaction ID, script position and time. The console reports this only when the operator echoed the same submitted transaction and identified the Quicknet verification instruction. The funding output remains separate. A failed check cannot open a vault.
 
-Once verified, the console uses the check automatically when you select **Review terms** or **Verify and resume wagers**. A check must be funded within the last 15 minutes. If you already have a compatible indexed check, use **Use an existing check** to enter its funding outpoint. The server verifies the indexed funding, checkpoint, return transaction and signature packet using the current operator key. The same check can cover separately funded vaults on this operator within that window.
+Once verified, the console uses the check automatically when you select **Review terms** or **Verify and resume wagers**. A check must be funded within the last 15 minutes. If you already have a compatible indexed check, use **Use an existing check** to enter its funding outpoint. The server verifies the indexed funding, checkpoint, return transaction and signature packet using the current operator key. The same check can cover separately funded vaults on this operator within that window if they use the same chain. A refund or proof from another chain never qualifies.
 
 The check stays outside the immutable game plan. The journal saves the original signed transaction and its send intent before calling the operator. If vault setup was interrupted, use the console to reconcile the saved transaction. An indexed issuance, saved finalization checkpoints or activation can continue without another check. If the original genesis must be resubmitted, the keeper requires a current check and validates it again after saving the intent and before sending. Preserve the journal and wallet reservations.
 

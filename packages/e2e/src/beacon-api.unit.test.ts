@@ -835,6 +835,23 @@ describe('Beacon server lifecycle', () => {
     expect(restarted.accepts(51_000)).toBe(false)
   })
 
+  it('isolates proof rejections by drand chain and waits for every lane to restore', () => {
+    jest.spyOn(Date, 'now').mockReturnValue(50_000)
+    const proofs = new OperatorProofGate(['historical', 'fresh'])
+    proofs.restored('historical', 45_000, 'historical-batch')
+    expect(proofs.accepts(49_000, 'evmnet')).toBe(false)
+    proofs.restored('fresh', 0, undefined, 'evmnet')
+    expect(proofs.accepts(49_000, 'evmnet')).toBe(true)
+    expect(proofs.accepts(49_000)).toBe(false)
+    proofs.reject('evmnet-batch', true, 'evmnet')
+    expect(proofs.status()).toEqual({ complete: true, rejectedBatches: 2, lastRejectedAtMs: 50_000 })
+    expect(proofs.chainStatus()).toEqual({ complete: true, rejectedBatches: 1, lastRejectedAtMs: 45_000 })
+    expect(proofs.chainStatus('evmnet')).toEqual({ complete: true, rejectedBatches: 1, lastRejectedAtMs: 50_000 })
+    proofs.recovered('historical-batch')
+    expect(proofs.accepts(49_000)).toBe(true)
+    expect(proofs.accepts(49_000, 'evmnet')).toBe(false)
+  })
+
   it('only reopens an idle guarded pool after a fresh indexed proof without admitting another wager', async () => {
     const gate = new OperatorProofGate()
     beacon.stop()
@@ -869,7 +886,7 @@ describe('Beacon server lifecycle', () => {
     await resume().expect(409)
     check.mockResolvedValueOnce(79_000)
     await resume().expect(200, { resumed: true })
-    expect(check).toHaveBeenLastCalledWith(expect.anything(), quicknetCheck)
+    expect(check).toHaveBeenLastCalledWith(expect.anything(), quicknetCheck, undefined)
     expect(await receipts.admissionHeld(descriptor.controlAssetId)).toBe(false)
     const marker = { outpoint: quicknetCheck, rejectedAt: 50_000, fundedAt: 79_000, resumedAt: 80_000 }
     expect(await beacon.state()).toMatchObject({ status: 'ready', admissionRecovery: marker })

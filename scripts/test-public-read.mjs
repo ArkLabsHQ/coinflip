@@ -11,11 +11,11 @@ const auditBuild = 'ab'.repeat(32)
 const auditInstance = 'cbfc8d0b-a6fe-4670-a741-a53c85666535'
 
 function auditRegistry({ lanes = ['primary', 'east'], complete = true, rejectedBatches = 0, lastRejectedAtMs = 100,
-  build = auditBuild, instance = auditInstance } = {}) {
+  build = auditBuild, instance = auditInstance, drand, expectedDrand } = {}) {
   const headers = new Headers()
   if (build !== null) headers.set('x-coinflip-build', build)
   if (instance !== null) headers.set('x-coinflip-instance', instance)
-  return poolAuditRegistry({ lanes, proofHistory: { complete, rejectedBatches, lastRejectedAtMs } }, headers)
+  return poolAuditRegistry({ lanes, proofHistory: { complete, rejectedBatches, lastRejectedAtMs, drand } }, headers, expectedDrand)
 }
 
 test('requires a completed history and a single application instance around the index reads', () => {
@@ -60,6 +60,18 @@ test('keeps an active refusal during consistent retries and requires a check new
   const clean = auditRegistry({ lastRejectedAtMs: 110 })
   assert.deepEqual(auditProofHistory(clean, clean, 110).blockers, ['check-predates-rejection'])
   assert.equal(auditProofHistory(clean, clean, 111).rejected, false)
+})
+
+test('requires a chain-scoped history instead of mixing Quicknet and EVMNET cutoffs', () => {
+  const evmnet = auditRegistry({ drand: 'evmnet', expectedDrand: 'evmnet' })
+  assert.equal(evmnet.proofHistory.drand, 'evmnet')
+  const quicknet = auditRegistry({ drand: 'quicknet', expectedDrand: 'quicknet', rejectedBatches: 1, lastRejectedAtMs: 200 })
+  assert.deepEqual(auditProofHistory(evmnet, evmnet, 101).blockers, [])
+  const mismatched = auditProofHistory(evmnet, quicknet, 101)
+  assert.deepEqual(mismatched.blockers, ['operator-history-unconfirmed'])
+  assert.equal(mismatched.rejected, false)
+  assert.equal(auditRegistry({ drand: 'quicknet', expectedDrand: 'evmnet' }).proofHistory, null)
+  assert.equal(auditRegistry({ expectedDrand: 'evmnet' }).proofHistory, null)
 })
 
 const run = (outcomes, timeoutMs = 10_000) => {

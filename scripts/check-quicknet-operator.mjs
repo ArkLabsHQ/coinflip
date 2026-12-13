@@ -22,7 +22,7 @@ const indexer = new RestIndexerProvider(operator)
 const client = await arkade.Arkade.connect({ arkade: new RestOperatorProvider(operator), indexer, network: networks.mutinynet })
 try {
   await verifyPoolBootstrap(createPoolGameVault(client, descriptor), descriptor, indexer)
-  const check = quicknetCheck(client, descriptor.operatorPayoutPkScript)
+  const check = quicknetCheck(client, descriptor.operatorPayoutPkScript, descriptor.beacon.drand)
   console.log(JSON.stringify({ network: 'mutinynet', address: check.address, amount: check.amount, round: check.round }))
   if (raw) {
     const [txid, n] = raw.split(':')

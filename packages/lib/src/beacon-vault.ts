@@ -3,13 +3,19 @@ import {
   type VirtualCoin, type Wallet,
 } from '@arkade-os/sdk'
 import { base64, hex } from '@scure/base'
+import { QuicknetProofUnavailableError } from '@arkade-os/spellbook/quicknet'
+import { quicknetOrderTiming } from '@arkade-os/spellbook/quicknet-clock'
+import { EvmnetProofUnavailableError } from '@arkade-os/spellbook/evmnet'
+import { evmnetOrderTiming } from '@arkade-os/spellbook/evmnet-clock'
 import { assertBeaconSettlement, createTxidBatchReader, encodeBeaconBatch, decodeBeaconBatch, identifyBeaconAdmission, planBeaconSettlement } from '@arkade-os/spellbook/beacon-order'
 import { withTxidPrefetch } from '@arkade-os/spellbook/txid-reader'
 import { settledBatchSources, withCurrentPoolHistory } from './pool-activity'
 import { traceRenewalChain, traceRenewalOrigin } from '@arkade-os/spellbook/renewal'
 import { selectWagerBatch, selectWagerBatchFromPages, type WagerCandidate } from '@arkade-os/spellbook/odds'
-import { beaconBatchLimits, fundedBeaconExposure, quoteBeaconBatch, selectBeaconFunding, settlementDelayed, sameFlipReceipt } from './beacon-market'
-import { futureRound, quicknetOrderTiming, quicknetRandomness, QuicknetProofUnavailableError, timeOfRound, type QuicknetReadOptions } from './beacon'
+import {
+  beaconBatchLimits, fundedBeaconExposure, futureBeaconRound, quoteBeaconBatch, selectBeaconFunding,
+  settlementDelayed, sameFlipReceipt, timeOfBeaconRound, type BeaconDrand,
+} from './beacon-market'
 import {
   assetFields, createPoolGameVault, createPoolTransactionReader, poolGamePositionFromSource, poolGameSnapshot, poolInputPolicy, poolStatePackets, readPoolGamePosition, readPoolGamePositionAt,
   signPoolWalletStage, submitPoolWalletStage, verifyPoolBootstrap, type PoolBootstrapStage,
@@ -24,7 +30,7 @@ import { compareFunding, planMixedBatch, type QueuePoint } from './beacon-schedu
 import { betCode, maxBeaconStake, quoteBeaconBet, type Side } from './beacon-games'
 import {
   MAX_BATCH, MIN_STAKE, decodeArcadeTicket, drawFlip, encodeTicket,
-  readArcadeRound, verifyArcadeRound, type FlipReceipt,
+  arcadeRandomness, readArcadeRound, verifyArcadeRound, type BeaconReadOptions, type FlipReceipt,
 } from './beacon-receipt'
 export { BeaconOrderRetries } from './beacon-recovery'
 export * from './beacon-market'
@@ -124,7 +130,7 @@ export async function stageBeaconOrder(wallet: Wallet, client: Client, descripto
     verifyPoolBootstrap(contract, descriptor, index(client)),
     readPoolGamePosition(contract, descriptor, index(client)),
   ])
-  if (position?.state.batch && settlementDelayed(position.state.batch.round)) {
+  if (position?.state.batch && settlementDelayed(position.state.batch.round, undefined, descriptor.beacon.drand)) {
     throw new Error('Settlement is delayed. New wagers are paused until the pool catches up.')
   }
   if (!position || !poolGameSnapshot(position).readyForOperations || !Number.isSafeInteger(stake) || stake < MIN_STAKE ||
@@ -271,20 +277,20 @@ export function buildBeaconAdmission(client: Client, descriptor: PoolGameDescrip
   tx.to(vault.pkScript, BigInt(position.coin.value + stakes))
   return continuation(tx, descriptor, position, true)
 }
-function draws(position: PoolGamePosition, signature: string, edgeBps: number) {
+function draws(position: PoolGamePosition, signature: string, edgeBps: number, drand?: BeaconDrand) {
   const batch = position.state.batch
-  if (!batch || !verifyArcadeRound(batch.round, signature)) throw new Error('Proof is invalid for this funded round')
-  const bytes = hex.decode(batch.ticketsHex)
-  return decodeBeaconBatch(bytes, MAX_BATCH).map((ticket, slot) => {
-    return { ...drawFlip(hex.decode(signature), ticket, slot, edgeBps), ticketHex: hex.encode(ticket), slot }
-  })
+  if (!batch || !verifyArcadeRound(batch.round, signature, drand)) throw new Error('Proof is invalid for this funded round')
+  const proof = hex.decode(signature)
+  return decodeBeaconBatch(hex.decode(batch.ticketsHex), MAX_BATCH).map((ticket, slot) => ({
+    ...drawFlip(proof, ticket, slot, edgeBps, drand), ticketHex: hex.encode(ticket), slot,
+  }))
 }
 function settlementSlots(results: ReturnType<typeof draws>) {
   return results.map(r => ({ ticket: hex.decode(r.ticketHex), payoutSats: BigInt(r.payoutSats) }))
 }
 export function buildBeaconSettlement(client: Client, descriptor: PoolGameDescriptor, position: PoolGamePosition, signature: string): { builder: arkade.ArkadeTransactionBuilder; results: ReturnType<typeof draws> } {
   const vault = createPoolGameVault(client, descriptor), proof = hex.decode(signature)
-  const results = draws(position, signature, descriptor.minHouseEdgeBps)
+  const results = draws(position, signature, descriptor.minHouseEdgeBps, descriptor.beacon.drand)
   const outputs = planBeaconSettlement({ script: vault.pkScript, amount: BigInt(position.coin.value) }, settlementSlots(results), MAX_BATCH)
   const tx = vault.functions.settle({ arkadeScript: [proof] }).from(position.coin).to(outputs)
     .withPacket(new UnknownPacket(45, proof))
@@ -375,7 +381,9 @@ async function readCheckpoints(client: Client, descriptor: PoolGameDescriptor, a
 async function receipts(client: Client, descriptor: PoolGameDescriptor, head: PoolGamePosition, settlement: Transaction,
   indexedCheckpoints?: (Transaction | undefined)[]): Promise<FlipReceipt[]> {
   const signature = hex.encode(packet(settlement, 45)), edgeBps = descriptor.minHouseEdgeBps
-  const results = draws(head, signature, edgeBps)
+  const { drand } = descriptor.beacon
+  const results = draws(head, signature, edgeBps, drand)
+  const randomness = hex.encode(arcadeRandomness(signature, drand))
   // Replay already walked forward from the admission. Only a keeper starting at the head needs its ancestry.
   const checkpoints = indexedCheckpoints ?? await readCheckpoints(client, descriptor,
     Transaction.fromRaw((await traverseRenewals(client, descriptor, head, false)).sourceTx), results.length, transactionReader(client))
@@ -389,7 +397,8 @@ async function receipts(client: Client, descriptor: PoolGameDescriptor, head: Po
         order.witnessUtxo?.amount !== BigInt(draw.stakeSats) || hex.encode(order.witnessUtxo.script) !== orderScript) {
       throw new Error('Admission checkpoint differs from the order')
     }
-    return { ...draw, orderTxid: hex.encode(order.txid), edgeBps, round: head.state.batch!.round, txid: settlement.id, signature, randomness: hex.encode(quicknetRandomness(signature)) }
+    return { ...draw, ...(drand && { drand }), orderTxid: hex.encode(order.txid), edgeBps,
+      round: head.state.batch!.round, txid: settlement.id, signature, randomness }
   })
 }
 /** Recover every ticket when a different keeper settled a rejected batch, including through renewals. */
@@ -422,7 +431,7 @@ async function replaySettledBatch(client: Client, descriptor: PoolGameDescriptor
   const position = poolGamePositionFromSource(vault, descriptor, { txid: head.id, vout: 0 }, head)
   if (!position.state.batch || position.state.batch.round !== round) return
   if ('admittedAfter' in target) {
-    const draw = timeOfRound(round) * 1000
+    const draw = timeOfBeaconRound(round, descriptor.beacon.drand) * 1000
     const entries = Extension.fromTx(admission).getEmulatorPacket()?.entries.filter(entry => entry.vin === 0)
     const script = vault.unlock.admit({ arkadeScript: [round] }).fn.arkadeScript
     if (admittedAt < draw - 12_000 || admittedAt >= draw || !script || entries?.length !== 1 ||
@@ -436,9 +445,9 @@ async function replaySettledBatch(client: Client, descriptor: PoolGameDescriptor
   return verified
 }
 
-export type BeaconAdmission = Pick<FlipReceipt, 'orderTxid' | 'round' | 'slot' | 'stakeSats' | 'code'>
+export type BeaconAdmission = Pick<FlipReceipt, 'orderTxid' | 'round' | 'slot' | 'stakeSats' | 'code' | 'drand'>
 /** Admission identifies the funded order. Only a settled receipt proves an outcome. */
-export type BeaconReceiptProgress = { phase: 'admitted' | 'verifying'; round: number; admission?: BeaconAdmission; headTxid?: string }
+export type BeaconReceiptProgress = { phase: 'admitted' | 'verifying'; round: number; drand?: BeaconDrand; admission?: BeaconAdmission; headTxid?: string }
 
 /** One proof read. Renewal changes the current head, never the original admission time. */
 export type BeaconReceiptEvidence = BeaconAdmission & ReturnType<typeof quicknetOrderTiming> & {
@@ -456,7 +465,8 @@ export async function recoverBeaconReceipt(client: Client, descriptor: PoolGameD
 /** Replay a historical order from its pinned vault, independent of the current vault output. */
 export async function verifyIndexedBeaconReceipt(client: Client, descriptor: PoolGameDescriptor, claim: FlipReceipt):
   Promise<BeaconReceiptEvidence | 'unavailable' | 'mismatch'> {
-  if (claim.edgeBps !== descriptor.minHouseEdgeBps || !/^[a-f0-9]{64}$/.test(claim.orderTxid)) return 'mismatch'
+  if (claim.edgeBps !== descriptor.minHouseEdgeBps || claim.drand !== descriptor.beacon.drand ||
+      !/^[a-f0-9]{64}$/.test(claim.orderTxid)) return 'mismatch'
   const vault = createPoolGameVault(client, descriptor)
   let observed: BeaconReceiptEvidence | undefined
   const [, receipt] = await Promise.all([
@@ -517,6 +527,9 @@ async function indexedReceipt(client: Client, resolve: ReceiptVault, orderTxid: 
   const first = await load(orderTxid)
   if (!first) return undefined
   const descriptor = typeof resolve === 'function' ? await resolve(first.script) : resolve
+  const { drand } = descriptor.beacon
+  const chain = drand ? { drand } : {}
+  const orderTiming = drand === 'evmnet' ? evmnetOrderTiming : quicknetOrderTiming
   const script = beaconOrderContract(client, descriptor).pkScript
   if (first.script !== hex.encode(script)) throw new Error('Not a vault order')
   const order = first.settledBy && !first.arkTxId ? await followBeaconRenewals(client, { txid: orderTxid, vout: 0 }, script, [44]) : first
@@ -548,11 +561,11 @@ async function indexedReceipt(client: Client, resolve: ReceiptVault, orderTxid: 
     if (decodeArcadeTicket(ticket).stakeSats !== first.value || order.value !== first.value ||
         output.amount !== BigInt(first.value) || !output.script || hex.encode(output.script) !== first.script ||
         first.assets?.length || order.assets?.length) throw new Error('Admission differs from the original order')
-    return { orderTxid, round: batch.round, ...fields }
+    return { orderTxid, round: batch.round, ...fields, ...chain }
   }
   const evidence = (details: BeaconAdmission, settlement?: VirtualCoin): BeaconReceiptEvidence => ({
     ...details, admissionTxid: admission.id, headTxid: head.coin.txid, settlementTxid: settlement?.txid ?? null,
-    ...quicknetOrderTiming(batch.round, {
+    ...orderTiming(batch.round, {
       order: first.createdAt, admission: indexed.createdAt, settlement: settlement?.createdAt,
     }),
   })
@@ -562,11 +575,11 @@ async function indexedReceipt(client: Client, resolve: ReceiptVault, orderTxid: 
     if (!checkpoints.every((tx): tx is Transaction => !!tx)) return undefined
     const details = identify(checkpoints)
     observe?.(evidence(details))
-    report?.({ phase: 'admitted', round: batch.round, headTxid: head.coin.txid, admission: details })
+    report?.({ phase: 'admitted', round: batch.round, ...chain, headTxid: head.coin.txid, admission: details })
     return undefined
   }
-  report?.({ phase: 'admitted', round: batch.round })
-  report?.({ phase: 'verifying', round: batch.round })
+  report?.({ phase: 'admitted', round: batch.round, ...chain })
+  report?.({ phase: 'verifying', round: batch.round, ...chain })
   const [indexedSettlement, settlement, checkpoints] = await Promise.all([
     load(spent.arkTxId), readTx(spent.arkTxId), readCheckpoints(client, descriptor, admission, tickets.length, readTx),
   ])
@@ -715,7 +728,7 @@ export interface BeaconSettlementAttempt {
 }
 
 export async function executeBeaconStep(client: Client, descriptor: PoolGameDescriptor,
-  relayOptions?: QuicknetReadOptions & {
+  relayOptions?: BeaconReadOptions & {
     expectedRound?: number
     recoveryOnly?: boolean
     /** Browser helpers refund only the ticket held by their own order lock. */
@@ -733,7 +746,8 @@ export async function executeBeaconStep(client: Client, descriptor: PoolGameDesc
   const head = await readPoolGamePosition(vault, descriptor, index(client), { includeExpired: true })
   relayOptions?.signal?.throwIfAborted()
   const batch = head?.state.batch
-  const drawAtMs = batch && !head.coin.isSwept ? timeOfRound(batch.round) * 1000 : undefined
+  const { drand } = descriptor.beacon
+  const drawAtMs = batch && !head.coin.isSwept ? timeOfBeaconRound(batch.round, drand) * 1000 : undefined
   const retries = relayOptions?.retries
   if (retries?.spends.draining) return { action: 'waiting' }
   const expected = relayOptions?.expectedRound
@@ -749,7 +763,7 @@ export async function executeBeaconStep(client: Client, descriptor: PoolGameDesc
     try {
       const { signature } = await readArcadeRound(batch.round, {
         retryNotFound: now - drawAtMs < 3000, ...relayOptions,
-      })
+      }, drand)
       relayOptions?.signal?.throwIfAborted()
       if (retries?.spends.draining) return { action: 'waiting' }
       failure = 'build-failed'
@@ -762,10 +776,11 @@ export async function executeBeaconStep(client: Client, descriptor: PoolGameDesc
       const endMs = Date.now()
       relayOptions?.signal?.throwIfAborted()
       if (error instanceof PoolSpendConflict) return { action: 'waiting' }
-      const rejection = builder && failure === 'submission-failed' && relayOptions?.onSettlement
+      const rejection = drand === undefined && builder && failure === 'submission-failed' && relayOptions?.onSettlement
         ? await rejectedSettlement(builder, error).catch(() => undefined) : undefined
       // Only a matching transaction, emulation context and Quicknet instruction can block other vaults.
-      const issue = failure === 'proof-failed' && error instanceof QuicknetProofUnavailableError && error.round === batch.round ? 'proof-unavailable'
+      const MissingProof = drand === 'evmnet' ? EvmnetProofUnavailableError : QuicknetProofUnavailableError
+      const issue = failure === 'proof-failed' && error instanceof MissingProof && error.round === batch.round ? 'proof-unavailable'
         : rejection?.failedCheck ? 'unsupported-proof' : undefined
       if (rejection && startMs !== undefined && endMs >= startMs) rejection.attemptWindow = { startMs, endMs }
       relayOptions?.onSettlement?.({ ...attempt, outcome: issue ?? failure, issue, rejectedSettlement: rejection })
@@ -824,7 +839,7 @@ export async function executeBeaconStep(client: Client, descriptor: PoolGameDesc
     if (selected.length) {
       // The next round strictly after two seconds is 3–5 whole seconds ahead.
       // Admission still has to pass the contract's operator-time check.
-      const round = futureRound(clock(), 2)
+      const round = futureBeaconRound(clock(), 2, drand)
       const admission = buildBeaconAdmission(client, descriptor, head, selected, round, lp)
       const participants = lp ? [...selected, lp] : selected
       let result
@@ -838,8 +853,9 @@ export async function executeBeaconStep(client: Client, descriptor: PoolGameDesc
         if (error instanceof PoolSpendConflict) return { action: 'waiting' }
         if (!await matchesRejectedAdmission(admission, error)) throw error
         if (retries?.failedAdmission(error, participants)) throw error
-        if (lp && !unsupportedQuicknet(error)) retries?.failedLiquidity(lp.coin.txid)
-        if (descriptor.beacon.admissionProof !== 1 || !unsupportedQuicknet(error)) throw error
+        const unsupported = drand === undefined && unsupportedQuicknet(error)
+        if (lp && !unsupported) retries?.failedLiquidity(lp.coin.txid)
+        if (descriptor.beacon.admissionProof !== 1 || !unsupported) throw error
         const program = createPoolGameVault(client, descriptor).unlock.admit({ arkadeScript: [round] }).fn.arkadeScript
         if (!program || !rejectedAdmission(error, program)) throw error
         relayOptions?.onAdmissionProof?.('rejected')

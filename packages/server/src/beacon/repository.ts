@@ -1,5 +1,5 @@
 import { BEACON_SETTLEMENT_OUTCOMES, type BeaconSettlementAttempt, type BeaconSettlementOutcome, type FlipReceipt } from 'arkade-coinflip/dist/beacon-vault.js'
-import type { QuicknetProofRecord, QuicknetProofStore } from '@arkade-os/spellbook/quicknet'
+import type { BeaconProofRecord } from './proof.js'
 import type { AdmissionRecovery } from 'arkade-coinflip/dist/quicknet-check.js'
 import type { SQLExecutor } from '../db.js'
 import { FINALIZATION_SCHEMA, SQLiteFinalizations } from './finalization-store.js'
@@ -94,18 +94,18 @@ export class SQLiteBeaconReceipts {
     this.keeperFinalizations = new SQLiteFinalizations(db)
   }
 
-  readonly proofStore: QuicknetProofStore = {
+  readonly proofStore = {
     load: (round: number): Promise<unknown> => this.db.get(
       'SELECT version, chain_hash AS chainHash, round, signature FROM beacon_proof WHERE slot = 1 AND round = ?',
       [round],
     ),
-    save: (proof: QuicknetProofRecord): Promise<void> => this.db.run(
+    save: (proof: BeaconProofRecord): Promise<void> => this.db.run(
       `INSERT INTO beacon_proof (slot,version,chain_hash,round,signature) VALUES (1,?,?,?,?)
        ON CONFLICT(slot) DO UPDATE SET version=excluded.version, chain_hash=excluded.chain_hash,
          round=excluded.round, signature=excluded.signature
-       WHERE excluded.round > beacon_proof.round OR (excluded.round = beacon_proof.round AND
-         (excluded.version IS NOT beacon_proof.version OR excluded.chain_hash IS NOT beacon_proof.chain_hash OR
-          excluded.signature IS NOT beacon_proof.signature))`,
+       WHERE excluded.chain_hash IS NOT beacon_proof.chain_hash OR excluded.round > beacon_proof.round OR
+         (excluded.round = beacon_proof.round AND
+         (excluded.version IS NOT beacon_proof.version OR excluded.signature IS NOT beacon_proof.signature))`,
       [proof.version, proof.chainHash, proof.round, proof.signature],
     ),
   }
@@ -145,10 +145,12 @@ export class SQLiteBeaconReceipts {
       if (!validTime(proof?.rejectedAt) || !validTime(proof.fundedAt) || !validTime(proof.resumedAt) ||
           (rejectedAt !== null && proof.rejectedAt !== rejectedAt) || proof.fundedAt <= proof.rejectedAt ||
           proof.resumedAt < proof.fundedAt || proof.resumedAt - proof.fundedAt > 15 * 60_000 ||
+          (proof.drand !== undefined && proof.drand !== 'evmnet') ||
           !point || point[0] !== proof.outpoint || Number(point[1]) > 0xffffffff) {
         throw new Error('Invalid stored admission recovery')
       }
-      recovery = { outpoint: proof.outpoint, rejectedAt: proof.rejectedAt, fundedAt: proof.fundedAt, resumedAt: proof.resumedAt }
+      recovery = { outpoint: proof.outpoint, rejectedAt: proof.rejectedAt, fundedAt: proof.fundedAt, resumedAt: proof.resumedAt,
+        ...(proof.drand && { drand: proof.drand }) }
     }
     return { held: !recovery, failed, recovery, rejectedAt: rejectedAt ?? undefined, observedAt: observedAt ?? undefined }
   }
@@ -167,8 +169,9 @@ export class SQLiteBeaconReceipts {
     const row = await this.db.get<{ resumed_json: string }>(
       'SELECT resumed_json FROM beacon_admission_holds WHERE control_asset = ? AND resumed_json IS NOT NULL', [controlAssetId])
     if (!row) return
-    const { outpoint, rejectedAt, fundedAt, resumedAt } = JSON.parse(row.resumed_json)
-    return { outpoint, rejectedAt, fundedAt, resumedAt }
+    const { outpoint, rejectedAt, fundedAt, resumedAt, drand } = JSON.parse(row.resumed_json) as AdmissionRecovery
+    if (drand !== undefined && drand !== 'evmnet') throw new Error('Invalid stored admission recovery')
+    return { outpoint, rejectedAt, fundedAt, resumedAt, ...(drand && { drand }) }
   }
 
   async admissionRejectedAt(controlAssetId: string): Promise<number | undefined> {

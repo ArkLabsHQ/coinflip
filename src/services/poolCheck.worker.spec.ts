@@ -117,6 +117,8 @@ it.each([
   { ...request, descriptor: { ...evidence.descriptor, operatorUrl: 'https://other.invalid' } },
   { ...request, descriptor: { ...evidence.descriptor, bootstrapTxid: 'b'.repeat(64) } },
   { ...request, descriptor: { ...evidence.descriptor, beacon: { ...evidence.descriptor.beacon, admissionProof: undefined } } },
+  { ...request, descriptor: { ...evidence.descriptor, beacon: { ...evidence.descriptor.beacon, drand: 'evmnet' as const } } },
+  { ...request, admissionRecovery: { ...admissionRecovery, drand: 'evmnet' as const } },
   { ...request, snapshot: { ...evidence.snapshot, phase: 'funded' as const } },
   { ...request, snapshot: { ...evidence.snapshot, outpoint: { ...outpoint, vout: 1 } } },
 ])('rejects unauthorized activation, network endpoint or vault state before connecting %#', async candidate => {

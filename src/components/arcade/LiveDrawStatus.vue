@@ -45,14 +45,14 @@
     <div class="batch-proof" :data-round="draw.round" aria-live="polite">
       <span class="casino-dot" :class="{ 'is-live': proof === 'verified' }" aria-hidden="true"></span>
       <template v-if="proof === 'verified'">
-        <strong>Quicknet proof verified</strong>
+        <strong>{{ chain }} proof verified</strong>
         <a class="casino-link" :href="proofUrl" target="_blank" rel="noopener noreferrer">View proof ↗</a>
       </template>
       <template v-else-if="proof === 'unavailable'">
         <strong>Couldn’t verify this draw</strong>
         <button type="button" class="casino-text-button" @click="retry++">Retry proof</button>
       </template>
-      <span v-else>{{ proof === 'checking' ? 'Checking Quicknet proof…' : 'Waiting for the Quicknet draw' }}</span>
+      <span v-else>{{ proof === 'checking' ? `Checking ${chain} proof…` : `Waiting for the ${chain} draw` }}</span>
     </div>
     <div class="draw-status" :class="{ 'is-delayed': draw.delayed || draw.issue }" role="status">
       <span class="casino-dot" aria-hidden="true"></span>
@@ -66,7 +66,8 @@
 
 <script setup lang="ts">
 import { computed, ref } from 'vue'
-import { QUICKNET, QUICKNET_RELAYS, timeOfRound } from '@arkade-os/spellbook/quicknet-clock'
+import { timeOfBeaconRound } from 'arkade-coinflip/beacon-market'
+import { drandLabel, drandProofUrl } from '@/services/drandChain'
 import type { PoolGameSnapshot } from 'arkade-coinflip/dist/pool-game-vault.js'
 import { useWagerProof } from '@/composables/useWagerProof'
 import type { TableStatus } from '@/services/beaconMarket'
@@ -88,12 +89,13 @@ const committed = computed(() => {
 const activeGames = computed(() => menu.filter(game => props.draw.exposure?.games[game]))
 const retry = ref(0)
 const drawSchedule = computed(() => {
-  const { round } = props.draw
-  try { return { round, drawAt: timeOfRound(round), drawProof: props.draw.drawProof } }
+  const { round, drand, drawProof } = props.draw
+  try { return { round, drand, drawAt: timeOfBeaconRound(round, drand), drawProof } }
   catch { return undefined }
 })
 const proof = useWagerProof(drawSchedule, ref(true), retry)
-const proofUrl = computed(() => `${QUICKNET_RELAYS[0]}/${QUICKNET.chainHash}/public/${props.draw.round}`)
+const chain = computed(() => drandLabel(props.draw.drand))
+const proofUrl = computed(() => drandProofUrl(props.draw.round, props.draw.drand))
 const number = new Intl.NumberFormat()
 const utc = new Intl.DateTimeFormat(undefined, {
   year: 'numeric', month: 'short', day: 'numeric',
@@ -114,13 +116,13 @@ const status = computed(() => {
   if (props.draw.issue === 'unsupported-proof') {
     return {
       title: 'Operator rejected the draw proof',
-      detail: 'The keeper reports that it verified the Quicknet signature and the operator rejected it. The keeper will retry settlement.',
+      detail: `The keeper reports that it verified the ${chain.value} signature and the operator rejected it. The keeper will retry settlement.`,
     }
   }
   if (props.draw.issue === 'proof-unavailable') {
     return {
       title: 'Waiting for a verified draw proof',
-      detail: 'The keeper is retrying the Quicknet relays.',
+      detail: `The keeper is retrying the ${chain.value} relays.`,
     }
   }
   if (props.draw.delayed) {
@@ -131,7 +133,7 @@ const status = computed(() => {
   }
   return {
     title: 'Awaiting settlement',
-    detail: 'Settlement uses the committed Quicknet draw.',
+    detail: `Settlement uses the committed ${chain.value} draw.`,
   }
 })
 </script>

@@ -17,10 +17,15 @@ import { createTestWallet, fundWallet, regtest } from './helpers'
 import { waitForIndexedResult } from './test-helpers/await-beacon-index'
 import { sqlite } from './test-helpers/keeper-store'
 
-const endpoint = '/api/admin/quicknet'
-
-it.each(['normal', 'rejected proof', 'lost funding confirmation'] as const)(
-  'funds and reconciles the Quicknet check through the dashboard after %s', async mode => {
+it.each([
+  { scheme: 'Quicknet', mode: 'normal', drand: undefined },
+  { scheme: 'Quicknet', mode: 'rejected proof', drand: undefined },
+  { scheme: 'Quicknet', mode: 'lost funding confirmation', drand: undefined },
+  { scheme: 'drand evmnet', mode: 'normal', drand: 'evmnet' },
+  { scheme: 'drand evmnet', mode: 'lost funding confirmation', drand: 'evmnet' },
+] as const)(
+  'funds and reconciles the $scheme check through the dashboard after $mode', async ({ mode, drand }) => {
+    const endpoint = '/api/admin/quicknet' + (drand ? '?drand=' + drand : '')
     expect(['localhost', '127.0.0.1', '[::1]']).toContain(new URL(regtest.ark).hostname)
     const dir = mkdtempSync(join(tmpdir(), 'arcade-admin-check-'))
     const filename = join(dir, 'operator.sqlite')
@@ -37,7 +42,7 @@ it.each(['normal', 'rejected proof', 'lost funding confirmation'] as const)(
       const indexer = owner.indexerProvider
       client = await arkade.Arkade.connect({ arkade: provider, indexer, network: owner.network })
       const recipient = hex.encode(ArkAddress.decode(await owner.getAddress()).pkScript)
-      const check = quicknetCheck(client, recipient)
+      const check = quicknetCheck(client, recipient, drand)
       const checkScript = hex.encode(ArkAddress.decode(check.address).pkScript)
       let lost = false
       const app = () => {
@@ -98,6 +103,7 @@ it.each(['normal', 'rejected proof', 'lost funding confirmation'] as const)(
 
       const ready = await read()
       expect(ready).toMatchObject({ status: 'ready', address: check.address, amount: 1000, round: check.round })
+      expect(ready.drand).toBe(drand)
       expect(ready.revision).toEqual(expect.any(String))
       expect((await read()).revision).toBe(ready.revision)
       invalid((await api.post(endpoint).type('text').send(JSON.stringify({ action: 'run', revision: ready.revision }))).status)
@@ -130,20 +136,21 @@ it.each(['normal', 'rejected proof', 'lost funding confirmation'] as const)(
       await restoreCheckHold(owner, sqlite(db))
       api = request(app())
       const counts = [submitted.mock.calls.length, finalized.mock.calls.length]
-      const resumed = await waitForIndexedResult('funded Quicknet check after restart', async () => {
+      const resumed = await waitForIndexedResult('funded drand check after restart', async () => {
         const state = await read()
         return state.outpoint && ['funded', 'verified'].includes(state.status) ? state : undefined
       })
       expect([submitted.mock.calls.length, finalized.mock.calls.length]).toEqual(counts)
       const fundingTxid = fundingAttempts[0]
       expect(resumed.outpoint).toMatch(new RegExp(`^${fundingTxid}:[0-9]+$`))
+      expect(resumed.drand).toBe(drand)
 
       let expected: 'verified' | 'refunded' = 'verified'
       if (mode === 'rejected proof') {
         expect(resumed.status).toBe('funded')
         expect(proofAttempts).toHaveLength(1)
         expect(resumed.rejection).toEqual(runResponse.body.rejection)
-        await expect(assertRecentQuicknetCheck(client, resumed.outpoint)).rejects.toThrow('indexed Quicknet proof spend')
+        await expect(assertRecentQuicknetCheck(client, resumed.outpoint, drand)).rejects.toThrow(/indexed .*proof spend/i)
         let current = resumed
         for (const attempt of [2, 3]) {
           const retried = await api.post(endpoint).send({ action: 'retry', revision: current.revision }).expect(200)
@@ -163,22 +170,25 @@ it.each(['normal', 'rejected proof', 'lost funding confirmation'] as const)(
           await api.post(endpoint).send({ action: 'retry', revision: resumed.revision }).expect(200)
         }
       }
-      const result = await waitForIndexedResult('returned Quicknet check', async () => {
+      const result = await waitForIndexedResult('returned drand check', async () => {
         const state = await read()
         return state.status === expected ? state : undefined
       })
       expect(result.outpoint).toBe(resumed.outpoint)
+      expect(result.drand).toBe(drand)
       expect(result.txid).toMatch(/^[a-f0-9]{64}$/)
       expect(result.rejection).toBeUndefined()
-      const returned = await waitForIndexedResult('Quicknet return output', async () => {
+      const returned = await waitForIndexedResult('drand check return output', async () => {
         const { vtxos } = await indexer.getVtxos({ outpoints: [{ txid: result.txid, vout: 0 }], spendableOnly: false })
         return vtxos[0]
       })
       expect(returned).toMatchObject({ txid: result.txid, vout: 0, script: recipient, value: check.amount })
       if (expected === 'verified') {
-        await expect(assertRecentQuicknetCheck(client, resumed.outpoint)).resolves.toBe(result.fundedAt)
+        await expect(assertRecentQuicknetCheck(client, resumed.outpoint, drand)).resolves.toBe(result.fundedAt)
+        const alternate = drand === 'evmnet' ? undefined : 'evmnet'
+        await expect(assertRecentQuicknetCheck(client, resumed.outpoint, alternate)).rejects.toThrow(/check script/i)
       } else {
-        await expect(assertRecentQuicknetCheck(client, resumed.outpoint)).rejects.toThrow('indexed Quicknet proof spend')
+        await expect(assertRecentQuicknetCheck(client, resumed.outpoint, drand)).rejects.toThrow(/indexed .*proof spend/i)
       }
       expect(proofAttempts).toHaveLength(mode === 'rejected proof' ? 3 : 1)
       expect(fundingAttempts).toHaveLength(1)

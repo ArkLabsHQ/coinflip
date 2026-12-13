@@ -2,9 +2,10 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { createHash } from 'node:crypto'
 import { arkade, Extension, networks, RestIndexerProvider, RestOperatorProvider, Transaction } from '@arkade-os/sdk'
-import { fetchRound, QUICKNET } from '@arkade-os/spellbook/quicknet'
+import { QUICKNET } from '@arkade-os/spellbook/quicknet-clock'
 import { base64, hex } from '@scure/base'
 import { buildBeaconSettlement, recoverBeaconReceipt, verifyFlipReceipt } from 'arkade-coinflip/beacon-vault'
+import { fetchArcadeRound } from 'arkade-coinflip/beacon-receipt'
 import { poolRenewalSchedule } from 'arkade-coinflip'
 import { createPoolGameVault, verifyPoolBootstrap, readPoolGamePosition, poolGameSnapshot } from 'arkade-coinflip/dist/pool-game-vault.js'
 import { readPublicJson } from './public-read.mjs'
@@ -18,9 +19,10 @@ const validId = id => typeof id === 'string' && id.length === 64 && /^[a-f0-9]{6
 
 const publicData = path => readPublicJson(app + '/api/beacon' + path)
 
-function assertPinnedPrimary(descriptor) {
+function assertPinnedPrimary(descriptor, historical = false) {
+  const allowed = historical ? policy.historical : [policy.activations.primary]
   assert(descriptor?.network === 'mutinynet' &&
-    descriptor.bootstrapTxid === policy.activations.primary &&
+    allowed.includes(descriptor.bootstrapTxid) &&
     typeof descriptor.operatorUrl === 'string' &&
     descriptor.operatorUrl.replace(/\/$/, '') === operator, 'Expected the pinned MutinyNet primary vault descriptor')
 }
@@ -29,7 +31,7 @@ export function readArchivedPrimary(path) {
   let descriptor
   try { descriptor = JSON.parse(readFileSync(path, 'utf8')) }
   catch { throw new Error('Cannot read the archived vault descriptor JSON') }
-  assertPinnedPrimary(descriptor)
+  assertPinnedPrimary(descriptor, true)
   assert(descriptor.version === 1 && descriptor.beacon?.games === 2 &&
     Array.isArray(descriptor.checkpointPsbts) && descriptor.checkpointPsbts.length === 2,
   'Expected a vault descriptor with both bootstrap checkpoints')
@@ -143,7 +145,7 @@ function compareStoredHistory(history, head, compare) {
 }
 
 async function traceSettlement(client, descriptor, head, signature, state, issue) {
-  if (issue !== 'unsupported-proof' && !state.rejectionHistory) return {}
+  if (descriptor.beacon.drand !== undefined || (issue !== 'unsupported-proof' && !state.rejectionHistory)) return {}
   const { builder } = buildBeaconSettlement(client, descriptor, head, signature)
   const built = await builder.build()
   const compare = reported => compareRejection(client, descriptor, signature, built, reported)
@@ -156,15 +158,15 @@ async function traceSettlement(client, descriptor, head, signature, state, issue
 export async function inspectLiveWager(requested, { traceRejection = false, archivedPrimary } = {}) {
   if (archivedPrimary !== undefined) {
     assert.equal(requested, originalWager, 'Archived inspection requires the original MutinyNet order')
-    assertPinnedPrimary(archivedPrimary)
+    assertPinnedPrimary(archivedPrimary, true)
   }
   let state = await publicData('').catch(error => {
     if (archivedPrimary === undefined) throw error
   })
-  const archived = archivedPrimary !== undefined && state?.descriptor?.bootstrapTxid !== policy.activations.primary
+  const archived = archivedPrimary !== undefined && state?.descriptor?.bootstrapTxid !== archivedPrimary.bootstrapTxid
   if (archived) state = { descriptor: archivedPrimary }
   const descriptor = state?.descriptor
-  assertPinnedPrimary(descriptor)
+  assertPinnedPrimary(descriptor, archived)
   const source = archived ? { descriptorSource: 'archive' } : {}
   const indexer = new RestIndexerProvider(operator)
   const orderTxid = requested?.trim().toLowerCase() || await chooseOrder(state, indexer)
@@ -177,7 +179,7 @@ export async function inspectLiveWager(requested, { traceRejection = false, arch
     let evidence
     const receipt = await recoverBeaconReceipt(client, descriptor, orderTxid, undefined, observed => { evidence = observed })
     if (receipt === 'refunded') return { ...source, orderTxid, status: 'refunded', settledAt: null }
-    if (receipt) assert(receipt.orderTxid === orderTxid && verifyFlipReceipt(receipt), 'Invalid indexed settlement')
+    if (receipt) assert(receipt.orderTxid === orderTxid && receipt.drand === descriptor.beacon.drand && verifyFlipReceipt(receipt), 'Invalid indexed settlement')
     // An order may still be unindexed, unadmitted or between renewal outputs.
     // Do not fabricate pending times or use the API response as proof.
     if (!receipt && !evidence) return
@@ -200,7 +202,7 @@ export async function inspectLiveWager(requested, { traceRejection = false, arch
     let proof = receipt ? 'verified-in-settlement' : 'scheduled'
     if (!receipt && Date.now() >= drawAt * 1000) {
       try {
-        draw = await fetchRound(round, { retryNotFound: true })
+        draw = await fetchArcadeRound(round, { retryNotFound: true }, descriptor.beacon.drand)
         proof = 'verified-from-relay'
       } catch {
         proof = 'unavailable'

@@ -1,11 +1,13 @@
-import { waitForQuicknetRound } from '@arkade-os/spellbook/quicknet'
+import type { DrandChain } from './drandChain'
 
-// Treat the server as an untrusted proof courier. Only the pinned Quicknet key establishes a draw.
-self.onmessage = async ({ data }: MessageEvent<number | { round: number; proofRecord: unknown }>) => {
-  const { round, proofRecord } = typeof data === 'number' ? { round: data, proofRecord: undefined } : data
+self.onmessage = async ({ data }: MessageEvent<number | { round: number; proofRecord?: unknown; drand?: DrandChain }>) => {
+  const { round, proofRecord, drand } = typeof data === 'number' ? { round: data, proofRecord: undefined, drand: undefined } : data
   try {
-    const proof = await waitForQuicknetRound(round, { proofRecord, timeoutMs: 6000 })
-    self.postMessage({ round: proof.round, verified: true, randomness: proof.randomness })
+    const wait = drand === 'evmnet'
+      ? (await import('@arkade-os/spellbook/evmnet')).waitForEvmnetRound
+      : (await import('@arkade-os/spellbook/quicknet')).waitForQuicknetRound
+    const proof = await wait(round, { proofRecord, timeoutMs: 6000 })
+    self.postMessage({ round: proof.round, drand, verified: true, randomness: proof.randomness })
   } catch {
     self.postMessage({ round, verified: false })
   }

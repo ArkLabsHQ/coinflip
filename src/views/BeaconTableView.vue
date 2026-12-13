@@ -44,7 +44,7 @@
         <header class="theatre-top">
           <h1 id="game-title">{{ current.title }}</h1>
           <div class="table-actions">
-            <div class="draw-source"><span class="casino-dot" :class="{ 'is-live': practice ? !!practiceResult : liveReady }"></span>{{ practice || liveReady ? 'drand Quicknet' : status?.settlementDelayed ? 'Delayed' : livePaused ? 'Paused' : !status && !statusError ? 'Connecting…' : 'Offline' }}</div>
+            <div class="draw-source"><span class="casino-dot" :class="{ 'is-live': practice ? !!practiceResult : liveReady }"></span>{{ practice ? 'drand evmnet' : liveReady ? `drand ${liveChain}` : status?.settlementDelayed ? 'Delayed' : livePaused ? 'Paused' : !status && !statusError ? 'Connecting…' : 'Offline' }}</div>
             <button v-if="game === 'coin'" type="button" class="casino-secondary duel-trigger" aria-haspopup="dialog"
               :aria-expanded="showDuel" @click="duelOpen = true">Challenge a friend</button>
           </div>
@@ -67,7 +67,7 @@
             <span :class="{ winner: outcome.payout > 0 }">{{ outcome.payout ? 'Won ' + formatAmount(outcome.payout) + (practice ? ' practice sats' : ' sats') : 'No payout' }}</span>
             <a v-if="practice && practiceResult" class="draw-proof-link" :data-practice-verified="practiceResult.round"
               :href="practiceResult.proofUrl" target="_blank" rel="noopener noreferrer"
-              :aria-label="'Open verified Quicknet draw ' + practiceResult.round + ' in a new tab'">✓ {{ formatAmount(practiceResult.round) }} ↗</a>
+              :aria-label="'Open verified evmnet draw ' + practiceResult.round + ' in a new tab'">✓ {{ formatAmount(practiceResult.round) }} ↗</a>
           </template>
           <span v-else>{{ instructions }}</span>
         </div>
@@ -86,7 +86,7 @@
             <p v-if="!status.savedVault && status.settlementDelayed && status.reason">{{ status.reason }}</p>
             <p v-if="!status.savedVault && status.admissionPause === 'recovery-only'">This pool stays open for recovery. Unadmitted orders can be refunded after their deadline.</p>
             <p v-else-if="status.admissionPause === 'keeper-delayed' && !status.settlementDelayed">This pool is catching up. Wagers reopen automatically. You can still check your tickets.</p>
-            <p v-else-if="status.admissionPause === 'unsupported-proof' && !status.settlementDelayed">The operator could not verify the Quicknet signature. Unadmitted orders can be refunded after their deadline.</p>
+            <p v-else-if="status.admissionPause === 'unsupported-proof' && !status.settlementDelayed">The operator could not verify the {{ liveChain }} signature. Unadmitted orders can be refunded after their deadline.</p>
           </div>
           <div v-if="recoveryReview" class="pool-alternative">
             <a class="casino-link" :href="poolLink(recoveryReview.id, '/', game)">Review {{ recoveryReview.id === 'primary' ? 'Main' : recoveryReview.id }} pool →</a>
@@ -192,7 +192,7 @@
         <p v-else-if="!practice && button.label === 'Adjust stake'" class="casino-message" role="status">Your wallet can’t fund this amount. Use Max or choose a different stake.</p>
         <p v-else-if="!practice && !livePaused && status?.reason" class="casino-message" role="status">{{ status.reason }}</p>
         <p v-else-if="!practice && !livePaused && status?.busy" class="casino-message" role="status">A batch is settling. Unfilled stakes can be refunded after 45 seconds.</p>
-        <p v-else-if="!capacityNotice" class="casino-muted casino-form-note">{{ practice ? 'Live Quicknet draws. Practice spends no sats.' : 'Gross payout includes your stake.' }}</p>
+        <p v-else-if="!capacityNotice" class="casino-muted casino-form-note">{{ practice ? 'Live evmnet draws. Practice spends no sats.' : 'Gross payout includes your stake.' }}</p>
         <p v-if="practice && statusError && !recoveryReview" class="casino-message" role="status">
           Live table unavailable.
           <button type="button" class="casino-text-button" @click="refresh">Retry</button>
@@ -229,6 +229,8 @@
           <dl class="casino-proof">
             <div><dt>Selection</dt><dd>{{ wagerLabel(item.code) }}</dd></div>
             <div><dt>Draw</dt><dd>{{ item.roll + 1 }} of 64</dd></div>
+            <div><dt>Beacon</dt><dd><a class="casino-link" :href="drandProofUrl(item.round, item.drand)"
+              target="_blank" rel="noopener noreferrer">drand {{ drandLabel(item.drand) }} ↗</a></dd></div>
             <div><dt>House edge</dt><dd>{{ item.edgeBps / 100 }}%</dd></div>
             <div><dt>Batch slot</dt><dd>{{ item.slot + 1 }}</dd></div>
             <div v-for="field in proofFields(item)" :key="field.label">
@@ -302,6 +304,7 @@ import { useSettlementCheck } from '@/composables/useSettlementCheck'
 import SettlementTimeline from '@/components/arcade/SettlementTimeline.vue'
 import { lookupBeaconReceipt, ReceiptLookupUnavailable, UnverifiedReceipt, type SettledReceiptLookup, type WagerTimelineData } from '@/services/beaconReceiptLookup'
 import { usePracticeDraw } from '@/composables/usePracticeDraw'
+import { drandLabel, drandProofUrl } from '@/services/drandChain'
 import { useWagerProof } from '@/composables/useWagerProof'
 import PendingIndexCheck from '@/components/arcade/PendingIndexCheck.vue'
 import VaultRenewal from '@/components/arcade/VaultRenewal.vue'
@@ -356,6 +359,7 @@ const current = computed(() => games[game.value])
 const preferredPractice = ref<boolean>()
 const livePaused = computed(() => !!(status.value?.settlementDelayed || status.value?.admissionPause))
 const liveReady = computed(() => !!status.value?.available && !livePaused.value && !statusError.value)
+const liveChain = computed(() => drandLabel(status.value?.receiptVault?.beacon?.drand))
 const canViewLive = computed(() => liveReady.value || !!((status.value?.settlementDelayed && !status.value.savedVault) || status.value?.pending || ticket.value || lastReceipt.value || recovered.value || actionError.value))
 const practice = computed({
   get: () => !canViewLive.value || (preferredPractice.value ?? !(status.value?.pending || ticket.value)),
@@ -628,7 +632,8 @@ const proofRetry = ref(0)
 const roundProof = useWagerProof(timeline, inspecting, proofRetry)
 const receiptDraw = computed(() => {
   const { draw, poolHead } = status.value ?? {}
-  return !lookupStale.value && timeline.value && draw?.round === timeline.value.round && timeline.value.headTxid === poolHead ? draw : undefined
+  return !lookupStale.value && timeline.value && draw?.round === timeline.value.round &&
+    draw.drand === timeline.value.drand && timeline.value.headTxid === poolHead ? draw : undefined
 })
 const receiptHeadChanged = computed(() => !!timeline.value && !!status.value?.poolHead &&
   timeline.value.headTxid !== status.value.poolHead)
@@ -772,9 +777,10 @@ async function lookup(attempt = 0) {
       if (isCurrent() && inspecting.value && !document.hidden) void lookup(attempt + 1)
     }, receiptRetryDelays[attempt])
   }
-  const agrees = (details: Pick<BeaconAdmission, 'round' | 'stakeSats' | 'code' | 'slot'>) => !previous ||
+  const agrees = (details: Pick<BeaconAdmission, 'round' | 'stakeSats' | 'code' | 'slot' | 'drand'>) => !previous ||
     (details.round === previous.admission.round && details.stakeSats === previous.admission.stakeSats &&
-      details.code === previous.admission.code && details.slot === previous.admission.slot)
+      details.code === previous.admission.code && details.slot === previous.admission.slot &&
+      details.drand === previous.admission.drand)
   try {
     const head = status.value?.poolHead
     let result = await lookupBeaconReceipt(orderTxid, connected, controller?.signal)
@@ -787,7 +793,7 @@ async function lookup(attempt = 0) {
     }
     if (saved) {
       if (result.status === 'pending') {
-        if (result.admission && (['round', 'stakeSats', 'code', 'slot'] as const).some(key =>
+        if (result.admission && (['round', 'stakeSats', 'code', 'slot', 'drand'] as const).some(key =>
           result.admission![key] !== saved.receipt[key])) throw new Error('The report conflicts with the earlier receipt.')
         lookupMessage.value = 'No newer settlement report. Showing the saved receipt.'
         retryGuest()

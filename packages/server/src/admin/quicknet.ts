@@ -13,10 +13,11 @@ import { operatorUrl } from '../wallet.js'
 import type { SQLExecutor } from '../db.js'
 import type { AdminWork } from '../shutdown.js'
 import type { BeaconService } from '../beacon/service.js'
+import type { Drand } from '../beacon/proof.js'
 
 type Check = ReturnType<typeof quicknetCheck>
 type Saved = { id: string; address: string; stage: string }
-type CheckFunding = PoolBootstrapStage & { rejection?: ReturnType<typeof rejectedQuicknetCheck> }
+type CheckFunding = PoolBootstrapStage & { drand?: Drand; rejection?: ReturnType<typeof rejectedQuicknetCheck> }
 type Action = 'run' | 'retry' | 'refund'
 class CheckError extends Error {}
 
@@ -49,7 +50,7 @@ export async function restoreCheckHold(wallet: Wallet, db: SQLExecutor) {
   } catch {
     // Keep an unrelated vault's renewal and settlement running. The check
     // must reload its saved stage and reserve the exact inputs before sending.
-    console.warn('Cannot restore Quicknet check reservations. Inspect the check in the operator console.')
+    console.warn('Cannot restore beacon check reservations. Inspect the check in the operator console.')
   }
 }
 
@@ -78,13 +79,17 @@ function rejectionDetail(value: CheckFunding['rejection']) {
   return { kind: value.kind, candidateTxid, position, observedAt, rayId }
 }
 
-async function inspect(wallet: Wallet, check: Check, saved: Saved | undefined, cutoff: number) {
+function checkView(check: Check, drand: Drand, status: string, saved?: Saved, txid?: string, fundedAt?: number) {
   const { address, amount, round } = check
-  const view = (status: string, txid?: string, fundedAt?: number) => ({
-    address, amount, round, status, txid, fundedAt, expiresAt: fundedAt && fundedAt + 900_000,
-    outpoint: saved && saved.id + ':0',
+  return { address, amount, round, ...(drand && { drand }), status, txid, fundedAt, expiresAt: fundedAt && fundedAt + 900_000,
+    outpoint: saved && status !== 'ready' ? saved.id + ':0' : undefined,
     revision: createHash('sha256').update(JSON.stringify([address, saved?.id, status])).digest('hex'),
-  })
+  }
+}
+
+async function inspect(wallet: Wallet, check: Check, drand: Drand, saved: Saved | undefined, cutoff: number) {
+  const { address, amount } = check
+  const view = (status: string, txid?: string, fundedAt?: number) => checkView(check, drand, status, saved, txid, fundedAt)
   if (!saved) return view('ready')
   const stage = JSON.parse(saved.stage) as CheckFunding
   const tx = Transaction.fromPSBT(base64.decode(stage.arkTx))
@@ -105,11 +110,13 @@ async function inspect(wallet: Wallet, check: Check, saved: Saved | undefined, c
 }
 
 export function createQuicknetRoutes(wallet: Wallet, db: SQLExecutor, work: AdminWork,
-  beacon: Pick<BeaconService, 'checkProvider' | 'checkCutoff'>) {
+  beacon: Pick<BeaconService, 'checkProvider' | 'checkCutoff'> & Partial<Pick<BeaconService, 'checkCutoffFor'>>) {
   const router = Router()
   let busy = false
-  async function run(action?: Action, revision?: string) {
+  async function run(selection: unknown, action?: Action, revision?: string) {
     if (!['mutinynet', 'regtest'].includes(wallet.network.name ?? '')) throw new CheckError('Only MutinyNet and regtest support this check.')
+    if (selection !== undefined && selection !== 'evmnet' && selection !== 'quicknet') throw new CheckError('Unsupported drand chain.')
+    const desired: Drand = selection === 'evmnet' || (selection === undefined && wallet.network.name === 'mutinynet') ? 'evmnet' : undefined
     const provider = observeKeeperSubmissions(beacon.checkProvider,
       (send, capture) => traceKeeperSubmit(operatorUrl, send, capture))
     const info = await provider.getInfo()
@@ -119,17 +126,25 @@ export function createQuicknetRoutes(wallet: Wallet, db: SQLExecutor, work: Admi
       indexer: wallet.indexerProvider, network: wallet.network })
     try {
       const recipient = ArkAddress.decode(await wallet.getAddress()).pkScript
-      const check = quicknetCheck(client, hex.encode(recipient))
+      const desiredCheck = quicknetCheck(client, hex.encode(recipient), desired)
       let saved = await load(db)
-      const read = () => inspect(wallet, check, saved, beacon.checkCutoff)
-      const current = await read()
+      let drand: Drand = saved ? (JSON.parse(saved.stage) as CheckFunding).drand : desired
+      if (drand !== undefined && drand !== 'evmnet') throw new CheckError('The saved check has an invalid drand chain.')
+      let check = drand === desired ? desiredCheck : quicknetCheck(client, hex.encode(recipient), drand)
+      const read = () => inspect(wallet, check, drand, saved, beacon.checkCutoffFor?.(drand) ?? beacon.checkCutoff)
+      let current = await read()
+      if (drand !== desired && ['verified', 'expired', 'refunded'].includes(current.status)) {
+        current = checkView(desiredCheck, desired, 'ready', saved)
+      }
       if (!action) return current
       if (current.revision !== revision) throw new CheckError('This check has changed. Refresh before confirming.')
       if (action === 'run') {
         if (!['ready', 'expired', 'refunded'].includes(current.status)) throw new CheckError('Finish the existing check first.')
         if (holds.has(wallet)) throw new CheckError('The previous check still has reserved inputs. Refresh its status.')
         try {
-          const stage = await prepare(wallet, client, check, recipient)
+          drand = desired
+          check = desiredCheck
+          const stage = { ...await prepare(wallet, client, check, recipient), ...(drand && { drand }) }
           const next = await db.get<Saved>(`INSERT INTO beacon_operator_check(slot,id,address,stage) VALUES (1,?,?,?)
             ON CONFLICT(slot) DO UPDATE SET id=excluded.id, address=excluded.address, stage=excluded.stage
             WHERE beacon_operator_check.id=? RETURNING id,address,stage`,
@@ -158,7 +173,7 @@ export function createQuicknetRoutes(wallet: Wallet, db: SQLExecutor, work: Admi
       try {
         await check.submit({ txid: id, vout: 0 }, action === 'refund' ? 'refund' : 'check')
       } catch (error) {
-        if (action !== 'refund') rejection = rejectedQuicknetCheck(error)
+        if (action !== 'refund' && drand === undefined) rejection = rejectedQuicknetCheck(error)
         if (!rejection) issue = action === 'refund' ? 'Refund not confirmed. Refresh to check the original output.'
           : 'The operator did not confirm the proof. Retry this check or refund the same 1,000 sats.'
       }
@@ -174,9 +189,9 @@ export function createQuicknetRoutes(wallet: Wallet, db: SQLExecutor, work: Admi
   }
 
   const endpoint = '/api/admin/quicknet'
-  router.get(endpoint, work.handle(async (_req, res) => {
+  router.get(endpoint, work.handle(async (req, res) => {
     res.set('Cache-Control', 'no-store')
-    try { res.json(await run()) }
+    try { res.json(await run(req.query.drand)) }
     catch (error) { res.status(503).json({ error: error instanceof CheckError ? error.message : 'Cannot verify the check status. Refresh shortly.' }) }
   }))
   router.post(endpoint, work.handle(async (req, res) => {
@@ -187,7 +202,7 @@ export function createQuicknetRoutes(wallet: Wallet, db: SQLExecutor, work: Admi
         Object.keys(req.body).length !== 2) { res.status(400).json({ error: 'Invalid check request.' }); return }
     if (busy) { res.status(409).json({ error: 'A check is already in progress.' }); return }
     busy = true
-    try { res.json(await run(action, revision)) }
+    try { res.json(await run(req.query.drand, action, revision)) }
     catch (error) {
       if (error instanceof CheckError) res.status(409).json({ error: error.message })
       else res.status(503).json({ error: 'Check incomplete. Refresh to recover the original funding before retrying.' })

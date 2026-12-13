@@ -10,11 +10,13 @@ import { auditProofHistory, poolAuditRegistry } from './pool-audit-history.mjs'
 
 const mutinynet = JSON.parse(readFileSync(new URL('../src/services/mutinynet.json', import.meta.url), 'utf8'))
 const { values } = parseArgs({
-  options: { regtest: { type: 'boolean' }, check: { type: 'string' }, archive: { type: 'string' } },
+  options: { regtest: { type: 'boolean' }, check: { type: 'string' }, archive: { type: 'string' }, drand: { type: 'string' } },
 })
 assert(!(values.regtest && values.archive !== undefined), '--archive requires the MutinyNet audit')
 const archivedPrimary = values.archive === undefined ? undefined : readArchivedPrimary(values.archive)
 const network = values.regtest ? 'regtest' : 'mutinynet'
+const drand = values.drand ?? (values.regtest ? 'quicknet' : 'evmnet')
+assert(['quicknet', 'evmnet'].includes(drand), '--drand must be quicknet or evmnet')
 let app = 'https://' + mutinynet.site
 let operator = mutinynet.operator
 if (values.regtest) {
@@ -51,8 +53,9 @@ async function withIndexer(run) {
 
 async function inspect(id, originalTicket) {
   const path = (id === 'primary' ? '' : '/lanes/' + id) + '/api/beacon'
-  let observedRejection
-  const result = details => ({ id, ...details, ...(observedRejection && { reportedProofRejection: observedRejection }) })
+  let observedRejection, poolDrand
+  const result = details => ({ id, ...details, ...(poolDrand && { drand: poolDrand }),
+    ...(observedRejection && { reportedProofRejection: observedRejection }) })
   for (let attempt = 0; attempt < 2; attempt++) {
     const [state, report] = await Promise.all([json(path).catch(() => undefined), json(path + '/activity').catch(() => undefined)])
     if (!state) return result({ failure: 'offline' })
@@ -63,6 +66,10 @@ async function inspect(id, originalTicket) {
     if (!values.regtest && id === 'primary' && descriptor.bootstrapTxid !== mutinynet.activations.primary) {
       return result({ failure: 'primary-changed' })
     }
+    if (descriptor.beacon?.drand !== undefined && descriptor.beacon.drand !== 'evmnet') return result({ failure: 'unexpected-drand' })
+    const claimedDrand = descriptor.beacon?.drand ?? 'quicknet'
+    if (poolDrand && claimedDrand !== poolDrand) return result({ failure: 'pool-drand-changed' })
+    poolDrand = claimedDrand
     const rejection = values.regtest ? undefined : reportedProofRejection(state)
     if (rejection) observedRejection = { ...observedRejection, ...rejection }
     if (!snapshot) {
@@ -87,9 +94,9 @@ async function inspect(id, originalTicket) {
 }
 
 async function registry() {
-  const response = await fetch(app + '/api/lanes?proofHistory=true')
+  const response = await fetch(app + '/api/lanes?proofHistory=true&drand=' + drand)
   if (!response.ok) throw new Error('Public pool registry unavailable')
-  return poolAuditRegistry(await response.json(), response.headers)
+  return poolAuditRegistry(await response.json(), response.headers, drand)
 }
 
 const initialRegistry = await registry()
@@ -100,14 +107,17 @@ const originalTicket = values.regtest ? undefined :
 const [rows, ticket, proofAt] = await Promise.all([
   Promise.all(lanes.map(id => inspect(id, originalTicket).catch(() => ({ id, failure: 'unavailable' })))),
   originalTicket,
-  values.check === undefined ? undefined : withIndexer(client => assertRecentQuicknetCheck(client, values.check)).catch(() => null),
+  values.check === undefined ? undefined : withIndexer(client => assertRecentQuicknetCheck(client, values.check, drand === 'evmnet' ? drand : undefined)).catch(() => null),
 ])
 const summary = summarizePoolReadiness(rows, Date.now(), values.regtest ? undefined : mutinynet.activations)
+const selected = new Set(rows.filter(row => row.drand === drand).map(row => row.id))
+const checkedIdle = summary.checkedIdle.filter(id => selected.has(id))
+const coverage = summary.coverage.map(game => ({ ...game, pools: game.pools.filter(id => selected.has(id)) }))
 const blockers = []
 const history = values.regtest ? undefined : auditProofHistory(initialRegistry, await registry().catch(() => undefined), proofAt)
 blockers.push(...(history?.blockers ?? []))
 const { indexed: primary, retired } = summary.pools.find(row => row.id === 'primary')
-if (!values.regtest) {
+if (!values.regtest && drand === 'quicknet') {
   if (ticket?.status === 'pending') blockers.push('original-settlement-pending')
   if (ticket?.descriptorSource === 'archive' && !blockers.includes('operator-history-unconfirmed')) {
     blockers.push('operator-history-unconfirmed')
@@ -123,13 +133,13 @@ if (!values.regtest) {
   }
   if (!retired && primary?.admissionPause !== 'recovery-only') blockers.push('recovery-hold-unconfirmed')
 }
-if (summary.reportingProofRejection.length || history?.rejected) blockers.push('operator-proof-rejection')
-if (summary.checkedIdle.length < 2) blockers.push('fewer-than-two-independent-checked-vaults')
-if (summary.coverage.some(item => !item.pools.length)) blockers.push('missing-game-coverage')
+if (summary.reportingProofRejection.some(id => selected.has(id)) || history?.rejected) blockers.push('operator-proof-rejection')
+if (checkedIdle.length < 2) blockers.push('fewer-than-two-independent-checked-vaults')
+if (coverage.some(item => !item.pools.length)) blockers.push('missing-game-coverage')
 if (proofAt === null || (proofAt !== undefined && Date.now() - proofAt > 900000)) blockers.push('invalid-or-stale-check')
 else if (!values.regtest && proofAt === undefined) blockers.push('recent-check-required')
-const report = { network, operator, observedAt: new Date().toISOString(), restartReady: !blockers.length,
+const report = { network, drand, operator, observedAt: new Date().toISOString(), restartReady: !blockers.length,
   blockers, proofHistory: history?.proofHistory, proofHistoryObservations: history?.proofHistoryObservations,
-  proofFundedAt: proofAt, originalTicket: ticket, ...summary }
+  proofFundedAt: proofAt, originalTicket: ticket, ...summary, checkedIdle, coverage }
 console.log(JSON.stringify(report, null, 2))
 if (blockers.length) process.exitCode = 2

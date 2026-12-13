@@ -2,7 +2,8 @@ import { arkade, type Wallet } from '@arkade-os/sdk'
 import { ownedPayoutScripts } from './payoutScripts'
 import { hex } from '@scure/base'
 import { isRecoveryOnlyVault } from 'arkade-coinflip'
-import { timeOfRound } from '@arkade-os/spellbook/quicknet'
+import { timeOfBeaconRound } from 'arkade-coinflip/beacon-market'
+import type { DrandChain } from './drandChain'
 import { TimeoutError, withTimeout } from '@/utils/withTimeout'
 import {
   beaconOrderContract, createBeaconReceiptReader, executeBeaconStep, MAX_BEACON_FUNDING_INPUTS, recoverBeaconReceipt, refundExpiredBeaconOrder, settlementDelayed, stageBeaconOrder, verifyFlipReceipt,
@@ -241,9 +242,9 @@ async function fundingClient(wallet: Wallet, descriptor: PoolGameDescriptor) {
     throw error
   }
 }
-export function drawProgress(round: number, now: number) {
-  if (settlementDelayed(round, now)) return 'Settlement delayed · ticket saved'
-  if (now >= timeOfRound(round) * 1000) return 'Waiting for settlement…'
+export function drawProgress(round: number, now: number, drand?: DrandChain) {
+  if (settlementDelayed(round, now, drand)) return 'Settlement delayed · ticket saved'
+  if (now >= timeOfBeaconRound(round, drand) * 1000) return 'Waiting for settlement…'
   return 'Awaiting draw ' + round.toLocaleString() + '…'
 }
 
@@ -312,6 +313,7 @@ async function assistUnadmitted(wallet: Wallet, descriptor: PoolGameDescriptor, 
 async function observeOrder(wallet: Wallet, client: arkade.Arkade, key: string, order: SavedOrder, raw: string,
   progress: (text: string) => void, signal: AbortSignal) {
   const { descriptor, stage } = order
+  const { drand } = descriptor.beacon
   const start = Date.now()
   const deadline = start + WAGER_OBSERVATION_MS
   const admitted = new AbortController()
@@ -328,7 +330,7 @@ async function observeOrder(wallet: Wallet, client: arkade.Arkade, key: string, 
       round = event.round
       admitted.abort()
       headTxid = event.headTxid
-      progress(event.phase === 'verifying' ? 'Verifying payout…' : drawProgress(event.round, Date.now()))
+      progress(event.phase === 'verifying' ? 'Verifying payout…' : drawProgress(event.round, Date.now(), drand))
     }, Math.min(RECEIPT_READ_TIMEOUT_MS, deadline - Date.now())).catch(error => {
       if (error instanceof TimeoutError) {
         throw new Error('The Arkade index is taking too long. Your wager is saved. Check again without paying twice.')
@@ -336,7 +338,7 @@ async function observeOrder(wallet: Wallet, client: arkade.Arkade, key: string, 
       throw error
     })
     if (receipt) {
-      if (receipt !== 'refunded' && (receipt.orderTxid !== stage.arkTxid || !verifyFlipReceipt(receipt))) {
+      if (receipt !== 'refunded' && (receipt.orderTxid !== stage.arkTxid || receipt.drand !== drand || !verifyFlipReceipt(receipt))) {
         throw new Error('The indexed draw could not be verified.')
       }
       if (localStorage.getItem(key) !== raw) throw new Error('The saved wager changed. Check the original receipt before continuing.')
@@ -348,8 +350,8 @@ async function observeOrder(wallet: Wallet, client: arkade.Arkade, key: string, 
     }
     // Let the player leave a stalled draw after trying settlement and rechecking the index.
     // Orders still awaiting admission keep polling through the unfilled-order refund window.
-    if (round !== undefined && assistedRound === round && settlementDelayed(round)) break
-    const roundAt = round === undefined ? undefined : timeOfRound(round) * 1000
+    if (round !== undefined && assistedRound === round && settlementDelayed(round, undefined, drand)) break
+    const roundAt = round === undefined ? undefined : timeOfBeaconRound(round, drand) * 1000
     if (shouldAssistQueue(lastAttempt, roundAt, Date.now())) {
       lastAttempt = Date.now()
       assistedRound = round
@@ -469,7 +471,7 @@ export async function checkSavedWager(wallet: Wallet, publish: (result: SavedWag
       }
       return 'pending'
     }
-    if (result !== 'refunded' && (result.orderTxid !== orderTxid || !verifyFlipReceipt(result))) {
+    if (result !== 'refunded' && (result.orderTxid !== orderTxid || result.drand !== descriptor.beacon.drand || !verifyFlipReceipt(result))) {
       throw new Error('The saved wager could not be verified.')
     }
     await verifySavedVault(wallet, client, descriptor)

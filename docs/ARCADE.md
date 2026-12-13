@@ -1,6 +1,6 @@
 # Beacon Arcade
 
-Arcade vaults accept six games through one Quicknet batch. The ticket fixes the game, selection, stake and payout destination before acceptance. A player can fund an order while the previous batch settles. The vault admits up to six orders, binds them to a future drand round and settles all six with the same verified signature.
+Arcade vaults accept six games through one drand batch. The ticket fixes the game, selection, stake and payout destination before acceptance. A player can fund an order while the previous batch settles. The vault admits up to six orders, binds them to a future drand round and settles all six with the same verified signature.
 
 If a draw has passed and the batch is still funded, the table shows **Waiting for settlement**. After 12 seconds it pauses new wagers and reports **Settlement delayed**. Your browser keeps checking for the verified payment even while it helps settle the draw. You can leave the game with the ticket saved. The Games page checks confirmed tickets automatically while it is visible. You can play in Practice meanwhile. Only unaccepted orders can be refunded after 45 seconds. An accepted ticket keeps its original round through retries and renewal.
 
@@ -18,7 +18,7 @@ Use **Find a receipt by transaction ID** to check an order without opening a wal
 
 ### Practice with live draws
 
-All six games can start before the pool responds. On each tap the browser fixes the selection and payout quote and shows the next Quicknet round according to its clock. A worker waits for that exact round, verifies its BLS signature against the pinned Quicknet key, and computes SHA-256 of the signature. The first byte modulo 64 selects the zero-based roll. Each possible roll has four corresponding byte values. Anyone playing the same round sees the same underlying roll. The numbered link beside a result opens that round's proof.
+All six games can start before the pool responds. On each tap the browser fixes the selection and payout quote and shows the next drand evmnet round according to its clock. A worker waits for that exact round, verifies its BLS signature against the pinned evmnet key, and computes SHA-256 of the signature. The first byte modulo 64 selects the zero-based roll. Each possible roll has four corresponding byte values. Anyone playing the same round sees the same underlying roll. The numbered link beside a result opens that round's proof.
 
 If verification fails, **Retry same draw** checks the original round. Dismiss the draw or change games to cancel it. A missing proof never produces an outcome. Practice uses no wallet, creates no funded receipt and contributes nothing to pool earnings or losses. Funded games apply the ticket and slot derivation below.
 
@@ -60,7 +60,7 @@ For each winning ticket, the gross payment includes the stake. At a 1% edge, 1,0
 A wager uses one fresh, asset-free Arkade output when it can cover the stake. If the wallet balance is split, funding starts with the largest eligible output and adds up to seven more. Funding must match the stake exactly or leave at least 330 sats of change for the wallet. **Max** uses the same funding rules and the vault limit. If signing is interrupted, **Resume pending wager** reuses the saved transaction with its original inputs and vault.
 
 ```text
-digest = SHA256(UTF8("coinflip/quicknet/v1") || proof || ticket || uint8(slot))
+digest = SHA256(UTF8("coinflip/evmnet/v1") || proof || ticket || uint8(slot))
 roll = digest[0] % 64
 gross = floor(stake * 64 * (10000 - edgeBps) / (10000 * winningRolls))
 exposure = max(stake, gross - stake)
@@ -83,13 +83,13 @@ This policy applies before the draw round is chosen. It leaves all unselected or
 
 The Arcade descriptor sets `beacon.games` to `2`. Each vault has its own control and share assets. Use its verified descriptor for receipt recovery, LP operations and Executor registration. Save the verified descriptor with the wallet backup to recover pending orders and past receipts.
 
-The 58-byte order packet retains its layout. Byte 36 is the game code in Arcade. Bytes 0–31 are the payout witness program, bytes 32–35 are the little-endian stake, bytes 37–41 are the little-endian Unix refund deadline and bytes 42–57 distinguish the ticket. Admission copies the exact ordered tickets into packet 36 and writes the little-endian round to packet 37. Settlement publishes the 48-byte Quicknet proof in packet 45. See [Beacon transactions and trust assumptions](BEACON.md).
+The 58-byte order packet retains its layout. Byte 36 is the game code in Arcade. Bytes 0–31 are the payout witness program, bytes 32–35 are the little-endian stake, bytes 37–41 are the little-endian Unix refund deadline and bytes 42–57 distinguish the ticket. Admission copies the exact ordered tickets into packet 36 and writes the little-endian round to packet 37. Settlement publishes the 64-byte evmnet proof (48 bytes for Quicknet) in packet 45. See [Beacon transactions and trust assumptions](BEACON.md).
 
-Arcade receipts include the committed code and six-bit roll. The SDK's `verifyFlipReceipt` checks the Quicknet signature, ticket code, roll, stake and computed payment. `recoverBeaconReceipt` also follows the admission checkpoints and renewal lineage and checks the actual indexed settlement outputs. A client can quote a ticket with `quoteBeaconBet(stakeSats, code, edgeBps)` and derive the largest single stake with `maxBeaconStake(navSats, maxStakeBps, code, edgeBps)`.
+Arcade receipts include the committed code and six-bit roll. The SDK's `verifyFlipReceipt` checks the selected chain’s signature, ticket code, roll, stake and computed payment. `recoverBeaconReceipt` also follows the admission checkpoints and renewal lineage and checks the actual indexed settlement outputs. A client can quote a ticket with `quoteBeaconBet(stakeSats, code, edgeBps)` and derive the largest single stake with `maxBeaconStake(navSats, maxStakeBps, code, edgeBps)`.
 
 `beaconStakeCapacity(navSats, maxStakeBps, code, edgeBps, stakeSats)` uses `fixedOddsEquityRange` and `minFixedOddsWins` from `@arkade-os/spellbook/odds` to explain those limits. Its equity range applies to a single ticket. Batch admission still checks the combined exposure and vault balance.
 
-The keeper and receipt reader use Spellbook’s `createQuicknetVerifier()`. A consumer remembers up to 32 successful Quicknet proofs in memory. An exact match on the round and signature saves another pairing calculation. Each receipt still needs its own ticket, randomness, result and payout checks. Indexed replay also checks the settlement transaction and renewal chain. Reloading starts with an empty cache.
+The keeper and receipt reader use Spellbook’s `createEvmnetVerifier()` or `createQuicknetVerifier()`. A consumer remembers up to 32 successful proofs per chain in memory. An exact match on the round and signature saves another pairing calculation. Each receipt still needs its own ticket, randomness, result and payout checks. Indexed replay also checks the settlement transaction and renewal chain. Reloading starts with an empty cache.
 
 The optional fourth argument to `recoverBeaconReceipt(client, descriptor, orderTxid, report)` receives `{ phase, round }` for indexed milestones. The `admitted` phase follows the ticket check against the funded batch. The `verifying` phase starts when the index shows a settlement. Callbacks can repeat across reads. Display an outcome only after the method returns a receipt. A return value of `undefined` means the result is still unknown. A return value of `'refunded'` means the stake was returned.
 
@@ -105,7 +105,7 @@ Opening this view checks three entries at a time using the saved vault descripto
 
 For applications checking several orders, `createBeaconReceiptReader(client, payoutScripts)` returns a function that accepts a descriptor and an order ID. The optional set of payout scripts contains hex-encoded output scripts. Calls on the same reader share concurrent requests through Spellbook’s `createTxidBatchReader`. Each response is matched by transaction ID. Later calls fetch fresh index data so pending orders and renewals can progress.
 
-A browser worker or Node application can use the same verifier without loading the wallet SDK or vault contracts. The `arkade-coinflip/beacon-receipt` entry point uses Spellbook's Quicknet verifier, ticket decoder and fixed-odds quotes for the Arcade v2 ticket layout and the `coinflip/quicknet/v1` draw domain.
+A browser worker or Node application can use the same verifier without loading the wallet SDK or vault contracts. The `arkade-coinflip/beacon-receipt` entry point uses the vault’s Spellbook verifier, ticket decoder and fixed-odds quotes for the Arcade v2 ticket layout and the `coinflip/evmnet/v1` draw domain. Receipts for earlier contracts omit `drand` and use `coinflip/quicknet/v1`. The two proof formats cannot be exchanged.
 
 ```ts
 import { verifyTableReceipt, type FlipReceipt } from 'arkade-coinflip/beacon-receipt'
@@ -139,7 +139,7 @@ The MutinyNet check uses the fixed operator at `https://mutinynet.arkade.sh` and
 
 While a draw is pending, anyone can see its ticket counts by game, stakes held, maximum gross payouts and maximum loss to the pool. The browser checks the committed batch against the public vault snapshot and uses the same limits as admission. For example, a 500-sat ticket paying up to 990 sats puts 490 sats of pool equity at risk. Admission reserves the larger of the stake and the possible net win, so that ticket uses 500 sats of the limit. A mismatch disables new play while saved wagers remain accessible.
 
-The browser independently checks the Quicknet signature for that round. A verified proof confirms the draw. Only an indexed settlement confirms payouts. If the keeper reports a failure for the current vault head and round, the pool shows the time of its latest failed attempt in UTC.
+The browser independently checks the selected chain’s signature for that round. A verified proof confirms the draw. Only an indexed settlement confirms payouts. If the keeper reports a failure for the current vault head and round, the pool shows the time of its latest failed attempt in UTC.
 
 Game profit or loss is settled stakes minus payouts. A winning player can put the pool in the red. Stakes awaiting settlement are shown separately. To check the current equity, start with opening equity, add gross deposits, subtract what withdrawing LPs received, then add signed game profit or loss. Fees stay in the pool and are already reflected in those cash flows. Adding them again would overstate equity.
 

@@ -8,18 +8,19 @@ function readIdentity(headers, name, pattern, length) {
   return value?.length === length && pattern.test(value) ? value : null
 }
 
-export function poolAuditRegistry(body, headers) {
+export function poolAuditRegistry(body, headers, expectedDrand) {
   const { lanes, proofHistory } = body ?? {}
   const validLanes = Array.isArray(lanes) && lanes.includes('primary') && new Set(lanes).size === lanes.length &&
     lanes.every(id => typeof id === 'string' && lanePattern.exec(id)?.[0] === id)
-  const { complete, rejectedBatches, lastRejectedAtMs } = proofHistory ?? {}
+  const { complete, rejectedBatches, lastRejectedAtMs, drand } = proofHistory ?? {}
   const validHistory = typeof complete === 'boolean' && nonnegative(rejectedBatches) && nonnegative(lastRejectedAtMs) &&
-    (rejectedBatches === 0 || lastRejectedAtMs > 0)
+    (rejectedBatches === 0 || lastRejectedAtMs > 0) && drand === expectedDrand &&
+    (drand === undefined || drand === 'evmnet' || drand === 'quicknet')
   return {
     lanes: validLanes ? lanes : null,
     build: readIdentity(headers, 'x-coinflip-build', buildPattern, 64),
     instance: readIdentity(headers, 'x-coinflip-instance', instancePattern, 36),
-    proofHistory: validHistory ? { complete, rejectedBatches, lastRejectedAtMs } : null,
+    proofHistory: validHistory ? { complete, rejectedBatches, lastRejectedAtMs, ...(drand && { drand }) } : null,
   }
 }
 
@@ -27,7 +28,7 @@ export function poolAuditRegistry(body, headers) {
 // The instance ID identifies the CoinFlip process. The operator needs separate evidence.
 export function auditProofHistory(initial, final, proofFundedAt) {
   const before = initial.proofHistory
-  const after = final?.proofHistory
+  const after = final?.proofHistory?.drand === before?.drand ? final?.proofHistory : null
   const sameRegistry = !!initial.lanes && !!final?.lanes &&
     initial.lanes.length === final.lanes.length && initial.lanes.every((lane, i) => lane === final.lanes[i]) &&
     !!initial.build && initial.build === final.build && !!initial.instance && initial.instance === final.instance

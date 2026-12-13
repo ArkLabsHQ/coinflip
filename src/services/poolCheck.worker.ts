@@ -21,6 +21,7 @@ async function verify(request: PoolCheckRequest): Promise<PoolCheckResult | Posi
         request.retiredBatch.round < 1 || request.retiredBatch.round > 0xffffffff)) ||
       (('admissionRecovery' in request || 'checkedAdmissionAfter' in request) &&
         (request.snapshot.phase !== 'idle' || descriptor.beacon.admissionProof !== 1)) ||
+      ('admissionRecovery' in request && request.admissionRecovery.drand !== descriptor.beacon.drand) ||
       ('checkedAdmissionAfter' in request && (!request.snapshot.readyForOperations ||
         !Number.isSafeInteger(request.checkedAdmissionAfter) || request.checkedAdmissionAfter <= 0)) ||
       ('activity' in request && request.activity.head !== request.snapshot.outpoint.txid)) return 'mismatch'
@@ -31,7 +32,10 @@ async function verify(request: PoolCheckRequest): Promise<PoolCheckResult | Posi
     arkade: { getInfo: async () => info }, indexer: provider.indexer,
   })
   try {
-    if ('receipt' in request) return await verifyIndexedBeaconReceipt(client, descriptor, request.receipt)
+    if ('receipt' in request) {
+      if (request.receipt.drand !== descriptor.beacon.drand) return 'mismatch'
+      return await verifyIndexedBeaconReceipt(client, descriptor, request.receipt)
+    }
     if ('retirement' in request) return { retirement: await readRetiredPoolActivity(client, descriptor) }
     if ('retiredBatch' in request) {
       let verifiedBatchTxids: string[] | undefined

@@ -1,4 +1,5 @@
 import { QUICKNET } from '@arkade-os/spellbook/quicknet-clock'
+import { EVMNET, timeOfRound } from '@arkade-os/spellbook/evmnet-clock'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { Wallet } from '@arkade-os/sdk'
 import { lookupBeaconReceipt, ReceiptLookupUnavailable } from './beaconReceiptLookup'
@@ -69,6 +70,21 @@ describe('pending receipt lookup', () => {
     expect(await lookupBeaconReceipt(orderTxid)).toEqual({
       status: 'pending', admission, timeline: { ...timeline, round: admission.round, drawAt: 1797074751 },
     })
+  })
+
+  it('uses the admitted evmnet chain for the schedule and proof record', async () => {
+    const drand = 'evmnet'
+    const proof = { version: 1, chainHash: EVMNET.chainHash, round: admission.round, signature: 'aa'.repeat(64) }
+    const fetch = vi.fn()
+      .mockResolvedValueOnce(Response.json({ status: 'pending', admission: { ...admission, drand },
+        timeline: { ...timeline, drand, drawProof: proof, drawAt: 1 } }))
+      .mockResolvedValueOnce(Response.json({ status: 'pending', admission,
+        timeline: { ...timeline, drand, drawProof: proof } }))
+    vi.stubGlobal('fetch', fetch)
+    const found = await lookupBeaconReceipt(orderTxid)
+    expect(found).toEqual({ status: 'pending', admission: { ...admission, drand },
+      timeline: { ...timeline, drand, round: admission.round, drawAt: timeOfRound(admission.round), drawProof: proof } })
+    await expect(lookupBeaconReceipt(orderTxid)).rejects.toThrow('Invalid wager timeline')
   })
 
   it.each([{ headTxid: 'wrong' }, { orderedAt: 0 }, { admittedAt: '100' }, { orderedAt: 1.5 }])(

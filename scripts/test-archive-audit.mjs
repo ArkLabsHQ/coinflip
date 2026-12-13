@@ -9,7 +9,7 @@ import { inspectLiveWager, originalWager, readArchivedPrimary } from './inspect-
 
 const policy = JSON.parse(readFileSync(new URL('../src/services/mutinynet.json', import.meta.url), 'utf8'))
 const descriptor = {
-  version: 1, network: 'mutinynet', operatorUrl: policy.operator, bootstrapTxid: policy.activations.primary,
+  version: 1, network: 'mutinynet', operatorUrl: policy.operator, bootstrapTxid: policy.historical[0],
   beacon: { games: 2 }, checkpointPsbts: ['first', 'second'],
 }
 

@@ -16,7 +16,7 @@
         </div>
         <p v-if="stale">The pool has moved since this receipt was checked. Find the receipt again to read the latest settlement status.</p>
         <p v-else-if="settlement?.issue === 'unsupported-proof'">The keeper reports that the operator rejected this proof. Your wager stays in the same round while settlement is pending. The keeper will retry settlement.</p>
-        <p v-else-if="settlement?.issue === 'proof-unavailable'">The keeper is retrying the Quicknet relays. Your wager stays in the same round.</p>
+        <p v-else-if="settlement?.issue === 'proof-unavailable'">The keeper is retrying the {{ chain }} relays. Your wager stays in the same round.</p>
         <p v-else-if="settlement?.delayed">Settlement is taking longer than expected. Your wager stays in the same round.</p>
         <p v-else-if="proof === 'verified'">Settlement is still pending.</p>
         <p v-if="issueAt">Last failed attempt · {{ issueAt.text }}</p>
@@ -27,28 +27,29 @@
 
 <script setup lang="ts">
 import { computed } from 'vue'
-import { QUICKNET, QUICKNET_RELAYS } from '@arkade-os/spellbook/quicknet-clock'
+import { drandLabel, drandProofUrl, type DrandChain } from '@/services/drandChain'
 import type { TableStatus } from '@/services/beaconMarket'
 
 const props = defineProps<{
-  timeline: { round: number; orderedAt: number | null; admittedAt: number | null; drawAt: number }
+  timeline: { round: number; orderedAt: number | null; admittedAt: number | null; drawAt: number; drand?: DrandChain }
   proof: 'scheduled' | 'checking' | 'verified' | 'unavailable'
   settlement?: Pick<NonNullable<TableStatus['draw']>, 'issue' | 'issueAt' | 'delayed'>
   stale?: boolean
 }>()
 const emit = defineEmits<{ retryProof: [] }>()
-const proofUrl = computed(() => `${QUICKNET_RELAYS[0]}/${QUICKNET.chainHash}/public/${props.timeline.round}`)
+const chain = computed(() => drandLabel(props.timeline.drand))
+const proofUrl = computed(() => drandProofUrl(props.timeline.round, props.timeline.drand))
 const roundFormat = new Intl.NumberFormat()
 const utc = new Intl.DateTimeFormat(undefined, {
   year: 'numeric', month: 'short', day: 'numeric',
   hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23', timeZone: 'UTC',
 })
-const proofLabels = {
-  scheduled: 'Waiting for the Quicknet draw',
-  checking: 'Checking Quicknet proof…',
-  verified: 'Quicknet proof verified',
-  unavailable: 'Quicknet proof unavailable',
-}
+const proofLabels = computed(() => ({
+  scheduled: `Waiting for the ${chain.value} draw`,
+  checking: `Checking ${chain.value} proof…`,
+  verified: `${chain.value} proof verified`,
+  unavailable: `${chain.value} proof unavailable`,
+}))
 function timestamp(seconds?: number | null) {
   if (!seconds || !Number.isSafeInteger(seconds) || seconds < 0) return
   const date = new Date(seconds * 1000)

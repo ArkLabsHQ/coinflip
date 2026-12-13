@@ -3,7 +3,7 @@ import { operatorUrl } from '../wallet.js'
 import { KeeperFinalizer } from './finalizer.js'
 import { readIndexedReceipt, type BeaconReceiptState } from './receipt.js'
 import { arkade, type Wallet } from '@arkade-os/sdk'
-import { QUICKNET, verifyStoredQuicknetProof, type QuicknetProofRecord } from '@arkade-os/spellbook/quicknet'
+import { beaconChainHash, verifyBeaconProofRecord, type BeaconProofRecord, type Drand } from './proof.js'
 import { assertRecentQuicknetCheck, type AdmissionRecovery } from 'arkade-coinflip/dist/quicknet-check.js'
 import { readPoolActivity, readRetiredPoolActivity } from 'arkade-coinflip/dist/pool-activity.js'
 import { isRecoveryOnlyVault, poolKeeperPriorityAt, poolRenewalSchedule, WATCH_REFRESH_MS, type PoolRenewalWatch, type PoolGameDescriptor, type PoolGameSnapshot } from 'arkade-coinflip'
@@ -26,7 +26,7 @@ export interface BeaconPublicState {
   recent: FlipReceipt[]
   status: 'unconfigured' | 'ready' | 'busy' | 'delayed' | 'unavailable' | 'paused'
   admissionPause?: 'unsupported-proof' | 'recovery-only' | 'keeper-delayed'
-  drawProof?: QuicknetProofRecord
+  drawProof?: BeaconProofRecord
   renewalWatch?: PoolRenewalWatch
   settlementIssue?: BeaconSettlementAttempt['issue']
   settlementIssueAt?: number
@@ -71,8 +71,8 @@ export class BeaconService {
   private readonly startedAt = Date.now()
   private lastProgressAt = 0
   private drawAtMs?: number
-  private verifiedDraw?: { txid: string; record: QuicknetProofRecord }
-  private admissionHold?: { id: string; held: boolean; dirty: boolean; retryWrite?: boolean; since: number; rejectedAt?: number; recovery?: AdmissionRecovery; failed?: RejectedBatch; retryAt?: number; inspectedHead?: string }
+  private verifiedDraw?: { txid: string; record: BeaconProofRecord }
+  private admissionHold?: { id: string; held: boolean; dirty: boolean; retryWrite?: boolean; since: number; rejectedAt?: number; recovery?: AdmissionRecovery; failed?: RejectedBatch; retryAt?: number; inspectedHead?: string; drand?: Drand }
   private lastAttempt?: BeaconSettlementAttempt & { observedAt: number }
   private ledger?: { head: string; result: ReturnType<typeof readPoolActivity> }
   private retiredLedger?: { descriptor: string; retryAt: number; result: ReturnType<typeof readRetiredPoolActivity> }
@@ -140,9 +140,9 @@ export class BeaconService {
   }
 
   // Share only the signature checked by the keeper for this funded output. Never expose a raw storage row.
-  private drawProof(txid: string, round: number) {
+  private drawProof(txid: string, round: number, drand?: Drand) {
     const draw = this.verifiedDraw
-    return draw && draw.txid === txid && draw.record.round === round ? draw.record : undefined
+    return draw && draw.txid === txid && draw.record.round === round && draw.record.chainHash === beaconChainHash(drand) ? draw.record : undefined
   }
 
   private async admissionPause(descriptor: PoolGameDescriptor): Promise<BeaconPublicState['admissionPause']> {
@@ -150,8 +150,9 @@ export class BeaconService {
     if (this.admissionHold?.id !== id) {
       try {
         const saved = await this.receipts.admissionHold?.(id)
+        if (saved?.recovery && saved.recovery.drand !== descriptor.beacon.drand) throw new Error('Stored admission proof belongs to a different drand chain')
         if (this.admissionHold?.id !== id) this.admissionHold = {
-          id, held: saved?.held ?? false, failed: saved?.failed, recovery: saved?.recovery,
+          id, drand: descriptor.beacon.drand, held: saved?.held ?? false, failed: saved?.failed, recovery: saved?.recovery,
           rejectedAt: saved?.rejectedAt, dirty: false,
           since: saved?.rejectedAt === undefined ? Date.now() : this.startedAt,
         }
@@ -165,12 +166,13 @@ export class BeaconService {
     if (!this.stopped && Date.now() - this.lastProgressAt >= 8000) return 'keeper-delayed'
   }
 
-  private rejectProof(id: string, batch?: RejectedBatch) {
-    const since = this.proofGate?.reject(id, !!batch) ?? Date.now()
+  private rejectProof(descriptor: PoolGameDescriptor, batch?: RejectedBatch) {
+    const { controlAssetId: id, beacon: { drand } } = descriptor
+    const since = this.proofGate?.reject(id, !!batch, drand) ?? Date.now()
     const prior = this.admissionHold
     const failed = batch && prior?.id === id && prior.failed?.round === batch.round ? prior.failed : batch
     this.view = undefined
-    this.admissionHold = { id, held: true, failed, rejectedAt: batch ? undefined : since, dirty: true, since }
+    this.admissionHold = { id, held: true, failed, rejectedAt: batch ? undefined : since, dirty: true, since, drand }
     this.persistHold(this.admissionHold)
   }
 
@@ -192,9 +194,11 @@ export class BeaconService {
 
   get checkProvider() { return this.finalizer?.provider ?? this.wallet.arkProvider }
 
-  get checkCutoff() {
-    const hold = this.admissionHold
-    return Math.max(this.proofGate?.status().lastRejectedAtMs ?? 0, hold?.held ? hold.since : 0, hold?.rejectedAt ?? 0)
+  get checkCutoff() { return this.checkCutoffFor(undefined) }
+
+  checkCutoffFor(drand?: Drand) {
+    const hold = this.admissionHold?.drand === drand ? this.admissionHold : undefined
+    return Math.max(this.proofGate?.cutoff(drand) ?? 0, hold?.held ? hold.since : 0, hold?.rejectedAt ?? 0)
   }
 
   async resumeAdmissions(outpoint: string): Promise<boolean> {
@@ -202,22 +206,23 @@ export class BeaconService {
     const hold = this.admissionHold
     if (descriptor?.beacon.admissionProof !== 1 || admissionPause !== 'unsupported-proof' ||
         !hold?.held || hold.dirty || hold.failed || hold.id !== descriptor.controlAssetId || !this.receipts.setAdmissionHeld) return false
-    const fundedAt = await assertRecentQuicknetCheck(await this.connect(), outpoint)
+    const drand = descriptor.beacon.drand
+    const fundedAt = await assertRecentQuicknetCheck(await this.connect(), outpoint, drand)
     const current = await this.state(true)
     if (current.status !== 'paused' || !current.snapshot?.readyForOperations ||
-        current.descriptor?.controlAssetId !== hold.id || await this.pool.activeRenewal() ||
+        current.descriptor?.controlAssetId !== hold.id || current.descriptor.beacon.drand !== drand || await this.pool.activeRenewal() ||
         this.admissionHold !== hold || !Number.isSafeInteger(fundedAt) || fundedAt <= Math.max(hold.since, hold.rejectedAt ?? 0) ||
-        (this.proofGate && !this.proofGate.accepts(fundedAt))) return false
+        (this.proofGate && !this.proofGate.accepts(fundedAt, drand))) return false
 
     // Keep funding paused during the write. A concurrent rejection must record its own hold.
     hold.dirty = true
     try {
-      const recovery = { outpoint, rejectedAt: hold.rejectedAt ?? hold.since, fundedAt, resumedAt: Date.now() }
+      const recovery = { outpoint, rejectedAt: hold.rejectedAt ?? hold.since, fundedAt, resumedAt: Date.now(), ...(drand && { drand }) }
       if (fundedAt > recovery.resumedAt || recovery.resumedAt - fundedAt > 15 * 60_000) return false
       await this.receipts.setAdmissionHeld(hold.id, false, undefined, recovery)
       if (this.admissionHold !== hold) return false
-      if (this.proofGate && !this.proofGate.accepts(fundedAt)) {
-        this.rejectProof(hold.id)
+      if (this.proofGate && !this.proofGate.accepts(fundedAt, drand)) {
+        this.rejectProof(descriptor)
         return false
       }
       hold.held = false
@@ -256,9 +261,9 @@ export class BeaconService {
           snapshot.outpoint.txid === latest.txid && snapshot.outpoint.vout === latest.vout ? latest.outcome : undefined
         const settlementIssue = outcome === 'unsupported-proof' || outcome === 'proof-unavailable' ? outcome : undefined
         const status = snapshot.phase === 'idle' ? admissionPause ? 'paused' : 'ready'
-          : settlementIssue === 'unsupported-proof' || (snapshot.batch && settlementDelayed(snapshot.batch.round)) ? 'delayed' : 'busy'
+          : settlementIssue === 'unsupported-proof' || (snapshot.batch && settlementDelayed(snapshot.batch.round, undefined, descriptor.beacon.drand)) ? 'delayed' : 'busy'
         const drawProof = snapshot.phase === 'funded' && snapshot.batch && snapshot.outpoint.vout === 0
-          ? this.drawProof(snapshot.outpoint.txid, snapshot.batch.round) : undefined
+          ? this.drawProof(snapshot.outpoint.txid, snapshot.batch.round, descriptor.beacon.drand) : undefined
         return { status, descriptor, snapshot, recent, drawProof, settlementIssue, admissionPause,
           ...this.admissionEvidence(descriptor),
           rejectedSettlement: outcome ? attempt?.rejectedSettlement : undefined,
@@ -341,7 +346,7 @@ export class BeaconService {
   private async recoverReceipt(orderTxid: string): Promise<BeaconReceiptState> {
     const descriptor = await this.descriptor()
     if (!descriptor) return { status: 'pending' }
-    return readIndexedReceipt(await this.connect('guest'), descriptor, orderTxid, (id, round) => this.drawProof(id, round))
+    return readIndexedReceipt(await this.connect('guest'), descriptor, orderTxid, (id, round) => this.drawProof(id, round, descriptor.beacon.drand))
   }
 
   private async renewalBusy(observer?: AbortSignal): Promise<boolean> {
@@ -410,7 +415,7 @@ export class BeaconService {
     hold.dirty = true
     try {
       if (await this.receipts.clearReplayedAdmission(hold.id, rejectedAt) && this.admissionHold === hold) {
-        this.admissionHold = { id: hold.id, held: false, dirty: false, since: Date.now() }
+        this.admissionHold = { id: hold.id, held: false, dirty: false, since: Date.now(), drand: descriptor.beacon.drand }
         this.view = undefined
       }
     } finally { hold.dirty = false }
@@ -443,8 +448,8 @@ export class BeaconService {
       }
       return
     }
-    this.admissionHold = { id: hold.id, held: recoveryOnly, dirty: false, since: Date.now() }
-    this.proofGate?.recovered(hold.id)
+    this.admissionHold = { id: hold.id, held: recoveryOnly, dirty: false, since: Date.now(), drand: descriptor.beacon.drand }
+    this.proofGate?.recovered(hold.id, descriptor.beacon.drand)
     this.view = undefined
   }
 
@@ -502,13 +507,13 @@ export class BeaconService {
         retries: this.retries,
         onAdmissionProof: outcome => {
           if (!this.closed && outcome === 'rejected' && descriptor.beacon.admissionProof === 1) {
-            this.rejectProof(descriptor.controlAssetId)
+            this.rejectProof(descriptor)
           }
         },
         proofStore: this.receipts.proofStore,
         onDrawProof: ({ txid, vout, round, signature }) => {
-          if (vout !== 0 || this.drawProof(txid, round)) return
-          this.verifiedDraw = { txid, record: { version: 1, chainHash: QUICKNET.chainHash, round, signature } }
+          if (vout !== 0 || this.drawProof(txid, round, descriptor.beacon.drand)) return
+          this.verifiedDraw = { txid, record: { version: 1, chainHash: beaconChainHash(descriptor.beacon.drand), round, signature } }
           this.view = undefined
         },
         onSettlement: attempt => {
@@ -516,7 +521,7 @@ export class BeaconService {
           const observedAt = Math.floor(Date.now() / 1000)
           this.lastAttempt = { ...attempt, observedAt }
           if (attempt.outcome === 'unsupported-proof') {
-            this.rejectProof(descriptor.controlAssetId, { txid: attempt.txid, round: attempt.round })
+            this.rejectProof(descriptor, { txid: attempt.txid, round: attempt.round })
           }
           this.view = undefined
           const write = this.receipts.recordSettlementAttempt?.(attempt, observedAt)
@@ -558,7 +563,7 @@ export class BeaconService {
   }
 
   // A verified, persisted signature is useful after a restart. It says nothing about payment.
-  async proofRecovery(snapshot: PoolGameSnapshot | null) {
+  async proofRecovery(snapshot: PoolGameSnapshot | null, drand?: Drand) {
     if (snapshot?.phase !== 'funded' || !snapshot.batch) return
     const { round } = snapshot.batch
     const store = this.receipts.proofStore
@@ -566,7 +571,7 @@ export class BeaconService {
     try {
       const record = await store.load(round)
       if (record === undefined) return 'missing'
-      return verifyStoredQuicknetProof(round, record) ? 'saved' : 'invalid'
+      return verifyBeaconProofRecord(round, record, drand) ? 'saved' : 'invalid'
     } catch { return 'unavailable' }
   }
 

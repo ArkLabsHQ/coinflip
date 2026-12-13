@@ -1,5 +1,6 @@
 import { reactive } from 'vue'
 import { QUICKNET } from '@arkade-os/spellbook/quicknet-clock'
+import { EVMNET } from '@arkade-os/spellbook/evmnet-clock'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 const round = 34757129
@@ -11,8 +12,8 @@ class ProofWorker {
   postMessage = vi.fn()
   terminate = vi.fn()
   constructor() { ProofWorker.instances.push(this) }
-  reply(requested = round, value = randomness) {
-    this.onmessage?.({ data: { round: requested, verified: true, randomness: value } })
+  reply(requested = round, value = randomness, drand?: 'evmnet') {
+    this.onmessage?.({ data: { round: requested, verified: true, randomness: value, drand } })
   }
 }
 
@@ -23,7 +24,7 @@ beforeEach(() => {
 })
 afterEach(() => vi.unstubAllGlobals())
 
-describe('Quicknet proofs in a tab', () => {
+describe('drand proofs in a tab', () => {
   it('sends a plain record to the worker without claimed results or reactive proxies', async () => {
     const { requestRoundProof } = await import('./roundProof')
     const record = { version: 1 as const, chainHash: QUICKNET.chainHash, round, signature: 'aa'.repeat(48) }
@@ -50,6 +51,31 @@ describe('Quicknet proofs in a tab', () => {
     worker.reply()
     expect(worker.terminate).toHaveBeenCalledOnce()
     expect(done).toHaveBeenCalledExactlyOnceWith(randomness)
+  })
+
+  it('uses a separate cache entry and worker for each beacon at the same round', async () => {
+    const { requestRoundProof } = await import('./roundProof')
+    const quicknet = { version: 1 as const, chainHash: QUICKNET.chainHash, round, signature: 'aa'.repeat(48) }
+    const evmnet = { version: 1 as const, chainHash: EVMNET.chainHash, round, signature: 'bb'.repeat(64) }
+    requestRoundProof(round, vi.fn(), quicknet)
+    ProofWorker.instances[0].reply()
+    const wrongChain = vi.fn()
+    requestRoundProof(round, wrongChain, quicknet, 'evmnet')
+    expect(ProofWorker.instances[1].postMessage).toHaveBeenCalledExactlyOnceWith({ round, drand: 'evmnet' })
+    ProofWorker.instances[1].reply()
+    expect(wrongChain).toHaveBeenCalledExactlyOnceWith(undefined)
+    const done = vi.fn()
+    const answer = 'ab'.repeat(32)
+    requestRoundProof(round, done, evmnet, 'evmnet')
+    expect(ProofWorker.instances[2].postMessage).toHaveBeenCalledExactlyOnceWith({ round, drand: 'evmnet', proofRecord: evmnet })
+    ProofWorker.instances[2].reply(round, answer, 'evmnet')
+    expect(done).toHaveBeenCalledExactlyOnceWith(answer)
+    const fromCache = vi.fn()
+    requestRoundProof(round, fromCache, undefined, 'evmnet')
+    requestRoundProof(round, fromCache)
+    await Promise.resolve()
+    expect(fromCache.mock.calls).toEqual([[answer], [randomness]])
+    expect(ProofWorker.instances).toHaveLength(3)
   })
 
   it('delivers an exact cached round asynchronously and permits cancellation before delivery', async () => {

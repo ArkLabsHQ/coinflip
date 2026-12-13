@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createApp, nextTick, shallowReactive } from 'vue'
-import { QUICKNET, timeOfRound } from '@arkade-os/spellbook/quicknet'
+import { EVMNET, timeOfRound } from '@arkade-os/spellbook/evmnet-clock'
 import { verifyTableReceipt } from 'arkade-coinflip/beacon-receipt'
 import type { CheckedPlays, ReceiptCheck } from '@/services/recentPlays.worker'
 import { createMemoryHistory, createRouter } from 'vue-router'
@@ -166,7 +166,8 @@ describe('Beacon casino', () => {
     requestProof.mockReturnValueOnce(vi.fn())
     const before = Date.now()
     await table.submit('Roll dice')
-    const [round, failed] = requestProof.mock.calls[0]
+    const [round, failed, , drand] = requestProof.mock.calls[0]
+    expect(drand).toBe('evmnet')
     expect(timeOfRound(round) * 1000).toBeGreaterThan(before)
     expect(table.view.querySelector('[data-practice-round]')?.getAttribute('data-practice-round')).toBe(String(round))
     expect(table.text()).not.toContain('Rolled ')
@@ -179,7 +180,7 @@ describe('Beacon casino', () => {
     expect(requestProof.mock.calls[1][0]).toBe(round)
     expect(table.text()).toContain('Rolled 49')
     const proof = table.view.querySelector<HTMLAnchorElement>('[data-practice-verified]')
-    expect(proof?.href).toBe('https://api.drand.sh/' + QUICKNET.chainHash + '/public/' + round)
+    expect(proof?.href).toBe('https://api.drand.sh/' + EVMNET.chainHash + '/public/' + round)
     expect(table.view.querySelector('[data-practice-round]')).toBeNull()
     expect(table.view.querySelector('.casino-receipts details')).toBeNull()
     expect(api.playTable).not.toHaveBeenCalled()

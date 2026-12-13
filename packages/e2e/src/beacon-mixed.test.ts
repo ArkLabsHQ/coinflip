@@ -22,7 +22,8 @@ import {
   type PoolBootstrapJournal, type PoolRenewalReceipt,
 } from 'arkade-coinflip/dist/pool-game-vault'
 import { waitForIndexedResult, waitForVaultHead } from './test-helpers/await-beacon-index'
-import { createTestWallet, fundWallet, nextRegistrationWindow, regtest, sleep } from './helpers'
+import { delayRegistrationThroughBatchStart } from './delayed-registration'
+import { createTestWallet, fundWallet, regtest, sleep } from './helpers'
 
 const freshRound = () => futureRound(Math.floor(Date.now() / 1000), 6)
 const ownerScript = (payout: Uint8Array) => '5120' + hex.encode(payout)
@@ -203,38 +204,24 @@ it('commits LP deposits and withdrawals with wagers, leaves rejected requests re
       const perform = adapter.renew.bind(adapter)
       const renew = jest.spyOn(adapter, 'renew')
       const supervisor = new PoolService(repo, adapter)
+      let registration: ReturnType<typeof delayRegistrationThroughBatchStart> | undefined
       try {
         await expect(supervisor.maintain(async () => true)).rejects.toThrow(/deadline/)
         expect(await repo.activeRenewal()).toBeUndefined()
         expect(reserve).not.toHaveBeenCalled()
         expect(renew).not.toHaveBeenCalled()
         expect((await head(funded.coin)).state).toEqual(funded.state)
-        // Lose the first observer after arkd accepts a real vault renewal.
-        // Its delayed acknowledgement cannot update SQLite on its own.
-        const provider = founder.arkProvider, register = provider.registerIntent.bind(provider)
-        const deadline = new AbortController()
-        let deliver!: () => void, acceptedId: string | undefined
-        const delayed = new Promise<void>(resolve => { deliver = resolve })
-        const submitted = jest.spyOn(provider, 'registerIntent').mockImplementationOnce(async intent => {
-          await nextRegistrationWindow()
-          acceptedId = await register(intent)
-          deadline.abort(new Error('Vault registration reply delayed'))
-          await delayed
-          return acceptedId
-        })
+        registration = delayRegistrationThroughBatchStart(founder.arkProvider, 'Vault registration reply delayed')
+        const { signal: timedOut } = registration
         renew.mockImplementationOnce((policy, persistence, sponsor, signal, reservation) =>
-          perform(policy, persistence, sponsor, AbortSignal.any([signal!, deadline.signal]), reservation))
-        try {
-          await expect(supervisor.maintain(async () => true)).rejects.toThrow('Vault registration reply delayed')
-          const unknown = await repo.activeRenewal()
-          expect(unknown?.status).toBe('unknown')
-          expect(JSON.parse(unknown!.renewal_journal_json!).registrationAttempted).toBe(true)
-          expect(JSON.parse(unknown!.renewal_journal_json!).intentId).toBeUndefined()
-          expect(acceptedId).toBeTruthy()
-          await expect(supervisor.maintain(async () => true)).rejects.toThrow('registration result is unknown')
-          expect(submitted).toHaveBeenCalledTimes(1)
-        } finally { deliver() }
-        await submitted.mock.results[0].value
+          perform(policy, persistence, sponsor, AbortSignal.any([signal!, timedOut]), reservation))
+        await expect(supervisor.maintain(async () => true)).rejects.toThrow('Vault registration reply delayed')
+        const unknown = await repo.activeRenewal()
+        expect(unknown?.status).toBe('unknown')
+        expect(JSON.parse(unknown!.renewal_journal_json!).registrationAttempted).toBe(true)
+        expect(JSON.parse(unknown!.renewal_journal_json!).intentId).toBeUndefined()
+        await expect(supervisor.maintain(async () => true)).rejects.toThrow('registration result is unknown')
+        const acceptedId = await registration.deliverAfterBatchStart()
         expect(JSON.parse((await repo.activeRenewal())!.renewal_journal_json!).intentId).toBeUndefined()
         // Keep one physical scan in flight beyond its deadline. Do not
         // deliver it until the second scan has verified the real successor.
@@ -270,9 +257,12 @@ it('commits LP deposits and withdrawals with wagers, leaves rejected requests re
           await Promise.all(delayedRead.mock.results.map(call => call.value))
           delayedRead.mockRestore()
         }
-        expect(submitted).toHaveBeenCalledTimes(1)
-        submitted.mockRestore()
-      } finally { release() }
+        expect(registration.submitted).toHaveBeenCalledTimes(1)
+        expect(registration.subscription).toHaveBeenCalledTimes(1)
+      } finally {
+        registration?.close()
+        release()
+      }
       await Promise.all(discovery.mock.results.map(call => call.value))
       expect(discovery).toHaveBeenCalledTimes(2)
       expect(reserve).toHaveBeenCalledTimes(1)

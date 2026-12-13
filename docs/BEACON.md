@@ -419,6 +419,8 @@ The inspected arkd implementation attaches its own forwarded transaction to a re
 
 If you have the operator's private JSON export from `enclave log --json`,
 run the comparison locally. Use a single export covering the audit interval.
+The signer request comparison reports whether the non-tree Ark input fields match independently of map ordering. It checks the ordered TapTree leaf versions and scripts separately from their encoded depths. Missing evidence or an unrecognized tree encoding gives a null result. These diagnostics cannot establish equal tree shapes or identify the serving signer. A byte difference still fails the exact request check.
+
 Keep raw logs and signer requests on the operator's machine. Limit the input
 to 10,000 entries and 8 MiB.
 
@@ -523,7 +525,9 @@ An incomplete index leaves the receipt pending and the signed order in the walle
 
 ## Renewal and operation
 
-For a local vault or wallet renewal, CoinFlip subscribes to batch events and saves the signed registration attempt before sending it. The worker stops waiting for a registration reply or event after two minutes, or earlier on cancellation. Closing an unresponsive subscription cannot block the next inspection. An unresolved registration keeps the inputs reserved. Inspect the index for the exact successor before considering any other action.
+Before registering a vault or wallet renewal, CoinFlip waits up to eight seconds for the operator’s event subscription acknowledgement. It saves the signed registration attempt before sending it. The worker stops waiting for a registration reply or event after two minutes, or earlier on cancellation. Closing an unresponsive subscription cannot block the next inspection. An unresolved registration keeps the inputs reserved. Inspect the index for the exact successor before considering any other action.
+
+A batch can start before its registration reply arrives. If the observer stops early, CoinFlip retains the live subscription for up to 15 seconds, capped by the original two-minute deadline and the signed intent expiry. Another interruption cannot extend this deadline. Only the same reservation, request, provider and topics can reuse the connection. Receiving an event cannot sign or release funds. A retry must still arrive within the operator’s confirmation window. A full two-minute timeout can leave no time to resume. See the [batch-start model](../spec/tla/README.md#retaining-the-batch-start-during-registration).
 
 If the delayed response arrives while the wallet is still open, recovery can use its ID for the same reservation, signed proof and registration message. The keeper retries automatically. Wallet recovery requires an explicit retry. The response alone cannot update a journal or sign. A restart loses a response that has not been saved. An expired registration cannot start another signing session. Keep the saved records for reconciliation. The [renewal model and tests](../spec/tla/README.md#renewal-after-a-delayed-operator-response) describe what can still prevent progress.
 

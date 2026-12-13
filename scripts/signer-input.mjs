@@ -16,7 +16,32 @@ export function describeSpend(tx) {
   const [[control, script]] = tapLeafScript
   const path = [witnessUtxo.amount.toString(), hex.encode(witnessUtxo.script), hex.encode(script),
     control.version, hex.encode(control.internalKey), ...control.merklePath.map(node => hex.encode(node))]
-  return { txid: tx.id, spends: hex.encode(txid), spendPathSha256: hash(JSON.stringify(path)) }
+  return { ...arkFields(tx.getInput(0)), txid: tx.id, spends: hex.encode(txid), spendPathSha256: hash(JSON.stringify(path)) }
+}
+
+// The settlement's Ark extension fields use type 0xde. Compare key/value
+// pairs independently of PSBT map ordering, keeping tree shape separate.
+function arkFields(input) {
+  const values = [], trees = []
+  for (const [{ type, key }, value] of input.unknown ?? []) {
+    if (type !== 0xde) continue
+    const name = hex.encode(key)
+    if (name === '74617074726565') trees.push(value)
+    else values.push(name + ':' + hash(value))
+  }
+  const fields = { arkFieldsSha256: hash(JSON.stringify(values.sort())) }
+  if (trees.length !== 1 || !trees[0].length) return fields
+  const tree = trees[0], leaves = [], depths = []
+  // Only short scripts have a one-byte CompactSize length. Leave an
+  // unfamiliar encoding unclassified instead of guessing at its contents.
+  for (let at = 0; at < tree.length;) {
+    const size = tree[at + 2]
+    if (size === undefined || size >= 253 || at + 3 + size > tree.length || tree[at] > 128) return fields
+    depths.push(tree[at])
+    leaves.push(hash(tree.subarray(at + 1, at + 3 + size)))
+    at += 3 + size
+  }
+  return { ...fields, treeLeavesSha256: hash(JSON.stringify(leaves)), treeDepthsSha256: hash(JSON.stringify(depths)) }
 }
 
 function requireReconstruction(expected) {
@@ -31,7 +56,9 @@ function inspect(raw, expected) {
   const bytes = base64.decode(raw)
   const spend = describeSpend(Transaction.fromPSBT(bytes))
   const sha256 = hash(bytes)
+  const same = field => digest(expected[field]) && digest(spend[field]) ? expected[field] === spend[field] : null
   return {
+    sameArkFields: same('arkFieldsSha256'), sameTreeLeaves: same('treeLeavesSha256'), sameTreeDepths: same('treeDepthsSha256'),
     sha256, sameBytes: sha256 === expected.observed, sameTxid: spend.txid === expected.txid,
     sameSource: spend.spends === expected.spends, sameSpendPath: spend.spendPathSha256 === expected.spendPathSha256,
   }

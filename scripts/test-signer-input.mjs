@@ -40,6 +40,37 @@ const audit = { network: 'mutinynet', originalTicket: {
 const request = { arkTx: base64.encode(ark.toPSBT()), checkpointTxs: [base64.encode(checkpoint.toPSBT())],
   vtxos: [{ txid: source, expiresAt: String(expiry) }] }
 
+test('separates input map order, Ark context, ordered leaf scripts and depth bytes', () => {
+  function sample({ reverse = false, previous = 8, tweak = 9, depth = 1, leaf = 81, truncated = false } = {}) {
+    const field = (name, value) => [{ type: 0xde, key: new TextEncoder().encode(name) }, Uint8Array.from(value)]
+    const fields = [field('prevarktx', [previous]), field('arkadetweak', [tweak]),
+      field('taptree', truncated ? [1, 192, 3] : [depth, 192, 1, leaf, 1, 192, 1, 82])]
+    const tx = Transaction.fromPSBT(ark.toPSBT(), { allowUnknown: true })
+    tx.updateInput(0, { unknown: reverse ? fields.reverse() : fields })
+    return tx
+  }
+  const baseline = structuredClone(audit)
+  baseline.originalTicket.rejection.submission.ark = evidence(sample())
+  const compare = options => compareSignerRequest(baseline, { ...request, arkTx: base64.encode(sample(options).toPSBT()) })
+  const reordered = compare({ reverse: true })
+  assert.equal(reordered.ark.sameArkFields, true)
+  assert.equal(reordered.ark.sameTreeLeaves, true)
+  assert.equal(reordered.ark.sameTreeDepths, true)
+  for (const change of [{ previous: 7 }, { tweak: 6 }]) {
+    const result = compare(change)
+    assert.equal(result.ark.sameSpendPath, true)
+    assert.equal(result.ark.sameArkFields, false)
+    assert.equal(result.matchesAudit, false)
+  }
+  const reshaped = compare({ depth: 2 })
+  assert.equal(reshaped.ark.sameTreeDepths, false)
+  assert.equal(reshaped.ark.sameTreeLeaves, true)
+  assert.equal(reshaped.matchesAudit, false)
+  assert.equal(compare({ leaf: 83 }).ark.sameTreeLeaves, false)
+  assert.equal(compare({ truncated: true }).ark.sameTreeLeaves, null)
+  assert.equal(compareSignerRequest(audit, request).ark.sameTreeLeaves, null)
+})
+
 test('compares one complete signer message without emitting raw PSBTs', () => {
   const result = compareSignerRequest(audit, request)
   assert.equal(result.matchesAudit, true)

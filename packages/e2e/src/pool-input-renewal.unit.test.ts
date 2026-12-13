@@ -1,4 +1,5 @@
 import { DefaultVtxo, SettlementEventType, type SettlementEvent, SingleKey, Transaction, type NormalizedExtendedVirtualCoin, type VtxoReservation, type Wallet } from '@arkade-os/sdk'
+import { openRenewalTransport, recoveredRenewalIntent } from 'arkade-coinflip/dist/pool-renewal-transport'
 import { hex } from '@scure/base'
 import { renewPoolInputs, restorePoolInputRenewalHolds, type PoolInputRenewalJournal,
   type PoolInputRenewalPersistence, type PoolInputRenewalPlan } from 'arkade-coinflip/dist/pool-input-renewal'
@@ -67,7 +68,7 @@ async function fixture() {
     indexerProvider: { getVtxos: async () => ({ vtxos: [source] }) },
     arkProvider: {
       registerIntent,
-      getEventStream: async function* () {},
+      getEventStream: async function* () { yield { type: SettlementEventType.StreamStarted, id: 'listening' } },
     },
   } as unknown as Wallet
   const plan = { inputs: [source], address, outputSats: 9_985n, maximumFeeSats: 15n }
@@ -201,7 +202,7 @@ it('never waits for stream cleanup to return after registration failed', async (
   let open!: () => void
   const block = new Promise<void>(resolve => { open = resolve })
   const close = jest.fn(async () => { await block; return { done: true as const, value: undefined } })
-  const stream = (async function* () { await block })()
+  const stream = (async function* () { yield { type: SettlementEventType.StreamStarted, id: 'ready' } as SettlementEvent; await block })()
   Object.assign(stream, { return: close })
   jest.spyOn(wallet.arkProvider, 'getEventStream').mockReturnValue(stream)
   registerIntent.mockRejectedValueOnce(new Error('Operator refused'))
@@ -221,7 +222,8 @@ it.each([0, 1])('stops waiting on a silent event stream after %i events without 
   let unblock!: () => void
   const stalled = new Promise<void>(resolve => { unblock = resolve })
   const stream = (async function* () {
-    if (count) yield { type: SettlementEventType.StreamStarted, id: '' } as SettlementEvent
+    if (count) yield { type: SettlementEventType.StreamStarted, id: 'connected' } as SettlementEvent
+    else setImmediate(() => stop.abort(new Error('Event deadline')))
     await stalled
   })()
   const close = jest.spyOn(stream, 'return')
@@ -234,11 +236,67 @@ it.each([0, 1])('stops waiting on a silent event stream after %i events without 
   const reservation = reserve(outpoints)
   try {
     await expect(within(renewPoolInputs(wallet, persistence, { plan, reservation, signal: stop.signal }))).rejects.toThrow('Event deadline')
-    expect((await persistence.load())?.intentId).toBe('accepted-intent')
-    expect(reservation.release).not.toHaveBeenCalled()
+    expect((await persistence.load())?.intentId).toBe(count ? 'accepted-intent' : undefined)
+    expect((await persistence.load())?.registrationAttempted).toBe(!!count)
+    expect(reservation.release).toHaveBeenCalledTimes(count ? 0 : 1)
     expect(close).toHaveBeenCalledTimes(1)
-    expect(register).toHaveBeenCalledTimes(1)
+    expect(register).toHaveBeenCalledTimes(count)
   } finally { unblock() }
+})
+
+it.each(['ended', 'premature'] as const)('leaves registration retryable when the event stream is %s', async mode => {
+  const { wallet, plan, registerIntent } = await fixture()
+  const persistence = pendingRegistration()
+  jest.spyOn(wallet.arkProvider, 'getEventStream').mockImplementationOnce(async function* () {
+    if (mode === 'premature') yield { type: SettlementEventType.BatchStarted, id: 'foreign', batchExpiry: 1n, intentIdHashes: [] }
+  })
+  await expect(renewPoolInputs(wallet, persistence, { plan })).rejects.toThrow('did not confirm')
+  expect((await persistence.load())?.registrationAttempted).toBe(false)
+  expect(registerIntent).not.toHaveBeenCalled()
+  await expect(renewPoolInputs(wallet, persistence)).rejects.toThrow('Unexpected registration')
+  expect(registerIntent).toHaveBeenCalledTimes(1)
+})
+
+it.each([false, true])('hands off the same start through interrupted persistence, expired=%s', async expired => {
+  const { wallet, plan } = await fixture()
+  const hold = {}, journal = { ...await prepare(wallet, plan), registrationAttempted: true }
+  const provider = wallet.arkProvider
+  const stop = new AbortController()
+  let delivered!: (id: string) => void
+  const reply = new Promise<string>(resolve => { delivered = resolve })
+  const register = jest.spyOn(provider, 'registerIntent').mockImplementationOnce(async () => {
+    stop.abort(new Error('Stopped'))
+    return reply
+  })
+  const streams = jest.spyOn(provider, 'getEventStream').mockImplementationOnce(async function* () {
+    yield { type: SettlementEventType.StreamStarted, id: 'first' }
+    yield { type: SettlementEventType.BatchStarted, id: 'saved', batchExpiry: 42n, intentIdHashes: [] }
+  })
+  jest.useFakeTimers()
+  try {
+    const first = openRenewalTransport(provider, ['scope'], hold, journal, stop.signal)
+    await first.ready()
+    await expect(first.register(journal)).rejects.toThrow('Stopped')
+    first.close()
+    delivered('accepted')
+    await jest.advanceTimersByTimeAsync(5000)
+    expect(recoveredRenewalIntent(hold, journal)).toBe('accepted')
+    const foreign = openRenewalTransport(provider, ['different'], hold, journal)
+    foreign.close()
+    const second = openRenewalTransport(provider, ['scope'], hold, journal)
+    expect(streams).toHaveBeenCalledTimes(2)
+    second.close()
+    await jest.advanceTimersByTimeAsync(expired ? 10_001 : 9000)
+    const saved = { ...journal, intentId: 'accepted' }
+    const last = openRenewalTransport(provider, ['scope'], hold, saved)
+    try {
+      last.checkJoin(saved)
+      expect(streams).toHaveBeenCalledTimes(expired ? 3 : 2)
+      expect((await last.events.next()).value?.id).toBe(expired ? 'listening' : 'saved')
+      expect(register).toHaveBeenCalledTimes(1)
+    } finally { last.close() }
+    expect(jest.getTimerCount()).toBe(0)
+  } finally { jest.useRealTimers() }
 })
 
 it('will not send after cancellation during the write of the registration marker', async () => {

@@ -1025,16 +1025,17 @@ export async function renewPool(wallet: Wallet, descriptor: PoolGameDescriptor, 
         return signed
       } }
     const topics = [...journal.message.cosigners_public_keys, ...draft.inputs.map(input => `${input.txid}:${input.vout}`)]
-    const transport = openRenewalTransport(wallet.arkProvider, topics, options.signal)
+    const transport = openRenewalTransport(wallet.arkProvider, topics, hold, journal, options.signal)
     const { controller: abortController, events: primedStream } = transport
     try {
       if (!journal.intentId) {
         if (!recovered) {
+          await transport.ready()
           abortController.signal.throwIfAborted()
           journal = { ...journal, registrationAttempted: true }
           await persistence.save(journal)
         }
-        const intentId = recovered ?? await transport.register(hold, journal)
+        const intentId = recovered ?? await transport.register(journal)
         journal = { ...journal, intentId, status: 'registered' }
         await persistence.save(journal)
       }

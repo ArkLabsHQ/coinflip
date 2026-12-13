@@ -198,17 +198,18 @@ export async function renewPoolInputs(wallet: Wallet, persistence: PoolInputRene
     const inputs = stored.some(input => !input) ? [] : await withIndexedState(indexer, stored as NormalizedExtendedVirtualCoin[])
     if (!inputs.length || inputs.some(input => isVtxoSpent(input) || input.isUnrolled)) throw new Error('Wallet renewal inputs are unavailable; reconcile the exact saved intent')
     const topics = [...journal.message.cosigners_public_keys, ...journal.sources.map(key)]
-    const transport = openRenewalTransport(wallet.arkProvider, topics, options.signal)
+    const transport = openRenewalTransport(wallet.arkProvider, topics, hold, journal, options.signal)
     const { controller, events: primed } = transport
     try {
       if (!journal.intentId) {
         if (!recovered) {
+          await transport.ready()
           controller.signal.throwIfAborted()
           journal = { ...journal, registrationAttempted: true }
           await persistence.save(journal)
           mayHaveRegistered = true
         }
-        const intentId = recovered ?? await transport.register(hold, journal)
+        const intentId = recovered ?? await transport.register(journal)
         journal = { ...journal, intentId }
         await persistence.save(journal)
       }

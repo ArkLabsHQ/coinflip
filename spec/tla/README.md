@@ -698,3 +698,25 @@ node <tla-model>/scripts/tla.mjs check spec/tla/WalletRecoveryRead --coverage
 node <tla-model>/scripts/tla.mjs trace spec/tla/WalletRecoveryRead --cfg WalletRecoveryRead_Generation.cfg
 node <tla-model>/scripts/tla.mjs sim spec/tla/WalletRecoveryRead --cfg WalletRecoveryRead_Sim.cfg --num 20000 --depth 100 --seed 34757129
 ```
+
+## Retaining the batch start during registration
+
+`RenewalStart.tla` models a single registration, a live event connection and successive exclusive observers. Both event orders matter. An accepted intent can be selected before the registration call returns its ID. Closing the connection on early cancellation used to lose that selection. The operator does not replay it on a fresh connection.
+
+```mermaid
+stateDiagram-v2
+  [*] --> Opening
+  Opening --> Listening: StreamStarted
+  Listening --> Waiting: save attempt then send once
+  Waiting --> Parked: observer stops before join
+  Parked --> Parked: receive start or ID without signing
+  Parked --> Waiting: same request and exclusive owner
+  Parked --> Closed: handoff window elapsed
+  Waiting --> Joined: persist ID and observe matching start
+```
+
+The implementation is in `packages/lib/src/pool-renewal-transport.ts`, called by `renewPool` and `renewPoolInputs`. The real streams in `beacon-mixed.test.ts` and `beacon-input-renewal.test.ts` deliver the matching start while the RPC reply is deliberately withheld. The unit tests cover an absent readiness event, interrupted adoption and expiration without extending the original deadline. Durable replay filters starts by the hash of the intent ID before passing them to the SDK.
+
+`CanJoin` means eventually joining or reaching the handoff deadline. While that deadline is not reached, progress assumes a working subscription, eventual ID and start delivery, a scheduled owner and successful persistence. Confirmation also requires the owner to reach arkd within its actual confirmation window. The model abstracts the RPC and stream down to one matching start, bounded handoffs, the availability of the saved ID and fair actions. A stopped process, late confirmation, connection loss, journal failure, signature checks and final settlement are outside this property. Closing the handoff never releases funds.
+
+The nine variants remove subscription readiness, stream retention, exact matching, event delivery, acknowledgement, adoption, bounded lifetime, one-time registration or passive receipt. A lost-start trace is `Ready → Register → Cancel → Publish → Reply`. Without retention the connection has already closed and the start is lost.

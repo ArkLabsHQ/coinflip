@@ -10,7 +10,8 @@ import { bootstrapPool, readPoolState, type PoolBootstrapJournal } from 'arkade-
 import { readPoolInputRenewalReceipt, renewPoolInputs, restorePoolInputRenewalHolds, type PoolInputRenewalJournal, type PoolInputRenewalPersistence } from 'arkade-coinflip/dist/pool-input-renewal'
 import type { PoolRenewalSessionJournal } from 'arkade-coinflip/dist/pool-renewal-session'
 import type { PoolBatchReplayJournal } from 'arkade-coinflip/dist/pool-batch-replay'
-import { createTestWallet, fundWallet, nextRegistrationWindow, regtest, sleep } from './helpers'
+import { delayRegistrationThroughBatchStart } from './delayed-registration'
+import { createTestWallet, fundWallet, regtest, sleep } from './helpers'
 
 const { ark: ARK, prefix, project } = regtest
 it('renews real wallet-owned shares without issuance and returns its sponsor as separate spendable bitcoin', async () => {
@@ -94,33 +95,20 @@ it('renews real wallet-owned shares without issuance and returns its sponsor as 
     await wallet.dispose(); wallets.splice(wallets.indexOf(wallet), 1)
     wallet = await createTestWallet(identity); wallets.push(wallet)
     await waitCoin(wallet, coin => coin.txid === member.txid && coin.vout === member.vout)
-    // arkd accepts the real intent, but its response arrives only after the
-    // worker has timed out. The same wallet may adopt that exact response.
-    const provider = wallet.arkProvider, register = provider.registerIntent.bind(provider)
-    const timeout = new AbortController()
-    let deliver!: () => void, acceptedId: string | undefined
-    const delayed = new Promise<void>(resolve => { deliver = resolve })
-    const submitted = jest.spyOn(provider, 'registerIntent').mockImplementationOnce(async intent => {
-      await nextRegistrationWindow()
-      acceptedId = await register(intent)
-      timeout.abort(new Error('Registration reply delayed'))
-      await delayed
-      return acceptedId
-    })
+    const registration = delayRegistrationThroughBatchStart(wallet.arkProvider, 'Registration reply delayed')
     try {
-      await expect(renewPoolInputs(wallet, persistence, { signal: timeout.signal })).rejects.toThrow('Registration reply delayed')
-      expect(acceptedId).toBeTruthy()
+      await expect(renewPoolInputs(wallet, persistence, { signal: registration.signal })).rejects.toThrow('Registration reply delayed')
       expect((await persistence.load())!.registrationAttempted).toBe(true)
       expect((await persistence.load())!.intentId).toBeUndefined()
       expect(() => wallet.reserveVtxos(points)).toThrow()
       await expect(renewPoolInputs(wallet, persistence)).rejects.toThrow('registration is unknown')
-      expect(submitted).toHaveBeenCalledTimes(1)
-    } finally { deliver() }
-    await submitted.mock.results[0].value
-    expect((await persistence.load())!.intentId).toBeUndefined()
-    await expect(renewPoolInputs(wallet, persistence)).rejects.toThrow('Lost aggregate nonce journal acknowledgement')
-    expect(submitted).toHaveBeenCalledTimes(1)
-    expect((await persistence.load())!.intentId).toBe(acceptedId)
+      const acceptedId = await registration.deliverAfterBatchStart()
+      expect((await persistence.load())!.intentId).toBeUndefined()
+      await expect(renewPoolInputs(wallet, persistence)).rejects.toThrow('Lost aggregate nonce journal acknowledgement')
+      expect(registration.submitted).toHaveBeenCalledTimes(1)
+      expect(registration.subscription).toHaveBeenCalledTimes(1)
+      expect((await persistence.load())!.intentId).toBe(acceptedId)
+    } finally { registration.close() }
     const registeredId = (await persistence.load())!.intentId, savedNonces = Object.values(load<PoolRenewalSessionJournal>('session.json')!.nonces).map(value => value.publicNonce)
     expect(registeredId).toBeTruthy()
     await wallet.dispose(); wallets.splice(wallets.indexOf(wallet), 1)

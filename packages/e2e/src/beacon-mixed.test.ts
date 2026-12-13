@@ -8,7 +8,7 @@ import {
   verifyFlipReceipt,
 } from 'arkade-coinflip/dist/beacon-vault'
 import {
-  liquidityOrderContract, readLiquidityOrder, refundLiquidityOrder, stageLiquidityOrder,
+  liquidityOrderContract, readLiquidityOrder, recoverLiquidityOutcome, refundLiquidityOrder, stageLiquidityOrder,
 } from 'arkade-coinflip/dist/liquidity-input.js'
 import { readPoolActivity } from 'arkade-coinflip/dist/pool-activity'
 import {
@@ -138,6 +138,10 @@ it('commits LP deposits and withdrawals with wagers, leaves rejected requests re
     if (!refundTxid) throw new Error('Missing expired liquidity refund')
     expect(await vtxo(refundTxid, 0)).toMatchObject({ value: bad.coin.value, script: ownerScript(bad.order.payout) })
     expect((await head(funded.coin)).state).toEqual(funded.state)
+    expect(await recoverLiquidityOutcome(keeper, descriptor, badId)).toMatchObject({ txid: refundTxid, refunded: true })
+    expect(await recoverLiquidityOutcome(keeper, descriptor, depositId)).toMatchObject({
+      txid: admission.txid, refunded: false, memberSats: memberChange, memberShares: quote.mintedShares,
+    })
 
     let active = funded
     if (process.env.BEACON_TEST_RENEWAL === '1') {
@@ -207,6 +211,7 @@ it('commits LP deposits and withdrawals with wagers, leaves rejected requests re
     expect(applied.action).toBe('liquidity')
     const lpOnly = await head({ txid: applied.txid!, vout: 0 })
     expect(lpOnly.state.phase).toBe('idle')
+    expect(await recoverLiquidityOutcome(keeper, descriptor, single)).toMatchObject({ txid: applied.txid, refunded: false })
     expect(lpOnly.state.navSats).toBe(final.state.navSats + 2_500n)
 
     // Only the LP input fails. The next tick must still admit the player on the same head.
@@ -236,6 +241,9 @@ it('commits LP deposits and withdrawals with wagers, leaves rejected requests re
     expect(back.script).toBe(ownerScript(pendingWithdrawal.order.payout))
     expect(back.assets).toEqual(paid.assets)
     expect(back.value).toBe(paid.value)
+    expect(await recoverLiquidityOutcome(keeper, descriptor, queued)).toMatchObject({
+      txid: returned.txid, refunded: true, memberSats: BigInt(paid.value), memberShares: quote.mintedShares - burn,
+    })
   } finally {
     for (const client of clients) client.dispose()
     for (const wallet of wallets) await wallet.dispose()

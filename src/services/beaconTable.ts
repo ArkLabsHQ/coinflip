@@ -1,4 +1,5 @@
-import { arkade, ArkAddress, DefaultContractHandler, DelegateContractHandler, ExecutorContractHandler, type Wallet } from '@arkade-os/sdk'
+import { arkade, type Wallet } from '@arkade-os/sdk'
+import { ownedPayoutScripts } from './payoutScripts'
 import { hex } from '@scure/base'
 import { isRecoveryOnlyVault } from 'arkade-coinflip'
 import { timeOfRound } from '@arkade-os/spellbook/quicknet'
@@ -12,7 +13,7 @@ import {
   type PoolBootstrapStage, type PoolGameDescriptor,
 } from 'arkade-coinflip/dist/pool-game-vault.js'
 import {
-  depositVaultLiquidity, pendingVaultLiquidity, recoverVaultLiquidity, vaultLiquidityCoins, withdrawVaultLiquidity, type ShareLotOutpoint,
+  checkVaultLiquidity, depositVaultLiquidity, pendingVaultLiquidity, queueVaultLiquidity, savedLiquidityOrder, recoverVaultLiquidity, vaultLiquidityCoins, withdrawVaultLiquidity, type ShareLotOutpoint,
 } from './beaconLiquidity'
 import { nextReceiptCheckMs, scanBeaconQueue, scanBeaconRefund, shouldAssistQueue } from './beaconQueue'
 import { readWagerHistory, rememberWager, wagerHistoryKey } from './wagerHistory'
@@ -29,6 +30,7 @@ const WAGER_OBSERVATION_MS = 75_000
 const prefix = 'coinflip:beacon-order:v1:'
 const active = new Set<string>()
 const table = new WeakMap<Wallet, PoolGameDescriptor>()
+const liquidityPolicy = new WeakMap<Wallet, Pick<TableStatus, 'supply' | 'admissionPause' | 'available'>>()
 async function orderKey(wallet: Wallet) {
   const base = prefix + wallet.network.name + ':' + hex.encode(await wallet.identity.xOnlyPublicKey())
   return poolId === 'primary' ? base : base + ':lane:' + poolId
@@ -138,7 +140,10 @@ export async function readTable(wallet?: Wallet): Promise<TableStatus> {
     }
     writeVaultCache(`${entry}:${descriptor.controlAssetId}`, raw)
   } finally { client.dispose() }
-  return projectTable(state, snapshot, { pending, shareLots, liquidityPending, direct, funding })
+  const status = projectTable(state, snapshot, { pending, shareLots, liquidityPending, direct, funding })
+  liquidityPolicy.set(wallet, status)
+  if (liquidityPending) status.liquidityOrder = await savedLiquidityOrder(wallet, descriptor)
+  return status
 }
 
 function journalLock(key: string) {
@@ -175,7 +180,8 @@ async function fundingClient(wallet: Wallet, descriptor: PoolGameDescriptor) {
     if (!state.snapshot || !state.descriptor || !acceptsDeployment(state.descriptor, poolId) ||
         state.descriptor.controlAssetId !== descriptor.controlAssetId ||
         state.descriptor.bootstrapTxid !== descriptor.bootstrapTxid || state.descriptor.operatorUrl !== descriptor.operatorUrl ||
-        state.descriptor.network !== descriptor.network || state.descriptor.beacon.admissionProof !== descriptor.beacon.admissionProof) {
+        state.descriptor.network !== descriptor.network || state.descriptor.beacon.admissionProof !== descriptor.beacon.admissionProof ||
+        state.descriptor.beacon.atomicLiquidity !== descriptor.beacon.atomicLiquidity) {
       throw new Error('Pool changed. Refresh before funding.')
     }
     if (state.rejectedBatch || state.admissionPause || state.status === 'paused' || state.status === 'delayed' || state.status === 'unavailable') {
@@ -432,26 +438,6 @@ export async function checkSavedWager(wallet: Wallet, publish: (result: SavedWag
     throw error
   } finally { client?.dispose() }
 }
-async function ownedPayoutScripts(wallet: Wallet) {
-  const scripts = new Set([wallet.defaultContractScript, hex.encode(ArkAddress.decode(await wallet.getAddress()).pkScript)])
-  const pubKey = hex.encode(await wallet.identity.xOnlyPublicKey())
-  const manager = await wallet.getContractManager()
-  const contracts = await manager.getContracts({ type: ['default', 'delegate', 'executor'] })
-  for (const { type, params } of contracts) {
-    try {
-      if (type === 'executor') {
-        if (params.template === 'renewal' && params.owner?.slice(2) === pubKey) {
-          scripts.add(hex.encode(ExecutorContractHandler.createScript(params).pkScript))
-        }
-      } else if (params.pubKey === pubKey && (type === 'default' || type === 'delegate')) {
-        const handler = type === 'default' ? DefaultContractHandler : DelegateContractHandler
-        scripts.add(hex.encode(handler.createScript(params).pkScript))
-      }
-    } catch { /* Skip local contract records that cannot be reconstructed. */ }
-  }
-  return scripts
-}
-
 function receiptVaultResolver(wallet: Wallet, client: arkade.Arkade, key: string, localOnly: boolean) {
   const archive = key + ':vault:'
   const current = table.get(wallet)
@@ -531,11 +517,31 @@ async function liquidity<T>(wallet: Wallet, action: (client: arkade.Arkade, desc
 }
 export async function depositTable(wallet: Wallet, sats: number, minimum?: bigint) {
   const descriptor = selected(wallet), client = await fundingClient(wallet, descriptor)
-  try { return await depositVaultLiquidity(wallet, client, descriptor, BigInt(sats), minimum) }
+  try {
+    if (descriptor.beacon.atomicLiquidity !== 1) return await depositVaultLiquidity(wallet, client, descriptor, BigInt(sats), minimum)
+    if (!liquidityPolicy.get(wallet)?.available || minimum === undefined) throw new Error('Refresh your deposit quote before funding.')
+    return await queueVaultLiquidity(wallet, client, descriptor, 'deposit', BigInt(sats), minimum)
+  } finally { client.dispose() }
+}
+export async function withdrawTable(wallet: Wallet, shares: bigint, minimum: bigint, shareLot: ShareLotOutpoint) {
+  const descriptor = selected(wallet), policy = liquidityPolicy.get(wallet)
+  if (descriptor.beacon.atomicLiquidity !== 1 || policy?.admissionPause || shares === policy?.supply) {
+    return liquidity(wallet, (client, d) => withdrawVaultLiquidity(wallet, client, d, shares, minimum, shareLot))
+  }
+  if (!policy?.available) throw new Error('Refresh your withdrawal quote before funding.')
+  const client = await fundingClient(wallet, descriptor)
+  try { return await queueVaultLiquidity(wallet, client, descriptor, 'withdraw', shares, minimum, shareLot) }
   finally { client.dispose() }
 }
-export function withdrawTable(wallet: Wallet, shares: bigint, minimum: bigint, shareLot: ShareLotOutpoint) {
-  return liquidity(wallet, (client, d) => withdrawVaultLiquidity(wallet, client, d, shares, minimum, shareLot))
+export async function checkLiquidity(wallet: Wallet) {
+  const descriptor = selected(wallet), controller = new AbortController()
+  const check = async () => {
+    const client = await connect(wallet)
+    try { return await checkVaultLiquidity(wallet, client, descriptor, controller.signal) }
+    finally { client.dispose() }
+  }
+  try { return await withTimeout(check(), RECEIPT_READ_TIMEOUT_MS, 'Checking liquidity') }
+  finally { controller.abort() }
 }
 export function resumeLiquidity(wallet: Wallet) {
   return liquidity(wallet, (client, d) => recoverVaultLiquidity(wallet, client, d))

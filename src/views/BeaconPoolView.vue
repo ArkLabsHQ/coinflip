@@ -50,21 +50,49 @@
 
       <section class="casino-panel casino-controls" :aria-labelledby="showActions ? 'pool-action-heading' : undefined">
         <div v-if="showActions" class="casino-panel-heading">
-          <h2 id="pool-action-heading">{{ poolNotice ? 'Pool transfer' : 'Manage shares' }}</h2>
-          <div v-if="!poolNotice" class="casino-toggle" role="group" aria-label="Pool action">
+          <h2 id="pool-action-heading">{{ poolNotice || liquidityOrder ? 'Pool transfer' : 'Manage shares' }}</h2>
+          <div v-if="!poolNotice && !liquidityOrder" class="casino-toggle" role="group" aria-label="Pool action">
             <button type="button" :aria-pressed="!withdrawing" :disabled="pending || renewing || !!status?.admissionPause" @click="setAction(false)">Deposit</button>
             <button type="button" :aria-pressed="withdrawing" :disabled="pending || renewing" @click="setAction(true)">Withdraw</button>
           </div>
         </div>
 
-        <div v-if="status?.liquidityPending" class="casino-recovery">
+        <div v-if="liquidityOrder" class="casino-recovery">
+          <div role="status">
+            <p><strong>{{ transferLabel }}</strong></p>
+            <p v-if="liquidityOrder.cashRelease">Collect the withdrawal sats into your spendable balance.</p>
+            <p v-else-if="!liquidityOrder.confirmed">Check the saved request to finish funding it.</p>
+            <p v-else-if="!remainingSeconds">If the request is still open, you can return the funds to your wallet.</p>
+            <p v-else>The pool can fill this request while your wallet is offline. Your minimum still applies.</p>
+          </div>
+          <p v-if="liquidityOrder.confirmed && remainingSeconds && !liquidityOrder.cashRelease" class="casino-muted">
+            {{ remainingSeconds }}s left to fill
+          </p>
+          <dl v-if="!liquidityOrder.cashRelease" class="casino-quote">
+            <div>
+              <dt>{{ liquidityOrder.kind === 'deposit' ? 'Deposit' : 'Shares to redeem' }}</dt>
+              <dd>{{ transferAmount(liquidityOrder.amount, liquidityOrder.kind === 'withdraw') }}</dd>
+            </div>
+            <div>
+              <dt>Minimum return</dt>
+              <dd>{{ transferAmount(liquidityOrder.minimum, liquidityOrder.kind === 'deposit') }}</dd>
+            </div>
+          </dl>
+          <button type="button" class="casino-secondary" :disabled="pending || !!checkingTransfer || !wallet" @click="recover">
+            {{ pending ? progress || 'Checking…' : transferAction }}
+          </button>
+          <button type="button" class="casino-text-button" @click="copy(liquidityOrder.orderTxid, 'Request transaction ID')">
+            Copy request ID
+          </button>
+        </div>
+        <div v-else-if="transferPending" class="casino-recovery">
           <p>A pool transfer still needs to finish.</p>
           <button type="button" class="casino-secondary" :disabled="pending || !wallet" @click="recover">
             {{ pending ? progress || 'Recovering…' : 'Resume pool transfer' }}
           </button>
         </div>
 
-        <form v-if="!poolNotice" class="casino-form" @submit.prevent="submit">
+        <form v-if="!poolNotice && !liquidityOrder" class="casino-form" @submit.prevent="submit">
           <div v-if="withdrawing && readyLots.length" class="casino-stack">
             <label for="pool-share-lot">Share lot</label>
             <select id="pool-share-lot" v-model="selectedLotKey" class="casino-share-lot" :disabled="pending || renewing">
@@ -96,16 +124,18 @@
 
         <WalletRenewal v-if="wallet" :wallet="wallet" :minimum-sats="withdrawing ? 330 : (depositAmount ?? 0) + 330"
           :share-asset-id="status?.shareAssetId || undefined" :renew-shares="renewShares" :needed="!poolNotice && (needsRenewal || !!renewShares)"
-          :disabled="pending || !!status?.pending || !!status?.liquidityPending" @busy="renewing = $event" @renewed="afterRenewal" />
+          :disabled="pending || !!status?.pending || transferPending" @busy="renewing = $event" @renewed="afterRenewal" />
         <p v-if="actionError" class="casino-message is-error" role="alert">{{ actionError }}</p>
         <p v-else-if="!poolNotice && status?.settlementDelayed" class="casino-message" role="status">{{ status.reason }}</p>
-        <p v-else-if="!poolNotice && status?.busy" class="casino-message" role="status">A batch is settling. Transfers reopen once the pool is ready.</p>
+        <p v-else-if="!poolNotice && status?.busy && !liquidityOrder" class="casino-message" role="status">
+          {{ canQueue ? 'You can queue a transfer while the current batch settles.' : 'A batch is settling. Transfers reopen once the pool is ready.' }}
+        </p>
         <p v-else-if="!poolNotice && status?.admissionPause" class="casino-message" role="status">
           New wagers and deposits are paused. You can still withdraw shares when the pool is ready.
         </p>
         <p v-else-if="!poolNotice && status?.reason" class="casino-message" role="status">{{ status.reason }}</p>
         <a v-if="!poolNotice && recoveryReview" class="casino-link" :href="poolLink(recoveryReview.id, '/pool')">Review {{ recoveryReview.id === 'primary' ? 'Main' : recoveryReview.id }} pool →</a>
-        <p v-if="!poolNotice" class="casino-muted casino-form-note">{{ withdrawing ? 'Share value changes with the pool’s results.' : 'Shares gain value when the pool wins and can lose value when players win.' }}</p>
+        <p v-if="!poolNotice && !liquidityOrder" class="casino-muted casino-form-note">{{ withdrawing ? 'Share value changes with the pool’s results.' : 'Shares gain value when the pool wins and can lose value when players win.' }}</p>
         <div v-if="txid" class="casino-transaction" role="status">
           <strong>{{ completion }}</strong>
           <code>{{ txid }}</code>
@@ -135,14 +165,15 @@
 </template>
 
 <script setup lang="ts">
-import { computed, defineAsyncComponent, inject, ref, shallowRef, watch } from 'vue'
+import { computed, defineAsyncComponent, inject, onScopeDispose, ref, shallowRef, watch } from 'vue'
 import { useRouter } from 'vue-router'
+import { walletTable } from '@/store/modules/ark/walletRuntime'
 import VaultRenewal from '@/components/arcade/VaultRenewal.vue'
 import PoolPosition from '@/components/arcade/PoolPosition.vue'
 import PoolActivity from '@/components/arcade/PoolActivity.vue'
 import LiveDrawStatus from '@/components/arcade/LiveDrawStatus.vue'
 import { formatAmount, needsCoinRenewal, parseSats, percentage, useBeaconTable, type TableAction } from '@/composables/useBeaconTable'
-import type { ShareLotOutpoint } from '@/services/beaconLiquidity'
+import type { QueuedLiquidity, ShareLotOutpoint } from '@/services/beaconLiquidity'
 import { requestRetiredPoolCheck, type RetiredPoolActivity } from '@/services/poolCheck'
 import { poolLink } from '@/services/arcadeLane'
 import { canReviewRecovery, otherPoolsKey, usePoolReview } from '@/services/otherPools'
@@ -164,6 +195,66 @@ const review = ref<string>()
 const quoteChanged = ref(false)
 const txid = ref('')
 const completion = ref('')
+const savedOrder = shallowRef<QueuedLiquidity>()
+const finishedOrderId = ref('')
+let activeAsset = ''
+const checkingTransfer = shallowRef<symbol>()
+let transferGeneration = 0
+onScopeDispose(() => { transferGeneration++ })
+const now = ref(Date.now())
+const liquidityOrder = computed(() => {
+  const order = savedOrder.value
+  return wallet.value && order?.orderTxid !== finishedOrderId.value ? order : undefined
+})
+const transferPending = computed(() => {
+  const order = status.value?.liquidityOrder
+  return !!liquidityOrder.value || (!!status.value?.liquidityPending && (!order || order.orderTxid !== finishedOrderId.value))
+})
+const remainingSeconds = computed(() => Math.max(0, (liquidityOrder.value?.expires ?? 0) - Math.floor(now.value / 1000)))
+const transferLabel = computed(() => {
+  const order = liquidityOrder.value
+  if (order?.cashRelease) return 'Withdrawal verified'
+  if (!order?.confirmed) return 'Transfer funding needs confirmation'
+  if (!remainingSeconds.value) return 'Transfer deadline reached'
+  return order.kind === 'deposit' ? 'Deposit queued' : 'Withdrawal queued'
+})
+const transferAction = computed(() => {
+  if (liquidityOrder.value?.cashRelease) return 'Collect sats'
+  if (!liquidityOrder.value?.confirmed) return 'Resume funding'
+  return remainingSeconds.value ? 'Check transfer' : 'Recover expired transfer'
+})
+watch(() => status.value?.shareAssetId, asset => {
+  if (!asset) return
+  if (activeAsset && asset !== activeAsset) resetTransfer()
+  activeAsset = asset
+})
+watch(() => status.value?.liquidityOrder, order => {
+  if (!order || !wallet.value || !owner.value || order.orderTxid === finishedOrderId.value) return
+  const saved = savedOrder.value
+  if (!saved || saved.orderTxid !== order.orderTxid || !saved.confirmed || (order.confirmed && (!saved.cashRelease || order.cashRelease))) {
+    savedOrder.value = order
+  }
+})
+watch([() => liquidityOrder.value?.orderTxid, () => liquidityOrder.value?.confirmed && !liquidityOrder.value.cashRelease, wallet, owner],
+  ([id, confirmed, connected, key], _, cleanup) => {
+    if (!id || !connected || !key) return
+    const tick = () => { now.value = Date.now() }
+    tick()
+    const clock = confirmed ? setInterval(tick, 1_000) : undefined
+    let active = true
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const poll = async () => {
+      if (!active) return
+      if (!document.hidden) await checkTransfer()
+      if (active) timer = setTimeout(poll, 3_000)
+    }
+    if (confirmed) timer = setTimeout(poll, 1_000)
+    cleanup(() => {
+      active = false
+      clearInterval(clock)
+      clearTimeout(timer)
+    })
+  })
 const reviewPool = usePoolReview(inject(otherPoolsKey, {}), status)
 const retirement = shallowRef<RetiredPoolActivity>()
 const retry = ref(0)
@@ -203,7 +294,7 @@ async function retryPool() {
 }
 
 const recoveryReview = computed(() => {
-  if (pending.value || renewing.value || review.value || txid.value || actionError.value) return
+  if (pending.value || transferPending.value || renewing.value || review.value || txid.value || actionError.value) return
   if (canReviewRecovery(status.value, !!statusError.value, initialized.value, !!wallet.value)) return reviewPool()
   return undefined
 })
@@ -240,7 +331,7 @@ const poolLabel = computed(() => {
   if (status.value?.busy) return 'Settling a batch'
   return status.value?.available ? 'Pool active' : 'Transfers paused'
 })
-const showActions = computed(() => !poolNotice.value || !!status.value?.liquidityPending || !!txid.value || !!actionError.value)
+const showActions = computed(() => !poolNotice.value || transferPending.value || !!txid.value || !!actionError.value)
 const lotKey = (lot: ShareLotOutpoint) => `${lot.txid}:${lot.vout}`
 const readyLots = computed(() => status.value?.shareLots.filter(lot => lot.ready) ?? [])
 const agingLots = computed(() => status.value?.shareLots.filter(lot => !lot.ready) ?? [])
@@ -266,6 +357,8 @@ const withdrawalAmount = computed(() => {
   const [, whole, fraction = ''] = parsed
   return BigInt(whole || '0') * POOL_SHARE_UNITS_PER_SAT + BigInt(fraction.padEnd(6, '0'))
 })
+const canQueue = computed(() => status.value?.receiptVault?.beacon.atomicLiquidity === 1 &&
+  !status.value?.admissionPause && (!withdrawing.value || withdrawalAmount.value !== status.value.supply))
 const quote = computed(() => {
   const market = status.value
   if (!market || market.supply === 0n || market.navSats <= 0) return undefined
@@ -307,17 +400,18 @@ watch(amount, () => { quoteChanged.value = false; actionError.value = '' })
 watch(() => status.value?.admissionPause, (pause) => {
   if (pause && !withdrawing.value) setAction(true)
 })
-watch(owner, () => {
+watch([wallet, owner], () => {
   setAction(!!status.value?.admissionPause)
-  txid.value = ''
+  resetTransfer()
+  activeAsset = ''
 })
 
 const button = computed(() => {
   if (renewing.value) return { disabled: true, label: 'Renewing wallet coins…' }
   if (pending.value) return { disabled: true, label: progress.value || 'Waiting for wallet…' }
-  if (status.value?.liquidityPending) return { disabled: true, label: 'Transfer in progress' }
+  if (transferPending.value) return { disabled: true, label: 'Transfer in progress' }
   if (status.value?.settlementDelayed) return { disabled: true, label: 'Transfers paused' }
-  if (status.value?.busy) return { disabled: true, label: 'Settling a batch…' }
+  if (status.value?.busy && !canQueue.value) return { disabled: true, label: 'Settling a batch…' }
   if (status.value?.admissionPause && !withdrawing.value) return { disabled: true, label: 'Deposits paused' }
   if (!status.value?.available || poolNotice.value) return { disabled: true, label: 'Transfers paused' }
   if (!initialized.value) return { disabled: false, label: 'Set up wallet' }
@@ -350,12 +444,63 @@ function formatShares(units: bigint, grouped = true) {
   return fraction ? `${wholeText}${grouped ? decimal : '.'}${fraction}` : wholeText
 }
 
-async function recover() {
-  const result = await perform((connected, api) => api.resumeLiquidity(connected), 'Recovering pool transfer…', true)
-  if (result) {
-    txid.value = result.txid
-    completion.value = result.refunded ? 'Pool transfer refunded' : 'Pool transfer complete'
+function transferAmount(value: string, shares: boolean) {
+  const amount = BigInt(value)
+  return shares ? `${formatShares(amount)} shares` : `${formatAmount(amount)} sats`
+}
+
+function resetTransfer() {
+  transferGeneration++
+  checkingTransfer.value = undefined
+  savedOrder.value = undefined
+  finishedOrderId.value = ''
+  txid.value = ''
+}
+
+function currentTransferContext() {
+  const generation = transferGeneration, connected = wallet.value, key = owner.value
+  return () => generation === transferGeneration && wallet.value === connected && owner.value === key
+}
+
+function finishTransfer(result: { txid: string; refunded: boolean }, order?: QueuedLiquidity) {
+  if (order) {
+    finishedOrderId.value = order.orderTxid
+    savedOrder.value = undefined
   }
+  actionError.value = ''
+  txid.value = result.txid
+  completion.value = result.refunded ? 'Pool transfer refunded' :
+    order?.kind === 'deposit' ? 'Deposit complete' : order?.kind === 'withdraw' ? 'Withdrawal complete' : 'Pool transfer complete'
+}
+
+async function checkTransfer(manual = false) {
+  const order = liquidityOrder.value, connected = wallet.value
+  if (!order?.confirmed || order.cashRelease || !connected || pending.value || checkingTransfer.value) return
+  const current = currentTransferContext()
+  const check = Symbol()
+  checkingTransfer.value = check
+  if (manual) actionError.value = ''
+  try {
+    const result = await walletTable(connected).checkLiquidity(connected)
+    if (result && current() && liquidityOrder.value?.orderTxid === order.orderTxid) {
+      finishTransfer(result, order)
+      void refresh()
+    }
+  } catch (error) {
+    if (manual && current() && liquidityOrder.value?.orderTxid === order.orderTxid) {
+      actionError.value = error instanceof Error ? error.message : 'Couldn’t check the saved transfer.'
+    }
+  } finally {
+    if (checkingTransfer.value === check) checkingTransfer.value = undefined
+  }
+}
+
+async function recover() {
+  const order = liquidityOrder.value
+  if (order?.confirmed && !order.cashRelease && order.expires * 1000 > Date.now()) return checkTransfer(true)
+  const current = currentTransferContext()
+  const result = await perform((connected, api) => api.resumeLiquidity(connected), 'Recovering pool transfer…', true)
+  if (result && current()) finishTransfer(result, order)
 }
 
 async function submit() {
@@ -385,7 +530,7 @@ async function submit() {
   const lot = selectedLot.value
   const shares = withdrawalAmount.value
   const sats = depositAmount.value ?? 0
-  let action: TableAction<string>
+  let action: TableAction<string | QueuedLiquidity>
   if (isWithdrawal) {
     if (!lot) return
     action = (connected, api) => api.withdrawTable(connected, shares, minimum, lot)
@@ -393,13 +538,18 @@ async function submit() {
     if (sats === 0) return
     action = (connected, api) => api.depositTable(connected, sats, minimum)
   }
-  const previousOwner = owner.value
+  const current = currentTransferContext()
+  const queued = canQueue.value
   review.value = undefined
   txid.value = ''
-  const result = await perform(action, isWithdrawal ? 'Withdrawing…' : 'Depositing…', true)
-  if (result && previousOwner === owner.value) {
-    txid.value = result
-    completion.value = isWithdrawal ? 'Withdrawal complete' : 'Deposit complete'
+  const result = await perform(action, queued ? 'Funding transfer request…' : isWithdrawal ? 'Withdrawing…' : 'Depositing…', !queued)
+  if (result && current()) {
+    if (typeof result === 'string') {
+      txid.value = result
+      completion.value = isWithdrawal ? 'Withdrawal complete' : 'Deposit complete'
+    } else {
+      savedOrder.value = result
+    }
     amount.value = ''
   }
 }

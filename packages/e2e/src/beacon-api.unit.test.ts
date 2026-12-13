@@ -1195,6 +1195,20 @@ describe('Beacon server lifecycle', () => {
     expect(adapter.bootstrap).toHaveBeenCalledTimes(1)
   })
 
+  it('binds atomic liquidity to checked admission and the original setup plan', async () => {
+    const route = '/api/admin/beacon/bootstrap'
+    const beacon = { ...setup.beacon, admissionProof: 1 as const, atomicLiquidity: 1 as const }
+    await request(app).post(route).send({ ...setup, beacon: { ...setup.beacon, atomicLiquidity: 1 } }).expect(400)
+    expect(adapter.bootstrap).not.toHaveBeenCalled()
+    adapter.bootstrap.mockResolvedValue({ descriptor: { ...descriptor, beacon }, snapshot })
+    await request(app).post(route).send({ ...setup, beacon }).expect(200)
+    expect(adapter.bootstrap).toHaveBeenCalledWith(expect.objectContaining({ beacon }), expect.anything())
+    expect(JSON.parse((await pool.bootstrap())!.request_json).beacon).toEqual(beacon)
+    await request(app).post(route).send(setup).expect(409)
+    await request(app).post(route).send({ ...setup, beacon }).expect(200)
+    expect(adapter.bootstrap).toHaveBeenCalledTimes(1)
+  })
+
   it('keeps the arcade selection and draw in latest and indexed receipts', async () => {
     const arcadeReceipt = { ...receipt, code: 128, roll: 63 }
     await receipts.save([arcadeReceipt])

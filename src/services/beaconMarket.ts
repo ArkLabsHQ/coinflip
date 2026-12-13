@@ -7,7 +7,7 @@ import { fundedBeaconExposure, gameForBet, maxBeaconStake, MIN_STAKE, settlement
 import type { BeaconSettlementIssue } from 'arkade-coinflip/beacon-vault'
 import type { PoolGameDescriptor, PoolGameSnapshot } from 'arkade-coinflip/dist/pool-game-vault.js'
 import type { AdmissionRecovery, PoolEvidence, RejectedBatch } from './poolCheck'
-import type { ShareLotOutpoint } from './beaconLiquidity'
+import type { QueuedLiquidity, ShareLotOutpoint } from './beaconLiquidity'
 
 export interface VaultRenewalInfo {
   txid: string
@@ -65,6 +65,7 @@ export interface TableStatus {
   funding?: { fresh: number[]; renewable: number[] }
   pending?: string
   liquidityPending?: boolean
+  liquidityOrder?: QueuedLiquidity
 }
 export interface PublicState {
   admissionPause?: TableStatus['admissionPause']

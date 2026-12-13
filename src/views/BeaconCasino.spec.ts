@@ -21,6 +21,7 @@ const api = vi.hoisted(() => ({
   indexedTableReceipt: vi.fn(),
   depositTable: vi.fn(),
   withdrawTable: vi.fn(),
+  checkLiquidity: vi.fn(),
   resumeLiquidity: vi.fn(),
 }))
 const retirementCheck = vi.hoisted(() => vi.fn())
@@ -75,6 +76,17 @@ const offlineReceiptVault = {
   bootstrapTxid: mutinynet.activations.primary, operatorPubkey: 'e'.repeat(64),
   operatorPayoutPkScript: '5120' + 'f'.repeat(64), controlAssetId: 'aa'.repeat(32) + '0000',
   shareAssetId: 'aa'.repeat(32) + '0100', checkpointPsbts: ['cHNidP8=', 'cHNidP9='],
+}
+function atomicPool(busy = false): TableStatus {
+  const market = guestPool('atomic', ready.navSats)
+  return { ...market, busy, shareLots: ready.shareLots,
+    receiptVault: { ...market.receiptVault, beacon: { ...market.receiptVault.beacon, atomicLiquidity: 1 } } }
+}
+function queuedTransfer(kind: 'deposit' | 'withdraw' = 'deposit', seconds = 120) {
+  return {
+    queued: true as const, kind, confirmed: true, orderTxid: 'b'.repeat(64), expires: Math.floor(Date.now() / 1000) + seconds,
+    amount: kind === 'deposit' ? '10000' : '10000000000', minimum: kind === 'deposit' ? '9950000000' : '9925',
+  }
 }
 let ownerId = 0
 let cleanups: (() => void)[] = []
@@ -1393,6 +1405,160 @@ describe('Beacon casino', () => {
     freshStatus.resolve({ ...ready, navSats: 510_000 })
     await vi.waitFor(() => expect(pool.text()).toContain('deposit-tx'))
     expect(pool.text()).toContain('510,000')
+  })
+
+  it('queues an atomic deposit while busy and publishes only the verified fill', async () => {
+    const market = atomicPool(true)
+    const order = queuedTransfer()
+    const evidence = Promise.withResolvers<{ refunded: boolean; txid: string }>()
+    api.readTable.mockResolvedValue(market)
+    api.depositTable.mockResolvedValue(order)
+    api.checkLiquidity.mockReturnValue(evidence.promise)
+    vi.useFakeTimers()
+    const visibility = vi.spyOn(document, 'hidden', 'get').mockReturnValue(false)
+    try {
+      const pool = await mount(BeaconPoolView)
+      await vi.advanceTimersByTimeAsync(0)
+      pool.amount('pool-amount', '10000')
+      await nextTick()
+      pool.button('Review deposit')!.click()
+      await nextTick()
+      pool.button('Confirm deposit')!.click()
+      await vi.advanceTimersByTimeAsync(0)
+      expect(api.depositTable).toHaveBeenCalledExactlyOnceWith(wallet, 10_000, 9_950_000_000n)
+      expect(pool.text()).toContain('Deposit queued')
+      expect(pool.text()).toContain('left to fill')
+      expect(pool.text()).toContain('Minimum return9,950 shares')
+      expect(pool.text()).not.toContain('Deposit complete')
+      expect(pool.view.querySelector('form.casino-form')).toBeNull()
+
+      await vi.advanceTimersByTimeAsync(7_000)
+      expect(api.checkLiquidity).toHaveBeenCalledExactlyOnceWith(wallet)
+      expect(api.resumeLiquidity).not.toHaveBeenCalled()
+      expect(pool.button('Check transfer')?.disabled).toBe(true)
+      evidence.resolve({ txid: 'checked-fill', refunded: false })
+      await vi.advanceTimersByTimeAsync(0)
+      expect(pool.text()).toContain('Deposit complete')
+      expect(pool.text()).toContain('checked-fill')
+      expect(pool.text()).not.toContain('Deposit queued')
+      expect(api.depositTable).toHaveBeenCalledTimes(1)
+      expect(api.resumeLiquidity).not.toHaveBeenCalled()
+      pool.unmount()
+    } finally {
+      visibility.mockRestore()
+      vi.useRealTimers()
+    }
+  })
+
+  it('preserves the recovery action when an atomic transfer reaches its deadline', async () => {
+    const market = atomicPool(true)
+    const order = queuedTransfer('withdraw', 2)
+    api.readTable.mockResolvedValue({ ...market, liquidityPending: true, liquidityOrder: order })
+    api.checkLiquidity.mockResolvedValue(undefined)
+    api.resumeLiquidity.mockResolvedValue({ txid: 'checked-refund', refunded: true })
+    vi.useFakeTimers()
+    const visibility = vi.spyOn(document, 'hidden', 'get').mockReturnValue(false)
+    try {
+      const pool = await mount(BeaconPoolView)
+      await vi.advanceTimersByTimeAsync(0)
+      expect(pool.text()).toContain('Withdrawal queued')
+      await vi.advanceTimersByTimeAsync(3_000)
+      expect(pool.text()).toContain('Transfer deadline reached')
+      expect(api.resumeLiquidity).not.toHaveBeenCalled()
+      api.readTable.mockResolvedValue(market)
+      pool.button('Recover expired transfer')!.click()
+      await vi.advanceTimersByTimeAsync(0)
+      expect(api.resumeLiquidity).toHaveBeenCalledExactlyOnceWith(wallet)
+      expect(pool.text()).toContain('Pool transfer refunded')
+      expect(pool.text()).toContain('checked-refund')
+      pool.unmount()
+    } finally {
+      visibility.mockRestore()
+      vi.useRealTimers()
+    }
+  })
+
+  it('lets a busy atomic vault queue a partial exit and waits for idle to retire the vault', async () => {
+    const market = atomicPool(true)
+    const entireSupply = { ...largestLot, shares: market.supply }
+    api.readTable.mockResolvedValue({ ...market, shareLots: [entireSupply] })
+    api.withdrawTable.mockResolvedValue(queuedTransfer('withdraw'))
+    const pool = await mount(BeaconPoolView)
+    await pool.submit('Withdraw')
+    await pool.submit('Max this lot')
+    expect(pool.button('Settling a batch…')?.disabled).toBe(true)
+    expect(api.withdrawTable).not.toHaveBeenCalled()
+
+    pool.amount('pool-amount', '10000')
+    await pool.submit('Review withdrawal')
+    await pool.submit('Confirm withdrawal')
+    expect(api.withdrawTable).toHaveBeenCalledExactlyOnceWith(wallet, 10_000_000_000n, 9_925n, entireSupply)
+    await vi.waitFor(() => expect(pool.text()).toContain('Withdrawal queued'))
+    expect(pool.text()).not.toContain('Withdrawal complete')
+  })
+
+  it('lets the LP collect a verified withdrawal even after the request deadline', async () => {
+    const market = atomicPool()
+    const order = { ...queuedTransfer('withdraw', 0), cashRelease: true }
+    api.readTable.mockResolvedValue({ ...market, liquidityPending: true, liquidityOrder: order })
+    api.resumeLiquidity.mockResolvedValue({ txid: 'checked-withdrawal', refunded: false })
+    const pool = await mount(BeaconPoolView)
+    await vi.waitFor(() => expect(pool.text()).toContain('Withdrawal verified'))
+    expect(pool.text()).not.toContain('Transfer deadline reached')
+    expect(pool.button('Recover expired transfer')).toBeUndefined()
+    expect(api.checkLiquidity).not.toHaveBeenCalled()
+    api.readTable.mockResolvedValue(market)
+    await pool.submit('Collect sats')
+    await vi.waitFor(() => expect(pool.text()).toContain('Withdrawal complete'))
+    expect(pool.text()).toContain('checked-withdrawal')
+    expect(api.resumeLiquidity).toHaveBeenCalledExactlyOnceWith(wallet)
+  })
+
+  it('only resumes unconfirmed transfer funding after the LP requests it', async () => {
+    const market = atomicPool()
+    const order = queuedTransfer()
+    api.readTable.mockResolvedValue({ ...market, liquidityPending: true, liquidityOrder: { ...order, confirmed: false } })
+    api.resumeLiquidity.mockImplementation(async () => {
+      api.readTable.mockResolvedValue({ ...market, liquidityPending: true, liquidityOrder: order })
+      return undefined
+    })
+    vi.useFakeTimers()
+    const visibility = vi.spyOn(document, 'hidden', 'get').mockReturnValue(false)
+    try {
+      const pool = await mount(BeaconPoolView)
+      await vi.advanceTimersByTimeAsync(7_000)
+      expect(pool.text()).toContain('Transfer funding needs confirmation')
+      expect(api.checkLiquidity).not.toHaveBeenCalled()
+      expect(api.resumeLiquidity).not.toHaveBeenCalled()
+      pool.button('Resume funding')!.click()
+      await vi.advanceTimersByTimeAsync(0)
+      expect(pool.text()).toContain('Deposit queued')
+      expect(api.resumeLiquidity).toHaveBeenCalledExactlyOnceWith(wallet)
+      expect(pool.text()).not.toContain('Deposit complete')
+      pool.unmount()
+    } finally {
+      visibility.mockRestore()
+      vi.useRealTimers()
+    }
+  })
+
+  it('discards a transfer read from the previous wallet owner', async () => {
+    const market = atomicPool()
+    const order = queuedTransfer()
+    const evidence = Promise.withResolvers<{ refunded: boolean; txid: string }>()
+    api.readTable.mockResolvedValue({ ...market, liquidityPending: true, liquidityOrder: order })
+    api.checkLiquidity.mockReturnValue(evidence.promise)
+    const pool = await mount(BeaconPoolView)
+    await pool.submit('Check transfer')
+    expect(api.checkLiquidity).toHaveBeenCalledExactlyOnceWith(wallet)
+    api.readTable.mockResolvedValue(market)
+    pool.store.state.wallet.publicKey = 'another-owner'
+    await vi.waitFor(() => expect(pool.text()).not.toContain('Deposit queued'))
+    evidence.resolve({ txid: 'other-owner-fill', refunded: false })
+    await nextTick()
+    expect(pool.text()).not.toContain('Deposit complete')
+    expect(pool.text()).not.toContain('other-owner-fill')
+    expect(api.resumeLiquidity).not.toHaveBeenCalled()
   })
 
   it.each(['unsupported-proof', 'recovery-only', 'keeper-delayed'] as const)('allows withdrawal from an idle %s pool', async admissionPause => {

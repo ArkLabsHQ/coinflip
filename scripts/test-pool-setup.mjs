@@ -203,13 +203,18 @@ try {
   await page.getByText('Deposit settled. Transaction north-settlement').waitFor()
   await page.locator('#equity').fill('200000')
   await review.click()
+  assert.match(await page.locator('#review-summary').innerText(), /require an idle vault/)
+  await page.getByRole('button', { name: 'Go back' }).click()
+  await page.getByLabel('Batch liquidity transfers with wagers').check()
+  await review.click()
+  assert.match(await page.locator('#review-summary').innerText(), /join wager batches/)
   await page.getByRole('button', { name: 'Fund vault' }).click()
   await page.getByText('Vault setup confirmed.').waitFor()
   assert.deepEqual(northCalls, [
     { action: 'settle', body: {} },
     { action: 'bootstrap', body: {
       name: 'Beacon Arcade', initialNavSats: '200000',
-      beacon: { depositFeeBps: 50, withdrawalFeeBps: 75, games: 2 },
+      beacon: { depositFeeBps: 50, withdrawalFeeBps: 75, games: 2, admissionProof: 1, atomicLiquidity: 1 },
     } },
   ])
   await primaryLink.click()

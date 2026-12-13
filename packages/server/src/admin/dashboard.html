@@ -43,6 +43,7 @@
     .copy-row { margin: .25rem 0 .75rem }
     .field-grid { display: grid; gap: .85rem; grid-template-columns: repeat(2, minmax(0, 1fr)); margin: 1rem 0 }
     label { display: block; font-size: .9rem }
+    input[type=checkbox] { width: auto; margin: 0 .4rem 0 0; accent-color: var(--accent) }
     input { width: 100%; margin-top: .3rem; padding: .55rem; background: #111713; border: 1px solid var(--line); color: inherit; border-radius: .35rem; font: inherit }
     button { padding: .55rem .8rem; color: inherit; font: inherit; font-size: .85rem; background: #232e26; border: 1px solid var(--line); border-radius: .4rem; cursor: pointer }
     button.primary { background: var(--green); color: #152313; border-color: transparent; font-weight: 700 }
@@ -74,6 +75,7 @@
         <div><dt>Equity</dt><dd id="nav" class="amount">—</dd></div>
         <div><dt>Share supply</dt><dd id="supply">—</dd></div>
         <div><dt>Executor renewal</dt><dd><span id="executor">—</span><small class="muted" id="executor-detail"></small></dd></div>
+        <div><dt>Liquidity transfers</dt><dd id="liquidity-mode">—</dd></div>
         <div><dt>Deposits / withdrawals</dt><dd id="fees">—</dd></div>
         <div><dt>House edge / exposure</dt><dd id="terms">—</dd></div>
         <div><dt>Head expiry</dt><dd id="expiry">—</dd></div>
@@ -122,6 +124,8 @@
         <label>Deposit fee <small>(basis points)</small><input name="depositFeeBps" required type="number" min="0" max="1000" step="1" value="50"></label>
         <label>Withdrawal fee <small>(basis points)</small><input name="withdrawalFeeBps" required type="number" min="0" max="1000" step="1" value="75"></label>
       </div>
+      <p><label><input type="checkbox" name="atomicLiquidity">Batch liquidity transfers with wagers</label></p>
+      <p class="muted">Uses a separate vault contract. Each batch can include one deposit or partial withdrawal. Unfilled requests can be refunded after their deadline.</p>
       <div id="quicknet-check-field" hidden>
         <label for="quicknet-check">Quicknet check funding outpoint</label>
         <input id="quicknet-check" name="quicknetCheck" placeholder="txid:vout" maxlength="75"
@@ -328,6 +332,7 @@
     set('nav', sats(snapshot?.navSats))
     set('supply', snapshot ? (Number(snapshot.supply) / 1000000).toLocaleString(undefined, { maximumFractionDigits: 6 }) : null)
     renderExecutor(state?.executor)
+    set('liquidity-mode', descriptor ? (descriptor.beacon.atomicLiquidity === 1 ? 'Batched with wagers' : 'Idle vault only') : null)
     set('fees', descriptor ? percent(descriptor.beacon.depositFeeBps) + ' / ' + percent(descriptor.beacon.withdrawalFeeBps) : null)
     set('terms', descriptor ? percent(descriptor.minHouseEdgeBps) + ' / ' + percent(descriptor.maxStakeBps) : null)
     set('expiry', snapshot?.expiresAt ? new Date(snapshot.expiresAt).toLocaleString()
@@ -364,7 +369,7 @@
     byId('quicknet-check-field').hidden = !needsCheck
     byId('setup-title').textContent = resuming ? 'Resume vault setup' : 'Create Arcade vault'
     if (resuming) {
-      set('setup-detail', 'A setup attempt is pending. To resume an interrupted attempt, submit the original vault name, equity and fees.')
+      set('setup-detail', 'A setup attempt is pending. To resume an interrupted attempt, submit the original vault name, equity, fees and liquidity setting.')
     } else {
       set('setup-detail', 'The vault supports six games. Its 1% house edge, 20% exposure limit and zero operator fee are fixed. Set the liquidity fees before funding the vault.')
     }
@@ -480,11 +485,14 @@
       if (!match || Number(match[1]) > 0xffffffff) return notice('Enter the Quicknet check funding outpoint in txid:vout form.', true)
       quicknetCheck = outpoint.toLowerCase()
     }
-    reviewedPlan = { name, initialNavSats, beacon: { depositFeeBps, withdrawalFeeBps, games: 2 },
+    const atomic = fields.has('atomicLiquidity')
+    reviewedPlan = { name, initialNavSats, beacon: { depositFeeBps, withdrawalFeeBps, games: 2,
+      ...(atomic && { admissionProof: 1, atomicLiquidity: 1 }) },
       ...(quicknetCheck && { quicknetCheck }) }
     byId('review-quicknet').hidden = !quicknetCheck
     set('review-summary', name + ' · ' + sats(initialNavSats) + ' in equity · ' +
-      percent(depositFeeBps) + ' deposit fee · ' + percent(withdrawalFeeBps) + ' withdrawal fee.')
+      percent(depositFeeBps) + ' deposit fee · ' + percent(withdrawalFeeBps) + ' withdrawal fee. ' +
+      (atomic ? 'Liquidity transfers can join wager batches.' : 'Liquidity transfers require an idle vault.'))
     byId('confirm').returnValue = 'cancel'
     byId('confirm').showModal()
   })

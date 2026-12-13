@@ -5,15 +5,16 @@ import {
 import { hex } from '@scure/base'
 import { traceRenewalChain } from '@arkade-os/spellbook/renewal'
 import { selectFunding } from '@arkade-os/spellbook/funding'
-import { MAX_BEACON_FUNDING_INPUTS } from './beacon-market'
+import { BEACON_TICKET_SIZE } from '@arkade-os/spellbook/beacon-order'
+import { MAX_BEACON_FUNDING_INPUTS, MAX_BATCH, fundedBeaconExposure } from './beacon-market'
 import liquidityArtifact from './artifact/beacon_liquidity.json'
-import { LIQUIDITY_ORDER_PACKET, decodeLiquidityOrder, encodeLiquidityOrder, type LiquidityOrder } from './liquidity-order'
+import { LIQUIDITY_ORDER_PACKET, decodeLiquidityOrder, encodeLiquidityOrder, quoteLiquidityOrder, type LiquidityOrder } from './liquidity-order'
 import {
-  assetFields, createPoolGameVault, poolInputPolicy, readPoolGamePosition, signPoolWalletStage, submitPoolWalletStage, verifyPoolBootstrap,
+  assetFields, createPoolGameVault, poolGamePositionFromSource, poolGameSnapshot, poolInputPolicy, readPoolGamePosition, signPoolWalletStage, submitPoolWalletStage, verifyPoolBootstrap,
   type PoolBootstrapStage, type PoolGameDescriptor,
 } from './pool-game-vault'
 import { assertVaultFundingAllowed, POOL_RESERVE_SATS } from './pool-protocol'
-import { createPoolTransactionReader } from './pool-transactions'
+import { createPoolTransactionReader, indexedPoolSpendInputs } from './pool-transactions'
 
 export { LIQUIDITY_ORDER_PACKET } from './liquidity-order'
 
@@ -127,15 +128,20 @@ function fromSource(coin: VirtualCoin, tx: Transaction | undefined, script: stri
 }
 
 export async function readLiquidityOrder(client: Client, descriptor: PoolGameDescriptor, orderTxid: string): Promise<FundedLiquidityOrder | undefined> {
+  const latest = await traceLiquidityOrder(client, descriptor, orderTxid)
+  if (latest && !latest.coin.arkTxId) return latest
+}
+
+async function traceLiquidityOrder(client: Client, descriptor: PoolGameDescriptor, orderTxid: string): Promise<FundedLiquidityOrder | undefined> {
   if (orderTxid.length !== 64 || !/^[a-f0-9]+$/.test(orderTxid)) throw new Error('Invalid liquidity order ID')
   const point = { txid: orderTxid, vout: 0 }, indexer = index(client)
   const script = hex.encode(liquidityOrderContract(client, descriptor).pkScript)
   const first = (await indexer.getVtxos({ outpoints: [point], spendableOnly: false })).vtxos.find(coin => samePoint(coin, point))
-  if (!first || first.script !== script || first.arkTxId) return
+  if (!first || first.script !== script) return
   const read = createPoolTransactionReader(indexer)
   const original = fromSource(first, await read(first.txid), script, descriptor)
   if (!original) return
-  if (!first.settledBy) return original
+  if (!first.settledBy || first.arkTxId) return original
   const history = await getAllNormalizedVtxos(indexer, [script], { spendableOnly: false })
   const commitment = hex.encode(encodeLiquidityOrder(original.order))
   let successor: FundedLiquidityOrder | undefined
@@ -145,7 +151,53 @@ export async function readLiquidityOrder(client: Client, descriptor: PoolGameDes
     successor = candidate
     return true
   })
-  if (latest && successor && samePoint(latest, successor.coin) && !latest.arkTxId) return successor
+  if (latest && successor && samePoint(latest, successor.coin)) return successor
+}
+
+/** A missing order is not a receipt. Follow its renewal chain and prove the indexed spend paid its exact owner. */
+export async function recoverLiquidityOutcome(client: Client, descriptor: PoolGameDescriptor, orderTxid: string) {
+  const funded = await traceLiquidityOrder(client, descriptor, orderTxid)
+  if (!funded?.coin.arkTxId || !funded.coin.spentBy) return
+  const { coin, order } = funded
+  const indexer = index(client), read = createPoolTransactionReader(indexer)
+  const tx = await read(funded.coin.arkTxId)
+  if (!tx) return
+  if (tx.inputsLength < 1 || tx.inputsLength > MAX_BATCH + 2 ||
+      hex.encode(tx.getInput(tx.inputsLength - 1).txid!) !== coin.spentBy) throw new Error('Invalid liquidity spend')
+  const fetched = await Promise.all(Array.from({ length: tx.inputsLength }, (_, i) => read(hex.encode(tx.getInput(i).txid!))))
+  const checkpoints = fetched.filter((cp): cp is Transaction => !!cp)
+  if (checkpoints.length !== tx.inputsLength) return
+  const inputs = await indexedPoolSpendInputs(indexer, { arkTx: tx, checkpoints })
+  if (!inputs) return
+  if (!samePoint(inputs[inputs.length - 1], coin)) throw new Error('Wrong liquidity checkpoint')
+  const refunded = inputs.length === 1
+  const vout = refunded ? 0 : 1, point = { txid: tx.id, vout }
+  let memberSats = BigInt(coin.value), memberShares = sharesAt(coin, descriptor)!
+  if (!refunded) {
+    const vault = createPoolGameVault(client, descriptor)
+    const [prior] = await Promise.all([read(inputs[0].txid), verifyPoolBootstrap(vault, descriptor, indexer)])
+    if (!prior) return
+    const before = poolGamePositionFromSource(vault, descriptor, inputs[0], prior, inputs[0])
+    const after = poolGamePositionFromSource(vault, descriptor, { txid: tx.id, vout: 0 }, tx)
+    const quote = quoteLiquidityOrder(descriptor.beacon, before.state, order, { value: memberSats, shares: memberShares })
+    const wagers = inputs.length - 2
+    if (before.state.phase !== 'idle' || tx.outputsLength !== 4 || after.state.navSats !== quote.nextNavSats ||
+        after.state.supply !== quote.nextSupply || (wagers === 0 ? after.state.phase !== 'idle' :
+          after.state.batch?.ticketsHex.length !== wagers * BEACON_TICKET_SIZE * 2)) throw new Error('Incorrect liquidity accounting')
+    if (wagers) fundedBeaconExposure(descriptor, poolGameSnapshot(after))
+    memberSats = quote.memberSats
+    memberShares = quote.memberShares
+  }
+  const payout = tx.getOutput(vout), script = hex.encode(payable(order.payout))
+  const transfers = Extension.fromTx(tx).getAssetPacket()?.groups.flatMap(group => group.outputs.filter(entry => entry.vout === vout)
+    .map(entry => ({ assetId: group.assetId?.toString(), amount: entry.amount }))) ?? []
+  if (payout.amount !== memberSats || !payout.script || hex.encode(payout.script) !== script || (memberShares === 0n ?
+    transfers.length !== 0 : transfers.length !== 1 || transfers[0].assetId !== descriptor.shareAssetId ||
+      transfers[0].amount !== memberShares)) throw new Error('Incorrect liquidity payment')
+  const indexed = (await indexer.getVtxos({ outpoints: [point], spendableOnly: false })).vtxos.filter(c => samePoint(c, point))
+  if (indexed.length !== 1 || indexed[0].script !== script || BigInt(indexed[0].value) !== memberSats ||
+      sharesAt(indexed[0], descriptor) !== memberShares) return
+  return { txid: tx.id, refunded, order, memberSats, memberShares }
 }
 
 export async function discoverLiquidityOrders(client: Client, descriptor: PoolGameDescriptor): Promise<FundedLiquidityOrder[]> {

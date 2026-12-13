@@ -1,0 +1,258 @@
+import 'fake-indexeddb/auto'
+import { execFileSync } from 'node:child_process'
+import { readFileSync } from 'node:fs'
+import { fileURLToPath } from 'node:url'
+import { arkade, SingleKey, Transaction, type Wallet } from '@arkade-os/sdk'
+import { base64, hex } from '@scure/base'
+import { quoteVaultDeposit, quoteVaultWithdrawal } from 'arkade-coinflip'
+import { executeBeaconStep, stageBeaconOrder, verifyFlipReceipt } from 'arkade-coinflip/beacon-vault'
+import { timeOfRound } from 'arkade-coinflip/beacon'
+import { readLiquidityOrder } from 'arkade-coinflip/liquidity-input'
+import { readPoolActivity } from 'arkade-coinflip/dist/pool-activity.js'
+import {
+  bootstrapPool, createPoolGameVault, poolGameSnapshot, readPoolGamePosition,
+  type PoolBootstrapJournal,
+} from 'arkade-coinflip/dist/pool-game-vault.js'
+import { expect, it, vi } from 'vitest'
+import { checkLiquidity, depositTable, readTable, resumeLiquidity, withdrawTable } from './beaconTable'
+
+it('queues liquidity in the browser, verifies mixed fills after reconnect, and resumes interrupted funding', async () => {
+  const envFile = process.env.REGTEST_ENV ?? fileURLToPath(new URL('../../.env.regtest.quicknet', import.meta.url))
+  const config = Object.fromEntries(readFileSync(envFile, 'utf8').split(/\r?\n/).flatMap(line => {
+    const pair = line.match(/^([A-Z0-9_]+)=(.*)$/)
+    return pair ? [[pair[1], pair[2].trim()]] : []
+  }))
+  const ark = process.env.ARK_SERVER_URL ?? `http://127.0.0.1:${config.ARKD_PORT}`
+  const esplora = process.env.ESPLORA_URL ?? `http://127.0.0.1:${config.MEMPOOL_WEB_PORT}/api`
+  for (const endpoint of [ark, esplora]) expect(['127.0.0.1', 'localhost', '[::1]']).toContain(new URL(endpoint).hostname)
+  expect(execFileSync('docker', ['inspect', '--format', '{{ index .Config.Labels "com.docker.compose.project" }}',
+    `${config.REGTEST_CONTAINER_PREFIX}arkd`], { encoding: 'utf8' }).trim()).toBe(config.REGTEST_PROJECT)
+  const env = { REGTEST_ENV: envFile, REGTEST_PROJECT: config.REGTEST_PROJECT,
+    REGTEST_CONTAINER_PREFIX: config.REGTEST_CONTAINER_PREFIX, ARK_SERVER_URL: ark, ESPLORA_URL: esplora }
+  for (const [key, value] of Object.entries(env)) vi.stubEnv(key, value)
+
+  const storage = new Map<string, string>()
+  vi.stubGlobal('localStorage', {
+    get length() { return storage.size },
+    key: (index: number) => [...storage.keys()][index] ?? null,
+    getItem: (key: string) => storage.get(key) ?? null,
+    setItem: (key: string, value: string) => storage.set(key, value),
+    removeItem: (key: string) => storage.delete(key),
+  })
+
+  let founder: Wallet | undefined
+  let member: Wallet | undefined
+  let player: Wallet | undefined
+  let keeper: arkade.Arkade | undefined
+  let playerClient: arkade.Arkade | undefined
+  try {
+    const { createTestWallet, fundWallet, sleep } = await import('../../packages/e2e/src/helpers')
+    const { waitForIndexedResult, waitForVaultHead } = await import('../../packages/e2e/src/test-helpers/await-beacon-index')
+    const memberKey = SingleKey.fromRandomBytes()
+    founder = await createTestWallet(SingleKey.fromRandomBytes())
+    member = await createTestWallet(memberKey)
+    player = await createTestWallet(SingleKey.fromRandomBytes())
+    for (const wallet of [founder, member, player]) expect((await wallet.getArkadeInfo({ requireLive: true })).network).toBe('regtest')
+    await fundWallet(founder, 150_000)
+    await fundWallet(member, 50_000)
+    await fundWallet(player, 20_000)
+    const connect = (wallet: Wallet) => arkade.Arkade.connect({ arkade: wallet.arkProvider, indexer: wallet.indexerProvider, network: wallet.network })
+    const house = keeper = await connect(founder)
+    const activePlayer = player
+    const game = playerClient = await connect(activePlayer)
+    let journal: PoolBootstrapJournal | undefined
+    const { descriptor, snapshot } = await bootstrapPool(founder, {
+      name: 'Queued liquidity regtest', network: 'regtest', operatorUrl: ark, initialNavSats: '100000',
+      minHouseEdgeBps: 100, maxStakeBps: 2000,
+      beacon: { games: 2, admissionProof: 1, atomicLiquidity: 1, depositFeeBps: 50, withdrawalFeeBps: 75 },
+    }, { load: async () => journal, save: async (value) => { journal = structuredClone(value) } })
+    const network = globalThis.fetch
+    let publicHead = snapshot
+    let serving = true, paused = false
+    vi.stubGlobal('fetch', (input: RequestInfo | URL, init?: RequestInit) => {
+      if (!String(input).endsWith('/api/beacon')) return network(input, init)
+      return Promise.resolve(serving
+        ? Response.json({ descriptor, snapshot: publicHead, recent: [], admissionPause: paused ? 'unsupported-proof' : undefined })
+        : new Response(null, { status: 503 }))
+    })
+
+    const indexer = founder.indexerProvider
+    const vault = createPoolGameVault(house, descriptor)
+    const head = async (txid: string) => {
+      const position = await waitForVaultHead(() => readPoolGamePosition(vault, descriptor, indexer), { txid, vout: 0 })
+      publicHead = poolGameSnapshot(position)
+      return position
+    }
+    const output = (txid: string, vout: number) => waitForIndexedResult('LP payout', async () => {
+      const { vtxos } = await indexer.getVtxos({ outpoints: [{ txid, vout }], spendableOnly: false })
+      return vtxos.find(coin => coin.txid === txid && coin.vout === vout)
+    })
+    const stageWager = () => stageBeaconOrder(activePlayer, game, descriptor, 500, 'heads', async () => {})
+    const accept = async () => {
+      const batch = await executeBeaconStep(house, descriptor)
+      expect(batch.action).toBe('admitted')
+      return head(batch.txid!)
+    }
+    const settle = async (round: number, wager: string) => {
+      const delay = timeOfRound(round) * 1000 + 1_000 - Date.now()
+      if (delay > 0) await sleep(delay)
+      const result = await executeBeaconStep(house, descriptor, { expectedRound: round })
+      expect(result.action).toBe('settled')
+      expect(result.receipts?.map(receipt => receipt.orderTxid)).toEqual([wager])
+      expect(result.receipts?.every(verifyFlipReceipt)).toBe(true)
+      return head(result.txid!)
+    }
+
+    const started = await readTable(member)
+    expect(started).toMatchObject({ navSats: 100_000, liquidityPending: false })
+    const deposit = quoteVaultDeposit(100_000n, started.supply!, 10_000n, descriptor.beacon.depositFeeBps)
+    const stageSubmit = vi.spyOn(member.arkProvider, 'submitTx')
+    const stageFinalize = vi.spyOn(member.arkProvider, 'finalizeTx')
+    paused = true
+    await expect(depositTable(member, 10_000, deposit.mintedShares)).rejects.toThrow('paused')
+    expect(stageSubmit).not.toHaveBeenCalled()
+    paused = false
+    const [queued, firstWager] = await Promise.all([
+      depositTable(member, 10_000, deposit.mintedShares), stageWager(),
+    ])
+    if (typeof queued === 'string') throw new Error('Atomic deposit returned a completed transfer before admission')
+    expect(queued).toMatchObject({ queued: true, kind: 'deposit', confirmed: true, amount: '10000', minimum: String(deposit.mintedShares) })
+    expect(stageSubmit).toHaveBeenCalledTimes(1)
+    const initialFinalizations = stageFinalize.mock.calls.length
+    expect(initialFinalizations).toBeLessThanOrEqual(1)
+    expect(await readTable(member)).toMatchObject({ liquidityPending: true, liquidityOrder: queued })
+    await expect(checkLiquidity(member)).resolves.toBeUndefined()
+    await expect(depositTable(member, 10_000, deposit.mintedShares)).rejects.toThrow()
+    expect(stageSubmit).toHaveBeenCalledTimes(1)
+    expect(stageFinalize).toHaveBeenCalledTimes(initialFinalizations)
+
+    await member.dispose()
+    const restored = member = await createTestWallet(memberKey)
+    const submitTx = restored.arkProvider.submitTx.bind(restored.arkProvider)
+    const submit = vi.spyOn(restored.arkProvider, 'submitTx')
+    const finalizeTx = restored.arkProvider.finalizeTx.bind(restored.arkProvider)
+    const finalize = vi.spyOn(restored.arkProvider, 'finalizeTx')
+    serving = false
+    expect(await readTable(restored)).toMatchObject({ liquidityPending: true, liquidityOrder: queued })
+    await expect(checkLiquidity(restored)).resolves.toBeUndefined()
+    expect(submit).not.toHaveBeenCalled()
+    expect(finalize).not.toHaveBeenCalled()
+    serving = true
+
+    const stagedDeposit = await waitForIndexedResult('funded deposit', () => readLiquidityOrder(house, descriptor, queued.orderTxid))
+    const first = await accept()
+    expect(first.state).toMatchObject({ phase: 'funded', navSats: deposit.nextNavSats, supply: deposit.nextSupply })
+    serving = false
+    const readOutputs = restored.indexerProvider.getVtxos.bind(restored.indexerProvider)
+    let changed = false
+    const mismatch = vi.spyOn(restored.indexerProvider, 'getVtxos').mockImplementation(async query => {
+      const result = await readOutputs(query)
+      return { ...result, vtxos: result.vtxos.map(coin => {
+        if (coin.txid !== first.coin.txid || coin.vout !== 1) return coin
+        changed = true
+        return { ...coin, value: coin.value + 1 }
+      }) }
+    })
+    try {
+      await expect(checkLiquidity(restored)).resolves.toBeUndefined()
+      expect(changed).toBe(true)
+    } finally { mismatch.mockRestore() }
+    expect((await readTable(restored)).liquidityOrder).toEqual(queued)
+    const firstFill = await waitForIndexedResult('browser deposit fill', () => checkLiquidity(restored))
+    expect(firstFill).toEqual({ txid: first.coin.txid, refunded: false })
+    expect(await readTable(restored)).toMatchObject({ liquidityPending: false, busy: true })
+    serving = true
+    expect(submit).not.toHaveBeenCalled()
+    expect(finalize).not.toHaveBeenCalled()
+    const lot = await output(first.coin.txid, 1)
+    expect(lot).toMatchObject({ script: '5120' + hex.encode(stagedDeposit.order.payout), value: stagedDeposit.coin.value - 10_000,
+      assets: [{ assetId: descriptor.shareAssetId, amount: deposit.mintedShares }] })
+    const idle = await settle(first.state.batch!.round, firstWager)
+
+    const burn = 1_000_000_000n
+    const withdrawal = quoteVaultWithdrawal(idle.state.navSats, idle.state.supply, burn, descriptor.beacon.withdrawalFeeBps)
+    expect(await readTable(restored)).toMatchObject({ busy: false, liquidityPending: false })
+    paused = true
+    await expect(withdrawTable(restored, burn, withdrawal.payoutSats, lot)).rejects.toThrow('paused')
+    expect(submit).not.toHaveBeenCalled()
+    paused = false
+    // A fully signed submission may already be indexed before finalize. Withhold the
+    // checkpoint signature until finalize to exercise the two-step path deterministically.
+    submit.mockImplementationOnce((signed, checkpoints) => submitTx(signed, checkpoints.map(raw => {
+      const checkpoint = Transaction.fromPSBT(base64.decode(raw))
+      checkpoint.updateInput(0, { tapScriptSig: undefined }, true)
+      return base64.encode(checkpoint.toPSBT())
+    })))
+    finalize.mockImplementation(async () => { throw new Error('Interrupted funding finalization') })
+    await expect(withdrawTable(restored, burn, withdrawal.payoutSats, lot)).rejects.toThrow('Interrupted funding finalization')
+    finalize.mockImplementation(finalizeTx)
+    const saved = (await readTable(restored)).liquidityOrder
+    expect(saved).toMatchObject({ queued: true, kind: 'withdraw', confirmed: false, amount: String(burn), minimum: String(withdrawal.payoutSats) })
+    expect(submit).toHaveBeenCalledTimes(1)
+    expect(finalize).toHaveBeenCalledTimes(1)
+    await expect(checkLiquidity(restored)).resolves.toBeUndefined()
+    expect(submit).toHaveBeenCalledTimes(1)
+    expect(finalize).toHaveBeenCalledTimes(1)
+    await expect(resumeLiquidity(restored)).resolves.toBeUndefined()
+    expect(submit).toHaveBeenCalledTimes(1)
+    expect(finalize).toHaveBeenCalledTimes(2)
+    expect((await readTable(restored)).liquidityOrder).toMatchObject({ orderTxid: saved!.orderTxid, confirmed: true })
+    const order = await waitForIndexedResult('resumed withdrawal', () => readLiquidityOrder(house, descriptor, saved!.orderTxid))
+    const secondWager = await stageWager()
+    const second = await accept()
+    expect(second.state).toMatchObject({ phase: 'funded', navSats: withdrawal.nextNavSats, supply: withdrawal.nextSupply })
+    const paid = await output(second.coin.txid, 1)
+    expect(paid).toMatchObject({
+      value: order.coin.value + Number(withdrawal.payoutSats),
+      assets: [{ assetId: descriptor.shareAssetId, amount: deposit.mintedShares - burn }],
+    })
+    await expect(checkLiquidity(restored)).resolves.toBeUndefined()
+    expect(await readTable(restored)).toMatchObject({ liquidityPending: true, liquidityOrder: { cashRelease: true } })
+    expect(submit).toHaveBeenCalledTimes(1)
+    expect(finalize).toHaveBeenCalledTimes(2)
+    await expect(resumeLiquidity(restored)).resolves.toMatchObject({ txid: second.coin.txid, refunded: false })
+    expect(submit).toHaveBeenCalledTimes(2)
+    expect(finalize.mock.calls.length).toBeLessThanOrEqual(3)
+    const cash = Transaction.fromPSBT(base64.decode(submit.mock.calls[1][0]))
+    expect(await output(cash.id, 0)).toMatchObject({ script: paid.script, value: 330, assets: paid.assets })
+    expect(await output(cash.id, 1)).toMatchObject({ script: paid.script, value: paid.value - 330 })
+    expect(await readTable(restored)).toMatchObject({ liquidityPending: false })
+    const settled = await settle(second.state.batch!.round, secondWager)
+    const report = await readPoolActivity(house, descriptor, poolGameSnapshot(settled), { requireCurrent: true })
+    expect(report).toMatchObject({ depositsSats: '10000', withdrawalsSats: String(withdrawal.payoutSats),
+      feesSats: String(deposit.feeSats + withdrawal.feeSats), stakedSats: '1000', lockedStakeSats: '0' })
+
+    const heldWager = await stageWager()
+    const funded = await accept()
+    expect(await readTable(restored)).toMatchObject({ busy: true, liquidityPending: false })
+    const estimate = quoteVaultDeposit(funded.state.navSats, funded.state.supply, 2_500n, descriptor.beacon.depositFeeBps)
+    const expiring = await depositTable(restored, 2_500, estimate.mintedShares)
+    if (typeof expiring === 'string') throw new Error('Deposit against a funded vault must enqueue')
+    const pending = await waitForIndexedResult('expiring deposit', () => readLiquidityOrder(house, descriptor, expiring.orderTxid))
+    expect((await readTable(restored)).liquidityOrder).toMatchObject({ orderTxid: expiring.orderTxid, confirmed: true })
+    submit.mockClear()
+    finalize.mockClear()
+    await expect(resumeLiquidity(restored)).resolves.toBeUndefined()
+    const untilRefund = (expiring.expires + 1) * 1000 - Date.now()
+    if (untilRefund > 0) await sleep(untilRefund)
+    await expect(checkLiquidity(restored)).resolves.toBeUndefined()
+    expect(submit).not.toHaveBeenCalled()
+    expect(finalize).not.toHaveBeenCalled()
+    const refund = await resumeLiquidity(restored)
+    expect(refund).toMatchObject({ refunded: true })
+    expect(submit).toHaveBeenCalledTimes(1)
+    expect(await output(refund!.txid, 0)).toMatchObject({
+      value: pending.coin.value, script: '5120' + hex.encode(pending.order.payout),
+    })
+    expect((await head(funded.coin.txid)).state).toEqual(funded.state)
+    expect(await readTable(restored)).toMatchObject({ busy: true, liquidityPending: false })
+    await settle(funded.state.batch!.round, heldWager)
+  } finally {
+    keeper?.dispose()
+    playerClient?.dispose()
+    await Promise.all([founder?.dispose(), member?.dispose(), player?.dispose()])
+    vi.restoreAllMocks()
+    vi.unstubAllEnvs()
+    vi.unstubAllGlobals()
+  }
+}, 180_000)

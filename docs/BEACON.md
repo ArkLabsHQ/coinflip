@@ -18,7 +18,7 @@ To check which CoinFlip build is serving a request, compare the `X-CoinFlip-Buil
 
 ## Atomic liquidity and wager admission
 
-Only a **new vault** with `beacon.admissionProof = 1` and `beacon.atomicLiquidity = 1` accepts liquidity orders. This is an opt-in library and keeper feature. The browser’s existing LP form still uses a direct owner-authorized transaction. Do not edit the descriptor of an existing vault. The new scripts produce different addresses.
+Only a **new vault** with `beacon.admissionProof = 1` and `beacon.atomicLiquidity = 1` accepts liquidity orders. Select **Batch liquidity transfers with wagers** in the operator console when creating the vault. The review dialog shows the selected mode. On those vaults the browser queues deposits and partial withdrawals even while a healthy batch settles. A paused or archived vault still allows a direct redemption when idle. The last LP uses a separate retirement transaction. Do not edit the descriptor of an existing vault. The new scripts produce different addresses.
 
 An LP signs the funding transaction once. The request belongs to one pool and commits to a destination, amount, minimum return and deadline. It does not depend on a particular vault head. The keeper can execute it without another signature. The order and its funding transaction must be persisted before submission.
 
@@ -37,7 +37,11 @@ Packet 46 is 66 bytes. It contains the operation byte (1 deposit, 2 withdrawal),
 
 Use `arkade-coinflip/liquidity-order` to encode, decode and quote requests, and `arkade-coinflip/liquidity-input` to stage, discover, follow renewal or refund them. The keeper can fill a request alone when there are no eligible wagers. An incompatible minimum skips that request. A rejection identifying only the LP input defers that request so the player queue can continue. Executor preserves packet 46 across renewal. Once the deadline passes, a refund returns the original sats and any shares to the committed script without consuming the vault. Keep watching the original outpoint until the indexed spend is known.
 
-See the [funded transaction tests](../packages/e2e/src/beacon-mixed.test.ts) and [Executor coverage](../packages/e2e/src/beacon-executor.test.ts). History uses the opt-in mixed transition in [Spellbook PR 1379](https://github.com/arkade-os/ts-sdk/pull/1379). The build uses a pinned local archive.
+The browser saves the exact signed request before sending it. A queued receipt confirms funding only. The 30-second deadline limits when the keeper can fill it. If the pool moves and the quote no longer meets the signed minimum, the LP can recover the original input after the deadline. The keeper can also return it independently.
+
+On reconnect, `recoverLiquidityOutcome` follows the original request through renewals and checks the spent checkpoints, vault accounting, exposure, destination, amount and shares against the index. Missing or partial evidence leaves the request pending. Automatic checks never sign or submit. Use **Resume funding** after an interrupted submission. When a partial withdrawal returns spendable cash alongside shares, **Collect sats** separates the cash from the 330-sat share carrier with a wallet-only transaction. This step never consumes the vault.
+
+See the [browser wallet regtest](../src/services/beaconQueuedLiquidity.live.spec.ts), [funded transaction tests](../packages/e2e/src/beacon-mixed.test.ts) and [Executor coverage](../packages/e2e/src/beacon-executor.test.ts). History uses the opt-in mixed transition in [Spellbook PR 1379](https://github.com/arkade-os/ts-sdk/pull/1379). The build uses a pinned local archive.
 
 ## Checking a receipt while the pool wallet is offline
 

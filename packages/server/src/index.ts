@@ -13,6 +13,7 @@ import { SQLiteBeaconReceipts } from './beacon/repository.js'
 import { OperatorProofGate } from './beacon/operator-proof.js'
 import { BeaconService } from './beacon/service.js'
 import { createBeaconRoutes, createBeaconAdminRoutes } from './beacon/routes.js'
+import { AdminWork, createProcessShutdown } from './shutdown.js'
 import { buildFingerprint } from './build-fingerprint.js'
 
 export { OperatorProofGate }
@@ -24,13 +25,14 @@ export { SQLitePoolRepository, POOL_SCHEMA } from './pool/repository.js'
 
 const adminHost = process.env.ADMIN_HOST || '127.0.0.1'
 
-async function openPool(db: SQLExecutor, close: () => void, id: string, proofs: OperatorProofGate) {
+async function openPool(db: SQLExecutor, close: () => void, id: string, proofs: OperatorProofGate, lifetime: AbortSignal) {
   const repo = new SQLitePoolRepository(db)
   const receipts = new SQLiteBeaconReceipts(db)
   let retry: NodeJS.Timeout | undefined
   let closed = false
   const stopHistory = () => { closed = true; clearTimeout(retry) }
   const restore = async (delay = 1000) => {
+    if (lifetime.aborted) return
     try {
       const saved = await repo.bootstrap()
       const descriptor = saved?.status === 'ready' && saved.descriptor_json ? JSON.parse(saved.descriptor_json) : undefined
@@ -40,17 +42,19 @@ async function openPool(db: SQLExecutor, close: () => void, id: string, proofs: 
       let last = Math.max(stored, hold?.observedAt ?? 0, hold?.rejectedAt ?? 0, hold?.recovery?.rejectedAt ?? 0)
       if (!last && (hold?.failed || hold?.held && descriptor.beacon.admissionProof === 1)) last = Date.now()
       if (last > stored) await receipts.recordRejection(last)
-      if (!closed) proofs.restored(id, last, hold?.failed ? asset : undefined)
+      if (!closed && !lifetime.aborted) proofs.restored(id, last, hold?.failed ? asset : undefined)
     } catch (error) {
-      if (closed) return
+      if (closed || lifetime.aborted) return
       if (!retry) console.error('Cannot verify proof history for new liquidity', id, error)
       retry = setTimeout(() => { void restore(Math.min(delay * 2, 60_000)) }, delay).unref()
     }
   }
   // Existing vaults can recover while a different lane's proof history is unreadable.
   await restore()
-  const wallet = await openWallet(db).catch(error => { stopHistory(); throw error })
+  let wallet: Awaited<ReturnType<typeof openWallet>> | undefined
   try {
+    wallet = await openWallet(db, lifetime)
+    lifetime.throwIfAborted()
     const adapter = makePoolAdapter(wallet)
     const pool = new PoolService(repo, adapter, proofs)
     await pool.restoreStartupHolds()
@@ -59,10 +63,10 @@ async function openPool(db: SQLExecutor, close: () => void, id: string, proofs: 
     if (!!publicUrl !== !!adminUrl) console.warn('Configure both Executor endpoints to delegate renewals.')
     const beacon = new BeaconService(wallet, repo, adapter, receipts,
       canStart => pool.maintain(canStart), publicUrl && adminUrl ? { publicUrl, adminUrl } : undefined, proofs)
-    return { wallet, pool, beacon, close: () => { stopHistory(); close() } }
+    return { wallet, pool, beacon, adminWork: new AdminWork(), close: () => { stopHistory(); close() } }
   } catch (error) {
     stopHistory()
-    await wallet.dispose()
+    await wallet?.dispose()
     throw error
   }
 }
@@ -86,14 +90,15 @@ export async function bootstrap() {
   const running = new Map<string, Lane>()
   const pending = new Set<Promise<void>>()
   const retries = new Map<string, NodeJS.Timeout>()
-  let started = false, closing = false
+  const lifetime = new AbortController()
+  let started = false
   let shutdown: Promise<void> | undefined
   const api = express()
   api.use(cors())
   api.get('/health', (_req, res) => {
     res.set('Cache-Control', 'no-store')
     if (buildFingerprint) res.set('X-CoinFlip-Build', buildFingerprint)
-    if (!running.size) return res.status(503).json({ status: 'unavailable' })
+    if (lifetime.signal.aborted || !running.size) return res.status(503).json({ status: 'unavailable' })
     const offline = ids.filter(id => !running.has(id))
     res.json({ status: 'ok', ...(offline.length && { offline }), ...(discoveryFailed && { discoveryFailed }) })
   })
@@ -115,7 +120,7 @@ export async function bootstrap() {
   // Existing wallets read the deployment-wide network even on a separate pool URL.
   api.get('/api/network', (_req, res) => {
     const lane = running.get('primary') ?? running.values().next().value
-    if (lane) res.json(network(lane))
+    if (lane && !lifetime.signal.aborted) res.json(network(lane))
     else offline(res)
   })
 
@@ -128,7 +133,7 @@ export async function bootstrap() {
     const base = primary ? '' : '/lanes/' + id
     const web = express.Router(), ops = express.Router()
     const ready: express.RequestHandler = (_req, res, next) => {
-      if (running.has(id)) next()
+      if (!lifetime.signal.aborted && running.has(id)) next()
       else offline(res)
     }
     api.use(base + '/api', ready)
@@ -148,26 +153,26 @@ export async function bootstrap() {
       try {
         storage = primary ? await openPrimaryDb(!allowNew || discovered.length > 0) : openLaneDb(id, allowNew)
         allowNew = false
-        const lane = await openPool(storage.executor, storage.close, id, proofs)
-        if (closing) {
+        const lane = await openPool(storage.executor, storage.close, id, proofs, lifetime.signal)
+        if (lifetime.signal.aborted) {
           await dispose(lane)
           return
         }
         if (!primary) web.get('/api/network', (_req, res) => { res.json(network(lane)) })
         web.use(createBeaconRoutes(lane.beacon))
-        ops.use(createAdminRoutes(lane.wallet))
-        ops.use(createBeaconAdminRoutes(lane.pool, lane.beacon))
+        ops.use(createAdminRoutes(lane.wallet, lane.adminWork))
+        ops.use(createBeaconAdminRoutes(lane.pool, lane.beacon, lane.adminWork))
         running.set(id, lane)
         if (started) lane.beacon.start()
         console.log('Pool online', id, lane.wallet.network.name)
         if (primary) for (const launch of newPools) launch()
       } catch (error) {
         storage?.close()
-        if (closing) return
+        if (lifetime.signal.aborted) return
         console.error('Pool initialization failed for', id, error)
         retries.set(id, setTimeout(() => {
           retries.delete(id)
-          if (!closing) begin()
+          if (!lifetime.signal.aborted) begin()
         }, delay).unref())
         delay = Math.min(delay * 2, 60_000)
       }
@@ -185,17 +190,17 @@ export async function bootstrap() {
   return {
     api, admin,
     start() {
-      if (started || closing) return
+      if (started || lifetime.signal.aborted) return
       started = true
       for (const lane of running.values()) lane.beacon.start()
     },
     stop(requestsClosed?: Promise<void>) {
       if (shutdown) return shutdown
-      closing = true
+      lifetime.abort()
       for (const timer of retries.values()) clearTimeout(timer)
       const lanes = Array.from(running.values(), async lane => {
         lane.pool.stopRenewals()
-        await Promise.all([lane.beacon.shutdown(), requestsClosed])
+        await Promise.all([lane.beacon.shutdown(), lane.adminWork.drain(), requestsClosed])
         await dispose(lane)
       })
       return shutdown = Promise.allSettled([...pending, ...lanes, requestsClosed]).then(results => {
@@ -211,17 +216,13 @@ async function main() {
   const publicServer = api.listen(Number(process.env.PUBLIC_PORT || 3001), process.env.PUBLIC_HOST || '0.0.0.0')
   const adminServer = admin.listen(Number(process.env.ADMIN_PORT || 3002), adminHost)
   start()
-  let stopping = false
-  const shutdown = async () => {
-    if (stopping) return
-    stopping = true
+  const shutdown = createProcessShutdown(async () => {
     const requestsClosed = Promise.all([publicServer, adminServer].map(server =>
       new Promise<void>(resolve => server.close(() => resolve())))).then(() => {})
     await stop(requestsClosed)
-    process.exit(0)
-  }
-  process.once('SIGINT', shutdown)
-  process.once('SIGTERM', shutdown)
+  })
+  process.on('SIGINT', shutdown)
+  process.on('SIGTERM', shutdown)
 }
 
 if (require.main === module) main().catch(error => {

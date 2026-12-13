@@ -1,4 +1,5 @@
 import { Router } from 'express'
+import { AdminWork } from '../shutdown.js'
 import { createDuelRoutes } from './duels.js'
 import { PoolError, type PoolService } from '../pool/service.js'
 import type { BeaconService } from './service.js'
@@ -49,9 +50,10 @@ export function createBeaconRoutes(beacon: Pick<BeaconService, 'state' | 'receip
   return router
 }
 
-export function createBeaconAdminRoutes(pool: Pick<PoolService, 'bootstrap' | 'bootstrapStatus'> & Partial<Pick<PoolService, 'awaitingGenesisCheck'>>, beacon: Pick<BeaconService, 'state' | 'executorStatus' | 'proofRecovery' | 'settlementAttempts' | 'resumeAdmissions'>): Router {
+export function createBeaconAdminRoutes(pool: Pick<PoolService, 'bootstrap' | 'bootstrapStatus'> & Partial<Pick<PoolService, 'awaitingGenesisCheck'>>, beacon: Pick<BeaconService, 'state' | 'executorStatus' | 'proofRecovery' | 'settlementAttempts' | 'resumeAdmissions'>,
+  work = new AdminWork()): Router {
   const router = Router()
-  router.get('/api/admin/beacon', async (_req, res) => {
+  router.get('/api/admin/beacon', work.handle(async (_req, res) => {
     res.set('Cache-Control', 'no-store')
     try {
       const bootstrapStatus = await pool.bootstrapStatus()
@@ -65,8 +67,8 @@ export function createBeaconAdminRoutes(pool: Pick<PoolService, 'bootstrap' | 'b
     } catch {
       res.status(503).json({ error: 'Beacon setup status is unavailable' })
     }
-  })
-  router.post('/api/admin/beacon/resume', async (req, res) => {
+  }))
+  router.post('/api/admin/beacon/resume', work.handle(async (req, res) => {
     try {
       if (await beacon.resumeAdmissions(req.body?.quicknetCheck)) {
         res.json({ resumed: true })
@@ -76,8 +78,8 @@ export function createBeaconAdminRoutes(pool: Pick<PoolService, 'bootstrap' | 'b
     } catch {
       res.status(503).json({ error: 'Could not verify a recent Quicknet check. Confirm the funding outpoint and indexed proof.' })
     }
-  })
-  router.post('/api/admin/beacon/bootstrap', async (req, res) => {
+  }))
+  router.post('/api/admin/beacon/bootstrap', work.handle(async (req, res) => {
     try {
       await pool.bootstrap(req.body)
       res.json(await beacon.state(true))
@@ -85,6 +87,6 @@ export function createBeaconAdminRoutes(pool: Pick<PoolService, 'bootstrap' | 'b
       res.status(error instanceof PoolError ? error.status : 503)
         .json({ error: error instanceof PoolError ? error.message : 'Beacon setup is unavailable' })
     }
-  })
+  }))
   return router
 }

@@ -1,5 +1,6 @@
 import { Extension, Transaction, arkade, assertAllowedSighashTypes, isArkError, isVtxoSpent, matchServerCheckpoints, type Wallet } from '@arkade-os/sdk'
 import { base64, hex } from '@scure/base'
+import { assertVaultFundingAllowed } from 'arkade-coinflip'
 import { followBeaconRenewals } from 'arkade-coinflip/beacon-vault'
 import {
   authorizePoolFreshSpend, buildPoolFreshRefund, buildPoolFreshStage, buildPoolRedemption, buildPoolShareCashRelease,
@@ -325,6 +326,7 @@ export async function recoverVaultLiquidity(wallet: Wallet, client: arkade.Arkad
 
 async function changeLiquidity(wallet: Wallet, client: arkade.Arkade, descriptor: PoolGameDescriptor,
   kind: 'deposit' | 'withdraw', amount: bigint, minimum?: bigint, shareLot?: ShareLotOutpoint): Promise<string> {
+  if (kind === 'deposit') assertVaultFundingAllowed(descriptor, client.network?.name, wallet.network?.name)
   const key = await operationKey(wallet, descriptor)
   return exclusive(key, async () => {
     if (load(key)) throw new Error('Recover the pending liquidity operation before starting another')

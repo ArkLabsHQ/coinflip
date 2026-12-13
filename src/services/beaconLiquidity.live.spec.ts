@@ -88,6 +88,9 @@ it('preserves LP fee accounting and replays the approved native transaction afte
     } finally { noFunding.mockRestore() }
     admissionPause = undefined
     const initial = { nav: BigInt(snapshot.navSats), supply: BigInt(snapshot.supply) }
+    const recovery = { ...descriptor, network: 'mutinynet' }
+    await expect(depositVaultLiquidity(member, client, recovery, 10_000n)).rejects.toThrow(/recovery only/i)
+    expect(await pendingVaultLiquidity(member, recovery)).toBe(false)
     const deposit = quoteVaultDeposit(initial.nav, initial.supply, 10_000n, 150)
     await expect(depositVaultLiquidity(member, client, descriptor, 10_000n, deposit.mintedShares + 1n)).rejects.toThrow('minimum shares')
     expect(await pendingVaultLiquidity(member, descriptor)).toBe(false)

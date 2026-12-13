@@ -2,7 +2,7 @@ import { arcadeApi, poolId } from './arcadeLane'
 import { acceptsDeployment } from './mutinynet'
 import { drawProofFor } from './drawProof'
 import { guestRequest } from './guestRequest'
-import { poolRenewalSchedule, reportedPoolWatch, type PoolRenewalWatch } from 'arkade-coinflip'
+import { isRecoveryOnlyVault, poolRenewalSchedule, reportedPoolWatch, type PoolRenewalWatch } from 'arkade-coinflip'
 import { fundedBeaconExposure, gameForBet, maxBeaconStake, MIN_STAKE, settlementDelayed, type FlipReceipt } from 'arkade-coinflip/beacon-market'
 import type { BeaconSettlementIssue } from 'arkade-coinflip/beacon-vault'
 import type { PoolGameDescriptor, PoolGameSnapshot } from 'arkade-coinflip/dist/pool-game-vault.js'
@@ -147,7 +147,7 @@ export function projectTable(state: PublicState, snapshot = state.snapshot, acco
   const approved = acceptsDeployment(descriptor, lane)
   const rejectedBatch = reportedRejection(state.rejectedBatch)
   if (!approved && !direct) return { ...unavailable, pending, reason: 'This vault does not match the approved pool.' }
-  const recoveryOnly = direct || (descriptor.network === 'mutinynet' && descriptor.beacon.admissionProof !== 1)
+  const recoveryOnly = direct || isRecoveryOnlyVault(descriptor)
   const admissionPause = recoveryOnly || state.admissionPause === 'recovery-only' ? 'recovery-only'
     : rejectedBatch || state.admissionPause === 'unsupported-proof' ? 'unsupported-proof'
       : state.admissionPause === 'keeper-delayed' ? 'keeper-delayed' : state.status === 'paused' ? 'recovery-only' : undefined

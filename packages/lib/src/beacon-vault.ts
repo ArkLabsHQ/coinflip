@@ -16,6 +16,7 @@ import {
   type PoolGameDescriptor, type PoolGamePosition, type PoolGameSnapshot,
 } from './pool-game-vault'
 import { BeaconOrderRetries, matchesRejectedAdmission, rejectedAdmission, rejectedSettlement, unsupportedQuicknet, type RejectedSettlement } from './beacon-recovery'
+import { assertVaultFundingAllowed, isRecoveryOnlyVault } from './pool-protocol'
 import { PoolSpendConflict } from './pool-transactions'
 import { betCode, maxBeaconStake, quoteBeaconBet, type Side } from './beacon-games'
 import {
@@ -101,6 +102,7 @@ async function chooseOrders(client: Client, descriptor: PoolGameDescriptor, navS
 
 export async function stageBeaconOrder(wallet: Wallet, client: Client, descriptor: PoolGameDescriptor, stake: number, side: Side | number,
   save: (stage: PoolBootstrapStage) => Promise<void>, validFor = 45): Promise<string> {
+  assertVaultFundingAllowed(descriptor, client.network?.name, wallet.network?.name)
   const code = betCode(side)
   const contract = createPoolGameVault(client, descriptor)
   const [, position] = await Promise.all([
@@ -203,6 +205,7 @@ function continuation(builder: arkade.ArkadeTransactionBuilder, descriptor: Pool
 }
 export function buildBeaconAdmission(client: Client, descriptor: PoolGameDescriptor, position: PoolGamePosition,
   orders: BeaconOrder[], round: number): arkade.ArkadeTransactionBuilder {
+  assertVaultFundingAllowed(descriptor, client.network?.name)
   if (position.state.phase !== 'idle' || !orders.length || orders.length > MAX_BATCH || new Set(orders.map(o => o.coin.txid)).size !== orders.length) {
     throw new Error('Invalid batch')
   }
@@ -637,7 +640,8 @@ export async function executeBeaconStep(client: Client, descriptor: PoolGameDesc
   let expired: BeaconOrder | undefined
   if (!head) relayOptions?.onMissingHead?.()
   else if (!batch) relayOptions?.onIdle?.(poolGameSnapshot(head))
-  if (head && !batch && !relayOptions?.recoveryOnly && poolGameSnapshot(head).readyForOperations) {
+  if (head && !batch && !relayOptions?.recoveryOnly && !isRecoveryOnlyVault(descriptor, client.network?.name) &&
+      poolGameSnapshot(head).readyForOperations) {
     const plan = await chooseOrders(client, descriptor, Number(head.state.navSats), retries)
     relayOptions?.signal?.throwIfAborted()
     const { selected } = plan

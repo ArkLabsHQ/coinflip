@@ -1,4 +1,5 @@
 import { Router, type RequestHandler } from 'express'
+import { AdminWork } from '../shutdown.js'
 import path from 'node:path'
 import type { Wallet } from '@arkade-os/sdk'
 
@@ -6,10 +7,10 @@ export const dashboard: RequestHandler = (_req, res) => {
   res.set('Cache-Control', 'no-store').sendFile(path.join(__dirname, 'dashboard.html'))
 }
 
-export function createAdminRoutes(wallet: Wallet) {
+export function createAdminRoutes(wallet: Wallet, work = new AdminWork()) {
   const admin = Router()
   let settling = false
-  admin.get('/api/wallet', async (_req, res) => {
+  admin.get('/api/wallet', work.handle(async (_req, res) => {
     res.set('Cache-Control', 'no-store')
     try {
       const [address, boardingAddress, balance] = await Promise.all([
@@ -20,8 +21,8 @@ export function createAdminRoutes(wallet: Wallet) {
         balance: { available: balance.available, boarding: balance.boarding },
       })
     } catch { res.status(503).json({ error: 'Unable to read the vault wallet.' }) }
-  })
-  admin.post('/api/wallet/settle', async (req, res) => {
+  }))
+  admin.post('/api/wallet/settle', work.handle(async (req, res) => {
     res.set('Cache-Control', 'no-store')
     if (!req.is('application/json')) {
       res.status(415).json({ error: 'Send settlement requests as JSON.' })
@@ -40,6 +41,6 @@ export function createAdminRoutes(wallet: Wallet) {
       res.json({ txid: await wallet.settle() })
     } catch { res.status(503).json({ error: 'Deposit settlement unavailable. Check the balance before retrying.' }) }
     finally { settling = false }
-  })
+  }))
   return admin
 }

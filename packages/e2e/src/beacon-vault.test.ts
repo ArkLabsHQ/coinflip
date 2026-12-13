@@ -40,6 +40,10 @@ it('settles independent funded tickets with one Quicknet proof, replays receipts
     }
     const orders = await discoverBeaconOrders(keeper, descriptor)
     expect(orders).toHaveLength(6)
+    // Exercise the original public policy on real regtest coins. The operator stays on loopback.
+    const recovery = { ...descriptor, network: 'mutinynet' }
+    expect((await executeBeaconStep(keeper, recovery, { recoveryOnly: false })).action).toBe('waiting')
+    expect((await head(snapshot.outpoint)).coin.txid).toBe(snapshot.outpoint.txid)
     const stale = futureRound(Math.floor(Date.now() / 1000) - 30, 0)
     await expect(buildBeaconAdmission(keeper, descriptor, idle, orders, stale).send()).rejects.toThrow()
     const step = await executeBeaconStep(keeper, descriptor)
@@ -63,11 +67,11 @@ it('settles independent funded tickets with one Quicknet proof, replays receipts
     const time = timeOfRound(accepted.state.batch!.round)
     await sleep(Math.max(5000, time * 1000 - Date.now() + 1400))
     const unavailable = { fetch: async () => new Response(null, { status: 503 }) }
-    expect((await executeBeaconStep(keeper, descriptor, unavailable)).action).toBe('refunded')
+    expect((await executeBeaconStep(keeper, recovery, unavailable)).action).toBe('refunded')
     expect(await receiptFor(keeper, queued)).toBe('refunded')
     expect((await head(fundedOutpoint)).state.batch).toEqual(accepted.state.batch)
     await expect(executeBeaconStep(keeper, descriptor, unavailable)).rejects.toThrow(/No verified Quicknet proof/)
-    const result = await executeBeaconStep(keeper, descriptor)
+    const result = await executeBeaconStep(keeper, recovery)
     expect(result.action).toBe('settled')
     expect(result.receipts).toHaveLength(6)
     expect(result.receipts!.map(r => r.orderTxid).sort()).toEqual([...ids].sort())
@@ -105,7 +109,7 @@ it('settles independent funded tickets with one Quicknet proof, replays receipts
     const unfilled = await stageBeaconOrder(a, clients[1], descriptor, 1000, 'heads', async () => {}, 4)
     expect((await refundExpiredBeaconOrder(keeper, descriptor, unfilled)).action).toBe('waiting')
     await sleep(5000)
-    expect((await refundExpiredBeaconOrder(keeper, descriptor, unfilled)).action).toBe('refunded')
+    expect((await executeBeaconStep(keeper, recovery)).action).toBe('refunded')
     expect(await receiptFor(keeper, unfilled)).toBe('refunded')
     expect((await head(current.coin)).coin.txid).toBe(current.coin.txid)
   } finally {

@@ -100,6 +100,29 @@ describe('Beacon server lifecycle', () => {
     db.close()
   })
 
+  it.each(['descriptor', 'connection'])('keeps unchecked MutinyNet vaults in recovery with no stored refusal (%s)', async source => {
+    const original = { ...descriptor, network: source === 'descriptor' ? 'mutinynet' : 'regtest', beacon: setup.beacon }
+    await pool.beginBootstrap(setup)
+    await pool.finishBootstrap(original)
+    const wallet = { network: { name: source === 'connection' ? 'mutinynet' : 'regtest' } } as Wallet
+    for (let boot = 0; boot < 2; boot++) {
+      const keeper = new BeaconService(wallet, pool, adapter, receipts, maintain)
+      const api = express().use(createBeaconRoutes(keeper))
+      await request(api).get('/api/beacon').expect(200).expect(({ body }) => {
+        expect(body).toMatchObject({ status: 'paused', admissionPause: 'recovery-only', snapshot })
+        expect(body.rejectedBatch).toBeUndefined()
+      })
+      jest.mocked(executeBeaconStep).mockImplementationOnce(async (_client, _descriptor, options) => {
+        expect(options?.recoveryOnly).toBe(true)
+        return { action: 'refunded' }
+      })
+      expect(await keeper.tick()).toBe(true)
+      await keeper.shutdown()
+    }
+    expect(await receipts.admissionHeld(original.controlAssetId)).toBe(false)
+    expect(await receipts.lastRejection()).toBe(0)
+  })
+
   it('lets a state lookup recover after four seconds without accepting the old head', async () => {
     await pool.beginBootstrap(setup)
     await pool.finishBootstrap(descriptor)

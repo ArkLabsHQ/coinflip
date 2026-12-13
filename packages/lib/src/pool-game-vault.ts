@@ -15,7 +15,7 @@ import arcadeArtifact from './artifact/beacon_arcade.json'
 import checkedArtifact from './artifact/beacon_arcade_checked.json'
 import orderArtifact from './artifact/beacon_order.json'
 import memberArtifact from './artifact/beacon_member.json'
-import { POOL_RESERVE_SATS, POOL_SHARE_UNITS_PER_SAT, validateBeaconVaultPolicy, type BeaconVaultPolicy, type PoolBootstrapRequest } from './pool-protocol'
+import { assertVaultFundingAllowed, POOL_RESERVE_SATS, POOL_SHARE_UNITS_PER_SAT, validateBeaconVaultPolicy, type BeaconVaultPolicy, type PoolBootstrapRequest } from './pool-protocol'
 import { createDurablePoolRenewalSession, PoolRenewalAbandonedError, renewalAbandonable, withIndexedState, type PoolRenewalSessionPersistence } from './pool-renewal-session'
 import { createDurablePoolBatchReplay, createPoolTreeNonceReplayGuard, type PoolBatchReplayPersistence } from './pool-batch-replay'
 import { assetFields, POOL_FRESH_MIN_TTL, poolFreshInputContext, poolInputPolicy, type PoolFreshAuthorization } from './fresh-pool-input'
@@ -307,6 +307,7 @@ function idle(position: PoolGamePosition): void { if (position.state.phase !== '
 
 export function buildPoolSubscription(contract: Contract, descriptor: PoolGameDescriptor, position: PoolGamePosition,
   member: NormalizedExtendedVirtualCoin, deposit: bigint, minShares?: bigint, authorization?: PoolFreshAuthorization): PoolSubscriptionBuild {
+  assertVaultFundingAllowed(descriptor, contract.client?.network?.name)
   assertPosition(contract, descriptor, position); idle(position)
   const { state } = position, { script, coin, unlocker } = freshMemberInput(contract, descriptor, member, authorization)
   bound(deposit, 1n, MAX_NAV - state.navSats, 'deposit')

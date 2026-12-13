@@ -2,7 +2,7 @@ import { arkade, type Wallet } from '@arkade-os/sdk'
 import { QUICKNET, verifyStoredQuicknetProof, type QuicknetProofRecord } from '@arkade-os/spellbook/quicknet'
 import { assertRecentQuicknetCheck, type AdmissionRecovery } from 'arkade-coinflip/dist/quicknet-check.js'
 import { readPoolActivity, readRetiredPoolActivity } from 'arkade-coinflip/dist/pool-activity.js'
-import { poolKeeperPriorityAt, poolRenewalSchedule, WATCH_REFRESH_MS, type PoolRenewalWatch, type PoolGameDescriptor, type PoolGameSnapshot } from 'arkade-coinflip'
+import { isRecoveryOnlyVault, poolKeeperPriorityAt, poolRenewalSchedule, WATCH_REFRESH_MS, type PoolRenewalWatch, type PoolGameDescriptor, type PoolGameSnapshot } from 'arkade-coinflip'
 import { canReplayRejectedBatch } from 'arkade-coinflip/dist/pool-protocol.js'
 import type { OperatorProofGate } from './operator-proof.js'
 import { BeaconOrderRetries, executeBeaconStep, refundNextBeaconOrder, recoverCheckedAdmission, recoverIndexedBeaconBatch, recoverRetiredBeaconBatch, recoverBeaconReceipt, settlementDelayed, type BeaconAdmission, type BeaconReceiptEvidence, type BeaconSettlementAttempt, type FlipReceipt } from 'arkade-coinflip/dist/beacon-vault.js'
@@ -140,6 +140,7 @@ export class BeaconService {
         return 'recovery-only'
       }
     }
+    if (isRecoveryOnlyVault(descriptor, this.wallet.network?.name)) return 'recovery-only'
     if (this.admissionHold.held) return descriptor.beacon.admissionProof === 1 ? 'unsupported-proof' : 'recovery-only'
     if (!this.stopped && Date.now() - this.lastProgressAt >= 8000) return 'keeper-delayed'
   }

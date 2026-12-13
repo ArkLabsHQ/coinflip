@@ -69,6 +69,16 @@ export interface BeaconVaultPolicy extends TokenVaultFees {
   admissionProof?: 1
 }
 
+type VaultPolicy = { network: string; beacon: BeaconVaultPolicy }
+
+export function isRecoveryOnlyVault(descriptor: VaultPolicy, ...networks: (string | undefined)[]): boolean {
+  return descriptor.beacon.admissionProof !== 1 && (descriptor.network === 'mutinynet' || networks.includes('mutinynet'))
+}
+
+export function assertVaultFundingAllowed(descriptor: VaultPolicy, ...networks: (string | undefined)[]): void {
+  if (isRecoveryOnlyVault(descriptor, ...networks)) throw new Error('This vault is for recovery only. New wagers and deposits are paused.')
+}
+
 export function validateBeaconVaultPolicy(policy: BeaconVaultPolicy): BeaconVaultPolicy {
   if (policy?.games !== 2) throw new Error('Unsupported Beacon games version')
   if (policy.admissionProof !== undefined && policy.admissionProof !== 1) throw new Error('Unsupported admission proof')

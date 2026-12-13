@@ -4,7 +4,7 @@ import { SQLiteContractRepository, SQLiteWalletRepository, type SQLExecutor } fr
 
 export const operatorUrl = process.env.ARK_SERVER_URL || 'https://mutinynet.arkade.sh'
 
-export async function openWallet(db: SQLExecutor) {
+export async function openWallet(db: SQLExecutor, lifetime?: AbortSignal) {
   const load = () => db.get<{ private_key_hex: string }>('SELECT private_key_hex FROM house_wallet WHERE id = 1')
   let row = await load()
   if (!row) {
@@ -14,6 +14,8 @@ export async function openWallet(db: SQLExecutor) {
     row = await load()
   }
   if (!row) throw new Error('Vault wallet initialization failed')
+  // A new volume must contain its wallet row before the next start can reopen it.
+  lifetime?.throwIfAborted()
   return Wallet.create({
     identity: SingleKey.fromHex(row.private_key_hex),
     concurrentSpending: true,

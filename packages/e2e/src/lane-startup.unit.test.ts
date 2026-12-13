@@ -7,6 +7,7 @@ import request from 'supertest'
 import type { Wallet } from '@arkade-os/sdk'
 import type { PoolGameDescriptor } from 'arkade-coinflip'
 import type { FlipReceipt } from 'arkade-coinflip/dist/beacon-vault.js'
+import { createProcessShutdown } from 'arkade-coinflip-server/dist/shutdown.js'
 import type { PoolAdapter } from 'arkade-coinflip-server/dist/pool/adapter.js'
 
 type ServerModule = typeof import('arkade-coinflip-server')
@@ -189,6 +190,116 @@ it.each(['unsupported-proof', 'settled'] as const)('saves a late %s after shutdo
       expect(bootstrap).toHaveBeenCalledTimes(1)
     }
   } finally { await restarted.stop() }
+}, 10_000)
+
+it('preserves a fresh database if stopped before the first wallet connects', async () => {
+  process.env.REQUIRE_EXISTING_WALLET = '0'
+  const create = jest.spyOn(sdk.Wallet, 'create').mockResolvedValue(fakeWallet().wallet)
+  const runtime = await server.bootstrap()
+  await runtime.stop()
+  expect(create).not.toHaveBeenCalled()
+  const reopened = await storage.openPrimaryDb(true)
+  try {
+    expect(await reopened.executor.get('SELECT count(*) AS wallets FROM house_wallet')).toEqual({ wallets: 1 })
+  } finally { reopened.close() }
+})
+
+it.each(['opening', 'disposal'])('bounds process exit during a stalled secondary wallet %s without early store closure', async phase => {
+  const { mainWallet, greenWallet } = await seedShutdownLanes()
+  const entered = deferred(), release = deferred()
+  const open = jest.mocked(wallets.openWallet)
+  const connect = open.getMockImplementation()!
+  let secondary: Parameters<typeof wallets.openWallet>[0] | undefined
+  open.mockImplementation(async db => {
+    const wallet = await connect(db)
+    if (wallet === greenWallet.wallet) {
+      secondary = db
+      entered.resolve()
+      if (phase === 'opening') await release.pending
+    }
+    return wallet
+  })
+  if (phase === 'disposal') greenWallet.dispose.mockImplementation(() => release.pending)
+  const restore = jest.spyOn(server.PoolService.prototype, 'restoreStartupHolds')
+  const runtime = await server.bootstrap()
+  const exit = jest.fn()
+  const stop = jest.fn(() => runtime.stop())
+  const shutdown = createProcessShutdown(stop, exit)
+  try {
+    await entered.pending
+    expect((await readWhenReady(runtime.api, '/api/beacon')).status).toBe(200)
+    if (phase === 'disposal') expect((await readWhenReady(runtime.api, green + '/api/network')).status).toBe(200)
+    jest.useFakeTimers()
+    const first = shutdown()
+    await shutdown()
+    await jest.advanceTimersByTimeAsync(7999)
+    expect(stop).toHaveBeenCalledTimes(1)
+    expect(mainWallet.dispose).toHaveBeenCalledTimes(1)
+    expect(exit).not.toHaveBeenCalled()
+    await jest.advanceTimersByTimeAsync(1)
+    expect(exit).toHaveBeenCalledWith(1)
+    await first
+    expect(await secondary!.get('SELECT receipt_json FROM beacon_receipts')).toEqual({ receipt_json: '{}' })
+    release.resolve()
+    await runtime.stop()
+    expect(restore).toHaveBeenCalledTimes(phase === 'opening' ? 1 : 2)
+    expect(greenWallet.dispose).toHaveBeenCalledTimes(1)
+    expect(open).toHaveBeenCalledTimes(2)
+    expect(exit).toHaveBeenCalledTimes(1)
+  } finally {
+    release.resolve()
+    jest.useRealTimers()
+    await runtime.stop()
+  }
+}, 10_000)
+
+it('ends cleanly after all work finishes and reports an explicit stop failure once', async () => {
+  for (const code of [0, 1]) {
+    const exit = jest.fn()
+    const shutdown = createProcessShutdown(async () => { if (code) throw new Error('dispose failed') }, exit)
+    await shutdown()
+    await shutdown()
+    expect(exit).toHaveBeenCalledTimes(1)
+    expect(exit).toHaveBeenCalledWith(code)
+  }
+})
+
+it('finishes an operator settlement after the HTTP client disconnects before closing the wallet', async () => {
+  const { mainWallet, greenWallet } = await seedShutdownLanes()
+  const entered = deferred(), release = deferred()
+  const settle = jest.fn(async () => { entered.resolve(); await release.pending; return '23'.repeat(32) })
+  Object.assign(mainWallet.wallet, { getBalance: async () => ({ boarding: { confirmed: 500 } }), settle })
+  const runtime = await server.bootstrap()
+  const listener = runtime.admin.listen(0, '127.0.0.1')
+  let shutdown: Promise<void> | undefined
+  try {
+    expect((await readWhenReady(runtime.api, '/api/beacon')).status).toBe(200)
+    const address = listener.address()
+    if (!address || typeof address === 'string') throw new Error('Missing test port')
+    const controller = new AbortController()
+    const result = fetch('http://127.0.0.1:' + address.port + '/api/wallet/settle', {
+      method: 'POST', signal: controller.signal, body: '{}',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Basic ' + Buffer.from(adminUser + ':' + adminPassword).toString('base64') },
+    }).catch(() => undefined)
+    await entered.pending
+    controller.abort()
+    await result
+    await new Promise<void>(resolve => listener.close(() => resolve()))
+    shutdown = runtime.stop()
+    await delay(10)
+    expect(greenWallet.dispose).toHaveBeenCalledTimes(1)
+    expect(mainWallet.dispose).not.toHaveBeenCalled()
+    await request(runtime.api).get('/health').expect(503)
+    await request(runtime.admin).post('/api/wallet/settle').auth(adminUser, adminPassword).send({}).expect(503)
+    expect(settle).toHaveBeenCalledTimes(1)
+    release.resolve()
+    await shutdown
+    expect(mainWallet.dispose).toHaveBeenCalledTimes(1)
+  } finally {
+    release.resolve()
+    if (listener.listening) listener.close()
+    await (shutdown ?? runtime.stop())
+  }
 }, 10_000)
 
 it('closes a healthy lane promptly and bounds shutdown while another keeper never settles', async () => {

@@ -10,13 +10,17 @@ New server-created vaults pin `beacon.admissionProof = 1`. Every admission verif
 
 A successful check covers the operator that accepted that batch. A subsequent operator change or outage can still delay settlement. Keep independent pools funded separately. Existing descriptors without this field use the original compiled contract, including during recovery and renewal. Changing a descriptor or clearing storage cannot release a funded output.
 
+CoinFlip treats a MutinyNet vault without checked admission as recovery only, even when its local rejection record is missing. The website, keeper and library share `isRecoveryOnlyVault`. If either the descriptor or connected network says MutinyNet, `assertVaultFundingAllowed` blocks new wagers, admissions and LP deposits to that vault. Setting `recoveryOnly: false` cannot override this rule. The keeper can still settle an existing batch, refund expired orders and renew outputs. LPs can redeem shares when the original vault returns to idle. This application rule cannot change the script on an existing output or bind an independent implementation.
+
 `GET /api/beacon` returns `busy` during a batch and `delayed` if it is still funded 12 seconds after the scheduled draw. The keeper continues to retry the same proof and process expired unaccepted orders. Keep the existing vault, order journals and Executor watches during recovery. Confirm the original round and ticket against the indexed settlement before reporting a payout.
 
 To check which CoinFlip build is serving a request, compare the `X-CoinFlip-Build` header from `GET /health` with `node packages/server/scripts/build-fingerprint.cjs --print` after building the repository. The digest covers compiled server and library code, the operator dashboard and contract artifacts. It identifies the application build only. The operator’s signer requires separate evidence.
 
 ## Keeping a draw through a restart
 
-During a planned shutdown each keeper stops starting new spends and renewals. It has up to five seconds to finish work already in progress, including a submitted settlement, its indexed result and any pending receipt or rejection writes. Keepers do this in parallel. Each wallet and database stays open until its keeper finishes or reaches that deadline and the HTTP servers finish closing.
+During a planned shutdown the server stops accepting new work. Each keeper has up to five seconds to finish work already in progress, including a submitted settlement, its indexed result and pending receipt or rejection writes. Keepers do this in parallel. The server waits for HTTP shutdown and tracks operator requests through completion even if the browser disconnects.
+
+The server process allows eight seconds total for shutdown. Repeat signals do not restart that clock. If a wallet, connection or other task is still stuck, the process exits with code 1. Treat that exit as incomplete cleanup. Confirm outstanding transactions through the index and the saved journals before retrying them. For embedded use, `runtime.stop()` continues waiting for all wallet tasks. Never start a second writer on the same volume while they are pending.
 
 If the process is killed or a reply arrives too late, the last result may be missing locally. Keep the data volume and run one writer per vault. On restart check the original output and its indexed history before treating a wager as paid or reopening admissions. A shutdown timeout says nothing about whether Arkade accepted a transaction.
 

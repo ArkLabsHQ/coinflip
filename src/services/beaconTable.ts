@@ -1,5 +1,6 @@
 import { arkade, ArkAddress, DefaultContractHandler, DelegateContractHandler, ExecutorContractHandler, type Wallet } from '@arkade-os/sdk'
 import { hex } from '@scure/base'
+import { isRecoveryOnlyVault } from 'arkade-coinflip'
 import { timeOfRound } from '@arkade-os/spellbook/quicknet'
 import { TimeoutError, withTimeout } from '@/utils/withTimeout'
 import {
@@ -162,7 +163,7 @@ function selected(wallet: Wallet) {
 }
 async function fundingClient(wallet: Wallet, descriptor: PoolGameDescriptor) {
   if (!acceptsDeployment(descriptor, poolId)) throw new Error('This vault does not match the approved pool.')
-  if (descriptor.network === 'mutinynet' && descriptor.beacon.admissionProof !== 1) {
+  if (isRecoveryOnlyVault(descriptor, wallet.network?.name)) {
     throw new Error('New wagers and deposits are paused for this pool.')
   }
   const [connected, market] = await Promise.allSettled([connect(wallet), publicState()])
@@ -244,7 +245,7 @@ async function assistUnadmitted(wallet: Wallet, descriptor: PoolGameDescriptor, 
     const state = await publicState().catch(() => undefined)
     if (signal.aborted) return
     const recoveryOnly = !acceptsDeployment(descriptor, poolId) ||
-      (descriptor.network === 'mutinynet' && descriptor.beacon.admissionProof !== 1) || (state?.descriptor?.controlAssetId === descriptor.controlAssetId
+      isRecoveryOnlyVault(descriptor, wallet.network?.name) || (state?.descriptor?.controlAssetId === descriptor.controlAssetId
       ? !acceptsDeployment(state.descriptor, poolId) || !!state.rejectedBatch || !!state.admissionPause ||
         state.status === 'paused' || state.status === 'delayed' || state.status === 'unavailable'
       : descriptor.beacon.admissionProof !== 1)

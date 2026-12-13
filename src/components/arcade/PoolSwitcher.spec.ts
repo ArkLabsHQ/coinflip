@@ -11,9 +11,10 @@ afterEach(() => {
   vi.unstubAllGlobals()
 })
 
-function readyPool(admissionProof?: 1) {
+function readyPool(admissionProof?: 1, id = 'pool') {
   return Response.json({
-    descriptor: { operatorUrl: 'https://operator.test', beacon: { games: 2, admissionProof }, maxStakeBps: 2000, minHouseEdgeBps: 100 },
+    descriptor: { operatorUrl: 'https://operator.test', network: 'mutinynet', controlAssetId: id + '-control',
+      shareAssetId: id + '-shares', beacon: { games: 2, admissionProof }, maxStakeBps: 2000, minHouseEdgeBps: 100 },
     snapshot: { navSats: '500000', supply: '1000000', readyForOperations: true, phase: 'idle' },
     recent: [],
   })
@@ -163,8 +164,8 @@ describe('Independent pool selection', () => {
   it('keeps a shared operator selectable without claiming readiness after proof rejection', async () => {
     vi.stubGlobal('fetch', vi.fn(async (url: string) => {
       if (url === '/api/lanes') return Response.json({ lanes: ['primary', 'east', 'west'] })
-      if (url === '/lanes/west/api/beacon') return readyPool(1)
-      const state = await readyPool(1).json()
+      if (url === '/lanes/west/api/beacon') return readyPool(1, 'west')
+      const state = await readyPool(1, 'east').json()
       return Response.json({ ...state, status: 'paused', admissionPause: 'unsupported-proof' })
     }))
     const container = document.createElement('div')
@@ -174,6 +175,50 @@ describe('Independent pool selection', () => {
       const west = () => container.querySelector('[data-pool="west"]')
       await vi.waitFor(() => expect(west()?.textContent).toContain('Review'))
       expect(west()?.getAttribute('href')).toBe('/lanes/west/?game=dice')
+    } finally { app.unmount() }
+  })
+
+  it('restores a sibling Ready label only when the worker verifies the funded rejection', async () => {
+    vi.useFakeTimers()
+    const batch = { txid: 'a'.repeat(64), round: 34_757_129 }
+    const head = 'b'.repeat(64)
+    let recovered = false
+    class RecoveryWorker {
+      static instances: RecoveryWorker[] = []
+      sent?: { id: number; request: object }
+      onmessage?: (event: { data: unknown }) => void
+      constructor() { RecoveryWorker.instances.push(this) }
+      postMessage(message: NonNullable<RecoveryWorker['sent']>) { this.sent = message }
+      terminate() { /* No real worker. */ }
+    }
+    vi.stubGlobal('Worker', RecoveryWorker)
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+      if (url === '/api/lanes') return Response.json({ lanes: ['primary', 'east', 'west'] })
+      if (url === '/lanes/west/api/beacon') return readyPool(1, 'west')
+      const east = await readyPool(1, 'east').json()
+      return Response.json(recovered ? {
+        ...east, snapshot: { ...east.snapshot, outpoint: { txid: head, vout: 0 } },
+      } : { ...east, snapshot: null, rejectedBatch: batch })
+    }))
+    const container = document.createElement('div')
+    const app = createApp(PoolSwitcher)
+    app.mount(container)
+    try {
+      const west = () => container.querySelector('[data-pool="west"]')?.textContent
+      await vi.advanceTimersByTimeAsync(0)
+      expect(west()).toContain('Review')
+      expect(RecoveryWorker.instances).toHaveLength(0)
+      recovered = true
+      await vi.advanceTimersByTimeAsync(12000)
+      expect(west()).toContain('Review')
+      expect(RecoveryWorker.instances).toHaveLength(1)
+      const [worker] = RecoveryWorker.instances
+      expect(worker?.sent?.request).toMatchObject({
+        rejectedBatch: batch, snapshot: { outpoint: { txid: head, vout: 0 } },
+      })
+      worker?.onmessage?.({ data: { id: worker.sent?.id, result: 'verified' } })
+      await vi.advanceTimersByTimeAsync(0)
+      expect(west()).toContain('Ready')
     } finally { app.unmount() }
   })
 

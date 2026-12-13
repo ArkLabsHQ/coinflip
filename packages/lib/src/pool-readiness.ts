@@ -10,6 +10,7 @@ export interface PoolReadinessClaim {
   snapshot: PoolGameSnapshot
   status: string
   admissionPause?: string
+  rejectedBatch?: { txid: string; round: number }
   settlementIssue?: string
   settlementIssueAt?: number
   renewalWatch?: PoolRenewalWatch
@@ -54,7 +55,7 @@ export async function inspectPoolReadiness(client: arkade.Arkade, state: PoolRea
   if (minHouseEdgeBps !== 100 || maxStakeBps !== 2000 || operatorFeeBps !== 0 ||
       beacon.depositFeeBps !== 50 || beacon.withdrawalFeeBps !== 75) blockers.push('terms-differ')
   if (current.phase === 'funded') blockers.push('funded-batch')
-  if (state.status !== 'ready' || state.admissionPause || state.settlementIssue) blockers.push('keeper-not-ready')
+  if (state.status !== 'ready' || state.admissionPause || state.settlementIssue || state.rejectedBatch) blockers.push('keeper-not-ready')
   if (!current.readyForOperations || !current.admissionClosesAt || current.admissionClosesAt <= Date.now()) blockers.push('short-lifetime')
   if (watch?.status !== 'registered') blockers.push('renewal-unconfirmed')
   if (!activity) blockers.push('activity-unavailable')
@@ -66,7 +67,7 @@ export async function inspectPoolReadiness(client: arkade.Arkade, state: PoolRea
     phase: current.phase, outpoint: current.outpoint, equitySats: current.navSats, totalSats: current.valueSats,
     ...totals, eventCountShown: events.length, renewal, reportedWatch: watch,
     reportedStatus: state.status, admissionPause: state.admissionPause,
-    settlementIssue: state.settlementIssue, settlementIssueAt: state.settlementIssueAt,
+    rejectedBatch: state.rejectedBatch, settlementIssue: state.settlementIssue, settlementIssueAt: state.settlementIssueAt,
     round: current.batch?.round, exposure, admissionClosesAt: current.admissionClosesAt,
     limitsIfIdle: defaultStakeLimits(Number(current.navSats), descriptor), blockers,
   }
@@ -111,6 +112,6 @@ export function summarizePoolReadiness(inspections: PoolInspection[], now = Date
   return {
     pools, coverage, checkedIdle: available.map(row => row.id),
     reportingProofRejection: indexed.filter(({ indexed: p }) =>
-      p.settlementIssue === 'unsupported-proof' || p.admissionPause === 'unsupported-proof').map(row => row.id),
+      p.rejectedBatch || p.settlementIssue === 'unsupported-proof' || p.admissionPause === 'unsupported-proof').map(row => row.id),
   }
 }

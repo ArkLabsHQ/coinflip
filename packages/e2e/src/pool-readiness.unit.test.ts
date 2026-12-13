@@ -99,6 +99,16 @@ it.each<[number, number[]]>([
   expect(limits.map(row => row.maxStakeSats)).toEqual(expected)
 })
 
+it('keeps an unresolved rejected batch distinct from the latest transient operator error', async () => {
+  const pool = fixture(1, 100_000)
+  const rejectedBatch = { txid: txid(72), round: 34757129 }
+  const indexed = await pool.inspect({ ...pool.state, rejectedBatch })
+  expect(indexed.blockers).toContain('keeper-not-ready')
+  const report = summarizePoolReadiness([{ id: 'primary', indexed }], now)
+  expect(report.reportingProofRejection).toEqual(['primary'])
+  expect(report.checkedIdle).toEqual([])
+})
+
 it('preserves original recovery and offline rows while reporting an independent pool for each game', async () => {
   const original = fixture(1, 100_000)
   const primary = await original.inspect({

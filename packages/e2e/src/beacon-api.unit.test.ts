@@ -4,7 +4,7 @@ import request from 'supertest'
 import { QUICKNET, timeOfRound } from '@arkade-os/spellbook/quicknet'
 import { arkade, type Wallet } from '@arkade-os/sdk'
 import type { PoolGameDescriptor, PoolGameSnapshot } from 'arkade-coinflip'
-import { executeBeaconStep, recoverBeaconReceipt, refundNextBeaconOrder, type FlipReceipt } from 'arkade-coinflip/dist/beacon-vault.js'
+import { executeBeaconStep, recoverIndexedBeaconBatch, recoverBeaconReceipt, refundNextBeaconOrder, type FlipReceipt } from 'arkade-coinflip/dist/beacon-vault.js'
 import { registerBeaconRenewals } from 'arkade-coinflip/dist/beacon-executor.js'
 import { assertRecentQuicknetCheck } from 'arkade-coinflip/dist/quicknet-check.js'
 import { readPoolActivity } from 'arkade-coinflip/dist/pool-activity.js'
@@ -18,6 +18,7 @@ jest.mock('arkade-coinflip/dist/quicknet-check.js', () => ({ assertRecentQuickne
 jest.mock('arkade-coinflip/dist/beacon-vault.js', () => ({
   ...jest.requireActual('arkade-coinflip/dist/beacon-vault.js'),
   executeBeaconStep: jest.fn(),
+  recoverIndexedBeaconBatch: jest.fn(),
   recoverBeaconReceipt: jest.fn(),
   refundNextBeaconOrder: jest.fn(),
 }))
@@ -467,6 +468,57 @@ describe('Beacon server lifecycle', () => {
     expect((await beacon.state()).status).toBe('ready')
     expect(executeBeaconStep).not.toHaveBeenCalled()
     await resume().expect(409)
+  })
+
+  it.each([true, false])('replays another keeper’s exact settlement across restart (guarded=%s)', async guarded => {
+    const vault = guarded ? descriptor : { ...descriptor, beacon: setup.beacon }
+    const failed = { txid: '23'.repeat(32), round: receipt.round }
+    const funded = { ...snapshot, phase: 'funded', outpoint: { txid: failed.txid, vout: 0 },
+      batch: { round: failed.round, ticketsHex: receipt.ticketHex } }
+    await pool.beginBootstrap(setup)
+    await pool.finishBootstrap(vault)
+    adapter.read.mockResolvedValue(funded)
+    const step = jest.mocked(executeBeaconStep)
+    for (const outcome of ['unsupported-proof', 'submission-failed'] as const) {
+      step.mockImplementationOnce(async (_client, _descriptor, options) => {
+        options?.onSettlement?.({ ...failed, vout: 0, outcome })
+        return { action: 'refunded' }
+      })
+      await beacon.tick()
+    }
+    const pause = guarded ? 'unsupported-proof' : 'recovery-only'
+    expect(await beacon.state(true)).toMatchObject({ admissionPause: pause, rejectedBatch: failed })
+    beacon.stop()
+    serve()
+    adapter.read.mockResolvedValueOnce(undefined)
+    expect(await beacon.state(true)).toMatchObject({ status: 'unavailable', admissionPause: pause, rejectedBatch: failed })
+    adapter.read.mockResolvedValue({ ...snapshot, readyForOperations: true })
+    const recover = jest.mocked(recoverIndexedBeaconBatch)
+    expect(await beacon.state(true)).toMatchObject({ admissionPause: pause, rejectedBatch: failed })
+    expect(await beacon.resumeAdmissions('aa'.repeat(32) + ':0')).toBe(false)
+    expect(assertRecentQuicknetCheck).not.toHaveBeenCalled()
+    const idle = () => step.mockImplementationOnce(async (_client, _descriptor, options) => {
+      expect(options?.recoveryOnly).toBe(true)
+      options?.onIdle?.(snapshot)
+      return { action: 'waiting' }
+    })
+    idle()
+    recover.mockResolvedValueOnce(undefined)
+    await beacon.tick()
+    expect(recover).toHaveBeenLastCalledWith(expect.anything(), vault, snapshot, failed)
+    expect(await beacon.state(true)).toMatchObject({ admissionPause: pause, rejectedBatch: failed, recent: [] })
+    beacon.stop()
+    serve()
+    idle()
+    recover.mockResolvedValueOnce([receipt])
+    await beacon.tick()
+    expect(await receipts.admissionHeld(vault.controlAssetId)).toBe(!guarded)
+    beacon.stop()
+    serve()
+    const state = await beacon.state()
+    expect(state).not.toHaveProperty('rejectedBatch', expect.anything())
+    expect(state.admissionPause).toBe(guarded ? undefined : 'recovery-only')
+    expect(state.recent).toEqual([receipt])
   })
 
   it('keeps a failed unguarded vault in recovery even after settlement and restart', async () => {

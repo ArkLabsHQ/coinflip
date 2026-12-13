@@ -285,7 +285,8 @@ describe('Beacon casino', () => {
     api.readTable.mockResolvedValue({
       ...arcade, available: false, pending: 'saved', receiptVault: vault, settlementDelayed: true, busy: true, draw,
     })
-    const other = { ...vault, controlAssetId: 'independent', shareAssetId: 'other-shares', operatorUrl: 'http://operator.test', operatorPubkey: 'other-pool' } as TableStatus['receiptVault']
+    const other = { ...vault, controlAssetId: 'independent', shareAssetId: 'other-shares', operatorUrl: 'http://operator.test', operatorPubkey: 'other-pool',
+      beacon: { games: 2, admissionProof: 1 } } as TableStatus['receiptVault']
     const open = { ...arcade, navSats: 100_000, receiptVault: other }
     const pools = shallowReactive<OtherPools>({ east: open })
     const table = await mount(BeaconTableView, true, '/?game=coin', pools)
@@ -293,8 +294,8 @@ describe('Beacon casino', () => {
     await vi.waitFor(() => expect(link()?.getAttribute('href')).toBe('/lanes/east/?game=coin'))
     expect(table.text()).toContain('Existing wagers stay here')
     for (const bad of [{ busy: true }, { settlementDelayed: true }, { admissionPause: 'recovery-only' },
-      { available: false }, { edgeBps: 200 },
-      { receiptVault: vault }, { receiptVault: { ...other!, network: 'mutinynet' } }]) {
+      { available: false }, { edgeBps: 200 }, { rejectedBatch: { txid: 'ab'.repeat(32), round: draw.round } },
+      { receiptVault: { ...other!, beacon: { games: 2 } } }, { receiptVault: vault }, { receiptVault: { ...other!, network: 'mutinynet' } }]) {
       pools.east = { ...open, ...bad } as TableStatus
       await nextTick()
       expect(link()).toBeNull()

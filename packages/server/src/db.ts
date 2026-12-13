@@ -45,6 +45,13 @@ function initializeSchema(connection: Database.Database): void {
 
   connection.exec(POOL_SCHEMA)
   connection.exec(BEACON_SCHEMA)
+  const columns = connection.pragma('table_info(beacon_admission_holds)') as { name: string }[]
+  if (!columns.some(column => column.name === 'rejected_txid')) {
+    connection.transaction(() => {
+      connection.exec('ALTER TABLE beacon_admission_holds ADD COLUMN rejected_txid TEXT')
+      connection.exec('ALTER TABLE beacon_admission_holds ADD COLUMN rejected_round INTEGER')
+    })()
+  }
 }
 
 export function isLaneId(id: string): boolean {

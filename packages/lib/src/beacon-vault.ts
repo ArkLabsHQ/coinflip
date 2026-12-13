@@ -5,7 +5,7 @@ import {
 import { base64, hex } from '@scure/base'
 import { assertBeaconSettlement, createTxidBatchReader, encodeBeaconBatch, decodeBeaconBatch, identifyBeaconAdmission, planBeaconSettlement } from '@arkade-os/spellbook/beacon-order'
 import { withTxidPrefetch } from '@arkade-os/spellbook/txid-reader'
-import { withCurrentPoolHistory } from './pool-activity'
+import { settledBatchSources, withCurrentPoolHistory } from './pool-activity'
 import { traceRenewalChain, traceRenewalOrigin } from '@arkade-os/spellbook/renewal'
 import { selectWagerBatch, selectWagerBatchFromPages, type WagerCandidate } from '@arkade-os/spellbook/odds'
 import { beaconBatchLimits, fundedBeaconExposure, quoteBeaconBatch, selectBeaconFunding, settlementDelayed, sameFlipReceipt } from './beacon-market'
@@ -324,6 +324,20 @@ async function receipts(client: Client, descriptor: PoolGameDescriptor, head: Po
     return { ...draw, orderTxid: hex.encode(order.txid), edgeBps, round: head.state.batch!.round, txid: settlement.id, signature, randomness: hex.encode(quicknetRandomness(signature)) }
   })
 }
+/** Recover every ticket when a different keeper settled a rejected batch, including through renewals. */
+export async function recoverIndexedBeaconBatch(client: Client, descriptor: PoolGameDescriptor,
+  snapshot: PoolGameSnapshot, failed: { txid: string; round: number }): Promise<FlipReceipt[] | undefined> {
+  const sources = await settledBatchSources(client, descriptor, snapshot, failed)
+  if (!sources) return
+  const { admission, head, settlement, read } = sources
+  const position = poolGamePositionFromSource(createPoolGameVault(client, descriptor), descriptor, { txid: head.id, vout: 0 }, head)
+  if (!position.state.batch || position.state.batch.round !== failed.round) return
+  const count = decodeBeaconBatch(hex.decode(position.state.batch.ticketsHex), MAX_BATCH).length
+  if (!count || admission.inputsLength !== count + 1 || settlement.inputsLength !== 1) return
+  const checkpoints = await readCheckpoints(admission, count, read)
+  return receipts(client, descriptor, position, settlement, checkpoints)
+}
+
 export type BeaconAdmission = Pick<FlipReceipt, 'orderTxid' | 'round' | 'slot' | 'stakeSats' | 'code'>
 /** Admission identifies the funded order. Only a settled receipt proves an outcome. */
 export type BeaconReceiptProgress = { phase: 'admitted' | 'verifying'; round: number; admission?: BeaconAdmission; headTxid?: string }
@@ -531,6 +545,7 @@ export async function executeBeaconStep(client: Client, descriptor: PoolGameDesc
     /** Browser helpers refund only the ticket held by their own order lock. */
     refundOrders?: boolean
     retries?: BeaconOrderRetries
+    onIdle?: (snapshot: PoolGameSnapshot) => void
     onAdmissionProof?: (outcome: 'accepted' | 'rejected') => void
     onSettlement?: (attempt: BeaconSettlementAttempt) => void
     onDrawProof?: (head: { txid: string; vout: number; round: number; signature: string }) => void
@@ -585,6 +600,7 @@ export async function executeBeaconStep(client: Client, descriptor: PoolGameDesc
   }
   if (expected !== undefined) return { action: 'waiting', drawAtMs }
   let expired: BeaconOrder | undefined
+  if (head && !batch) relayOptions?.onIdle?.(poolGameSnapshot(head))
   if (head && !batch && !relayOptions?.recoveryOnly && poolGameSnapshot(head).readyForOperations) {
     const plan = await chooseOrders(client, descriptor, Number(head.state.navSats), retries)
     relayOptions?.signal?.throwIfAborted()

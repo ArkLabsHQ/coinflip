@@ -69,7 +69,14 @@ try {
   wallet.balance.available = 200660
   await refresh()
   assert.equal(await faucet.isVisible(), false)
+  const check = page.locator('#quicknet-check')
+  await check.waitFor()
   await review.click()
+  assert.equal(await page.getByRole('dialog').isVisible(), false)
+  assert.equal(await check.evaluate(input => input.validity.valueMissing), true)
+  await check.fill('aa'.repeat(32) + ':0')
+  await review.click()
+  assert.equal(await page.locator('#review-quicknet').isVisible(), true)
   assert.match(await page.getByRole('dialog').innerText(), /200,000 sats in equity/)
   await page.getByRole('button', { name: 'Go back' }).click()
   state.status = 'initializing'
@@ -134,6 +141,23 @@ try {
   assert.equal(await issue.innerText(), '')
   assert.equal(await proofRecovery.innerText(), '')
   assert.equal(await attempts.innerText(), '')
+
+  state.status = 'paused'
+  state.admissionPause = 'unsupported-proof'
+  state.snapshot.readyForOperations = true
+  state.rejectedBatch = { txid: 'b'.repeat(64), round: state.snapshot.batch.round }
+  await refreshStatus()
+  const resume = page.locator('#resume-admissions')
+  assert.match(await page.locator('#admission-issue').innerText(), /Checking the indexed settlement for round 34,757,129/)
+  assert.equal(await resume.isVisible(), false)
+  state.admissionPause = 'recovery-only'
+  await refreshStatus()
+  assert.match(await page.locator('#admission-issue').innerText(), /remains recovery only/)
+  assert.equal(await resume.isVisible(), false)
+  delete state.rejectedBatch
+  state.admissionPause = 'unsupported-proof'
+  await refreshStatus()
+  assert.equal(await resume.isVisible(), true)
 
   const primaryLink = page.getByRole('link', { name: 'Main pool' })
   const northLink = page.getByRole('link', { name: 'Pool north' })

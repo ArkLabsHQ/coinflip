@@ -10,7 +10,9 @@ export interface PoolEvidence {
 
 export type PoolCheckResult = 'verified' | 'mismatch' | 'changed' | 'unavailable'
 export interface PendingTicket { admission: BeaconAdmission; timeline: WagerTimelineData }
-type Query = { activity: PoolActivityReport } | { lots: PoolShareLot[] } | { ticket: PendingTicket }
+export interface RejectedBatch { txid: string; round: number }
+type PublicCheck = { activity: PoolActivityReport } | { ticket: PendingTicket } | { rejectedBatch: RejectedBatch }
+type Query = PublicCheck | { lots: PoolShareLot[] }
 export type PoolCheckRequest = (PoolEvidence & Query) | { descriptor: PoolGameDescriptor; receipt: FlipReceipt }
 export type SettlementCheck = BeaconReceiptEvidence | 'unavailable' | 'mismatch'
 export type PositionCosts = (bigint | undefined)[] | 'changed' | 'unavailable'
@@ -23,10 +25,14 @@ export function requestTicketCheck(evidence: PoolEvidence, ticket: PendingTicket
   return verify(evidence, { ticket }, done)
 }
 
-function verify(evidence: PoolEvidence, query: Exclude<Query, { lots: PoolShareLot[] }>, done: (result: PoolCheckResult) => void) {
+function verify(evidence: PoolEvidence, query: PublicCheck, done: (result: PoolCheckResult) => void) {
   return requestIndexCheck({ ...evidence, ...query }, data => {
     done(data === 'verified' || data === 'changed' || data === 'mismatch' ? data : 'unavailable')
   })
+}
+
+export function requestBatchRecoveryCheck(evidence: PoolEvidence, rejectedBatch: RejectedBatch, done: (result: PoolCheckResult) => void) {
+  return verify(evidence, { rejectedBatch }, done)
 }
 
 export function requestSettlementCheck(descriptor: PoolGameDescriptor, receipt: FlipReceipt, done: (result: SettlementCheck) => void) {

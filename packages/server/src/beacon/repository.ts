@@ -13,7 +13,9 @@ CREATE TABLE IF NOT EXISTS beacon_receipts (
 );
 CREATE INDEX IF NOT EXISTS beacon_receipts_recent ON beacon_receipts(round DESC, txid, slot);
 CREATE TABLE IF NOT EXISTS beacon_admission_holds (
-  control_asset TEXT PRIMARY KEY
+  control_asset TEXT PRIMARY KEY,
+  rejected_txid TEXT,
+  rejected_round INTEGER
 );
 CREATE TABLE IF NOT EXISTS beacon_proof (
   slot INTEGER PRIMARY KEY CHECK (slot = 1),
@@ -33,6 +35,8 @@ CREATE TABLE IF NOT EXISTS beacon_settlement_attempts (
   outcome TEXT NOT NULL
 );
 `
+
+export type RejectedBatch = Pick<BeaconSettlementAttempt, 'txid' | 'round'>
 
 type SettlementHead = Pick<BeaconSettlementAttempt, 'txid' | 'vout' | 'round'>
 
@@ -82,10 +86,18 @@ export class SQLiteBeaconReceipts {
     return !!await this.db.get('SELECT 1 FROM beacon_admission_holds WHERE control_asset = ?', [controlAssetId])
   }
 
-  async setAdmissionHeld(controlAssetId: string, held: boolean): Promise<void> {
-    await this.db.run(held
-      ? 'INSERT OR IGNORE INTO beacon_admission_holds (control_asset) VALUES (?)'
-      : 'DELETE FROM beacon_admission_holds WHERE control_asset = ?', [controlAssetId])
+  async rejectedBatch(controlAssetId: string): Promise<RejectedBatch | undefined> {
+    const row = await this.db.get<RejectedBatch>(
+      'SELECT rejected_txid AS txid, rejected_round AS round FROM beacon_admission_holds WHERE control_asset = ?', [controlAssetId])
+    if (row && validHead({ ...row, vout: 0 })) return row
+  }
+
+  async setAdmissionHeld(controlAssetId: string, held: boolean, failed?: RejectedBatch): Promise<void> {
+    if (!held) return this.db.run('DELETE FROM beacon_admission_holds WHERE control_asset = ?', [controlAssetId])
+    if (failed && !validHead({ ...failed, vout: 0 })) throw new Error('Invalid rejected batch')
+    await this.db.run(
+      'INSERT OR REPLACE INTO beacon_admission_holds (control_asset, rejected_txid, rejected_round) VALUES (?,?,?)',
+      [controlAssetId, failed?.txid ?? null, failed?.round ?? null])
   }
 
   async recordSettlementAttempt(attempt: BeaconSettlementAttempt, at: number): Promise<void> {

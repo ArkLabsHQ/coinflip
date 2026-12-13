@@ -5,7 +5,7 @@ import { poolRenewalSchedule, reportedPoolWatch, type PoolRenewalWatch } from 'a
 import { fundedBeaconExposure, gameForBet, maxBeaconStake, MIN_STAKE, settlementDelayed, type FlipReceipt } from 'arkade-coinflip/beacon-market'
 import type { BeaconSettlementIssue } from 'arkade-coinflip/beacon-vault'
 import type { PoolGameDescriptor, PoolGameSnapshot } from 'arkade-coinflip/dist/pool-game-vault.js'
-import type { PoolEvidence } from './poolCheck'
+import type { PoolEvidence, RejectedBatch } from './poolCheck'
 import type { ShareLotOutpoint } from './beaconLiquidity'
 
 export interface VaultRenewalInfo {
@@ -31,6 +31,7 @@ export interface TableStatus {
   poolEvidence?: PoolEvidence
   available: boolean
   admissionPause?: 'unsupported-proof' | 'recovery-only' | 'keeper-delayed'
+  rejectedBatch?: RejectedBatch
   settlementDelayed?: boolean
   draw?: {
     round: number
@@ -67,6 +68,7 @@ export interface PublicState {
   drawProof?: unknown
   settlementIssue?: BeaconSettlementIssue
   settlementIssueAt?: number
+  rejectedBatch?: RejectedBatch
   status?: 'unconfigured' | 'ready' | 'busy' | 'delayed' | 'unavailable' | 'paused'
   descriptor: PoolGameDescriptor | null
   snapshot: PoolGameSnapshot | null
@@ -75,6 +77,12 @@ export interface PublicState {
 
 export const unavailable: TableStatus = { available: false, navSats: 0, supply: 0n, shareLots: [], minStakeSats: MIN_STAKE,
   maxStakeSats: 0, edgeBps: 0, depositFeeBps: 0, withdrawalFeeBps: 0, busy: false, shareAssetId: '', recent: [] }
+
+function reportedRejection(batch?: RejectedBatch) {
+  if (typeof batch?.txid !== 'string' || !/^[a-f0-9]{64}$/.test(batch.txid) ||
+      !Number.isSafeInteger(batch.round) || batch.round < 1 || batch.round > 0xffffffff) return
+  return { txid: batch.txid, round: batch.round }
+}
 
 function readableReceipt(receipt: FlipReceipt) {
   if (!receipt || !/^[0-9a-f]{64}$/.test(receipt.orderTxid) ||
@@ -119,7 +127,8 @@ export function projectTable(state: PublicState, snapshot = state.snapshot, acco
   }
   const admissionPause = state.admissionPause === 'unsupported-proof' || state.admissionPause === 'keeper-delayed' ? state.admissionPause
     : direct || state.admissionPause === 'recovery-only' || state.status === 'paused' ? 'recovery-only' : undefined
-  if (!snapshot) return { ...unavailable, pending, admissionPause, liquidityPending, receiptVault: descriptor, shareAssetId: descriptor.shareAssetId,
+  const rejectedBatch = reportedRejection(state.rejectedBatch)
+  if (!snapshot) return { ...unavailable, pending, admissionPause, rejectedBatch, liquidityPending, receiptVault: descriptor, shareAssetId: descriptor.shareAssetId,
     edgeBps: descriptor.minHouseEdgeBps, missingSnapshot: 'indexing', reason: 'Waiting for the indexed vault.' }
   const navSats = Number(snapshot.navSats), maxStakeSats = maxBeaconStake(navSats, descriptor.maxStakeBps)
   const sameBatch = snapshot.phase === 'funded' && snapshot.batch && state.snapshot?.batch?.round === snapshot.batch.round &&
@@ -141,7 +150,7 @@ export function projectTable(state: PublicState, snapshot = state.snapshot, acco
     : issue === 'proof-unavailable' ? 'Waiting for a verified draw from Quicknet. The original round stays locked.'
       : 'Settlement is delayed. New wagers and pool transfers are paused. Saved tickets can still be checked.'
   return {
-    receiptVault: descriptor, admissionPause,
+    receiptVault: descriptor, admissionPause, rejectedBatch,
     poolHead: snapshot.outpoint?.txid,
     renewal: inconsistent ? undefined : renewalInfo(snapshot, state),
     poolEvidence: snapshot.outpoint && !inconsistent ? { descriptor, snapshot } : undefined,

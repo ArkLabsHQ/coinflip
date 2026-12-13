@@ -8,7 +8,7 @@ import * as receiptModule from 'arkade-coinflip/dist/beacon-receipt.js'
 import type { FlipReceipt } from 'arkade-coinflip/dist/beacon-receipt.js'
 import {
   beaconOrderContract, buildBeaconAdmission, createBeaconReceiptReader, discoverBeaconOrders, executeBeaconStep, fundedBeaconExposure, maxBeaconStake, quoteBeaconBet,
-  readIndexedPendingTicket, recoverBeaconReceipt, stageBeaconOrder, verifyFlipReceipt, verifyIndexedBeaconReceipt,
+  readIndexedPendingTicket, recoverBeaconReceipt, recoverIndexedBeaconBatch, stageBeaconOrder, verifyFlipReceipt, verifyIndexedBeaconReceipt,
 } from 'arkade-coinflip/dist/beacon-vault'
 import { matchesPoolActivity, PoolHeadChanged, PoolReportMismatch, readPoolActivity } from 'arkade-coinflip/dist/pool-activity'
 import { futureRound, timeOfRound } from 'arkade-coinflip/dist/beacon'
@@ -330,6 +330,13 @@ it('settles six arcade games, isolates a stalled batch and recovers its original
     expect(current.state.navSats).toBe(BigInt(initialNav + stakes - total))
     expect(current.state.supply).toBe(idle.state.supply)
     expect(current.state.phase).toBe('idle')
+    const settledSnapshot = poolGameSnapshot(current)
+    expect(await recoverIndexedBeaconBatch(bettorB, descriptor, settledSnapshot, { txid: accepted.txid, round: acceptedRound }))
+      .toEqual(settled.receipts)
+    if (activeHead !== accepted.txid) {
+      expect(await recoverIndexedBeaconBatch(bettorB, descriptor, settledSnapshot, { txid: activeHead, round: acceptedRound }))
+        .toEqual(settled.receipts)
+    }
 
     await sleep(Math.max(0, extra.expires * 1000 - Date.now() + 1000))
     const queuedStake = 800
@@ -433,6 +440,7 @@ it('settles six arcade games, isolates a stalled batch and recovers its original
     expect(verified).toMatchObject({ admissionTxid: spareAdmission.outpoint.txid, settlementTxid: spareReceipt.txid, round: spareRound })
     await expect(spareService.receipt(queued)).rejects.toThrow('Not a vault order')
     expect((await head(queuedHead.coin)).state).toEqual(queuedHead.state)
+    expect(await recoverIndexedBeaconBatch(bettorB, descriptor, poolGameSnapshot(queuedHead), attempted)).toBeUndefined()
 
     const txReads = jest.spyOn(b.indexerProvider, 'getVirtualTxs')
     const coinReads = jest.spyOn(b.indexerProvider, 'getVtxos')
@@ -498,8 +506,34 @@ it('settles six arcade games, isolates a stalled batch and recovers its original
     expect(await executeBeaconStep(keeper, descriptor, { expectedRound: queuedRound })).toEqual({ action: 'waiting' })
     const settledHead = await head({ txid: queuedSettlement.txid!, vout: 0 })
     expect(settledHead.state.navSats).toBe(current.state.navSats + BigInt(queuedStake - queuedReceipt.payoutSats))
+    const recoveredSnapshot = poolGameSnapshot(settledHead)
+    expect(await recoverIndexedBeaconBatch(bettorB, descriptor, recoveredSnapshot, attempted))
+      .toEqual([queuedReceipt])
+    expect(await recoverIndexedBeaconBatch(bettorB, descriptor, recoveredSnapshot, { ...attempted, round: queuedRound + 1 }))
+      .toBeUndefined()
+    expect(await recoverIndexedBeaconBatch(bettorB, descriptor, recoveredSnapshot, {
+      txid: spareAdmission.outpoint.txid, round: spareRound,
+    })).toBeUndefined()
     await expect(readIndexedPendingTicket(bettorB, descriptor, poolGameSnapshot(queuedHead), queued))
       .rejects.toBeInstanceOf(PoolHeadChanged)
+
+    const cache = new Map<string, FlipReceipt>()
+    let held = true
+    const returningKeeper = new BeaconService(founder, {
+      bootstrap: async () => ({ status: 'ready', descriptor_json: JSON.stringify(descriptor), request_json: '{}', journal_json: null, error: null }),
+      activeRenewal: async () => undefined,
+    }, makePoolAdapter(founder), {
+      receipt: async id => cache.get(id), recent: async () => [...cache.values()],
+      save: async records => { for (const record of records) cache.set(record.orderTxid, record) },
+      admissionHeld: async () => held, rejectedBatch: async () => attempted,
+      setAdmissionHeld: async (_asset, paused) => { held = paused },
+    }, async () => {})
+    try {
+      expect(await returningKeeper.state()).toMatchObject({ status: 'paused', recent: [], rejectedBatch: attempted })
+      await returningKeeper.tick()
+      expect(await returningKeeper.state()).toMatchObject({ status: 'ready', recent: [queuedReceipt] })
+      expect(held).toBe(false)
+    } finally { returningKeeper.stop() }
 
     const refundOutpoint = { txid: refunded.txid!, vout: 0 }
     const readRefund = () => indexer.getVtxos({ outpoints: [refundOutpoint], spendableOnly: false })

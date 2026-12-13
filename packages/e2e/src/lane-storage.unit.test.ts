@@ -44,6 +44,36 @@ it('preserves independent lane wallet and receipt data across reopen', async () 
   }
 })
 
+it('preserves holds predating batch evidence and persists new evidence atomically', async () => {
+  const lane = openLaneDb('hold-upgrade')
+  const id = 'ab'.repeat(32) + ':0'
+  try {
+    await lane.executor.run("INSERT INTO house_wallet(id,private_key_hex,public_key_hex) VALUES(1,'old','old')")
+    await lane.executor.run('ALTER TABLE beacon_admission_holds RENAME TO fresh_holds')
+    await lane.executor.run('CREATE TABLE beacon_admission_holds (control_asset TEXT PRIMARY KEY)')
+    await lane.executor.run('INSERT INTO beacon_admission_holds VALUES (?)', [id])
+  } finally { lane.close() }
+  const upgraded = openLaneDb('hold-upgrade')
+  const failed = { txid: 'cc'.repeat(32), round: 99 }
+  try {
+    const store = new SQLiteBeaconReceipts(upgraded.executor)
+    expect(await store.admissionHeld(id)).toBe(true)
+    expect(await store.rejectedBatch(id)).toBeUndefined()
+    await store.setAdmissionHeld(id, true, failed)
+    await expect(store.setAdmissionHeld(id, true, { ...failed, round: 0 })).rejects.toThrow('Invalid rejected batch')
+  } finally { upgraded.close() }
+  const restarted = openLaneDb('hold-upgrade')
+  try {
+    const store = new SQLiteBeaconReceipts(restarted.executor)
+    expect(await store.admissionHeld(id)).toBe(true)
+    expect(await store.rejectedBatch(id)).toEqual(failed)
+    expect(await store.rejectedBatch('other')).toBeUndefined()
+    await store.setAdmissionHeld(id, true)
+    expect(await store.rejectedBatch(id)).toBeUndefined()
+    expect(await store.admissionHeld(id)).toBe(true)
+  } finally { restarted.close() }
+})
+
 it('will not replace a missing primary wallet or create a missing discovered lane on restart', async () => {
   delete process.env.REQUIRE_EXISTING_WALLET
   try {

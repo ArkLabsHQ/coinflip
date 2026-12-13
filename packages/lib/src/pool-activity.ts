@@ -35,6 +35,23 @@ export async function withCurrentPoolHistory<T>(client: arkade.Arkade, descripto
   return result
 }
 
+export async function settledBatchSources(client: arkade.Arkade, descriptor: PoolGameDescriptor,
+  snapshot: PoolGameSnapshot, failed: { txid: string; round: number }) {
+  if (snapshot.phase !== 'idle') return
+  const { points } = await poolHistory(client, descriptor, snapshot, { requireCurrent: true })
+  const at = points.findIndex(p => p.txid === failed.txid && p.phase === 'funded' && p.batch?.round === failed.round)
+  if (at < 0) return
+  let first = at, last = at
+  while (points[first - 1]?.phase === 'funded') first--
+  while (points[last + 1]?.phase === 'funded') last++
+  if (!first || points[last + 1]?.phase !== 'idle') return
+  const read = createPoolTransactionReader(client.indexer!)
+  const ids = [points[last].txid, points[last + 1].txid]
+  if (first !== last) ids.push(points[first].txid)
+  const [head, settlement, admission = head] = await read.requireAll(ids)
+  return { admission, head, settlement, read }
+}
+
 async function poolHistory(client: arkade.Arkade, descriptor: PoolGameDescriptor, snapshot: PoolGameSnapshot,
   options: { requireCurrent?: boolean }, shared?: SourceReader) {
   const indexer = client.indexer

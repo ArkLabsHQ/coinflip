@@ -1,7 +1,7 @@
 import { arkade, RestOperatorProvider } from '@arkade-os/sdk'
 import { PoolIndexer } from 'arkade-coinflip/dist/pool-indexer.js'
 import { matchesPoolActivity, PoolHeadChanged, PoolReportMismatch, readPoolActivity, readPoolLotCosts } from 'arkade-coinflip/dist/pool-activity.js'
-import { readIndexedPendingTicket, verifyIndexedBeaconReceipt } from 'arkade-coinflip/beacon-vault'
+import { readIndexedPendingTicket, recoverIndexedBeaconBatch, verifyIndexedBeaconReceipt } from 'arkade-coinflip/beacon-vault'
 import { matchesPendingTicket } from './pendingTicket'
 import { fundedBeaconExposure } from 'arkade-coinflip/beacon-market'
 import type { PoolCheckRequest, PoolCheckResult, PositionCosts, SettlementCheck } from './poolCheck'
@@ -13,6 +13,7 @@ async function verify(request: PoolCheckRequest): Promise<PoolCheckResult | Posi
   const { descriptor } = request
   const url = poolIndexTarget(descriptor, self.location.hostname)
   if (!url || descriptor.beacon.games !== 2 || ('snapshot' in request && request.snapshot.outpoint.vout !== 0) ||
+      ('rejectedBatch' in request && request.snapshot.phase !== 'idle') ||
       ('activity' in request && request.activity.head !== request.snapshot.outpoint.txid)) return 'mismatch'
   const info = await new RestOperatorProvider(url).getInfo()
   if (info.network !== descriptor.network) return 'mismatch'
@@ -23,6 +24,10 @@ async function verify(request: PoolCheckRequest): Promise<PoolCheckResult | Posi
   try {
     if ('receipt' in request) return await verifyIndexedBeaconReceipt(client, descriptor, request.receipt)
     const { snapshot } = request
+    if ('rejectedBatch' in request) {
+      const receipts = await recoverIndexedBeaconBatch(client, descriptor, snapshot, request.rejectedBatch)
+      return receipts?.length ? 'verified' : 'unavailable'
+    }
     if ('lots' in request) return await readPoolLotCosts(client, descriptor, snapshot, request.lots)
     if ('ticket' in request) {
       const { ticket } = request

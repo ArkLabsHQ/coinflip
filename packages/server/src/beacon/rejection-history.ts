@@ -11,7 +11,8 @@ CREATE TABLE IF NOT EXISTS beacon_rejection_history (
   changes INTEGER NOT NULL, differences INTEGER NOT NULL,
   start_ms INTEGER NOT NULL, end_ms INTEGER NOT NULL,
   candidate TEXT NOT NULL, position INTEGER NOT NULL,
-  ark_hash TEXT NOT NULL, checkpoint_hash TEXT NOT NULL, echo TEXT NOT NULL
+  ark_hash TEXT NOT NULL, checkpoint_hash TEXT NOT NULL, echo TEXT NOT NULL,
+  ray_id TEXT
 );
 `
 
@@ -27,11 +28,15 @@ export interface RejectionHistory extends Head {
 
 type Row = Omit<RejectionHistory, 'latest'> & {
   startMs: number; endMs: number; candidate: string; position: number
-  arkHash: string; checkpointHash: string; echo: 'different' | 'identical'
+  arkHash: string; checkpointHash: string; echo: 'different' | 'identical'; rayId: unknown
 }
 
 function hash(value: string) {
   return typeof value === 'string' && value.length === 64 && /^[0-9a-f]{64}$/.test(value)
+}
+
+function validRayId(value: unknown): value is string {
+  return typeof value === 'string' && value.length === 16 && /^[0-9a-f]{16}$/.test(value)
 }
 
 function complete(trace: BeaconSettlementAttempt['rejectedSettlement']): trace is Trace {
@@ -54,8 +59,8 @@ export async function saveRejection(db: SQLExecutor, attempt: BeaconSettlementAt
   // Only allowlisted scalar values enter SQLite. A repeated observation of
   // the same completed attempt must not increment the counters on restart.
   await db.run(`INSERT INTO beacon_rejection_history
-    (slot,txid,vout,round,count,first_start,changes,differences,start_ms,end_ms,candidate,position,ark_hash,checkpoint_hash,echo)
-    VALUES (1,?,?,?,1,?,0,?,?,?,?,?,?,?,?)
+    (slot,txid,vout,round,count,first_start,changes,differences,start_ms,end_ms,candidate,position,ark_hash,checkpoint_hash,echo,ray_id)
+    VALUES (1,?,?,?,1,?,0,?,?,?,?,?,?,?,?,?)
     ON CONFLICT(slot) DO UPDATE SET
       txid=excluded.txid, vout=excluded.vout, round=excluded.round,
       count=CASE WHEN ${same} THEN count+1 ELSE 1 END,
@@ -64,18 +69,19 @@ export async function saveRejection(db: SQLExecutor, attempt: BeaconSettlementAt
         ((candidate,ark_hash,checkpoint_hash)<>(excluded.candidate,excluded.ark_hash,excluded.checkpoint_hash)) ELSE 0 END,
       differences=CASE WHEN ${same} THEN differences+excluded.differences ELSE excluded.differences END,
       start_ms=excluded.start_ms, end_ms=excluded.end_ms, candidate=excluded.candidate, position=excluded.position,
-      ark_hash=excluded.ark_hash, checkpoint_hash=excluded.checkpoint_hash, echo=excluded.echo
+      ark_hash=excluded.ark_hash, checkpoint_hash=excluded.checkpoint_hash, echo=excluded.echo, ray_id=excluded.ray_id
     WHERE excluded.round > round OR
       (excluded.round = round AND excluded.end_ms > end_ms AND excluded.start_ms >= start_ms)`,
   [attempt.txid, attempt.vout, attempt.round, attemptWindow.startMs, Number(submission.operatorEcho === 'different'),
     attemptWindow.startMs, attemptWindow.endMs, trace.candidateTxid, failedCheck.position,
-    submission.arkPsbtSha256, submission.checkpointPsbtSha256, submission.operatorEcho])
+    submission.arkPsbtSha256, submission.checkpointPsbtSha256, submission.operatorEcho,
+    validRayId(submission.rayId) ? submission.rayId : null])
 }
 
 export async function readRejections(db: SQLExecutor, head: Head): Promise<RejectionHistory | undefined> {
   const row = await db.get<Row>(`SELECT txid,vout,round,count,first_start AS firstStartMs,
     changes AS payloadChanges,differences AS echoDifferences,start_ms AS startMs,end_ms AS endMs,
-    candidate,position,ark_hash AS arkHash,checkpoint_hash AS checkpointHash,echo
+    candidate,position,ark_hash AS arkHash,checkpoint_hash AS checkpointHash,echo,ray_id AS rayId
     FROM beacon_rejection_history WHERE slot=1 AND txid=? AND vout=? AND round=?`, [head.txid, head.vout, head.round])
   if (!row || row.txid !== head.txid || row.vout !== head.vout || row.round !== head.round) return
   const { txid, vout, round, count, firstStartMs, payloadChanges, echoDifferences } = row
@@ -83,7 +89,10 @@ export async function readRejections(db: SQLExecutor, head: Head): Promise<Rejec
     candidateTxid: row.candidate, operatorEvidence: 'matched', emulationContext: 'matched',
     attemptWindow: { startMs: row.startMs, endMs: row.endMs },
     failedCheck: { input: 0, script: 1, position: row.position, opcode: 'OP_CHECKSIGFROMSTACK' },
-    submission: { arkPsbtSha256: row.arkHash, checkpointPsbtSha256: row.checkpointHash, operatorEcho: row.echo },
+    submission: {
+      arkPsbtSha256: row.arkHash, checkpointPsbtSha256: row.checkpointHash, operatorEcho: row.echo,
+      ...(validRayId(row.rayId) ? { rayId: row.rayId } : {}),
+    },
   }
   if (!complete(latest) || !Number.isSafeInteger(count) || count < 1 ||
       !Number.isSafeInteger(firstStartMs) || firstStartMs <= 0 || firstStartMs > row.startMs ||

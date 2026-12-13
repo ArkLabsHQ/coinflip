@@ -1,13 +1,19 @@
 import type { SQLExecutor } from '../db.js'
 
+export type FinalizationScope = 'keeper' | 'wager' | 'liquidity'
+
+export const FINALIZATION_SCOPE_COLUMN = "scope TEXT NOT NULL DEFAULT 'keeper' CHECK (scope IN ('keeper', 'wager', 'liquidity'))"
+
 export const FINALIZATION_SCHEMA = `
 CREATE TABLE IF NOT EXISTS beacon_finalizations (
   sequence INTEGER PRIMARY KEY AUTOINCREMENT,
   txid TEXT NOT NULL UNIQUE,
   ark_tx TEXT NOT NULL,
   checkpoints_json TEXT NOT NULL,
-  signed_json TEXT
+  signed_json TEXT,
+  ${FINALIZATION_SCOPE_COLUMN}
 );
+CREATE INDEX IF NOT EXISTS beacon_finalizations_scope_sequence ON beacon_finalizations(scope, sequence);
 `
 
 export interface KeeperIntent {
@@ -68,13 +74,29 @@ function checkpointArray(column: 'checkpoints_json' | 'signed_json') {
 }
 
 export class SQLiteFinalizations {
-  constructor(private readonly db: SQLExecutor) {}
+  constructor(private readonly db: SQLExecutor, private readonly scope: FinalizationScope = 'keeper') {}
+
+  scoped(scope: FinalizationScope): SQLiteFinalizations {
+    return scope === this.scope ? this : new SQLiteFinalizations(this.db, scope)
+  }
+
+  async owner(txid: string): Promise<FinalizationScope | undefined> {
+    const row = await this.db.get<{ scope: FinalizationScope }>('SELECT scope FROM beacon_finalizations WHERE txid=?', [txid])
+    return row?.scope
+  }
+
+  async horizon(): Promise<number> {
+    const saved = await this.db.get<{ sequence: number }>(`SELECT sequence FROM beacon_finalizations
+      WHERE scope=? AND sequence<=${Number.MAX_SAFE_INTEGER} ORDER BY sequence DESC LIMIT 1`, [this.scope])
+    return saved?.sequence ?? 0
+  }
 
   async prepare(intent: KeeperIntent): Promise<'pending' | 'signed'> {
-    const saved = await this.db.get<{ accepted: number }>(`INSERT INTO beacon_finalizations (txid, ark_tx, checkpoints_json) VALUES (?, ?, ?)
+    const saved = await this.db.get<{ accepted: number }>(`INSERT INTO beacon_finalizations
+      (txid, ark_tx, checkpoints_json, scope) VALUES (?, ?, ?, ?)
       ON CONFLICT(txid) DO UPDATE SET txid=excluded.txid
-      WHERE ark_tx=excluded.ark_tx AND checkpoints_json=excluded.checkpoints_json
-      RETURNING signed_json IS NOT NULL AS accepted`, intentBindings(intent))
+      WHERE scope=excluded.scope AND ark_tx=excluded.ark_tx AND checkpoints_json=excluded.checkpoints_json
+      RETURNING signed_json IS NOT NULL AS accepted`, [...intentBindings(intent), this.scope])
     if (!saved) throw new Error('Keeper transaction journal intent changed')
     return saved.accepted ? 'signed' : 'pending'
   }
@@ -83,8 +105,8 @@ export class SQLiteFinalizations {
     const original = intentBindings(intent)
     const encoded = encodeSigned(intent, signed)
     const saved = await this.db.get(`UPDATE beacon_finalizations SET signed_json=?
-      WHERE txid=? AND ark_tx=? AND checkpoints_json=? AND (signed_json IS NULL OR signed_json=?)
-      RETURNING sequence`, [encoded, ...original, encoded])
+      WHERE scope=? AND txid=? AND ark_tx=? AND checkpoints_json=? AND (signed_json IS NULL OR signed_json=?)
+      RETURNING sequence`, [encoded, this.scope, ...original, encoded])
     if (!saved) throw new Error('Keeper transaction journal checkpoints changed')
   }
 
@@ -92,15 +114,16 @@ export class SQLiteFinalizations {
     const original = intentBindings(intent)
     const signed = intent.signed === undefined ? null : encodeSigned(intent, intent.signed)
     await this.db.run(`DELETE FROM beacon_finalizations
-      WHERE txid=? AND ark_tx=? AND checkpoints_json=? AND signed_json IS ?`, [...original, signed])
+      WHERE scope=? AND txid=? AND ark_tx=? AND checkpoints_json=? AND signed_json IS ?`, [this.scope, ...original, signed])
   }
 
-  async page(after: number, limit: number): Promise<Array<{ sequence: number; intent: KeeperIntent }>> {
-    if (!Number.isSafeInteger(after) || after < 0 || !Number.isSafeInteger(limit) || limit < 1) {
+  async page(after: number, limit: number, through = Number.MAX_SAFE_INTEGER): Promise<Array<{ sequence: number; intent: KeeperIntent }>> {
+    if (!Number.isSafeInteger(after) || after < 0 || !Number.isSafeInteger(limit) || limit < 1 ||
+        !Number.isSafeInteger(through) || through < 0) {
       throw new Error('Invalid keeper transaction journal cursor')
     }
     const rows = await this.db.all<Row>(`SELECT sequence, txid, ark_tx, checkpoints_json, signed_json
-      FROM beacon_finalizations WHERE sequence>? AND sequence<=${Number.MAX_SAFE_INTEGER}
+      FROM beacon_finalizations WHERE scope=? AND sequence>? AND sequence<=?
         AND typeof(txid)='text' AND length(txid)=64 AND txid NOT GLOB '*[^0-9a-f]*' AND instr(txid, char(0))=0
         AND typeof(ark_tx)='text' AND length(ark_tx) BETWEEN 1 AND ${MAX_PSBT_LENGTH}
         AND ark_tx NOT GLOB '*[^A-Za-z0-9+/=]*' AND instr(ark_tx, char(0))=0
@@ -108,7 +131,7 @@ export class SQLiteFinalizations {
         AND (CASE WHEN signed_json IS NULL THEN 1 WHEN (${checkpointArray('signed_json')}) THEN
           json_array_length(signed_json)=json_array_length(CASE WHEN json_valid(checkpoints_json) THEN checkpoints_json ELSE '[]' END)
           ELSE 0 END)
-      ORDER BY sequence LIMIT ?`, [after, limit])
+      ORDER BY sequence LIMIT ?`, [this.scope, after, through, limit])
     return rows.map(({ sequence, txid, ark_tx: arkTx, checkpoints_json, signed_json }) => ({
       sequence,
       intent: {

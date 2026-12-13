@@ -1,3 +1,5 @@
+import { traceKeeperSubmit } from './submit-trace.js'
+import { operatorUrl } from '../wallet.js'
 import { KeeperFinalizer } from './finalizer.js'
 import { readIndexedReceipt, type BeaconReceiptState } from './receipt.js'
 import { arkade, type Wallet } from '@arkade-os/sdk'
@@ -107,9 +109,10 @@ export class BeaconService {
       getVtxos: opts => reads.run('coins', () => provider.getVtxos(opts)),
       getVirtualTxs: (ids, opts) => reads.run('transactions', () => provider.getVirtualTxs(ids, opts)),
     }
-    const operator = scope === 'guest' ? this.wallet.arkProvider : this.finalizer?.provider ?? this.wallet.arkProvider
+    const operator = scope === 'guest' ? this.wallet.arkProvider : this.finalizer?.providerFor(scope) ?? this.wallet.arkProvider
     this.clients[scope] ??= this.connecting.run(scope, () => arkade.Arkade.connect({
-      arkade: scope === 'keeper' ? observeKeeperSubmissions(operator) : operator,
+      arkade: scope === 'keeper' ? observeKeeperSubmissions(operator,
+        (send, capture) => traceKeeperSubmit(operatorUrl, send, capture)) : operator,
       indexer, network: this.wallet.network,
     })).catch(error => {
       delete this.clients[scope]

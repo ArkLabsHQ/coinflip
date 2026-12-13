@@ -4,12 +4,56 @@ import {
 import { base64 } from '@scure/base'
 import { confirmedPoolReplacement, verifiedKeeperCheckpoints } from 'arkade-coinflip/dist/beacon-submit.js'
 import { indexedPoolSpendProgress, PoolSpendConflict } from 'arkade-coinflip/dist/pool-transactions.js'
-import type { KeeperIntent, SQLiteFinalizations } from './finalization-store.js'
+import type { FinalizationScope, KeeperIntent, SQLiteFinalizations } from './finalization-store.js'
 
 type Provider = Pick<Wallet['arkProvider'], 'getInfo' | 'submitTx' | 'finalizeTx'>
 type Index = Pick<IndexerProvider, 'getVtxos' | 'getVirtualTxs'>
-type Store = Pick<SQLiteFinalizations, 'prepare' | 'accept' | 'remove' | 'page'>
 const decode = (psbt: string) => Transaction.fromPSBT(base64.decode(psbt))
+
+class RecoverySweep {
+  readonly jobs = new Set<Promise<void>>()
+  private after = 0
+  private through = 0
+  private scanning = false
+
+  constructor(private readonly capacity: number) {}
+
+  get full() { return this.jobs.size >= this.capacity }
+
+  async scan(store: SQLiteFinalizations, visit: (intent: KeeperIntent) => Promise<void> | undefined, signal?: AbortSignal) {
+    if (signal?.aborted || this.scanning || this.full) return
+    this.scanning = true
+    const pass: Promise<void>[] = []
+    try {
+      // A growing journal must not keep an earlier, temporarily unreadable
+      // transaction behind the cursor forever.
+      if (!this.through) this.through = await store.horizon()
+      if (!this.through || signal?.aborted) return
+      const rows = await store.page(this.after, 8, this.through)
+      if (signal?.aborted) return
+      for (const { sequence, intent } of rows) {
+        if (this.full) break
+        this.after = sequence
+        const work = visit(intent)
+        if (!work) continue
+        const job = work.finally(() => this.jobs.delete(job))
+        this.jobs.add(job)
+        pass.push(job)
+      }
+      if (this.after >= this.through || !rows.length ||
+          (rows.length < 8 && rows[rows.length - 1].sequence === this.after)) {
+        this.after = this.through = 0
+      }
+    } finally { this.scanning = false }
+    await Promise.all(pass)
+  }
+}
+
+function queue(store: SQLiteFinalizations, capacity: number) {
+  return { store, recovery: new RecoverySweep(capacity), cleanup: new RecoverySweep(2), writing: new Map<string, { observed: boolean }>() }
+}
+
+type Queue = ReturnType<typeof queue>
 
 /** One journal per vault. Only wrap the identity-free covenant clients.
  * Recovery has no authority to submit a spend, select a round or sign. */
@@ -17,18 +61,27 @@ export class KeeperFinalizer {
   readonly provider: Provider
   private readonly live = new Map<string, number>()
   private readonly busy = new Set<string>()
-  private readonly jobs = new Set<Promise<void>>()
+  private readonly queues: Record<FinalizationScope, Queue>
+  private readonly inspecting = new Set<string>()
   private readonly acknowledged = new Set<string>()
-  private after = 0
-  private scanning = false
 
   constructor(
     private readonly operator: Provider,
     private readonly index: Index,
-    private readonly store: Store,
+    private readonly store: SQLiteFinalizations,
     private readonly warn: (error: Error) => void = () => {},
   ) {
-    this.provider = {
+    this.queues = {
+      keeper: queue(store.scoped('keeper'), 4),
+      wager: queue(store.scoped('wager'), 2),
+      liquidity: queue(store.scoped('liquidity'), 2),
+    }
+    this.provider = this.providerFor('keeper')
+  }
+
+  providerFor(scope: FinalizationScope): Provider {
+    const operator = this.operator
+    return {
       getInfo: () => operator.getInfo(),
       submitTx: async (arkTx, checkpoints) => {
         const original = decode(arkTx), txid = original.id
@@ -36,6 +89,9 @@ export class KeeperFinalizer {
         this.live.set(txid, Date.now())
         const intent = { txid, arkTx, checkpoints: [...checkpoints] }
         try {
+          // Manual refunds and entries saved before queue isolation keep
+          // their original owner. prepare still compares every original byte.
+          const store = this.queues[await this.store.owner(txid) ?? scope].store
           if (await store.prepare(intent) === 'signed') throw new Error('Keeper transaction already accepted')
           const reply = await operator.submitTx(arkTx, checkpoints).catch(async error => {
             // Other failures can be lost acceptance replies. Retain the original.
@@ -66,7 +122,7 @@ export class KeeperFinalizer {
 
   private warning() { this.warn(new Error('Keeper finalization needs reconciliation')) }
 
-  private async reconcile(intent: KeeperIntent, signal?: AbortSignal) {
+  private async reconcile(queue: Queue, intent: KeeperIntent, inspectOnly: boolean, signal?: AbortSignal) {
     const { txid } = intent
     const arkTx = decode(intent.arkTx), checkpoints = intent.checkpoints.map(decode)
     if (arkTx.id !== txid) throw new Error('Keeper journal ID mismatch')
@@ -76,11 +132,13 @@ export class KeeperFinalizer {
     })
     if (!progress || signal?.aborted) return
     if (progress.successor) {
-      await this.store.remove(intent)
+      await queue.store.remove(intent)
       this.acknowledged.delete(txid)
+      const pending = queue.writing.get(txid)
+      if (pending) pending.observed = true
       return
     }
-    if (this.acknowledged.has(txid)) return
+    if (inspectOnly || this.acknowledged.has(txid)) return
     // An accepted projection also occurs when only the output index lags.
     // Retry only on versions checked for transaction-scoped idempotence.
     const { version, network } = await this.operator.getInfo()
@@ -91,40 +149,43 @@ export class KeeperFinalizer {
     }
     const signed = intent.signed ?? (await this.index.getVirtualTxs(checkpoints.map(cp => cp.id))).txs
     const verified = verifiedKeeperCheckpoints(checkpoints, signed)
-    if (!intent.signed) await this.store.accept(intent, verified)
+    if (!intent.signed) await queue.store.accept(intent, verified)
     if (signal?.aborted) return
-    await this.operator.finalizeTx(txid, verified)
-    this.acknowledged.add(txid)
-  }
-
-  // The timer does not await a preceding pass. A slow row owns one slot,
-  // never the entire scan, keeper, or refund budgets.
-  async recover(signal?: AbortSignal): Promise<void> {
-    if (signal?.aborted || this.scanning || this.jobs.size >= 4) return
-    this.scanning = true
-    const pass: Promise<void>[] = []
+    const pending = { observed: false }
+    queue.writing.set(txid, pending)
     try {
-      const rows = await this.store.page(this.after, 8)
-      if (signal?.aborted) return
-      for (const { sequence, intent } of rows) {
-        this.after = sequence
-        // A hung live HTTP request must not suppress reconciliation forever.
-        // This grace period only defers a read. It never authorizes a write.
-        const started = this.live.get(intent.txid)
-        if (this.busy.has(intent.txid) || (started !== undefined && Date.now() - started < 8000)) continue
-        this.busy.add(intent.txid)
-        const job = this.reconcile(intent, signal).catch(() => this.warning()).finally(() => {
-          this.busy.delete(intent.txid)
-          this.jobs.delete(job)
-        })
-        this.jobs.add(job)
-        pass.push(job)
-        if (this.jobs.size >= 4) break
-      }
-      if (rows.length < 8 && (!rows.length || rows[rows.length - 1].sequence === this.after)) this.after = 0
-    } finally { this.scanning = false }
-    await Promise.all(pass)
+      await this.operator.finalizeTx(txid, verified)
+      if (!pending.observed) this.acknowledged.add(txid)
+    } finally { queue.writing.delete(txid) }
   }
 
-  async drain() { await Promise.allSettled(this.jobs) }
+  private visit(queue: Queue, intent: KeeperIntent, inspectOnly: boolean, signal?: AbortSignal) {
+    const { txid } = intent
+    const started = this.live.get(txid)
+    if (started !== undefined && Date.now() - started < 8000) return
+    if (inspectOnly) {
+      if (this.inspecting.has(txid) || (this.busy.has(txid) && !queue.writing.has(txid))) return
+      this.inspecting.add(txid)
+      return this.reconcile(queue, intent, true, signal).catch(() => this.warning())
+        .finally(() => this.inspecting.delete(txid))
+    }
+    if (this.busy.has(txid) || this.inspecting.has(txid)) return
+    this.busy.add(txid)
+    return this.reconcile(queue, intent, false, signal).catch(() => this.warning())
+      .finally(() => this.busy.delete(txid))
+  }
+
+  async recover(signal?: AbortSignal): Promise<void> {
+    await Promise.all(Object.values(this.queues).map(async current => {
+      // Stalled POSTs retain their slots. A separate, read-only pass can
+      // still recognize indexed completions, without granting another send.
+      const inspectOnly = current.recovery.full && current.writing.size > 0
+      const sweep = inspectOnly ? current.cleanup : current.recovery
+      await sweep.scan(current.store, intent => this.visit(current, intent, inspectOnly, signal), signal)
+    }))
+  }
+
+  async drain() {
+    await Promise.allSettled(Object.values(this.queues).flatMap(q => [...q.recovery.jobs, ...q.cleanup.jobs]))
+  }
 }

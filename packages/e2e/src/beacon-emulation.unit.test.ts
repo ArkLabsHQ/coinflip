@@ -53,7 +53,11 @@ it('binds PSBT digests to one failed call and excludes mismatched or ambiguous e
     (check.length - 1) + ': unsupported pubkey scheme'
   const reject = () => new ArkError(1, reason, 'INVALID_ARK_PSBT', { tx })
   const submitTx = jest.fn(), finalizeTx = jest.fn()
-  const provider = observeKeeperSubmissions({ getInfo: jest.fn(), submitTx, finalizeTx })
+  let rayId = 'ab0123456789cdef'
+  const provider = observeKeeperSubmissions({ getInfo: jest.fn(), submitTx, finalizeTx }, (send, capture) => {
+    capture(rayId)
+    return send()
+  })
   const attempt = async (error: ArkError, checkpoints: string[], sent = tx) => {
     submitTx.mockRejectedValueOnce(error)
     await expect(provider.submitTx(sent, checkpoints)).rejects.toBe(error)
@@ -62,6 +66,9 @@ it('binds PSBT digests to one failed call and excludes mismatched or ambiguous e
   const first = reject()
   const recorded = await attempt(first, [cp])
   expect(recorded?.submission?.operatorEcho).toBe('identical')
+  expect(recorded?.submission?.rayId).toBe(rayId)
+  rayId = 'tainted'
+  expect((await attempt(reject(), [cp]))?.submission?.rayId).toBeUndefined()
   expect(JSON.stringify(recorded)).not.toContain(cp)
   expect(JSON.stringify(recorded)).not.toContain(tx)
   expect((await attempt(first, [cp]))?.submission).toBeUndefined()
@@ -69,7 +76,7 @@ it('binds PSBT digests to one failed call and excludes mismatched or ambiguous e
     expect((await attempt(reject(), invalid))?.submission).toBeUndefined()
   }
   expect((await attempt(reject(), [cp], 'bad'))?.submission).toBeUndefined()
-  expect(submitTx).toHaveBeenCalledTimes(7)
+  expect(submitTx).toHaveBeenCalledTimes(8)
   expect(finalizeTx).not.toHaveBeenCalled()
 })
 

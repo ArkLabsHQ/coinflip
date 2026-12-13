@@ -5,6 +5,7 @@ import type { SQLExecutor } from '@arkade-os/sdk/repositories/sqlite'
 export type { SQLExecutor } from '@arkade-os/sdk/repositories/sqlite'
 import { migrateArcadePool, POOL_SCHEMA } from './pool/repository.js'
 import { BEACON_SCHEMA } from './beacon/repository.js'
+import { FINALIZATION_SCOPE_COLUMN } from './beacon/finalization-store.js'
 
 const DATA_DIR = process.env.DATA_DIR || './data'
 const DB_PATH = path.join(DATA_DIR, 'coinflip.db')
@@ -51,6 +52,14 @@ function initializeSchema(connection: Database.Database): void {
       for (const [name, type] of Object.entries(fields)) {
         if (!columns.some(column => column.name === name)) connection.exec(`ALTER TABLE beacon_admission_holds ADD COLUMN ${name} ${type}`)
       }
+    }
+    const finalizationColumns = connection.pragma('table_info(beacon_finalizations)') as { name: string }[]
+    if (finalizationColumns.length && !finalizationColumns.some(column => column.name === 'scope')) {
+      connection.exec(`ALTER TABLE beacon_finalizations ADD COLUMN ${FINALIZATION_SCOPE_COLUMN}`)
+    }
+    const rejectionColumns = connection.pragma('table_info(beacon_rejection_history)') as { name: string }[]
+    if (rejectionColumns.length && !rejectionColumns.some(column => column.name === 'ray_id')) {
+      connection.exec('ALTER TABLE beacon_rejection_history ADD COLUMN ray_id TEXT')
     }
     connection.exec(BEACON_SCHEMA)
   })()

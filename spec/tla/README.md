@@ -14,6 +14,7 @@ Run `npm run test:models` with Node 22+ and Java 21. It runs the same checks as 
 | [MixedScheduling](MixedScheduling.tla) | 10,860 | Two busy vaults or one paused vault. Protect an LP transfer and a displaced wager when a full mixed admission would exceed capacity or exposure. |
 | [RefundScheduling](RefundScheduling.tla) | 35,016 | Either refund queue can keep working when the other stalls in discovery or submission. Restart preserves indexed priority for a manual turn. |
 | [SourceDiscovery](SourceDiscovery.tla) | 116,736 | Independent queues recover a readable target despite persistent failures in both halves of a 32-row page. |
+| [FinalizationScan](FinalizationScan.tla) | 6,296 | Revisit an accepted transaction during continuous arrivals, preserve capacity for other queues and stop at the first unvisited row. |
 | [KeeperFinalize](KeeperFinalize.tla) | 13,245 | Losing an accepted transaction reply or a finalize request across restart. Keep signed checkpoints, resolve by indexed evidence and make progress with a stalled sibling. |
 | [GenesisGate](GenesisGate.tla) | 366 | Interrupt a journal write, delay the index or invalidate the check. Keep one issuance plan and require a completed check before sending. |
 | [ProofResume](ProofResume.tla) | 581,416 | Separate keeper restart from lazy hold loading. Check freshness and operator history across two vaults before manually resuming. |
@@ -140,6 +141,28 @@ A crash loses the volatile reply and permission to send. The operator may have a
 The exhaustive check allows one crash. A healthy vault makes progress under fair scans, eventual accurate index reads, durable storage, available signatures, a responsive operator and idempotent finalization by transaction ID. An operator outage or withheld signature after a lost submit response can strand the affected spend. Recovery slots are bounded per vault. The model assumes at least one usable slot per healthy vault and does not model an unlimited backlog. The simulation allows three crashes and checks safety only.
 
 Six fault configurations remove the write before submission, recover permission to submit, accept an unverified signature, erase the journal on acknowledgment, debit twice, or block a healthy vault behind a stalled one. The second submission counterexample reaches acceptance, crashes, restarts and sends again. [Funded restart tests](../../packages/e2e/src/keeper-finalizer.test.ts) interrupt both requests and replies. The [mixed test](../../packages/e2e/src/beacon-mixed.test.ts) recovers a deposit and two tickets together with the control input.
+
+### Recovery under continuous arrivals
+
+[FinalizationScan](FinalizationScan.tla) checks the scheduling assumption in KeeperFinalize. [RecoverySweep.scan](../../packages/server/src/beacon/finalizer.ts) starts with the highest existing sequence in its own queue. [SQLiteFinalizations.page](../../packages/server/src/beacon/finalization-store.ts) reads at most eight rows up to that boundary, even as more arrive.
+
+```mermaid
+stateDiagram-v2
+  [*] --> Idle
+  Idle --> Sweep: capture last sequence
+  Sweep --> Sweep: dispatch within capacity
+  Sweep --> Sweep: defer new arrivals to next sweep
+  Sweep --> Paused: no free slot
+  Paused --> Sweep: slot becomes available
+  Sweep --> Idle: scanned to boundary
+  Sweep --> Restart: crash
+  Paused --> Restart: crash
+  Restart --> Idle: reopen journal
+```
+
+Without a fixed boundary, an unavailable target can become ready just after its first scan. Accept a new row after every completion and the scanner never wraps. The other mutations share capacity with a stalled queue or move past a ready row while all its slots are occupied. [Regression tests](../../packages/e2e/src/finalization-scan.unit.test.ts) append eight rows per turn, saturate each queue in turn and check the first unvisited row after capacity returns.
+
+The exhaustive model has two queues, one worker each, two tail entries and one restart. The simulation has three queues, four tail entries and up to three restarts. The finite tail represents repeated arrivals. Progress requires fair scans, a finite snapshot, eventual availability of the target and a worker that eventually finishes in each healthy queue. A shared operator failure can still block every queue. The model omits the optional observation pass. [Funded tests](../../packages/e2e/src/keeper-finalizer.test.ts) hold both responses after finalization and check that observation can clear matching indexed returns while shutdown still waits for the real requests.
 
 ### New vault funding and manual resumption
 

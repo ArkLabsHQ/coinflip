@@ -9,13 +9,14 @@ export interface SubmissionDigests {
   arkPsbtSha256: string
   checkpointPsbtSha256: string
   operatorEcho: 'identical' | 'different'
+  rayId?: string
 }
 
 type KeeperProvider = Pick<Wallet['arkProvider'], 'getInfo' | 'submitTx' | 'finalizeTx'>
 type Observed = { candidateTxid: string; digests: SubmissionDigests }
 const observed = new WeakMap<ArkError, Observed | null>()
 
-function recordSubmission(error: unknown, tx: string, checkpoint?: string) {
+function recordSubmission(error: unknown, tx: string, checkpoint?: string, rayId?: string) {
   if (!(error instanceof ArkError) || error.name !== 'INVALID_ARK_PSBT' || !unsupportedQuicknet(error)) return
   // The rejection object must identify one request, even with concurrent keepers.
   const ambiguous = observed.has(error)
@@ -31,22 +32,28 @@ function recordSubmission(error: unknown, tx: string, checkpoint?: string) {
   const arkPsbtSha256 = hex.encode(sha256(bytes))
   observed.set(error, { candidateTxid: ark.id, digests: {
     arkPsbtSha256, checkpointPsbtSha256: hex.encode(sha256(previous)),
+    ...(rayId?.length === 16 && /^[0-9a-f]{16}$/.test(rayId) ? { rayId } : {}),
     operatorEcho: hex.encode(sha256(base64.decode(reply))) === arkPsbtSha256 ? 'identical' : 'different',
   } })
 }
 
 /** Observe exactly what the SDK hands the keeper's provider. It can add witness
  * fields after build(). No interception of wallet requests or second submission. */
-export function observeKeeperSubmissions(provider: KeeperProvider): KeeperProvider {
+export function observeKeeperSubmissions(
+  provider: KeeperProvider,
+  trace?: (send: () => ReturnType<KeeperProvider['submitTx']>, capture: (id: string) => void) => ReturnType<KeeperProvider['submitTx']>,
+): KeeperProvider {
   return {
     getInfo: (...args) => provider.getInfo(...args),
     finalizeTx: (...args) => provider.finalizeTx(...args),
     async submitTx(tx, checkpoints) {
       const checkpoint = checkpoints.length === 1 ? checkpoints[0] : undefined
+      let rayId: string | undefined
       try {
-        return await provider.submitTx(tx, checkpoints)
+        const send = () => provider.submitTx(tx, checkpoints)
+        return await (trace && checkpoint ? trace(send, id => { rayId = id }) : send())
       } catch (error) {
-        try { recordSubmission(error, tx, checkpoint) }
+        try { recordSubmission(error, tx, checkpoint, rayId) }
         catch { /* Diagnostic failures must preserve the original rejection. */ }
         throw error
       }

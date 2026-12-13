@@ -21,7 +21,8 @@ it.each(['finalize request', 'submit reply', 'finalize reply'] as const)('recove
     expect((await wallet.getArkadeInfo({ requireLive: true })).network).toBe('regtest')
     const { arkProvider: provider, indexerProvider: indexer, network } = wallet
     const keeper = new KeeperFinalizer(provider, indexer, finalizations(db))
-    client = await arkade.Arkade.connect({ arkade: keeper.provider, indexer, network })
+    const scope = lost === 'finalize request' ? 'liquidity' : lost === 'submit reply' ? 'wager' : 'keeper'
+    client = await arkade.Arkade.connect({ arkade: keeper.providerFor(scope), indexer, network })
     const recipient = hex.encode(ArkAddress.decode(await wallet.getAddress()).pkScript)
     const check = quicknetCheck(client, recipient)
     const script = hex.encode(ArkAddress.decode(check.address).pkScript)
@@ -61,7 +62,7 @@ it.each(['finalize request', 'submit reply', 'finalize reply'] as const)('recove
       })
       db.close()
       db = new Database(filename)
-      const store = finalizations(db)
+      const store = finalizations(db).scoped(scope)
       const [saved, ...extra] = await store.page(0, 4)
       expect(extra).toHaveLength(0)
       expect(saved.intent.txid).toBe(accepted)
@@ -117,5 +118,66 @@ it.each(['finalize request', 'submit reply', 'finalize reply'] as const)('recove
     await client?.dispose()
     await wallet.dispose()
     rmSync(dir, { recursive: true, force: true })
+  }
+}, 120_000)
+
+it('observes both indexed returns while every wager recovery POST is still waiting for its reply', async () => {
+  expect(['localhost', '127.0.0.1', '[::1]']).toContain(new URL(regtest.ark).hostname)
+  const wallet = await createTestWallet(SingleKey.fromRandomBytes())
+  const db = new Database(':memory:')
+  const store = finalizations(db)
+  const wagers = store.scoped('wager')
+  const { arkProvider: provider, indexerProvider: indexer, network } = wallet
+  let client: arkade.Arkade | undefined
+  let release!: () => void
+  const held = new Promise<void>(resolve => { release = resolve })
+  const reader = new KeeperFinalizer(provider, indexer, store)
+  try {
+    expect((await wallet.getArkadeInfo({ requireLive: true })).network).toBe('regtest')
+    const keeper = new KeeperFinalizer(provider, indexer, store)
+    client = await arkade.Arkade.connect({ arkade: keeper.providerFor('wager'), indexer, network })
+    const recipient = hex.encode(ArkAddress.decode(await wallet.getAddress()).pkScript)
+    const check = quicknetCheck(client, recipient)
+    const script = hex.encode(ArkAddress.decode(check.address).pkScript)
+    await fundWallet(wallet, 10_000)
+    for (let i = 0; i < 2; i++) await wallet.send({ recipients: [{ address: check.address, amount: check.amount }] })
+    const points = await waitForIndexedResult('two probe inputs', async () => {
+      const owned = (await getAllNormalizedVtxos(indexer, [script], { spendableOnly: true })).filter(c => c.value === check.amount)
+      return owned.length === 2 ? owned.map(({ txid, vout }) => ({ txid, vout })) : undefined
+    })
+    const finalize = provider.finalizeTx.bind(provider)
+    const submitted = jest.spyOn(provider, 'submitTx')
+    const stop = async () => { throw new Error('dropped before finalize') }
+    const calls = jest.spyOn(provider, 'finalizeTx').mockImplementationOnce(stop).mockImplementationOnce(stop)
+      .mockImplementation(async (...args) => { await finalize(...args); await held })
+    for (const point of points) await expect(check.submit(point, 'check')).rejects.toThrow('dropped before finalize')
+    await waitForIndexedResult('two accepted inputs', async () => {
+      const states = await Promise.all(points.map(point => check.inspect(point)))
+      return states.every(s => s.status === 'pending') ? true : undefined
+    })
+    expect((await store.page(0, 4)).length).toBe(0)
+    expect((await wagers.page(0, 4)).length).toBe(2)
+    const pass = reader.recover()
+    await waitForIndexedResult('two finalized returns', async () => {
+      const states = await Promise.all(points.map(point => check.inspect(point)))
+      return states.every(s => s.status === 'verified') ? true : undefined
+    })
+    let drained = false
+    const drain = reader.drain().then(() => { drained = true })
+    await reader.recover()
+    expect(await wagers.page(0, 4)).toHaveLength(0)
+    expect(drained).toBe(false)
+    expect(submitted).toHaveBeenCalledTimes(2)
+    expect(calls).toHaveBeenCalledTimes(4)
+    release()
+    await Promise.all([pass, drain])
+    expect(drained).toBe(true)
+  } finally {
+    release()
+    await reader.drain()
+    jest.restoreAllMocks()
+    db.close()
+    await client?.dispose()
+    await wallet.dispose()
   }
 }, 120_000)

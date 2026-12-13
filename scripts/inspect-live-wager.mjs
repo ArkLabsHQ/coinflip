@@ -97,6 +97,10 @@ function compareRejection(client, descriptor, signature, { arkTx, checkpoints },
       checkpoint: compare(checkpoints[0], sent.checkpointPsbtSha256),
       operatorEcho: sent.operatorEcho,
     }
+    if (logLookup && submission.ark.identical && submission.checkpoint.identical && sent.operatorEcho === 'identical' &&
+        typeof sent.rayId === 'string' && sent.rayId.length === 16 && /^[0-9a-f]{16}$/.test(sent.rayId)) {
+      logLookup.rayId = sent.rayId
+    }
   }
   return { candidateTxid, operatorEvidence, emulationContext, settlementProgram, failedCheck, logLookup, submission }
 }

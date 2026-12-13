@@ -300,24 +300,46 @@ it('commits LP deposits and withdrawals with wagers, leaves rejected requests re
     expect(ordered.slice().sort()).toEqual(backlog.slice().sort())
     // Both halves of this page fail. Only the middle request is readable.
     const blockedTicket = unreadable(ordered[0], ordered[2])
-    const firstReturn = await cleanup().finally(() => blockedTicket.mockRestore())
+    const firstReturn = await cleanup().finally(() => {
+      blockedTicket.mockRestore()
+      release()
+    })
     expect(firstReturn.action).toBe('refunded')
     expect((await vtxo(firstReturn.txid!, 0)).value).toBe(500)
     for (const id of [ordered[0], ordered[2]]) expect(isVtxoSpent(await vtxo(id, 0))).toBe(false)
     expect((await vtxo(ordered[1], 0)).arkTxId).toBe(firstReturn.txid)
-    release()
-    await sleep(20)
-    const returned = await cleanup()
     expect(scan).toHaveBeenCalledTimes(1)
     scan.mockRestore()
+    const recoveryKeeper = await arkade.Arkade.connect({ arkade: founder.arkProvider, indexer, network: founder.network })
+    clients.push(recoveryKeeper)
+    const outstanding = [ordered[0], ordered[2]]
+    const [remainingTickets, remainingLiquidity] = await Promise.all([
+      discoverBeaconOrders(recoveryKeeper, descriptor),
+      liquidity.discoverLiquidityOrders(recoveryKeeper, descriptor),
+    ])
+    expect(remainingTickets.map(item => item.coin.txid).sort()).toEqual(outstanding.slice().sort())
+    expect(remainingLiquidity.map(item => item.coin.txid)).toContain(queued)
+    for (const id of outstanding) {
+      expect((await vtxo(id, 0)).createdAt.getTime()).toBeGreaterThan(pendingWithdrawal.coin.createdAt.getTime())
+    }
+
+    const recoveryRetries = new BeaconOrderRetries()
+    const recoverNext = () => executeBeaconStep(recoveryKeeper, descriptor, { retries: recoveryRetries, recoveryOnly: true })
+    const returned = await recoverNext()
     expect(returned.action).toBe('refunded')
+    const withdrawalSpend = await waitForIndexedResult('LP refund after restart', async () =>
+      (await vtxo(queued, 0)).arkTxId || undefined)
+    expect(withdrawalSpend).toBe(returned.txid)
+    for (const id of outstanding) expect(isVtxoSpent(await vtxo(id, 0))).toBe(false)
     const back = await vtxo(returned.txid!, 0)
     expect(back.script).toBe(ownerScript(pendingWithdrawal.order.payout))
     expect(back.assets).toEqual(paid.assets)
     expect(back.value).toBe(paid.value)
-    const secondReturn = await cleanup()
+    expect(await refundNextBeaconOrder(recoveryKeeper, descriptor, recoveryRetries, undefined, 'liquidity'))
+      .toEqual({ action: 'waiting' })
+    const secondReturn = await refundNextBeaconOrder(recoveryKeeper, descriptor, recoveryRetries, undefined, 'wager')
     expect(secondReturn.action).toBe('refunded')
-    const lastReturn = await cleanup()
+    const lastReturn = await recoverNext()
     expect(lastReturn.action).toBe('refunded')
     expect(new Set([firstReturn.txid, returned.txid, secondReturn.txid, lastReturn.txid]).size).toBe(4)
     for (const ticket of backlog) expect(await recoverBeaconReceipt(playerClient, descriptor, ticket)).toBe('refunded')

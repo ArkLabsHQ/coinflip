@@ -7,7 +7,7 @@ import { isRecoveryOnlyVault, poolKeeperPriorityAt, poolRenewalSchedule, WATCH_R
 import { canReplayRejectedBatch } from 'arkade-coinflip/dist/pool-protocol.js'
 import type { OperatorProofGate } from './operator-proof.js'
 import { BeaconOrderRetries, executeBeaconStep, refundNextBeaconOrder, recoverCheckedAdmission, recoverIndexedBeaconBatch, recoverRetiredBeaconBatch, settlementDelayed, type BeaconSettlementAttempt, type FlipReceipt } from 'arkade-coinflip/dist/beacon-vault.js'
-import { observeKeeperSubmissions } from 'arkade-coinflip/dist/beacon-recovery.js'
+import { observeKeeperSubmissions, type RefundQueue } from 'arkade-coinflip/dist/beacon-recovery.js'
 import { registerBeaconRenewals, type BeaconExecutorConfig } from 'arkade-coinflip/dist/beacon-executor.js'
 import { TABLE_RESPONSE_TIMEOUT_MS, INDEX_RESPONSE_TIMEOUT_MS, PoolReads } from '../pool/reads.js'
 import type { PoolAdapter } from '../pool/adapter.js'
@@ -38,10 +38,10 @@ export interface BeaconPublicState {
 export type { BeaconReceiptState } from './receipt.js'
 
 export class BeaconService {
-  private readonly clients: Partial<Record<'keeper' | 'refund' | 'guest', Promise<arkade.Arkade>>> = {}
+  private readonly clients: Partial<Record<'keeper' | RefundQueue | 'guest', Promise<arkade.Arkade>>> = {}
   private readonly connecting = new PoolReads(8000, 4)
   private readonly keeperReads = new PoolReads(8000, 12, 8)
-  private readonly refundReads = new PoolReads(8000, 8, 6)
+  private readonly refundReads = { wager: new PoolReads(8000, 8, 6), liquidity: new PoolReads(8000, 8, 6) }
   private readonly snapshots = new PoolReads(TABLE_RESPONSE_TIMEOUT_MS, 2)
   private readonly batchRecovery = new PoolReads(INDEX_RESPONSE_TIMEOUT_MS, 2)
   private readonly histories = new PoolReads(INDEX_RESPONSE_TIMEOUT_MS, 4)
@@ -57,7 +57,7 @@ export class BeaconService {
   private nextMaintenance = 0
   private maintenance?: Promise<void>
   private readonly retries = new BeaconOrderRetries({ waitForRefundMs: 1000, onLateError: error => this.logError(error) })
-  private scanningRefunds = false
+  private readonly scanningRefunds = new Set<RefundQueue>()
   private supervisor?: AbortController
   private lastProgressAt = 0
   private drawAtMs?: number
@@ -93,10 +93,10 @@ export class BeaconService {
     return descriptor.beacon?.games === 2 ? descriptor : undefined
   }
 
-  private connect(scope: 'keeper' | 'refund' | 'guest' = 'keeper'): Promise<arkade.Arkade> {
+  private connect(scope: 'keeper' | RefundQueue | 'guest' = 'keeper'): Promise<arkade.Arkade> {
     // Public history and receipt fan-out cannot exhaust the keeper's recovery reads.
     const provider = this.wallet.indexerProvider
-    const reads = scope === 'refund' ? this.refundReads : this.keeperReads
+    const reads = scope === 'keeper' || scope === 'guest' ? this.keeperReads : this.refundReads[scope]
     const indexer: NonNullable<arkade.Arkade['indexer']> = scope === 'guest' ? provider : {
       getVtxos: opts => reads.run('coins', () => provider.getVtxos(opts)),
       getVirtualTxs: (ids, opts) => reads.run('transactions', () => provider.getVirtualTxs(ids, opts)),
@@ -586,34 +586,38 @@ export class BeaconService {
     }, 2000)
     renewal.unref()
 
-    let timer: ReturnType<typeof setTimeout>
-    const schedule = (delay: number) => {
+    const timers = new Map<RefundQueue, ReturnType<typeof setTimeout>>()
+    const schedule = (queue: RefundQueue, delay: number) => {
       if (signal.aborted) return
-      timer = setTimeout(async () => {
-        if (signal.aborted) return
-        // A stopped generation may still be returning from the index.
-        if (this.scanningRefunds) return schedule(2000)
-        this.scanningRefunds = true
-        let next = 2000
-        try {
-          const descriptor = await this.descriptor()
-          if (!descriptor || signal.aborted) return
-          const client = await this.connect('refund')
-          const result = await refundNextBeaconOrder(client, descriptor, this.retries, signal)
-          if (result.action === 'refunded') next = 100
-        } catch (error) {
-          if (!signal.aborted) this.logError(error)
-        } finally {
-          this.scanningRefunds = false
-          schedule(next)
-        }
-      }, delay)
+      const timer = setTimeout(() => { void scan(queue) }, delay)
+      timers.set(queue, timer)
       timer.unref()
     }
-    schedule(2000)
+    const scan = async (queue: RefundQueue) => {
+      if (signal.aborted) return
+      // An earlier generation can still own the scan for this queue.
+      if (this.scanningRefunds.has(queue)) return schedule(queue, 2000)
+      this.scanningRefunds.add(queue)
+      let next = 2000
+      try {
+        const descriptor = await this.descriptor()
+        if (!descriptor || signal.aborted || (queue === 'liquidity' && descriptor.beacon.atomicLiquidity !== 1)) return
+        const client = await this.connect(queue)
+        if (signal.aborted) return
+        const result = await refundNextBeaconOrder(client, descriptor, this.retries, signal, queue)
+        if (result.action === 'refunded') next = 100
+      } catch (error) {
+        if (!signal.aborted) this.logError(error)
+      } finally {
+        this.scanningRefunds.delete(queue)
+        schedule(queue, next)
+      }
+    }
+    schedule('wager', 2000)
+    schedule('liquidity', 2000)
     signal.addEventListener('abort', () => {
       clearInterval(renewal)
-      clearTimeout(timer)
+      for (const timer of timers.values()) clearTimeout(timer)
     }, { once: true })
   }
 

@@ -1434,16 +1434,18 @@ describe('Beacon server lifecycle', () => {
     } finally { beacon.stop(); jest.useRealTimers() }
   })
 
-  it('serves expired orders across fast LP fills without resetting the cleanup clock', async () => {
+  it.each(['wager', 'liquidity'] as const)('keeps the other refund queue running while a %s scan stalls across restart', async held => {
     await pool.beginBootstrap(setup)
     const atomic = { ...descriptor, beacon: { ...descriptor.beacon, atomicLiquidity: 1 as const } }
     await pool.finishBootstrap(atomic)
     jest.useFakeTimers()
     const execute = jest.mocked(executeBeaconStep).mockResolvedValue({ action: 'liquidity' })
     const pending = deferred<void>()
-    const cleanup = jest.mocked(refundNextBeaconOrder).mockResolvedValue({ action: 'waiting' })
-    cleanup.mockImplementationOnce(async () => {
-      await pending.pending
+    const other = held === 'wager' ? 'liquidity' : 'wager'
+    const cleanup = jest.mocked(refundNextBeaconOrder)
+    const count = (kind: typeof held) => cleanup.mock.calls.filter(call => call[4] === kind).length
+    cleanup.mockImplementation(async (_client, _vault, _retries, _signal, kind) => {
+      if (kind === held) await pending.pending
       return { action: 'refunded' }
     })
     try {
@@ -1452,23 +1454,33 @@ describe('Beacon server lifecycle', () => {
       expect(execute.mock.calls.length).toBeGreaterThan(10)
       expect(cleanup).not.toHaveBeenCalled()
       await jest.advanceTimersByTimeAsync(1)
-      expect(cleanup).toHaveBeenCalledTimes(1)
+      expect(count(held)).toBe(1)
+      expect(count(other)).toBe(1)
       const [, vault, retries, signal] = cleanup.mock.calls[0]
       expect(vault).toEqual(atomic)
       expect(retries).toBe(execute.mock.calls[0][2]?.retries)
+      expect(cleanup.mock.calls[1][2]).toBe(retries)
       const fills = execute.mock.calls.length
-      await jest.advanceTimersByTimeAsync(2100)
+      await jest.advanceTimersByTimeAsync(300)
       expect(execute.mock.calls.length).toBeGreaterThan(fills)
-      expect(cleanup).toHaveBeenCalledTimes(1)
+      expect(count(held)).toBe(1)
+      expect(count(other)).toBe(4)
       expect(signal?.aborted).toBe(false)
-      pending.resolve()
-      await jest.advanceTimersByTimeAsync(100)
-      expect(cleanup).toHaveBeenCalledTimes(2)
-      expect(execute.mock.calls.every(([, , options]) => options?.refundOrders === false)).toBe(true)
       beacon.stop()
       expect(signal?.aborted).toBe(true)
+      beacon.start()
+      await jest.advanceTimersByTimeAsync(2100)
+      expect(count(held)).toBe(1)
+      expect(count(other)).toBe(6)
+      pending.resolve()
+      await jest.advanceTimersByTimeAsync(1900)
+      expect(count(held)).toBe(2)
+      expect(cleanup.mock.calls.every(call => call[2] === retries)).toBe(true)
+      expect(execute.mock.calls.every(([, , options]) => options?.refundOrders === false)).toBe(true)
+      beacon.stop()
+      const total = cleanup.mock.calls.length
       await jest.advanceTimersByTimeAsync(4000)
-      expect(cleanup).toHaveBeenCalledTimes(2)
+      expect(cleanup).toHaveBeenCalledTimes(total)
       expect(jest.getTimerCount()).toBe(0)
     } finally {
       beacon.stop()

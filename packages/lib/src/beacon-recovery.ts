@@ -136,6 +136,7 @@ export async function rejectedSettlement(builder: Pick<arkade.ArkadeTransactionB
 }
 
 type RetryKind = 'admit' | 'refund'
+export type RefundQueue = 'wager' | 'liquidity'
 
 // A keeper owns one queue per vault. Expiration never depends on this in-memory scheduling hint.
 export class BeaconOrderRetries {
@@ -145,13 +146,18 @@ export class BeaconOrderRetries {
   private readonly inFlight = new Set<string>()
   private readonly completed = new Map<string, number>()
   private refunds = 0
+  private readonly pendingRefunds = { wager: 0, liquidity: 0 }
 
   constructor(private readonly options: { waitForRefundMs?: number; onLateError?: (error: unknown) => void } = {}) {}
 
   get deferrals() { return this.revision }
 
-  ready(kind: RetryKind, txid: string): boolean {
-    if (this.inFlight.has(txid) || (kind === 'refund' && this.refunds >= 4)) return false
+  refundAvailable(queue?: RefundQueue): boolean {
+    return !this.spends.draining && this.refunds < 4 && (!queue || this.pendingRefunds[queue] < 2)
+  }
+
+  ready(kind: RetryKind, txid: string, queue?: RefundQueue): boolean {
+    if (this.inFlight.has(txid) || (kind === 'refund' && !this.refundAvailable(queue))) return false
     const completed = this.completed.get(txid)
     if (completed !== undefined) {
       if (Date.now() < completed) return false
@@ -165,9 +171,10 @@ export class BeaconOrderRetries {
     return true
   }
 
-  private async submit<T>(kind: RetryKind, ids: string[], send: () => Promise<T>): Promise<T> {
+  private async submit<T>(kind: RetryKind, ids: string[], send: () => Promise<T>, queue?: RefundQueue): Promise<T> {
     for (const id of ids) this.inFlight.add(id)
     if (kind === 'refund') this.refunds++
+    if (queue) this.pendingRefunds[queue]++
     try {
       const result = await send()
       // A scan started before finalization can still contain the old unspent output.
@@ -178,6 +185,7 @@ export class BeaconOrderRetries {
       return result
     } finally {
       if (kind === 'refund') this.refunds--
+      if (queue) this.pendingRefunds[queue]--
       for (const id of ids) this.inFlight.delete(id)
     }
   }
@@ -187,10 +195,10 @@ export class BeaconOrderRetries {
     return this.submit('admit', ids, send)
   }
 
-  async refund<T>(txid: string, send: () => Promise<T>): Promise<T | undefined> {
-    if (!this.ready('refund', txid)) return
+  async refund<T>(txid: string, send: () => Promise<T>, queue?: RefundQueue): Promise<T | undefined> {
+    if (!this.ready('refund', txid, queue)) return
     let detached = false
-    const pending = this.submit('refund', [txid], send).catch(error => {
+    const pending = this.submit('refund', [txid], send, queue).catch(error => {
       this.failedRefund(txid)
       if (!detached) throw error
       this.options.onLateError?.(error)

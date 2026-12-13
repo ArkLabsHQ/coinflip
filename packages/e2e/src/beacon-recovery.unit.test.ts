@@ -134,6 +134,38 @@ it('bounds concurrent slow refunds while admission can spend unrelated inputs', 
   } finally { jest.useRealTimers() }
 })
 
+it.each(['wager', 'liquidity'] as const)('reserves room for unrelated refunds with two detached %s sends', async held => {
+  jest.useFakeTimers()
+  try {
+    const other = held === 'wager' ? 'liquidity' : 'wager'
+    const retries = new BeaconOrderRetries({ waitForRefundMs: 10 })
+    const release: (() => void)[] = []
+    const blocked = jest.fn(() => new Promise<void>(resolve => release.push(resolve)))
+    const waiting = [retries.refund('a', blocked, held), retries.refund('b', blocked, held)]
+    await jest.advanceTimersByTimeAsync(60_000)
+    expect(await Promise.all(waiting)).toEqual([undefined, undefined])
+    expect(retries.refundAvailable(held)).toBe(false)
+    expect(retries.refundAvailable(other)).toBe(true)
+    expect(await retries.refund('c', blocked, held)).toBeUndefined()
+    expect(await retries.refund('a', blocked, other)).toBeUndefined()
+    expect(await retries.admit(['b'], blocked)).toBeUndefined()
+    expect(await retries.refund('d', async () => 'paid', other)).toBe('paid')
+    expect(await retries.refund('d', blocked, held)).toBeUndefined()
+    const siblings = [retries.refund('e', blocked, other), retries.refund('f', blocked, other)]
+    expect(retries.refundAvailable()).toBe(false)
+    expect(await retries.admit(['g'], async () => 'ok')).toBe('ok')
+    expect(blocked).toHaveBeenCalledTimes(4)
+    release.forEach(done => done())
+    await Promise.all(siblings)
+    await jest.advanceTimersByTimeAsync(0)
+    expect(retries.refundAvailable(held)).toBe(true)
+    expect(retries.ready('admit', 'a')).toBe(false)
+    await retries.spends.drain()
+    expect(await retries.refund('h', blocked, other)).toBeUndefined()
+    expect(blocked).toHaveBeenCalledTimes(4)
+  } finally { jest.useRealTimers() }
+})
+
 it('isolates a ticket input error even if the message also names the proof opcode', () => {
   const retries = new BeaconOrderRetries()
   const failure = (n: number) => new ArkError(1, rejection.replace('input 0', 'input ' + n), 'INVALID_ARK_PSBT')

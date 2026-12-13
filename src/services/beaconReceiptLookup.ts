@@ -20,6 +20,10 @@ export type SettledReceiptLookup = {
 type ReceiptStatus = { status: 'pending'; admission?: BeaconAdmission; timeline?: WagerTimelineData } |
   { status: 'refunded' } | SettledReceiptLookup
 
+export class UnverifiedReceipt extends Error {
+  constructor() { super('The receipt could not be verified.') }
+}
+
 export class ReceiptLookupUnavailable extends Error {
   constructor() { super('Receipt lookup is unavailable. Try again shortly.') }
 }
@@ -106,5 +110,5 @@ export async function lookupBeaconReceipt(input: string, wallet?: Wallet | null,
     const receiptVault = receiptVaultFor(result.receiptVault, result.receipt)
     return { status: 'settled', receipt: result.receipt, ...(receiptVault && { receiptVault }) }
   }
-  throw new Error('The receipt could not be verified.')
+  throw new UnverifiedReceipt()
 }

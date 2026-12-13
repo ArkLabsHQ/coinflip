@@ -759,6 +759,58 @@ describe('Beacon casino', () => {
     await vi.waitFor(() => expect(table.text()).toContain('does not match an indexed settlement'))
   })
 
+  it('keeps an indexed receipt through a missing, failed, conflicting and then matching guest refresh', async () => {
+    api.readTable.mockRejectedValue(new Error('The beacon table is offline.'))
+    const receipt = verifiedDraw
+    const reply = () => Response.json({ status: 'settled', receipt, receiptVault: offlineReceiptVault })
+    const pending = Promise.withResolvers<Response>()
+    const read = vi.fn().mockResolvedValueOnce(reply()).mockReturnValueOnce(pending.promise)
+      .mockResolvedValueOnce(new Response(null, { status: 503 }))
+      .mockResolvedValueOnce(Response.json({ status: 'settled', receipt: { ...receipt, txid: 'f'.repeat(64) } }))
+      .mockResolvedValueOnce(reply())
+    vi.stubGlobal('fetch', read)
+    settlementCheck.mockReturnValue(vi.fn())
+    const table = await mount(BeaconTableView, false, '/#receipt/' + receipt.orderTxid)
+    const verified = 'Verified the signature, ticket, draw and settlement outputs.'
+    await table.submit('Verify settlement')
+    settlementCheck.mock.calls[0][2]({ orderTxid: receipt.orderTxid, settlementTxid: receipt.txid })
+    await table.submit('Find receipt')
+    expect(table.text()).toContain(verified)
+    pending.resolve(Response.json({ status: 'pending' }))
+    for (const reason of ['No newer settlement report', 'Receipt lookup is unavailable', 'conflicts with the earlier receipt']) {
+      await vi.waitFor(() => expect(table.text()).toContain(reason))
+      expect(table.text()).toContain(verified)
+      expect(table.text()).toContain(receipt.txid)
+      expect(table.text()).not.toContain('f'.repeat(64))
+      await table.submit('Find receipt')
+    }
+    await vi.waitFor(() => expect(table.button('Find receipt')?.disabled).toBe(false))
+    expect(table.text()).toContain(verified)
+    expect(table.text()).not.toContain('conflicts with the earlier receipt')
+    expect(settlementCheck).toHaveBeenCalledOnce()
+    expect(read).toHaveBeenCalledTimes(5)
+    expect(api.playTable).not.toHaveBeenCalled()
+  })
+
+  it('lets a guest switch IDs before a stuck lookup returns and discards the old response', async () => {
+    const held = Promise.withResolvers<Response>()
+    const fetch = vi.fn().mockReturnValueOnce(held.promise).mockResolvedValueOnce(Response.json({ status: 'refunded' }))
+    vi.stubGlobal('fetch', fetch)
+    const table = await mount(BeaconTableView, false, '/#receipt/' + verifiedDraw.orderTxid)
+    await vi.waitFor(() => expect(fetch).toHaveBeenCalledOnce())
+    expect(table.view.querySelector<HTMLInputElement>('#wager-lookup')?.disabled).toBe(false)
+    table.amount('wager-lookup', 'a'.repeat(64))
+    expect(fetch.mock.calls[0][1].signal.aborted).toBe(true)
+    await table.submit('Find receipt')
+    await vi.waitFor(() => expect(table.text()).toContain('A stake refund was reported'))
+    held.resolve(Response.json({ status: 'settled', receipt: verifiedDraw }))
+    await held.promise
+    await nextTick()
+    expect(table.text()).toContain('A stake refund was reported')
+    expect(table.text()).not.toContain(verifiedDraw.txid)
+    expect(api.playTable).not.toHaveBeenCalled()
+  })
+
   it('lets a guest verify the exact saved receipt while the table is unavailable', async () => {
     api.readTable.mockRejectedValue(new Error('The beacon table is offline.'))
     const receipt = verifiedDraw
@@ -940,7 +992,7 @@ describe('Beacon casino', () => {
     })).mockResolvedValueOnce(new Response(null, { status: 502 }))
       .mockResolvedValueOnce(Response.json({ status: 'pending' }))
       .mockResolvedValueOnce(new Response(null, { status: 503 }))
-      .mockResolvedValueOnce(new Response(null, { status: 504 }))
+      .mockResolvedValueOnce(Response.json({ status: 'settled', receipt: { ...verifiedDraw, payoutSats: 5 } }))
       .mockResolvedValueOnce(Response.json({ status: 'settled', receipt: verifiedDraw }))
     vi.stubGlobal('fetch', fetch)
     api.readTable.mockResolvedValue({ ...ready, poolHead: old, draw: { round, delayed: true } })
@@ -967,6 +1019,8 @@ describe('Beacon casino', () => {
       expect(fetch).toHaveBeenCalledTimes(4)
       await vi.advanceTimersByTimeAsync(4000)
       expect(fetch).toHaveBeenCalledTimes(5)
+      expect(table.text()).toContain('The receipt could not be verified. Showing the last verified draw.')
+      expect(table.view.querySelector('.casino-receipts details')).toBeNull()
       expect(table.text()).toContain('Quicknet proof verified')
       await vi.advanceTimersByTimeAsync(9999)
       expect(fetch).toHaveBeenCalledTimes(5)

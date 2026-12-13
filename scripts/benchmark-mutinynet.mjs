@@ -3,6 +3,7 @@ import { chromium } from 'playwright-core'
 import { assertVaultActivityTotals } from '@arkade-os/spellbook/token-vault'
 import { QUICKNET, QUICKNET_RELAYS } from '@arkade-os/spellbook/quicknet'
 import { inspectLiveWager } from './inspect-live-wager.mjs'
+import { observePublicReads } from './public-read.mjs'
 
 const app = 'https://coinflip.mutinynet.arkade.sh'
 const stateUrl = app + '/api/beacon'
@@ -308,6 +309,13 @@ async function benchmark(browser, wager, mobile) {
   })
   const errors = []
   const writes = []
+  const readFailures = observePublicReads(context, {
+    sample: mobile ? 'mobile' : 'desktop',
+    track: (url, request) => url.origin === app && (
+      url.pathname === '/api/beacon' || url.pathname.startsWith('/api/beacon/') ||
+      request.isNavigationRequest()
+    ),
+  })
   try {
     await context.route('**/*', route => {
       const request = route.request()
@@ -406,6 +414,7 @@ async function benchmark(browser, wager, mobile) {
     } : undefined
     assert.deepEqual(writes, [], 'Benchmark attempted a write')
     assert.deepEqual(errors, [], 'Application reported browser errors')
+    assert.equal(readFailures.length, 0, 'Public reads failed during this sample. See publicReadFailure diagnostics.')
     console.log(JSON.stringify({ viewport, cpuThrottle: mobile ? 4 : 1, navigation: pageTiming, receipt, pool, proofReads, direct }))
   } finally { await context.close() }
 }

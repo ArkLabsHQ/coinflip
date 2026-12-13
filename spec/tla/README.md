@@ -21,6 +21,8 @@ Run `npm run test:models` with Node 22+ and Java 21. It runs the same checks as 
 | [ProofHistory](ProofHistory.tla) | 694 | Keep matched diagnostic evidence separate from the current attempt, the admission hold and renewal. Recheck the exact funded output after restart. |
 | [RenewalWindow](RenewalWindow.tla) | 345 | Executor handoff, unresolved registration, keeper priority and a conflicting renewal under a time-based expiry. |
 | [PoolRenewal](PoolRenewal.tla) | 70 | Journal persistence, sponsor hold and competing claims on the same head. |
+| [ReceiptRead](ReceiptRead.tla) | 532 | Preserve verified guest receipt evidence across failed and superseded reads. Return within the retry budget and keep a healthy lookup independent of one stalled order. |
+| [WorkerConnect](WorkerConnect.tla) | 36,288 | Give each of four roles a connection retry despite a lost reply. Bound outstanding requests and discard obsolete replies. |
 
 These are separate abstractions. The counts measure each model independently. TLC checks every reachable state at these bounds. It does not execute the VM, a relay, browser storage, the enclave or real-time scheduling. Cryptography, the authoritative index, valid signatures, the funding inputs and the approved bootstrap identity are inputs to these models. The six games share the same admission and settlement machinery. The accounting fixture uses coin and dice tickets, with all subsets of winners. Separate [game tests](../../packages/e2e/src/beacon-games.unit.test.ts) exercise the payout rules.
 
@@ -173,6 +175,50 @@ Progress assumes fair retries, eventual acceptance and visibility, with one cras
 [ProofResume](ProofResume.tla) models [manual resumption](../../packages/server/src/beacon/service.ts), [operator history](../../packages/server/src/beacon/operator-proof.ts) and the [SQLite marker](../../packages/server/src/beacon/repository.ts). The lazy-read counterexample restarts at time 2, funds at 3 and reads the saved rejection at 5. Using 5 as the cutoff strands the valid proof. The timed row now uses the later of startup and rejection. An untimed row uses the first observation. [API regressions](../../packages/e2e/src/beacon-api.unit.test.ts) cover both cases and a sibling rejection.
 
 The model considers one check, a fixed idle, renewing or funded vault, and one restart. The 11 mutations cover timestamps, history, unresolved batches, delayed loading, publication and restoration. Progress requires a stable freshness window, eventual history reads, sibling recovery and fair retries. The live keeper checks the gate again after the write. A completed marker survives restart as evidence of its pre-write authorization. SQLite writes are local to each vault. This model does not provide an atomic transaction across databases.
+
+### Guest receipt reads during an outage
+
+[ReceiptRead](ReceiptRead.tla) begins with a verified draw for each of two orders. The guest keeps this evidence while the [receipt view](../../src/views/BeaconTableView.vue) checks for settlement. A matching receipt advances the display after [local draw verification](../../src/services/beaconReceiptLookup.ts). A receipt with a verified draw can still require an [independent index check](../../src/composables/useSettlementCheck.ts) to confirm the Arkade settlement. The model treats cryptographic verification as an input.
+
+~~~mermaid
+stateDiagram-v2
+  [*] --> Ready: verified draw retained
+  Ready --> Reading: start within retry budget
+  Reading --> Ready: temporary failure or deadline with attempts remaining
+  Reading --> Finished: attempts exhausted
+  Reading --> Finished: matching and verified receipt
+  Finished --> Ready: refresh verified receipt
+  Ready --> Ready: ignore response from expired attempt
+  Reading --> Reading: ignore response from expired attempt
+  Finished --> Finished: ignore response from expired attempt
+~~~
+
+The exhaustive check allows two attempts per lookup and one refresh after a verified receipt. A response that lacks usable evidence, a deadline or an expired reply cannot erase a verified draw or receipt. [Guest request deadlines](../../src/services/guestRequest.ts) and the [public API deadline](../../packages/server/src/beacon/routes.ts) let the caller return while work continues on the server. [Receipt recovery](../../packages/server/src/beacon/service.ts) shares in-flight work for the same order ID.
+
+Progress assumes fair browser scheduling during an active inspection, a free upstream read slot for the healthy order, and a responsive operator and index in time for the last permitted attempt. The model allows one perpetually stalled order. Enough unrelated stalled lookups to exhaust shared infrastructure can also delay healthy receipts. The model abstracts the availability of network connections, continued polling across separate inspections and actual timeout durations.
+
+The six mutations drop evidence during a miss, accept an expired reply after a newer verified result, share a slot with the hung order, drop the deadline, stop retrying early or display an unverified receipt. The simulation covers four IDs, four attempts and longer deadlines.
+
+### Worker connections after lost replies
+
+[WorkerConnect](WorkerConnect.tla) follows the initial Arkade handshake in [BeaconService.connect](../../packages/server/src/beacon/service.ts). Each of the keeper, wager refund, liquidity refund and guest roles has two slots in [PoolReads](../../packages/server/src/pool/reads.ts). Callers in a role share the current connection attempt. A timeout clears that attempt from the client cache. The unfinished getInfo call continues using its slot until it actually returns.
+
+~~~mermaid
+stateDiagram-v2
+  [*] --> Idle
+  Idle --> Opening: free slot for this role
+  Opening --> Ready: current handshake succeeds
+  Opening --> Idle: caller times out and upstream keeps its slot
+  Idle --> Idle: release slot when old request returns
+  Opening --> Opening: release slot when old request returns
+  Ready --> Ready: release slot when old request returns
+  Ready --> Working: scan, refund or receipt read
+  Working --> Working: release slot when old request returns
+~~~
+
+The exhaustive check allows one lost reply in each healthy role and two in the stalled role. Progress requires fair retries and an on-time response to a subsequent healthy attempt. A role whose two requests remain stuck cannot reconnect until one returns. A shared upstream outage can still block all four roles. The model covers connection and dispatch, with downstream index queries, writer locks and process restarts outside its scope.
+
+Restoring the old shared four-slot limit produces a trace where two expired liquidity handshakes, one expired wager handshake and the expired keeper handshake occupy all four slots. The guest has already connected, but the keeper cannot reconnect. The other mutations exceed a role's capacity, launch an extra handshake while callers share one, or replace a connected client with a late result. The [server lifecycle regression](../../packages/e2e/src/beacon-api.unit.test.ts) holds all four first attempts open, verifies all four roles reconnect and releases the late replies afterward. A four-slot-per-role simulation checked 612,022 states over 20,000 traces at depth 100 with seed 34757129.
 
 ## Wider checks
 

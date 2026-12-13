@@ -267,7 +267,7 @@
         <summary>Find a receipt by transaction ID</summary>
         <form @submit.prevent="lookup()">
           <label for="wager-lookup">Wager transaction ID</label>
-          <input id="wager-lookup" v-model="lookupInput" autocomplete="off" spellcheck="false" :disabled="lookupBusy" />
+          <input id="wager-lookup" v-model="lookupInput" autocomplete="off" spellcheck="false" :disabled="lookupBusy && !!wallet" />
           <button type="submit" class="casino-secondary" :disabled="lookupBusy || !lookupInput.trim()">{{ lookupBusy ? 'Looking up…' : 'Find receipt' }}</button>
         </form>
         <p v-if="lookupMessage" class="casino-message" :class="{ 'is-error': lookupFailed }" role="status">{{ lookupMessage }}</p>
@@ -299,13 +299,13 @@ import type { BeaconAdmission, FlipReceipt } from '@/services/beaconTable'
 import RoundClock from '@/components/arcade/RoundClock.vue'
 import { useSettlementCheck } from '@/composables/useSettlementCheck'
 import SettlementTimeline from '@/components/arcade/SettlementTimeline.vue'
-import { lookupBeaconReceipt, ReceiptLookupUnavailable, type SettledReceiptLookup, type WagerTimelineData } from '@/services/beaconReceiptLookup'
+import { lookupBeaconReceipt, ReceiptLookupUnavailable, UnverifiedReceipt, type SettledReceiptLookup, type WagerTimelineData } from '@/services/beaconReceiptLookup'
 import { usePracticeDraw } from '@/composables/usePracticeDraw'
 import { useWagerProof } from '@/composables/useWagerProof'
 import PendingIndexCheck from '@/components/arcade/PendingIndexCheck.vue'
 import VaultRenewal from '@/components/arcade/VaultRenewal.vue'
 import WagerTimeline from '@/components/arcade/WagerTimeline.vue'
-import { beaconStakeCapacity, gameForBet, maxBeaconFundingStake, maxBeaconStake, quoteBeaconBet, selectBeaconFunding, type ArcadeGame } from 'arkade-coinflip/beacon-market'
+import { beaconStakeCapacity, gameForBet, maxBeaconFundingStake, maxBeaconStake, quoteBeaconBet, sameFlipReceipt, selectBeaconFunding, type ArcadeGame } from 'arkade-coinflip/beacon-market'
 import ArcadeStage from '@/components/arcade/ArcadeStage.vue'
 import GameIcon from '@/components/arcade/GameIcon.vue'
 import { games, menu, formatChance, formatRate, iconOf, wagerLabel, outcomeLabel } from '@/components/arcade/games'
@@ -752,7 +752,8 @@ async function lookup(attempt = 0) {
   guestLookup = connected ? undefined : 'reading'
   const previous = !connected && timeline.value && roundProof.value === 'verified' && pendingAdmission.value?.orderTxid === orderTxid
     ? { admission: pendingAdmission.value, timeline: timeline.value } : undefined
-  if (!previous) {
+  const saved = !connected && lookedUp.value?.orderTxid === orderTxid ? lookedUpReport.value : undefined
+  if (!previous && !saved) {
     clearLookupEvidence()
     lookupMessage.value = ''
   }
@@ -782,6 +783,20 @@ async function lookup(attempt = 0) {
       result.timeline?.headTxid !== latest) {
       result = await lookupBeaconReceipt(orderTxid, connected, controller?.signal)
       if (!isCurrent() || !inspecting.value) return
+    }
+    if (saved) {
+      if (result.status === 'pending') {
+        if (result.admission && (['round', 'stakeSats', 'code', 'slot'] as const).some(key =>
+          result.admission![key] !== saved.receipt[key])) throw new Error('The report conflicts with the earlier receipt.')
+        lookupMessage.value = 'No newer settlement report. Showing the saved receipt.'
+        retryGuest()
+      } else if (result.status !== 'settled' || !sameFlipReceipt(result.receipt, saved.receipt)) {
+        throw new Error('The report conflicts with the earlier receipt.')
+      } else {
+        if (!saved.receiptVault && result.receiptVault) lookedUpReport.value = { ...saved, receiptVault: result.receiptVault }
+        lookupMessage.value = 'The refreshed receipt matches the verified draw.'
+      }
+      return
     }
     if (result.status === 'settled') {
       if (!agrees(result.receipt)) throw new Error('The receipt conflicts with the earlier wager details.')
@@ -823,7 +838,14 @@ async function lookup(attempt = 0) {
   } catch (error) {
     if (!isCurrent()) return
     lookupFailed.value = true
-    if (error instanceof ReceiptLookupUnavailable) {
+    if (saved) {
+      lookupMessage.value = (error instanceof Error ? error.message : 'Receipt lookup failed.') + ' Showing the saved receipt.'
+      if (error instanceof ReceiptLookupUnavailable || error instanceof UnverifiedReceipt) retryGuest()
+    } else if (previous && error instanceof UnverifiedReceipt) {
+      lookupStale.value = true
+      lookupMessage.value = error.message + ' Showing the last verified draw.'
+      retryGuest()
+    } else if (error instanceof ReceiptLookupUnavailable) {
       lookupStale.value = !!previous
       lookupMessage.value = previous ? 'Receipt lookup is unavailable. Showing the last verified draw.' : error.message
       retryGuest()

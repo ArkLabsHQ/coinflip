@@ -177,6 +177,61 @@ describe('Beacon server lifecycle', () => {
     } finally { jest.useRealTimers() }
   })
 
+  it('can reconnect the keeper, both refund queues and receipt readers after four lost handshakes', async () => {
+    await pool.beginBootstrap(setup)
+    await pool.finishBootstrap({ ...descriptor, beacon: { ...descriptor.beacon, atomicLiquidity: 1 } })
+    const lost = deferred<arkade.Arkade>()
+    const connect = jest.mocked(arkade.Arkade.connect)
+    for (let i = 0; i < 4; i++) connect.mockReturnValueOnce(lost.pending)
+    jest.spyOn(console, 'error').mockImplementation(() => {})
+    const step = jest.mocked(executeBeaconStep).mockResolvedValue({ action: 'waiting' })
+    const cleanup = jest.mocked(refundNextBeaconOrder).mockResolvedValue({ action: 'waiting' })
+    jest.mocked(recoverBeaconReceipt).mockResolvedValueOnce('refunded')
+    jest.useFakeTimers()
+    try {
+      beacon.start()
+      const first = expect(beacon.receipt(receipt.orderTxid)).rejects.toThrow(/deadline/)
+      await jest.advanceTimersByTimeAsync(10_000)
+      await first
+      expect(connect).toHaveBeenCalledTimes(4)
+      expect(step).not.toHaveBeenCalled()
+      await jest.advanceTimersByTimeAsync(2500)
+      expect(step).toHaveBeenCalled()
+      expect(cleanup.mock.calls.map(args => args[4]).sort()).toEqual(['liquidity', 'wager'])
+      await expect(beacon.receipt(receipt.orderTxid)).resolves.toEqual({ status: 'refunded' })
+      expect(connect).toHaveBeenCalledTimes(8)
+      lost.resolve({} as arkade.Arkade)
+      await jest.advanceTimersByTimeAsync(2000)
+      expect(connect).toHaveBeenCalledTimes(8)
+    } finally {
+      beacon.stop()
+      step.mockReset()
+      cleanup.mockReset()
+      jest.mocked(recoverBeaconReceipt).mockReset()
+      jest.useRealTimers()
+    }
+  })
+
+  it.each(['pending', 'error'])('prefers a committed payout when an older lookup returns %s', async mode => {
+    await pool.beginBootstrap(setup)
+    await pool.finishBootstrap(descriptor)
+    const release = deferred<void>()
+    const entered = deferred<void>()
+    jest.mocked(recoverBeaconReceipt).mockImplementationOnce(async () => {
+      entered.resolve()
+      await release.pending
+      if (mode === 'error') throw new Error('index unavailable')
+      return undefined
+    })
+    const read = beacon.receipt(receipt.orderTxid)
+    await entered.pending
+    await receipts.save([receipt])
+    await expect(beacon.receipt(receipt.orderTxid)).resolves.toEqual({ status: 'settled', receipt })
+    release.resolve()
+    await expect(read).resolves.toEqual({ status: 'settled', receipt })
+    expect(recoverBeaconReceipt).toHaveBeenCalledTimes(1)
+  })
+
   it('shares each receipt lookup and retries expired reads without persisting late results', async () => {
     await pool.beginBootstrap(setup)
     await pool.finishBootstrap(descriptor)

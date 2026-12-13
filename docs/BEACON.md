@@ -257,9 +257,15 @@ The document starts reading public state while the Arcade downloads. A direct po
 
 The wallet always fetches fresh state and checks the vault through the indexer before funding. The history panel matches the vault output, equity and supply before showing activity. A receipt still goes through signature and ticket verification.
 
+If an order lookup hangs, a guest can enter another transaction ID immediately. The old response cannot update the new order. A refresh of the same order keeps the last checked receipt visible during an outage and flags conflicting reports. A verified draw alone only establishes the game result. **Verify settlement** independently checks the indexed transaction. The server checks its receipt store again when an index read finishes, so an earlier pending response cannot hide a payout saved during the read.
+
+The keeper, guest API, wager refund worker and liquidity refund worker each reserve two connection attempts per vault. Calls within one role share the current connection attempt. An unanswered operator handshake still occupies one slot after the eight-second deadline, leaving a separate retry for that role. Two indefinitely stalled attempts can still exhaust that role. The other roles retain their own capacity. Neither deadlines nor guest retries authorize a spend. See the [failure models and assumptions](../spec/tla/README.md).
+
 ### Browser measurements
 
 `npm run benchmark:mutinynet` selects a real order from the admission checkpoint or a recent receipt. It checks the deployed network and operator, verifies the bootstrap and follows the original ticket through the indexer. To repeat a measurement, set `COINFLIP_BENCH_ORDER` to the same order ID.
+
+The command logs failed public GETs to stderr as `publicReadFailure` with the path, status, elapsed time and any valid Retry-After value. During inspection, a connection error or HTTP 502, 503 or 504 can trigger up to two retries within the same ten-second deadline. Browser measurements use the actual page requests. A failed navigation or CoinFlip Beacon API read disqualifies that sample even when the page recovers. Run `node --test scripts/test-public-read.mjs` to check the reporting and retry rules.
 
 - `orderedAt`, `admittedAt` and `settledAt` are indexer timestamps in whole Unix seconds. They exclude time spent in the wallet before indexing. A completed sample requires a replayed settlement with a verified receipt.
 - `drawAt` is the scheduled time. A proof retrieved from a relay during inspection establishes availability at inspection time only.

@@ -7,17 +7,14 @@ import { base64, hex } from '@scure/base'
 import { buildBeaconSettlement, recoverBeaconReceipt, verifyFlipReceipt } from 'arkade-coinflip/beacon-vault'
 import { poolRenewalSchedule } from 'arkade-coinflip'
 import { createPoolGameVault, verifyPoolBootstrap, readPoolGamePosition, poolGameSnapshot } from 'arkade-coinflip/dist/pool-game-vault.js'
+import { readPublicJson } from './public-read.mjs'
 
 const policy = JSON.parse(readFileSync(new URL('../src/services/mutinynet.json', import.meta.url), 'utf8'))
 const app = 'https://' + policy.site
 const operator = policy.operator
 const validId = id => typeof id === 'string' && id.length === 64 && /^[a-f0-9]{64}$/.test(id)
 
-async function publicData(path) {
-  const response = await fetch(app + '/api/beacon' + path, { redirect: 'error', signal: AbortSignal.timeout(10000) })
-  assert(response.ok, 'MutinyNet vault data unavailable')
-  return response.json()
-}
+const publicData = path => readPublicJson(app + '/api/beacon' + path)
 
 async function transaction(indexer, id) {
   assert(validId(id))

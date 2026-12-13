@@ -43,7 +43,11 @@ export type { BeaconReceiptState } from './receipt.js'
 export class BeaconService {
   private readonly finalizer?: KeeperFinalizer
   private readonly clients: Partial<Record<'keeper' | RefundQueue | 'guest', Promise<arkade.Arkade>>> = {}
-  private readonly connecting = new PoolReads(8000, 4)
+  // A lost getInfo reply still owns its slot. Reserve a retry independently for each worker.
+  private readonly connecting = {
+    keeper: new PoolReads(8000, 2), guest: new PoolReads(8000, 2),
+    wager: new PoolReads(8000, 2), liquidity: new PoolReads(8000, 2),
+  }
   private readonly keeperReads = new PoolReads(8000, 12, 8)
   private readonly refundReads = { wager: new PoolReads(8000, 8, 6), liquidity: new PoolReads(8000, 8, 6) }
   private readonly snapshots = new PoolReads(TABLE_RESPONSE_TIMEOUT_MS, 2)
@@ -110,7 +114,7 @@ export class BeaconService {
       getVirtualTxs: (ids, opts) => reads.run('transactions', () => provider.getVirtualTxs(ids, opts)),
     }
     const operator = scope === 'guest' ? this.wallet.arkProvider : this.finalizer?.providerFor(scope) ?? this.wallet.arkProvider
-    this.clients[scope] ??= this.connecting.run(scope, () => arkade.Arkade.connect({
+    this.clients[scope] ??= this.connecting[scope].run(scope, () => arkade.Arkade.connect({
       arkade: scope === 'keeper' ? observeKeeperSubmissions(operator,
         (send, capture) => traceKeeperSubmit(operatorUrl, send, capture)) : operator,
       indexer, network: this.wallet.network,
@@ -305,12 +309,25 @@ export class BeaconService {
     if (cached) return { status: 'settled', receipt: cached }
     const existing = this.recovering.get(orderTxid)
     if (existing) return existing
-    const pending = this.tickets.run(orderTxid, () => this.recoverReceipt(orderTxid)).then(async result => {
-      if (!this.closed && result.status === 'settled') await this.receipts.save([result.receipt])
-      return result
-    }).finally(() => { this.recovering.delete(orderTxid) })
+    const pending = this.refreshReceipt(orderTxid).finally(() => { this.recovering.delete(orderTxid) })
     this.recovering.set(orderTxid, pending)
     return pending
+  }
+
+  private async refreshReceipt(orderTxid: string): Promise<BeaconReceiptState> {
+    let result: BeaconReceiptState
+    try {
+      result = await this.tickets.run(orderTxid, () => this.recoverReceipt(orderTxid))
+    } catch (error) {
+      const committed = !this.closed && await this.receipts.receipt(orderTxid)
+      if (committed) return { status: 'settled', receipt: committed }
+      throw error
+    }
+    if (this.closed) return result
+    if (result.status === 'settled') await this.receipts.save([result.receipt])
+    // The keeper can commit a payout while the index read is in flight.
+    const committed = await this.receipts.receipt(orderTxid)
+    return committed ? { status: 'settled', receipt: committed } : result
   }
 
   private async recoverReceipt(orderTxid: string): Promise<BeaconReceiptState> {

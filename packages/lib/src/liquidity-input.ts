@@ -6,6 +6,7 @@ import { hex } from '@scure/base'
 import { traceRenewalChain } from '@arkade-os/spellbook/renewal'
 import { selectFunding } from '@arkade-os/spellbook/funding'
 import { BEACON_TICKET_SIZE } from '@arkade-os/spellbook/beacon-order'
+import { compareFunding } from './beacon-scheduling'
 import { MAX_BEACON_FUNDING_INPUTS, MAX_BATCH, fundedBeaconExposure } from './beacon-market'
 import liquidityArtifact from './artifact/beacon_liquidity.json'
 import { LIQUIDITY_ORDER_PACKET, decodeLiquidityOrder, encodeLiquidityOrder, quoteLiquidityOrder, type LiquidityOrder } from './liquidity-order'
@@ -205,7 +206,7 @@ export async function discoverLiquidityOrders(client: Client, descriptor: PoolGa
   const now = Date.now()
   const coins = (await getAllNormalizedVtxos(indexer, [script], { spendableOnly: true }))
     .filter(coin => coin.script === script && /^[a-f0-9]{64}$/.test(coin.txid) && unlocked(coin, now) && sharesAt(coin, descriptor) !== undefined)
-    .sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime() || a.txid.localeCompare(b.txid) || a.vout - b.vout)
+    .sort(compareFunding)
   const read = createOrderSourceReader(indexer, `liquidity:${script}`)
   const orders = await Promise.all(coins.map(async coin => fromSource(coin, await read(coin.txid), script, descriptor)))
   return orders.filter((order): order is FundedLiquidityOrder => order !== undefined)

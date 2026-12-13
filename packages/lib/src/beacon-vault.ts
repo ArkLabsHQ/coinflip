@@ -20,7 +20,7 @@ import { liquidityOrderContract, discoverLiquidityOrders, buildLiquidityRefund, 
 import { encodeLiquidityOrder, quoteLiquidityOrder, LIQUIDITY_ORDER_PACKET } from './liquidity-order'
 import { assertVaultFundingAllowed, isRecoveryOnlyVault, POOL_RESERVE_SATS } from './pool-protocol'
 import { createOrderSourceReader, PoolSpendConflict } from './pool-transactions'
-import { planMixedBatch } from './beacon-scheduling'
+import { compareFunding, planMixedBatch, type QueuePoint } from './beacon-scheduling'
 import { betCode, maxBeaconStake, quoteBeaconBet, type Side } from './beacon-games'
 import {
   MAX_BATCH, MIN_STAKE, decodeArcadeTicket, drawFlip, encodeTicket,
@@ -62,14 +62,15 @@ function exposure(descriptor: PoolGameDescriptor, ticket: Uint8Array) {
   return quote.exposureSats
 }
 
-type Wager = WagerCandidate & { order: BeaconOrder }
+type IndexedOrder = BeaconOrder & { coin: QueuePoint }
+type Wager = WagerCandidate & { order: IndexedOrder }
 
 function timely(order: BeaconOrder, minTTL: number, now: number) {
   return order.expires > now + 1 && !!order.coin.expiresAt &&
     order.coin.expiresAt.getTime() > (now + minTTL + 60) * 1000
 }
 
-function wagerCandidates(orders: BeaconOrder[], descriptor: PoolGameDescriptor, minTTL: number, seen: Set<string>, retries?: BeaconOrderRetries) {
+function wagerCandidates(orders: IndexedOrder[], descriptor: PoolGameDescriptor, minTTL: number, seen: Set<string>, retries?: BeaconOrderRetries) {
   const now = clock(), candidates: Wager[] = []
   for (const order of orders) {
     const { coin } = order
@@ -170,12 +171,12 @@ async function* orderPages(client: Client, descriptor: PoolGameDescriptor,
   const coins = await getAllNormalizedVtxos(index(client), [script], { spendableOnly: true })
   const candidates = coins.filter(c => c.vout === 0 && /^[a-f0-9]{64}$/.test(c.txid) && !c.assets?.length && !isVtxoSpent(c) &&
     !c.isSwept && !c.isUnrolled && c.value >= MIN_STAKE && c.value <= 1_000_000)
-    .sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime() || a.txid.localeCompare(b.txid))
+    .sort(compareFunding)
   const read = createOrderSourceReader(index(client), `wager-${purpose}:${script}`)
   for (let i = 0; i < candidates.length;) {
     const group = candidates.slice(i, i + (i === 0 ? firstPageSize : 32))
     i += group.length
-    const found: BeaconOrder[] = []
+    const found: IndexedOrder[] = []
     const sources = await Promise.all(group.map(coin => read(coin.txid)))
     for (const [offset, coin] of group.entries()) {
       const tx = sources[offset]
@@ -191,8 +192,8 @@ async function* orderPages(client: Client, descriptor: PoolGameDescriptor,
   }
 }
 
-export async function discoverBeaconOrders(client: Client, descriptor: PoolGameDescriptor): Promise<BeaconOrder[]> {
-  const found: BeaconOrder[] = []
+export async function discoverBeaconOrders(client: Client, descriptor: PoolGameDescriptor): Promise<IndexedOrder[]> {
+  const found: IndexedOrder[] = []
   for await (const orders of orderPages(client, descriptor, 'discovery')) found.push(...orders)
   return found
 }
@@ -804,7 +805,7 @@ export async function executeBeaconStep(client: Client, descriptor: PoolGameDesc
     const minTTL = poolInputPolicy(client).minTTL, now = clock()
     const candidates = snapshot?.candidates.filter(({ order, id }) =>
       timely(order, minTTL, now) && retries?.ready('admit', id) !== false) ?? []
-    const plan = planMixedBatch(client, descriptor.bootstrapTxid, descriptor, candidates, nav, liquidity?.navSats)
+    const plan = planMixedBatch(descriptor, candidates, nav, liquidity)
     const selected = plan.wagers.map(item => item.order)
     const lp = plan.includeLiquidity ? liquidity?.lp : undefined
     const expired = snapshot?.expired
@@ -813,7 +814,6 @@ export async function executeBeaconStep(client: Client, descriptor: PoolGameDesc
       try {
         const result = retries ? await retries.admit([lp.coin.txid], () => retries.spends.send(fill, index(client))) : await fill.send()
         if (!result) return { action: 'waiting' }
-        plan.committed()
         return { action: 'liquidity', txid: result.txid }
       } catch (error) {
         if (error instanceof PoolSpendConflict) return { action: 'waiting' }
@@ -854,7 +854,6 @@ export async function executeBeaconStep(client: Client, descriptor: PoolGameDesc
         if (refund.action === 'refunded') return refund
         throw error
       }
-      plan.committed()
       if (descriptor.beacon.admissionProof === 1) relayOptions?.onAdmissionProof?.('accepted')
       return { action: 'admitted', txid: result.txid }
     }

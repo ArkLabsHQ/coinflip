@@ -28,7 +28,7 @@ it('commits LP deposits and withdrawals with wagers, leaves rejected requests re
   const wallets: Wallet[] = []
   const clients: arkade.Arkade[] = []
   try {
-    for (const sats of [200_000, 65_000, 45_000]) {
+    for (const sats of [200_000, 65_000, 80_000]) {
       const wallet = await createTestWallet(SingleKey.fromRandomBytes())
       wallets.push(wallet)
       expect((await wallet.getArkadeInfo({ requireLive: true })).network).toBe('regtest')
@@ -196,13 +196,18 @@ it('commits LP deposits and withdrawals with wagers, leaves rejected requests re
     expect(redemption.feeSats).toBeGreaterThan(0n)
     const withdrawalId = await stageLiquidityOrder(member, memberClient, descriptor, 'withdraw', burn,
       redemption.payoutSats, async () => {}, 120, { txid: admission.txid, vout: 1 })
+    const withdrawal = await intent(withdrawalId)
+    await sleep(Math.max(0, Math.floor(withdrawal.coin.createdAt.getTime() / 1000) * 1000 + 1001 - Date.now()))
     // Saturate the current cap. Each wager fits after redemption, but the pair does not.
     const half = Number(afterDeposit.state.navSats / 10n)
     expect(2 * half).toBeGreaterThan(Number(redemption.nextNavSats / 5n))
     expect(half).toBeLessThanOrEqual(Number(redemption.nextNavSats / 5n))
     const a = await stageBeaconOrder(player, playerClient, descriptor, half, 'heads', async () => {}, 120)
     const b = await stageBeaconOrder(player, playerClient, descriptor, half, 'tails', async () => {}, 120)
-    const [withdrawal] = await Promise.all([intent(withdrawalId), order(a), order(b)])
+    const pair = await Promise.all([vtxo(a, 0), vtxo(b, 0)])
+    for (const wager of pair) {
+      expect(wager.createdAt.getTime()).toBeGreaterThan(withdrawal.coin.createdAt.getTime())
+    }
     const sorted = (await discoverBeaconOrders(keeper, descriptor)).map(item => item.coin.txid)
     expect(sorted.slice().sort()).toEqual([a, b].sort())
     const [firstFit, deferred] = sorted
@@ -319,6 +324,39 @@ it('commits LP deposits and withdrawals with wagers, leaves rejected requests re
     expect((await head(lastIdle.coin)).state).toEqual(lastIdle.state)
     expect(await recoverLiquidityOutcome(keeper, descriptor, queued)).toMatchObject({
       txid: returned.txid, refunded: true, memberSats: BigInt(paid.value), memberShares: quote.mintedShares - burn,
+    })
+
+    const olderStake = Number(lastIdle.state.navSats / 5n)
+    const olderId = await stageBeaconOrder(player, playerClient, descriptor, olderStake, 'heads', async () => {}, 120)
+    const older = await order(olderId)
+    const olderCreated = (await vtxo(olderId, 0)).createdAt.getTime()
+    await sleep(Math.max(0, Math.floor(olderCreated / 1000) * 1000 + 1001 - Date.now()))
+    const laterShares = 4_000_000_000n
+    const laterId = await stageLiquidityOrder(member, memberClient, descriptor, 'withdraw', laterShares,
+      1n, async () => {}, 120, { txid: returned.txid!, vout: 0 })
+    const later = await intent(laterId)
+    expect(later.coin.createdAt.getTime()).toBeGreaterThan(olderCreated)
+    expect(() => buildBeaconAdmission(keeper, descriptor, lastIdle, [older], freshRound(), later)).toThrow(/exposure/i)
+
+    const freshKeeper = await arkade.Arkade.connect({ arkade: founder.arkProvider, indexer, network: founder.network })
+    clients.push(freshKeeper)
+    const freshRetries = new BeaconOrderRetries()
+    const olderAdmission = await executeBeaconStep(freshKeeper, descriptor, { retries: freshRetries })
+    expect(olderAdmission.action).toBe('admitted')
+    expect(isVtxoSpent(await vtxo(laterId, 0))).toBe(false)
+    expect((await vtxo(olderId, 0)).arkTxId).toBe(olderAdmission.txid)
+    const olderFunded = await head({ txid: olderAdmission.txid!, vout: 0 })
+    const afterOlder = await settle(olderFunded, [olderId])
+    const laterQuote = quoteVaultWithdrawal(afterOlder.state.navSats, afterOlder.state.supply,
+      laterShares, descriptor.beacon.withdrawalFeeBps)
+    const laterFill = await executeBeaconStep(freshKeeper, descriptor, { retries: freshRetries })
+    expect(laterFill.action).toBe('liquidity')
+    const afterLater = await head({ txid: laterFill.txid!, vout: 0 })
+    expect(afterLater.state).toMatchObject({
+      phase: 'idle', navSats: laterQuote.nextNavSats, supply: laterQuote.nextSupply,
+    })
+    expect(await recoverLiquidityOutcome(freshKeeper, descriptor, laterId)).toMatchObject({
+      txid: laterFill.txid, refunded: false, memberSats: BigInt(later.coin.value) + laterQuote.payoutSats,
     })
   } finally {
     for (const client of clients) client.dispose()

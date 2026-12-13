@@ -2,7 +2,7 @@ import { arkade, type Wallet } from '@arkade-os/sdk'
 import { QUICKNET, verifyStoredQuicknetProof, type QuicknetProofRecord } from '@arkade-os/spellbook/quicknet'
 import { assertRecentQuicknetCheck, type AdmissionRecovery } from 'arkade-coinflip/dist/quicknet-check.js'
 import { readPoolActivity } from 'arkade-coinflip/dist/pool-activity.js'
-import { poolRenewalSchedule, WATCH_REFRESH_MS, type PoolRenewalWatch, type PoolGameDescriptor, type PoolGameSnapshot } from 'arkade-coinflip'
+import { poolKeeperPriorityAt, poolRenewalSchedule, WATCH_REFRESH_MS, type PoolRenewalWatch, type PoolGameDescriptor, type PoolGameSnapshot } from 'arkade-coinflip'
 import type { OperatorProofGate } from './operator-proof.js'
 import { BeaconOrderRetries, executeBeaconStep, refundNextBeaconOrder, recoverCheckedAdmission, recoverIndexedBeaconBatch, recoverBeaconReceipt, settlementDelayed, type BeaconAdmission, type BeaconReceiptEvidence, type BeaconSettlementAttempt, type FlipReceipt } from 'arkade-coinflip/dist/beacon-vault.js'
 import { registerBeaconRenewals, type BeaconExecutorConfig } from 'arkade-coinflip/dist/beacon-executor.js'
@@ -66,7 +66,6 @@ export class BeaconService {
   private registeredPolicy?: string
   private registeredCount = 0
   private renewalWatchIds: string[] = []
-  private executorHead?: string
   private view?: { expires: number; result: Promise<BeaconPublicState> }
   private readonly recovering = new Map<string, Promise<BeaconReceiptState>>()
 
@@ -279,11 +278,15 @@ export class BeaconService {
     return { status: 'settled', receipt: recovered }
   }
 
-  private async renewalBusy(): Promise<boolean> {
+  private async renewalBusy(observer?: AbortSignal): Promise<boolean> {
     if (this.maintenance) return true
     if (Date.now() >= this.nextMaintenance) {
       this.nextMaintenance = Date.now() + 5000
-      const pending = this.maintain(this.executor ? head => this.canStartLocalRenewal(head) : undefined)
+      const pending = this.maintain(this.executor || observer ? async head => {
+        if (observer?.aborted) return false
+        const allowed = await this.canStartLocalRenewal(head)
+        return allowed && !observer?.aborted
+      } : undefined)
       this.maintenance = pending
       let timer: ReturnType<typeof setTimeout> | undefined
       let background = false
@@ -417,14 +420,12 @@ export class BeaconService {
   private async canStartLocalRenewal(head: PoolGameSnapshot): Promise<boolean> {
     if (!this.executor) return true
     const schedule = poolRenewalSchedule(head)
-    if (schedule.kind !== 'time' || Date.now() < schedule.fallbackAt || this.registering ||
-        (!this.renewalWatchIds.length && !this.nextRegistration)) return false
-    const key = `${head.outpoint.txid}:${head.outpoint.vout}`
-    const attempt = await executorRenewalAttempt(this.executor, this.renewalWatchIds, head.outpoint)
-    if (attempt === 'pending') this.executorHead = key
-    if (attempt === 'clear') this.executorHead = undefined
-    // Arkade accepts one live intent for each outpoint if Executor recovers between this check and registration.
-    return this.executorHead !== key
+    if (schedule.kind !== 'time' || Date.now() < schedule.fallbackAt) return false
+    // Give unresolved watches one more handoff window. After that, the supervisor must
+    // recheck the indexed outpoint before claiming it, even when Executor is offline.
+    if (Date.now() >= poolKeeperPriorityAt(schedule)) return true
+    if (this.registering || !this.renewalWatchIds.length) return false
+    return await executorRenewalAttempt(this.executor, this.renewalWatchIds, head.outpoint) === 'clear'
   }
 
   async settlementAttempts(snapshot: PoolGameSnapshot | null) {
@@ -505,6 +506,11 @@ export class BeaconService {
         const descriptor = await this.descriptor()
         if (!descriptor || signal.aborted) return
         if (this.executor) this.registerRenewals(descriptor, this.executor)
+        // A missing settlement or refund response must not suppress a due renewal.
+        // Leave the original spend observer running until the index resolves it.
+        if (!this.maintenance && Date.now() >= this.nextMaintenance) {
+          void this.renewalBusy(signal).catch(error => this.logError(error))
+        }
         if (this.scanningRefunds) return
         this.scanningRefunds = true
         try { await refundNextBeaconOrder(await this.connect(), descriptor, this.retries, signal) }

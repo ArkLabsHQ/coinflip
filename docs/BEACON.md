@@ -168,7 +168,11 @@ The browser batches the pending order and current vault output with fresh index 
 
 Open the receipt link and choose **Check wager with Arkade**. A browser worker checks the vault bootstrap and history, finds the original order in the admission inputs, follows renewals, then compares the batch slot, stake, game selection and timestamps with the report. It also checks the unspent vault output, expiry and recovery policy. An indexer outage or a moving vault can leave the result unconfirmed. The independent Quicknet check verifies the round signature. Neither check reports winnings before a verified settlement.
 
-**Vault output and renewal** shows the current outpoint and UTC dates. The contract permits renewal starting `max(7200, recoveryMarginSeconds + 4800)` seconds before expiry. The keeper can take over ten minutes later if the same output remains and its renewal checks allow it. The Executor and the keeper use the same policy as the browser. Eligibility does not establish that a watch is active or that the output has been renewed. A renewal preserves the committed tickets, stakes and round. A block-based expiry is displayed as a height without estimating a date.
+**Vault output and renewal** shows the current outpoint and UTC dates. The contract permits renewal starting `max(7200, recoveryMarginSeconds + 4800)` seconds before expiry. When Executor is configured, it gets the first ten minutes. The keeper can then try if the attempts endpoint reports no pending renewal for the output. If registration stalls, the attempt status stays pending or the endpoint is unavailable, the keeper takes priority ten minutes after that. The public schedule and the audit field `keeperPriorityAt` use the same cutoff, derived from the output expiry. Restarting the keeper cannot reset that deadline.
+
+Before a new local claim, the keeper reads the vault again after the handoff check. The outpoint and time-based expiry must still match. If another keeper settled or renewed the vault, the old output is ineligible. A saved local renewal follows its original intent and signing journal through recovery. No handoff timeout clears that journal.
+
+Eligibility does not establish that a watch is active or that the output has been renewed. A renewal preserves the committed tickets, stakes and round. A block-based expiry is displayed as a height without estimating a date.
 
 ### Opening the table or a shared link
 
@@ -213,7 +217,7 @@ After admission, the browser checks the index independently of settlement assist
 
 During active play or a manual resume, the browser can advance the queue directly through Arkade. Tabs on the same origin use a Web Lock for each vault and share a 3.5-second scan interval when browser storage is available. Each pending wager continues checking its own indexed outcome and can request its own refund. The original vault in the saved wager determines which queue to advance, including during a casino API outage. Separate browser profiles and the server keeper can still scan independently.
 
-A guest checking a pending receipt keeps the verified draw in view during a brief gateway outage. The browser retries the read twice and discards late replies if the ticket or pool changes. The draw alone cannot establish settlement or authorize another wager.
+A guest checking a pending receipt keeps the verified draw in view during a brief gateway outage. For a visible receipt, the browser retries after 0.5, 1.5, 4 and 10 seconds, for up to four retries over 16 seconds when errors return promptly. Hiding the tab or closing the receipt cancels guest reads. Late replies cannot update a different ticket or pool. The draw alone cannot establish settlement or authorize another wager.
 
 An unfilled ticket can also be returned directly with `refundExpiredBeaconOrder(client, descriptor, orderTxid)` after its deadline. This returns the full stake to the ticket's original payout script without spending the vault.
 
@@ -306,7 +310,7 @@ A failed refund defers only that order’s refund for 15 seconds. The retry queu
 
 If the operator has yet to answer a refund submission, the keeper stops waiting after one second and keeps its input reserved until the original request resolves. Up to four refunds can be in flight per keeper. A slow admission similarly reserves every order in that proposed batch. After a successful submission the keeper ignores those inputs for another 15 seconds to avoid acting on a stale scan.
 
-While a keeper operation is pending, a separate check runs every two seconds for expired orders outside those reservations. It also keeps Executor registrations refreshed. The original vault operation keeps exclusive access to its inputs. This process-local coordination does not cancel payments or replace the index as the source of truth after a restart.
+While a keeper operation is pending, a separate check runs every two seconds for expired orders outside those reservations. It also keeps Executor registrations refreshed. A stalled settlement or refund cannot suppress a due renewal check. Only one local maintenance call may run at a time. The watcher can attempt a state-preserving renewal through the normal handoff checks. It never submits a second settlement, changes the draw or releases an order reservation. The original observer continues checking for a spend or a replacement output in the index.
 
 After eight seconds without a completed game scan, the server reports `admissionPause: "keeper-delayed"` unless a proof or recovery hold already applies. The game and pool pages pause new wagers and deposits for that pool. Receipt lookup and otherwise eligible withdrawals remain available. A successful scan clears the temporary pause. Only the original recovery rules can clear a proof hold.
 

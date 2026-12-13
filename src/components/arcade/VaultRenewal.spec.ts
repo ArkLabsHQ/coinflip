@@ -28,7 +28,8 @@ describe('VaultRenewal', () => {
     expect(details.dataset.txid).toBe(txid)
     expect(details.querySelector('code')?.textContent).toBe(txid + ':0')
     const times = Array.from(details.querySelectorAll('time'))
-    expect(times.map(time => time.dateTime)).toEqual([expiresAt, opensAt, fallbackAt].map(ms => new Date(ms).toISOString()))
+    expect(times.map(time => time.dateTime)).toEqual([expiresAt, opensAt, fallbackAt, fallbackAt + 600_000].map(ms => new Date(ms).toISOString()))
+    expect(details.textContent).toContain('Keeper takes priority')
     expect(times.every(time => time.textContent?.endsWith(' UTC'))).toBe(true)
     expect(details.textContent).toContain('Schedule reported by the pool')
     expect(details.textContent).toContain('same draw round and stakes')
@@ -71,7 +72,7 @@ describe('VaultRenewal', () => {
     expect(watch).toMatch(/Last successful registration check at .* UTC/)
     expect(details.textContent).toContain('Confirmation requires an indexed replacement output')
     expect(Array.from(details.querySelectorAll('time'), time => time.dateTime)).toEqual(
-      [expiresAt, opensAt, fallbackAt].map(ms => new Date(ms).toISOString()),
+      [expiresAt, opensAt, fallbackAt, fallbackAt + 600_000].map(ms => new Date(ms).toISOString()),
     )
   })
 

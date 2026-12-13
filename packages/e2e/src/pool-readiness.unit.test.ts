@@ -104,6 +104,7 @@ it('keeps an unresolved rejected batch distinct from the latest transient operat
   const rejectedBatch = { txid: txid(72), round: 34757129 }
   const indexed = await pool.inspect({ ...pool.state, rejectedBatch })
   expect(indexed.blockers).toContain('keeper-not-ready')
+  expect(indexed.keeperPriorityAt).toBe(pool.state.snapshot.expiresAt! - 6_000_000)
   const report = summarizePoolReadiness([{ id: 'primary', indexed }], now)
   expect(report.reportingProofRejection).toEqual(['primary'])
   expect(report.checkedIdle).toEqual([])

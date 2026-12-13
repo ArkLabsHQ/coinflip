@@ -47,6 +47,11 @@ export function poolRenewalSchedule(head: {
   })
 }
 
+/** End of the extra Executor handoff window for an unchanged, independently rechecked vault. */
+export function poolKeeperPriorityAt(schedule: Extract<RenewalSchedule, { kind: 'time' }>) {
+  return schedule.fallbackAt + (schedule.fallbackAt - schedule.opensAt)
+}
+
 export interface BeaconVaultPolicy extends TokenVaultFees {
   games: 2
   admissionProof?: 1

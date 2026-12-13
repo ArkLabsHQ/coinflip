@@ -29,13 +29,16 @@
       </div>
     </dl>
     <p>A registered watch can attempt renewal. Confirmation requires an indexed replacement output.</p>
-    <p v-if="times.length">Eligibility times show when an attempt can start.</p>
+    <p v-if="times.length && renewal.watch?.status !== 'keeper-only'">
+      If Executor stops responding, the keeper can try after the priority change. It first checks that the original output is still current.
+    </p>
     <p v-if="renewal.funded">Renewal carries the same draw round and stakes into a replacement output. Settlement follows its own timeline.</p>
   </details>
 </template>
 
 <script setup lang="ts">
 import { computed } from 'vue'
+import { poolKeeperPriorityAt } from 'arkade-coinflip'
 import type { VaultRenewalInfo } from '@/services/beaconMarket'
 
 const props = defineProps<{ renewal: VaultRenewalInfo }>()
@@ -70,6 +73,9 @@ const times = computed(() => {
     { label: 'Output expires', ms: schedule.expiresAt },
     { label: 'Renewal eligible', ms: schedule.opensAt },
     { label: 'Keeper fallback eligible', ms: schedule.fallbackAt },
+    ...(props.renewal.watch?.status === 'keeper-only' ? [] : [
+      { label: 'Keeper takes priority', ms: poolKeeperPriorityAt(schedule) },
+    ]),
   ].map(({ label, ms }) => {
     const date = new Date(ms)
     return { label, iso: date.toISOString(), text: utc.format(date) + ' UTC' }

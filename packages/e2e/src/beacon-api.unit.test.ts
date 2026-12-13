@@ -1184,7 +1184,87 @@ describe('Beacon server lifecycle', () => {
     expect((await beacon.state(true)).renewalWatch).toEqual({ ...scope, status: 'registered', checkedAt: Date.now() })
   })
 
-  it('only starts local fallback after the handoff window and without a known Executor attempt for the head', async () => {
+  it('keeps due renewal checks alive while the same settlement and a refund are both unresolved', async () => {
+    await pool.beginBootstrap(setup)
+    await pool.finishBootstrap(descriptor)
+    jest.useFakeTimers()
+    const settlement = deferred<void>(), refund = deferred<void>(), renewal = deferred<void>()
+    const step = jest.mocked(executeBeaconStep)
+    step.mockImplementationOnce(async () => { await settlement.pending; return { action: 'waiting' } })
+    jest.mocked(refundNextBeaconOrder).mockImplementationOnce(async () => {
+      await refund.pending
+      return { action: 'waiting' }
+    })
+    const due = Date.now() + 5000
+    const work = jest.fn(() => renewal.pending)
+    maintain.mockImplementation(async () => { if (Date.now() >= due) await work() })
+    try {
+      beacon.start()
+      await jest.advanceTimersByTimeAsync(4500)
+      expect(work).not.toHaveBeenCalled()
+      await jest.advanceTimersByTimeAsync(20_000)
+      expect(work).toHaveBeenCalledTimes(1)
+      expect(step).toHaveBeenCalledTimes(1)
+      expect(refundNextBeaconOrder).toHaveBeenCalledTimes(1)
+      beacon.stop()
+      renewal.resolve()
+      refund.resolve()
+      await jest.advanceTimersByTimeAsync(8000)
+      expect(work).toHaveBeenCalledTimes(1)
+    } finally {
+      beacon.stop()
+      renewal.resolve()
+      refund.resolve()
+      settlement.resolve()
+      await jest.advanceTimersByTimeAsync(0)
+      jest.useRealTimers()
+    }
+  })
+
+  it.each(['submitted', 'succeeded', 'offline', 'registering'])(
+    'bounds Executor priority for a still-current head when the watch is %s across a restart', async mode => {
+      await pool.beginBootstrap(setup)
+      await pool.finishBootstrap(descriptor)
+      const now = jest.spyOn(Date, 'now').mockReturnValue(1_800_000_000_000)
+      const fallbackAt = Date.now() + 10_000
+      const head = { ...snapshot, phase: 'funded' as const, batch: { round: 45, ticketsHex: receipt.ticketHex },
+        recoveryMarginSeconds: 2400, expiresAt: fallbackAt + 6_600_000, expiresAtHeight: null }
+      const decisions: boolean[] = []
+      maintain.mockImplementation(async canStart => { decisions.push(await canStart!(head)) })
+      const active = { id: '1', address: 'regtest', templateId: 'aa'.repeat(32) }
+      const watches = { idle: active, funded: active, orders: active, members: active }
+      const stalled = deferred<typeof watches>()
+      jest.mocked(registerBeaconRenewals).mockImplementation(async () => mode === 'registering' ? stalled.pending : watches)
+      jest.mocked(executeBeaconStep).mockResolvedValue({ action: 'waiting' })
+      let offline = false
+      const config = {
+        publicUrl: 'https://executor.invalid', adminUrl: 'http://127.0.0.1:7088',
+        fetch: async () => {
+          if (offline) throw new Error('offline')
+          const status = mode === 'offline' ? 'submitted' : mode
+          return Response.json({ attempts: [{ status, coins: [head.outpoint.txid + ':0'] }] })
+        },
+      }
+      try {
+        serve(config)
+        await beacon.tick()
+        await new Promise<void>(resolve => setImmediate(resolve))
+        now.mockReturnValue(fallbackAt)
+        await beacon.tick()
+        offline = mode === 'offline'
+        now.mockReturnValue(fallbackAt + 595_000)
+        await beacon.tick()
+        now.mockReturnValue(fallbackAt + 600_000)
+        await beacon.tick()
+        expect(decisions).toEqual([false, false, false, true])
+        beacon.stop()
+        serve(config)
+        await beacon.tick()
+        expect(decisions.at(-1)).toBe(true)
+      } finally { stalled.resolve(watches) }
+    })
+
+  it('waits during Executor priority and lets an explicit failed attempt hand over early', async () => {
     await pool.beginBootstrap(setup)
     await pool.finishBootstrap(descriptor)
     const now = jest.spyOn(Date, 'now').mockReturnValue(1_800_000_000_000)

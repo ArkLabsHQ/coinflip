@@ -3,7 +3,7 @@ import { hex } from '@scure/base'
 import { fundedBeaconExposure, gameForBet, maxBeaconStake, MIN_STAKE } from './beacon-market'
 import { matchesPoolActivity, PoolHeadChanged, readPoolActivity, type PoolActivityReport } from './pool-activity'
 import { createPoolGameVault, readPoolSnapshot, type PoolGameDescriptor, type PoolGameSnapshot } from './pool-game-vault'
-import { poolRenewalSchedule, reportedPoolWatch, WATCH_REFRESH_MS, type PoolRenewalWatch } from './pool-protocol'
+import { poolKeeperPriorityAt, poolRenewalSchedule, reportedPoolWatch, WATCH_REFRESH_MS, type PoolRenewalWatch } from './pool-protocol'
 
 export interface PoolReadinessClaim {
   descriptor: PoolGameDescriptor
@@ -80,6 +80,7 @@ export async function inspectPoolReadiness(client: arkade.Arkade, state: PoolRea
     terms, checkedAdmission: beacon.admissionProof === 1,
     phase: current.phase, outpoint: current.outpoint, equitySats: current.navSats, totalSats: current.valueSats,
     ...totals, eventCountShown: events.length, renewal, reportedWatch: watch,
+    keeperPriorityAt: renewal.kind === 'time' && watch?.status !== 'keeper-only' ? poolKeeperPriorityAt(renewal) : undefined,
     reportedStatus: state.status, admissionPause: state.admissionPause,
     rejectedBatch: state.rejectedBatch, settlementIssue: state.settlementIssue, settlementIssueAt: state.settlementIssueAt,
     round: current.batch?.round, exposure, admissionClosesAt: current.admissionClosesAt,

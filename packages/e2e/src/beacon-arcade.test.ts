@@ -209,10 +209,44 @@ it('settles six arcade games, isolates a stalled batch and recovers its original
     }
     let activeHead = accepted.txid
     if (process.env.BEACON_TEST_RENEWAL === '1') {
-      let renewal: PoolRenewalJournal | undefined
-      const renewed = await renewPool(b, descriptor, {
-        load: async () => renewal, save: async next => { renewal = structuredClone(next) },
+      // Keep the settlement transport open without sending it. The separate renewal scan
+      // must still replace the funded output and leave every ticket on its original draw.
+      await sleep(Math.max(0, timeOfRound(acceptedRound) * 1000 - Date.now() + 1200))
+      let release!: () => void
+      const held = new Promise<void>(resolve => { release = resolve })
+      const submit = jest.spyOn(founder.arkProvider, 'submitTx').mockImplementation(async () => {
+        await held
+        throw new Error('Test settlement transport closed')
       })
+      let renewal: PoolRenewalJournal | undefined
+      let renewed: Awaited<ReturnType<typeof renewPool>> | undefined
+      let error: unknown
+      const stalled = new BeaconService(founder, {
+        bootstrap: async () => ({ status: 'ready', descriptor_json: JSON.stringify(descriptor), request_json: '{}', journal_json: null, error: null }),
+        activeRenewal: async () => undefined,
+      }, makePoolAdapter(founder), {
+        receipt: async () => undefined, recent: async () => [], save: async () => {},
+      }, async () => {
+        if (!submit.mock.calls.length || renewal || error) return
+        try {
+          renewed = await renewPool(b, descriptor, {
+            load: async () => renewal, save: async next => { renewal = structuredClone(next) },
+          }, { signal: AbortSignal.timeout(35_000) })
+        } catch (reason) { error = reason }
+        finally { stalled.stop() }
+      })
+      try {
+        stalled.start()
+        const deadline = Date.now() + 50_000
+        while (!renewed && !error && Date.now() < deadline) await sleep(100)
+        if (error) throw error
+        expect(submit).toHaveBeenCalledTimes(1)
+        if (!renewed) throw new Error('The pending settlement prevented vault maintenance')
+      } finally {
+        stalled.stop()
+        submit.mockRestore()
+        release()
+      }
       expect(renewed.snapshot.batch).toEqual(funded.state.batch)
       expect(fundedBeaconExposure(descriptor, renewed.snapshot)).toEqual(pendingBatch)
       expect(renewed.snapshot.admittedAt).toBeUndefined()

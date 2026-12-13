@@ -284,7 +284,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, defineAsyncComponent, inject, nextTick, onBeforeUnmount, watch, ref, shallowRef } from 'vue'
+import { computed, defineAsyncComponent, inject, nextTick, onBeforeUnmount, onMounted, watch, ref, shallowRef } from 'vue'
 import { useRouter } from 'vue-router'
 import { otherPoolsKey, openPoolFor, usePoolReview } from '@/services/otherPools'
 import { poolId, poolLink } from '@/services/arcadeLane'
@@ -613,7 +613,7 @@ function proofFields(item: FlipReceipt) {
 let lookupRevision = 0
 let lookupController: AbortController | undefined
 let lookupTimer: ReturnType<typeof setTimeout> | undefined
-const receiptRetryDelays = [500, 1500]
+const receiptRetryDelays = [500, 1500, 4000, 10_000]
 const lookupPanel = ref<HTMLDetailsElement>()
 const lookupExpanded = ref(false)
 const inspecting = computed(() => lookupExpanded.value && !personal.value)
@@ -633,7 +633,8 @@ const receiptHeadChanged = computed(() => !!timeline.value && !!status.value?.po
 // the pending state, even if the relay proof is already verified.
 watch([() => status.value?.poolHead, inspecting], ([head, open]) => {
   if (!open) cancelLookup()
-  else if (head && timeline.value && head !== timeline.value.headTxid && !lookupBusy.value) void lookup()
+  else if (head && timeline.value && head !== timeline.value.headTxid && !lookupBusy.value &&
+      lookupTimer === undefined && (wallet.value || !document.hidden)) void lookup()
 })
 
 function clearLookupEvidence() {
@@ -649,6 +650,7 @@ function clearLookupEvidence() {
 function cancelLookup() {
   lookupRevision++
   clearTimeout(lookupTimer)
+  lookupTimer = undefined
   lookupController?.abort()
   lookupController = undefined
   lookupBusy.value = false
@@ -660,7 +662,14 @@ watch(lookupInput, () => {
   lookupMessage.value = ''
   lookupFailed.value = false
 }, { flush: 'sync' })
-onBeforeUnmount(cancelLookup)
+function cancelHiddenGuestLookup() {
+  if (document.hidden && !wallet.value) cancelLookup()
+}
+onMounted(() => document.addEventListener('visibilitychange', cancelHiddenGuestLookup))
+onBeforeUnmount(() => {
+  document.removeEventListener('visibilitychange', cancelHiddenGuestLookup)
+  cancelLookup()
+})
 watch([wallet, table.owner], ([active, owner], [previous, oldOwner]) => {
   if (active && !previous && owner && owner === oldOwner && !personal.value && lookupPanel.value?.open) {
     if (lookupBusy.value || lookupMessage.value) {
@@ -707,6 +716,7 @@ async function inspectOrder(orderTxid: string) {
   personal.value = false
   lookupInput.value = orderTxid
   lookupPanel.value.open = true
+  lookupExpanded.value = true
   const result = lookup()
   await nextTick()
   lookupPanel.value?.scrollIntoView?.({ block: 'center' })
@@ -716,6 +726,7 @@ async function inspectOrder(orderTxid: string) {
 async function lookup(attempt = 0) {
   if (lookupBusy.value) return
   clearTimeout(lookupTimer)
+  lookupTimer = undefined
   const revision = ++lookupRevision
   const path = router.currentRoute.value.fullPath
   const orderTxid = lookupInput.value.trim().toLowerCase()
@@ -737,6 +748,7 @@ async function lookup(attempt = 0) {
   const retryGuest = () => {
     if (connected || !inspecting.value || document.hidden || attempt >= receiptRetryDelays.length) return
     lookupTimer = setTimeout(() => {
+      lookupTimer = undefined
       if (isCurrent() && inspecting.value && !document.hidden) void lookup(attempt + 1)
     }, receiptRetryDelays[attempt])
   }

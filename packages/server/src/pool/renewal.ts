@@ -37,7 +37,13 @@ export class PoolRenewalSupervisor {
         const lead = head ? head.requiredLifetimeSeconds + 600 : Infinity
         if (!head || head.expiresAtHeight !== null || head.expiresAt === null || !Number.isFinite(lead) ||
             head.expiresAt > Date.now() + lead * 1000) return
-        if (canStart && !await canStart(head)) return
+        if (canStart) {
+          if (!await canStart(head)) return
+          // The Executor or a settling keeper may have spent the vault during the handoff.
+          const current = await this.headReads.run(descriptor.controlAssetId, () => this.adapter.read(descriptor))
+          if (!current || current.outpoint.txid !== head.outpoint.txid || current.outpoint.vout !== head.outpoint.vout ||
+              current.expiresAt !== head.expiresAt || current.expiresAtHeight !== null) return
+        }
         const operationId = `renew:${randomUUID()}`
         if (!await this.repo.claimRenewal(operationId, head.outpoint)) return
         claimed = (await this.repo.operation(operationId))!

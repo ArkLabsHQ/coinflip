@@ -83,8 +83,10 @@ async function checkRenewal(section, wager) {
   assert.equal(await panel.locator('code').innerText(), wager.headTxid + ':0')
   const times = await panel.locator('time').evaluateAll(nodes => nodes.map(node => node.dateTime))
   const { expiresAt, opensAt, fallbackAt } = wager.renewal
-  assert.deepEqual(times, [expiresAt, opensAt, fallbackAt].map(ms => new Date(ms).toISOString()))
   const watch = await panel.getAttribute('data-watch')
+  const expected = [expiresAt, opensAt, fallbackAt]
+  if (watch !== 'keeper-only') expected.push(fallbackAt + 600_000)
+  assert.deepEqual(times, expected.map(ms => new Date(ms).toISOString()))
   assert(['keeper-only', 'checking', 'registered', 'retrying', 'stale'].includes(watch), 'Missing public renewal watch result')
   return { renewalChecked: true, renewalWatch: watch }
 }

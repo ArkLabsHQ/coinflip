@@ -97,7 +97,12 @@ async function mount(component: typeof BeaconPoolView | typeof BeaconTableView, 
   const app = createApp(component).use(store).use(router)
   app.provide(otherPoolsKey, pools)
   app.mount(view)
-  cleanups.push(() => { app.unmount(); view.remove() })
+  const cleanup = () => { app.unmount(); view.remove() }
+  cleanups.push(cleanup)
+  function unmount() {
+    cleanups = cleanups.filter(item => item !== cleanup)
+    cleanup()
+  }
   const text = () => view.textContent
   const button = (label: string) => Array.from(view.querySelectorAll('button')).find(node => node.textContent?.trim() === label)
   function amount(id: string, value: string) {
@@ -110,7 +115,7 @@ async function mount(component: typeof BeaconPoolView | typeof BeaconTableView, 
     button(label)!.click()
     await nextTick()
   }
-  return { view, text, button, amount, submit, router, store }
+  return { view, text, button, amount, submit, router, store, unmount }
 }
 
 type TableView = Awaited<ReturnType<typeof mount>>
@@ -857,7 +862,7 @@ describe('Beacon casino', () => {
     }
   })
 
-  it('keeps the verified draw through a 502 and a sparse report, then reads settlement', async () => {
+  it('keeps the verified draw and retry schedule across delayed responses and new pool heads', async () => {
     const { orderTxid, round, slot, stakeSats, code } = verifiedDraw
     const old = 'b'.repeat(64), current = 'c'.repeat(64)
     const fetch = vi.fn().mockResolvedValueOnce(Response.json({
@@ -865,6 +870,8 @@ describe('Beacon casino', () => {
       timeline: { headTxid: old, orderedAt: 1797000000, admittedAt: 1797000003 },
     })).mockResolvedValueOnce(new Response(null, { status: 502 }))
       .mockResolvedValueOnce(Response.json({ status: 'pending' }))
+      .mockResolvedValueOnce(new Response(null, { status: 503 }))
+      .mockResolvedValueOnce(new Response(null, { status: 504 }))
       .mockResolvedValueOnce(Response.json({ status: 'settled', receipt: verifiedDraw }))
     vi.stubGlobal('fetch', fetch)
     api.readTable.mockResolvedValue({ ...ready, poolHead: old, draw: { round, delayed: true } })
@@ -886,10 +893,18 @@ describe('Beacon casino', () => {
       expect(table.text()).toContain('The latest report has no wager details.')
       expect(table.text()).toContain('Quicknet proof verified')
       expect(table.text()).not.toContain('Draw verified. Open the receipt')
+      api.readTable.mockResolvedValue({ ...ready, poolHead: 'd'.repeat(64) })
       await vi.advanceTimersByTimeAsync(1500)
-      await vi.waitFor(() => expect(table.text()).toContain('Draw verified. Open the receipt to check settlement.'))
-      expect(table.view.querySelector('.wager-timeline')).toBeNull()
       expect(fetch).toHaveBeenCalledTimes(4)
+      await vi.advanceTimersByTimeAsync(4000)
+      expect(fetch).toHaveBeenCalledTimes(5)
+      expect(table.text()).toContain('Quicknet proof verified')
+      await vi.advanceTimersByTimeAsync(9999)
+      expect(fetch).toHaveBeenCalledTimes(5)
+      await vi.advanceTimersByTimeAsync(1)
+      expect(table.text()).toContain('Draw verified. Open the receipt to check settlement.')
+      expect(table.view.querySelector('.wager-timeline')).toBeNull()
+      expect(fetch).toHaveBeenCalledTimes(6)
       for (const [url, options] of fetch.mock.calls) {
         expect(url).toBe('/api/beacon/receipts/' + orderTxid)
         expect(options.method).toBeUndefined()
@@ -902,7 +917,35 @@ describe('Beacon casino', () => {
     }
   })
 
-  it.each(['close', 'route', 'wallet change', 'conflict'])('does not continue a stale receipt retry after %s', async transition => {
+  it.each(['recovers', 'stays unavailable'])('bounds retries when the initial guest receipt lookup %s', async outcome => {
+    const admission = { orderTxid: 'a'.repeat(64), round: 34_757_129, slot: 0, code: 1, stakeSats: 500 }
+    const request = vi.fn().mockImplementation(async () => new Response(null, { status: 503 }))
+    const visibility = vi.spyOn(document, 'hidden', 'get').mockReturnValue(false)
+    vi.stubGlobal('fetch', request)
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date('2026-12-13T12:00:00Z'))
+    try {
+      const table = await mount(BeaconTableView, false, '/#receipt/' + admission.orderTxid)
+      await vi.advanceTimersByTimeAsync(0)
+      expect(request).toHaveBeenCalledTimes(1)
+      await vi.advanceTimersByTimeAsync(15_000)
+      expect(request).toHaveBeenCalledTimes(4)
+      expect(table.text()).toContain('Receipt lookup is unavailable.')
+      if (outcome === 'recovers') request.mockResolvedValueOnce(Response.json({
+        status: 'pending', admission, timeline: { headTxid: 'b'.repeat(64), orderedAt: 1797074742, admittedAt: 1797074746 },
+      }))
+      await vi.advanceTimersByTimeAsync(61_000)
+      expect(request).toHaveBeenCalledTimes(5)
+      expect(table.text()).toContain(outcome === 'recovers' ? 'Quicknet proof verified' : 'Receipt lookup is unavailable.')
+      expect(table.button('Find receipt')?.disabled).toBe(false)
+      expect(api.playTable).not.toHaveBeenCalled()
+    } finally {
+      vi.useRealTimers()
+      visibility.mockRestore()
+    }
+  })
+
+  it.each(['close', 'route', 'input', 'wallet change', 'hide', 'unmount', 'conflict'])('does not continue a stale receipt retry after %s', async transition => {
     const orderTxid = 'a'.repeat(64)
     const admission = { orderTxid, round: 34_757_129, slot: 0, code: 1, stakeSats: 500 }
     const timeline = { headTxid: 'b'.repeat(64), orderedAt: 1797074742, admittedAt: 1797074746 }
@@ -928,11 +971,16 @@ describe('Beacon casino', () => {
         panel.open = false
         panel.dispatchEvent(new Event('toggle'))
       } else if (transition === 'route') await table.router.push('/pool')
+      else if (transition === 'input') table.amount('wager-lookup', 'd'.repeat(64))
       else if (transition === 'wallet change') table.store.state.wallet.publicKey = 'another-owner'
+      else if (transition === 'hide') {
+        visibility.mockReturnValue(true)
+        document.dispatchEvent(new Event('visibilitychange'))
+      } else if (transition === 'unmount') table.unmount()
       await vi.advanceTimersByTimeAsync(0)
       expect(signal.aborted).toBe(transition !== 'conflict')
       refresh.resolve(Response.json({ status: 'pending', admission: { ...admission, stakeSats: 700 }, timeline }))
-      await vi.advanceTimersByTimeAsync(2000)
+      await vi.advanceTimersByTimeAsync(20_000)
       if (transition === 'conflict') {
         expect(table.text()).toContain('The pool reported conflicting wager details.')
         expect(table.view.querySelector('.wager-timeline')).toBeNull()

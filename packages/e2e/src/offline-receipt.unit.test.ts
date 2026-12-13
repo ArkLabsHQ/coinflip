@@ -146,6 +146,50 @@ it('serves a saved receipt while the Main wallet is stalled and keeps funding ro
   expect(globalThis.fetch).not.toHaveBeenCalled()
 })
 
+it.each(['wallet', 'holds'])('keeps saved receipts reachable while %s startup is stalled without enabling wallet work', async stage => {
+  await seedMain()
+  const wallet = fakeWallet()
+  let release!: () => void
+  let entered!: () => void
+  const pause = new Promise<void>(resolve => { release = resolve })
+  const waiting = new Promise<void>(resolve => { entered = resolve })
+  jest.spyOn(wallets, 'openWallet').mockImplementation(async () => {
+    if (stage === 'wallet') { entered(); await pause }
+    return wallet
+  })
+  const restore = server.PoolService.prototype.restoreStartupHolds
+  jest.spyOn(server.PoolService.prototype, 'restoreStartupHolds').mockImplementation(async function (this: InstanceType<ServerModule['PoolService']>) {
+    if (stage === 'holds') { entered(); await pause }
+    await restore.call(this)
+  })
+  const keeper = jest.spyOn(server.BeaconService.prototype, 'start').mockImplementation(() => {})
+  const runtime = await server.bootstrap()
+  runtime.start()
+  try {
+    await waiting
+    const liveness = await request(runtime.api).get('/live').expect('Cache-Control', 'no-store').expect(204)
+    const blocked = await request(runtime.api).get('/health').expect(503, { status: 'unavailable' })
+    expect(liveness.headers['x-coinflip-build']).toBe(blocked.headers['x-coinflip-build'])
+    await request(runtime.api).get(receiptPath + receipt.orderTxid).expect(200, {
+      status: 'settled', receipt, receiptVault: descriptor,
+    })
+    await request(runtime.api).get('/api/network').expect(503)
+    await request(runtime.api).get('/api/beacon').expect(503)
+    await request(runtime.admin).get('/api/admin/beacon').expect(401)
+    await request(runtime.admin).post('/api/wallet/settle').auth(adminUser, adminPassword).send({}).expect(503)
+    expect(keeper).not.toHaveBeenCalled()
+    expect(globalThis.fetch).not.toHaveBeenCalled()
+    release()
+    expect((await waitForHealth(runtime.api)).status).toBe(200)
+    await request(runtime.api).get('/live').expect(204)
+    expect(keeper).toHaveBeenCalledTimes(1)
+    const stop = runtime.stop()
+    await request(runtime.api).get('/live').expect(503)
+    await request(runtime.api).get('/health').expect(503)
+    await stop
+  } finally { release(); await runtime.stop() }
+})
+
 it('serves only valid rows during wallet retry backoff', async () => {
   const invalid = await seedMain()
   let failed!: () => void

@@ -151,23 +151,41 @@ try {
   await trace.locator('summary').click()
   assert.match(await trace.innerText(), /OP_CHECKSIGFROMSTACK, byte 425/)
   assert.match(await trace.innerText(), /2026-12-13T02:08:49.247Z/)
+  assert.match(await trace.innerText(), /“emulator rejected the request” within this time window/)
   assert.equal(await trace.locator('code').innerText(), 'ark_txid=' + rejection.candidateTxid)
   const digests = trace.locator('#submitted-psbts')
   assert.equal(await digests.isVisible(), false)
-  const submission = { arkPsbtSha256: 'a'.repeat(64), checkpointPsbtSha256: 'b'.repeat(64), operatorEcho: 'identical' }
+  const requestId = trace.locator('#verification-request')
+  const ray = trace.locator('#verification-ray')
+  assert.equal(await requestId.isVisible(), false)
+  const submission = { arkPsbtSha256: 'a'.repeat(64), checkpointPsbtSha256: 'b'.repeat(64), operatorEcho: 'identical', rayId: '0123456789abcdef' }
   state.rejectedSettlement = { ...rejection, submission }
   await refreshStatus()
   assert.match(await digests.innerText(), /identical Ark PSBT/)
+  assert.match(await digests.innerText(), /Hash the decoded Ark PSBT from the arkd error/)
+  assert.equal(await requestId.isVisible(), true)
+  assert.equal(await ray.innerText(), submission.rayId)
   assert.equal(await trace.locator('#ark-digest').innerText(), submission.arkPsbtSha256)
   assert.equal(await trace.locator('#checkpoint-digest').innerText(), submission.checkpointPsbtSha256)
   assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth))
   state.rejectedSettlement.submission = { ...submission, operatorEcho: 'different' }
   await refreshStatus()
   assert.match(await digests.innerText(), /different Ark PSBT/)
+  assert.equal(await requestId.isVisible(), false)
+  assert.equal(await ray.textContent(), '')
+  for (const rayId of [undefined, '0123456789ABCDEF', submission.rayId + '\n', submission.rayId + '-IAD', ['0123456789abcdef']]) {
+    state.rejectedSettlement.submission = { ...submission, rayId }
+    await refreshStatus()
+    assert.equal(await digests.isVisible(), true)
+    assert.equal(await requestId.isVisible(), false)
+    assert.equal(await ray.textContent(), '')
+  }
   for (const change of [{ operatorEcho: 'na' }, { arkPsbtSha256: 'untrusted' }, { checkpointPsbtSha256: null }]) {
     state.rejectedSettlement.submission = { ...submission, ...change }
     await refreshStatus()
     assert.equal(await digests.isVisible(), false)
+    assert.equal(await requestId.isVisible(), false)
+    assert.equal(await ray.textContent(), '')
     assert.equal(await trace.locator('#ark-digest').textContent(), '')
     assert.equal(await trace.locator('#checkpoint-digest').textContent(), '')
   }
@@ -185,7 +203,7 @@ try {
   assert.equal(await issue.innerText(), 'Round 34,757,129 is pending. No relay supplied a verified Quicknet proof yet.')
   const historySummary = trace.locator('#rejection-history')
   const savedRejection = {
-    ...rejection, candidateTxid: 'd'.repeat(64), submission: { ...submission, operatorEcho: 'different' },
+    ...rejection, candidateTxid: 'd'.repeat(64), submission: { ...submission, rayId: 'abcdef0123456789' },
     rawPsbt: 'private settlement PSBT',
   }
   const history = {
@@ -202,7 +220,9 @@ try {
   assert.match(await historySummary.innerText(), /Outgoing payload changes · 1\. Different operator echoes · 2/)
   assert.match(await trace.locator('#verification-step').innerText(), /^Last captured rejection\./)
   assert.equal(await trace.locator('code').innerText(), 'ark_txid=' + savedRejection.candidateTxid)
-  assert.match(await digests.innerText(), /different Ark PSBT/)
+  assert.match(await digests.innerText(), /identical Ark PSBT/)
+  assert.equal(await requestId.isVisible(), true)
+  assert.equal(await ray.innerText(), savedRejection.submission.rayId)
   assert.match(await issue.innerText(), /No relay supplied a verified Quicknet proof/)
   assert.doesNotMatch(await page.locator('main').textContent(), /private (settlement|checkpoint) PSBT/)
   assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth))
@@ -224,6 +244,8 @@ try {
     assert.equal(await historySummary.textContent(), '')
     assert.equal(await trace.locator('code').textContent(), '')
     assert.equal(await trace.locator('#checkpoint-digest').textContent(), '')
+    assert.equal(await requestId.isVisible(), false)
+    assert.equal(await ray.textContent(), '')
   }
 
   state.settlementIssue = 'unsupported-proof'
@@ -237,6 +259,11 @@ try {
   assert.doesNotMatch(await trace.locator('#verification-step').innerText(), /Last captured rejection/)
   assert.equal(await trace.locator('code').innerText(), 'ark_txid=' + rejection.candidateTxid)
   assert.match(await digests.innerText(), /identical Ark PSBT/)
+  assert.equal(await ray.innerText(), submission.rayId, 'The live trace uses only its own request ID')
+  state.rejectedSettlement = { ...rejection, submission: { ...submission, rayId: undefined } }
+  await refreshStatus()
+  assert.equal(await requestId.isVisible(), false, 'A live attempt cannot inherit the saved request ID')
+  assert.equal(await ray.textContent(), '')
   delete state.rejectedSettlement
   delete state.settlementIssue
 

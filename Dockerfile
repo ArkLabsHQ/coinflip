@@ -29,5 +29,5 @@ RUN mkdir -p /app/data
 ENV NODE_ENV=production DATA_DIR=/app/data CLIENT_DIR=/app/client
 ENV PUBLIC_PORT=3000 ADMIN_PORT=3002 ADMIN_HOST=0.0.0.0
 EXPOSE 3000 3002
-HEALTHCHECK --interval=15s --timeout=5s --start-period=60s --retries=3 CMD ["node", "-e", "fetch('http://127.0.0.1:' + process.env.PUBLIC_PORT + '/health').then(r=>process.exit(r.ok ? 0 : 1)).catch(()=>process.exit(1))"]
+HEALTHCHECK --interval=15s --timeout=5s --start-period=60s --retries=3 CMD ["node", "-e", "fetch('http://127.0.0.1:' + process.env.PUBLIC_PORT + '/live', {redirect:'error'}).then(r=>process.exit(r.status === 204 ? 0 : 1)).catch(()=>process.exit(1))"]
 CMD ["node", "packages/server/dist/index.js"]

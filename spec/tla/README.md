@@ -276,3 +276,65 @@ The exhaustive run reaches 70 distinct states at depth 12; every action is reach
 node <tla-model>/scripts/tla.mjs check spec/tla/PoolRenewal --coverage
 node <tla-model>/scripts/tla.mjs sim spec/tla/PoolRenewal --cfg PoolRenewal_Sim.cfg --num 20000 --depth 100 --seed 9251
 ```
+
+## Container liveness and pool startup
+
+`PoolAvailability.tla` models a listener with separate startup for each vault.
+Docker samples `/live` to determine whether the listener can answer. A successful
+probe admits routing in the model. `/health` and `/api/network` can answer with
+any ready lane. A lane can accept new writes after its wallet is open and its
+startup holds are restored. An already saved receipt can be read locally as soon
+as that lane's storage opens. Shutdown prevents new requests while existing work
+drains.
+
+```mermaid
+stateDiagram-v2
+  [*] --> Starting
+  Starting --> Listening: bind listener
+  Listening --> Stopped: stop accepting requests
+  Stopped --> Starting: begin replacement
+
+  state "Lane startup" as Lane {
+    [*] --> Storage
+    Storage --> Wallet: create wallet
+    Wallet --> Ready: restore saved holds
+  }
+  note right of Listening
+    Liveness and static UI
+  end note
+  note right of Storage
+    Saved receipts
+  end note
+  note right of Ready
+    Network, readiness and writes
+  end note
+```
+
+The exhaustive instance has two lanes with one wallet that never opens, one
+possible stop, and 86 reachable states with all actions covered. Liveness assumes
+that a final listener binds, Docker continues sampling it, local storage opens,
+and the healthy lane completes wallet creation and restores its holds. This covers
+a routing layer modeled as honoring the probe. Proxy configuration, replacement
+duration, route availability while both listeners are stopped, and upstream
+network or proof acceptance are outside this model.
+
+Six deliberate faults reproduce readiness-dependent Docker probes, missing saved
+receipt access, requiring all lanes to restore, writes before hold restoration,
+new writes after shutdown, and startup starvation when hold restoration is never
+scheduled. With the old probe, TLC reaches failure by binding the listener and
+immediately probing before either wallet opens. The four-lane simulation with
+three possible stops examined 2,000,001 states at depth 100 over 20,000 traces
+using seed 34757129.
+
+| Action | Owning source |
+| --- | --- |
+| Listen / Stop / Restart | `packages/server/src/index.ts` `main` and `bootstrap.stop`, `packages/server/src/shutdown.ts` `createProcessShutdown`, container lifecycle |
+| OpenStorage / CreateWallet / RestoreHolds | `packages/server/src/index.ts` `initialize` and `openPool`, `packages/server/src/pool/service.ts` `restoreStartupHolds` |
+| Probe / ReadyLaneSuppliesNetwork | `Dockerfile` health check, `packages/server/src/index.ts` `/live`, `/health`, and `/api/network` |
+| SavedReceipt / Write | `packages/server/src/index.ts` receipt route and `ready`, `packages/server/src/beacon/offline-receipts.ts` `OfflineReceipts.lookup` |
+
+```text
+node <tla-model>/scripts/tla.mjs check spec/tla/PoolAvailability --coverage
+node <tla-model>/scripts/tla.mjs trace spec/tla/PoolAvailability --cfg PoolAvailability_ProbeUsesReadiness.cfg
+node <tla-model>/scripts/tla.mjs sim spec/tla/PoolAvailability --cfg PoolAvailability_Sim.cfg --num 20000 --depth 100 --seed 34757129
+```

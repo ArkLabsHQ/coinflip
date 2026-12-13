@@ -8,6 +8,7 @@ import { buildBeaconSettlement, recoverBeaconReceipt, verifyFlipReceipt } from '
 import { poolRenewalSchedule } from 'arkade-coinflip'
 import { createPoolGameVault, verifyPoolBootstrap, readPoolGamePosition, poolGameSnapshot } from 'arkade-coinflip/dist/pool-game-vault.js'
 import { readPublicJson } from './public-read.mjs'
+import { describeSpend } from './signer-input.mjs'
 
 const policy = JSON.parse(readFileSync(new URL('../src/services/mutinynet.json', import.meta.url), 'utf8'))
 const app = 'https://' + policy.site
@@ -87,7 +88,10 @@ function compareRejection(client, descriptor, signature, { arkTx, checkpoints },
       validId(sent?.checkpointPsbtSha256) && ['identical', 'different'].includes(sent?.operatorEcho)) {
     const compare = (tx, observed) => {
       const rebuilt = createHash('sha256').update(tx.toPSBT()).digest('hex')
-      return { rebuilt, observed, identical: rebuilt === observed }
+      const comparison = { rebuilt, observed, identical: rebuilt === observed }
+      // A newer PSBT shape must not hide the existing byte comparison or rejection trace.
+      try { Object.assign(comparison, describeSpend(tx)) } catch { /* No spend-path comparison available. */ }
+      return comparison
     }
     submission = {
       ark: compare(arkTx, sent.arkPsbtSha256),

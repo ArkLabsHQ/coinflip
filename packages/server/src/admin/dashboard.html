@@ -94,15 +94,17 @@
       </form>
       <p class="muted" id="settlement-attempts" role="status"></p>
       <details id="verification-trace" hidden>
-        <summary>Locate the rejected transaction in signer logs</summary>
+        <summary>Trace the operator rejection</summary>
         <p id="rejection-history" class="muted"></p>
         <p id="verification-step" class="muted"></p>
+        <p class="muted">Search the signer logs for “emulator rejected the request” within this time window. Match the transaction ID when the log includes it.</p>
+        <p id="verification-request" hidden>Cloudflare request ID · <samp id="verification-ray"></samp></p>
         <code id="verification-key"></code>
         <div id="submitted-psbts" hidden>
           <p class="muted" id="operator-echo"></p>
           <p>Submitted Ark PSBT · SHA-256<br><samp id="ark-digest"></samp></p>
           <p>Submitted checkpoint · SHA-256<br><samp id="checkpoint-digest"></samp></p>
-          <p class="muted">These hashes cover the keeper’s outgoing request. Compare them with the signer’s input for the same attempt.</p>
+          <p class="muted">Hash the decoded Ark PSBT from the arkd error and compare it with the submitted Ark hash above.</p>
         </div>
       </details>
     </section>
@@ -351,6 +353,11 @@
     set('verification-key', rejection ? 'ark_txid=' + candidateTxid : '')
     const { arkPsbtSha256, checkpointPsbtSha256, operatorEcho } = submission ?? {}
     const show = hasSubmissionDigests(submission)
+    const rayId = submission?.rayId
+    const showRay = show && operatorEcho === 'identical' &&
+      typeof rayId === 'string' && rayId.length === 16 && /^[0-9a-f]{16}$/.test(rayId)
+    byId('verification-request').hidden = !showRay
+    set('verification-ray', showRay ? rayId : '')
     byId('submitted-psbts').hidden = !show
     set('ark-digest', show ? arkPsbtSha256 : '')
     set('checkpoint-digest', show ? checkpointPsbtSha256 : '')

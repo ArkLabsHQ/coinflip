@@ -14,7 +14,7 @@ CoinFlip treats a MutinyNet vault without checked admission as recovery only, ev
 
 `GET /api/beacon` returns `busy` during a batch and `delayed` if it is still funded 12 seconds after the scheduled draw. The keeper continues to retry the same proof and process expired unaccepted orders. Keep the existing vault, order journals and Executor watches during recovery. Confirm the original round and ticket against the indexed settlement before reporting a payout.
 
-To check which CoinFlip build is serving a request, compare the `X-CoinFlip-Build` header from `GET /health` with `node packages/server/scripts/build-fingerprint.cjs --print` after building the repository. The digest covers compiled server and library code, the operator dashboard and contract artifacts. It identifies the application build only. The operator’s signer requires separate evidence.
+To check which CoinFlip build is serving a request, compare the `X-CoinFlip-Build` header from `GET /health` or `GET /live` with `node packages/server/scripts/build-fingerprint.cjs --print` after building the repository. The digest covers compiled server and library code, the operator dashboard and contract artifacts. It identifies the application build only. The operator’s signer requires separate evidence.
 
 ## Pool safety checks
 
@@ -379,7 +379,7 @@ Exit code 0 means the observed conditions passed at the time of the audit. Exit 
 
 ## Correlating a rejected settlement
 
-When the returned transaction and input context match, `rejectedSettlement.failedCheck` can identify the vault input, script, byte offset and opcode. The keeper compares the offset to the compiled Quicknet key and instructions. The audit repeats the comparison against the independently rebuilt settlement. For the original pending round this is input zero, script one, byte 425. The admin console shows the matching transaction and UTC time window under **Locate the rejected transaction in signer logs**. These details identify an attempted verification. The signer build still needs separate confirmation.
+When the returned transaction and input context match, `rejectedSettlement.failedCheck` can identify the vault input, script, byte offset and opcode. The keeper compares the offset to the compiled Quicknet key and instructions. The audit repeats the comparison against the independently rebuilt settlement. For the original pending round this is input zero, script one, byte 425. The admin console shows the matching transaction and UTC time window under **Trace the operator rejection**. These details identify an attempted verification. The signer build still needs separate confirmation.
 
 For a matching rejected settlement, the keeper also records the SHA-256 digests of the decoded Ark and checkpoint PSBTs at the SDK’s `submitTx` boundary. The operator console displays the live trace or explicitly labels the last captured rejection for this funded output. The observer retains no PSBT bytes, never resends, and forwards the original result or error. If the checkpoint does not match the Ark input or an error object is reused, the comparison is unavailable.
 
@@ -393,9 +393,27 @@ The optional `rejectionHistory` field on `GET /api/beacon` retains one compact r
 
 On a fresh rejection, `rejectedSettlement.attemptWindow` brackets the SDK send call on the keeper's clock, in Unix milliseconds. It includes local transaction assembly and network transit. A matched ID lets the audit print `originalTicket.rejection.logLookup` with that interval in UTC. Allow for clock skew. Search the servicing signer's logs for `emulator rejected the request` and the exact `ark_txid=…` from the audit. The same candidate can be retried many times, so match the interval too. Use the matched process's build metadata and enclave measurement to identify the running verifier.
 
+### Compare a signer request offline
+
+The public response identifies the attempted Ark transaction. The signer may receive a rebuilt checkpoint and an expiry supplied by arkd. Use the UTC window and the Cloudflare request ID in **Trace the operator rejection** to locate the backend and its signer connection. The request ID identifies ingress only. Check the warning text and candidate transaction ID in signer logs. With arkd error metadata, hash the decoded `tx` PSBT to compare the Ark bytes. A warning without a transaction ID needs request correlation from that backend.
+
+If the operator has captured the corresponding `SignOffchainTxRequest`, check it locally against a new audit. Keep the capture on the operator's machine. The comparison reads one protobuf JSON request from standard input with `arkTx`, one `checkpointTxs` entry and one `vtxos` entry containing `txid`, `vout` and `expiresAt` in seconds. Protobuf may omit output index zero. Use the original fields from one request. Filling missing fields from the audit would invalidate the comparison.
+
+```sh
+node scripts/audit-pools.mjs > audit.json
+# A blocked restart returns exit code 2 and still produces the audit.
+node scripts/compare-signer-input.mjs audit.json < signer-request.json
+```
+
+The second command makes no network requests and emits only digests and comparison results. It requires a pending, verified draw with a matched current rejection. Historical or incomplete evidence cannot substitute for that rejection.
+
+- Exit 0 means both PSBTs match the keeper's submitted bytes and the supplied outpoint and expiry match the indexed vault. This cannot identify the serving binary, prove signature acceptance or open admissions.
+- Exit 2 reports a difference. `sameTxid` compares the unsigned transaction. `sameSource` checks the previous output at index zero. `sameSpendPath` compares the witness amount and script, Taproot leaf with its version, and control block. These checks omit other PSBT metadata. Investigate byte differences even if these fields agree. A reordered map or different tap tree encoding can change the PSBT hash without changing the unsigned transaction.
+- Exit 1 means the input could not be compared. A partial PSBT, missing expiry record or incompatible audit needs a new capture or audit. No request is signed or resubmitted.
+
 When the signer exports OpenTelemetry logs, inspect the matching warning’s `error` attribute for the transaction ID and the resource attribute `service.version` for the signer’s reported build. This label cannot attest to the running image. Compare the serving enclave measurement with the expected release.
 
-The inspected arkd implementation attaches its own forwarded transaction to a rejection. The signer sends back only the inner error message. The outer error, including the transaction ID, is logged at the signer. A matching transaction in the response establishes which candidate arkd sent. It cannot identify a signer process or establish what binary it ran.
+The inspected arkd implementation attaches its own forwarded transaction to a rejection. The signer sends back only the inner error message. The configured v0.9.28 signer logged the outer error with the transaction ID in an isolated replay. Other builds can log less detail. A matching transaction in the response establishes which candidate arkd sent. It cannot identify a signer process or establish what binary it ran.
 
 ## Reconciling an interrupted submission
 

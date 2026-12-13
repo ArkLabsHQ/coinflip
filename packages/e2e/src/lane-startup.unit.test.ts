@@ -548,6 +548,7 @@ it('returns unavailable health when no pool can start without creating a replace
   const opened = jest.spyOn(wallets, 'openWallet')
   const runtime = await server.bootstrap()
   try {
+    await request(runtime.api).get('/live').expect(204)
     await request(runtime.api).get('/health').expect(503, { status: 'unavailable' })
     await request(runtime.api).get('/api/lanes').expect(200, { lanes: ['primary'] })
     expect(existsSync(join(directory, 'coinflip.db'))).toBe(false)

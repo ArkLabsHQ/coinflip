@@ -97,10 +97,16 @@ export async function bootstrap() {
   let shutdown: Promise<void> | undefined
   const api = express()
   api.use(cors())
-  api.get('/health', (_req, res) => {
+  // The listener can serve the site and saved receipts while every wallet is still starting.
+  api.get(['/live', '/health'], (_req, res, next) => {
     res.set('Cache-Control', 'no-store')
     if (buildFingerprint) res.set('X-CoinFlip-Build', buildFingerprint)
-    if (lifetime.signal.aborted || !running.size) return res.status(503).json({ status: 'unavailable' })
+    if (lifetime.signal.aborted) return res.status(503).json({ status: 'unavailable' })
+    next()
+  })
+  api.get('/live', (_req, res) => { res.status(204).end() })
+  api.get('/health', (_req, res) => {
+    if (!running.size) return res.status(503).json({ status: 'unavailable' })
     const offline = ids.filter(id => !running.has(id))
     res.json({ status: 'ok', ...(offline.length && { offline }), ...(discoveryFailed && { discoveryFailed }) })
   })

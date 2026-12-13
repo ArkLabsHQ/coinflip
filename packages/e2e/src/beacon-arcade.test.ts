@@ -399,11 +399,15 @@ it('settles six arcade games, isolates a stalled batch and recovers its original
     const queuedRound = queuedHead.state.batch!.round
     const newer = poolGameSnapshot(queuedHead)
     expect(queuedRound).toBeGreaterThan(acceptedRound)
-    expect(await recoverIndexedBeaconBatch(bettorB, descriptor, newer, { txid: accepted.txid, round: acceptedRound }))
+    const verifiedRun = jest.fn()
+    expect(await recoverIndexedBeaconBatch(bettorB, descriptor, newer, { txid: accepted.txid, round: acceptedRound }, verifiedRun))
       .toEqual(settled.receipts)
+    expect(verifiedRun).toHaveBeenCalledTimes(1)
+    expect(verifiedRun.mock.calls[0][0]).toEqual([...new Set([accepted.txid, activeHead])])
     expect(await recoverIndexedBeaconBatch(bettorB, descriptor, newer, { txid: activeHead, round: acceptedRound }))
       .toEqual(settled.receipts)
-    expect(await recoverIndexedBeaconBatch(bettorB, descriptor, newer, { txid: accepted.txid, round: queuedRound })).toBeUndefined()
+    expect(await recoverIndexedBeaconBatch(bettorB, descriptor, newer, { txid: accepted.txid, round: queuedRound }, verifiedRun)).toBeUndefined()
+    expect(verifiedRun).toHaveBeenCalledTimes(1)
     expect(await recoverCheckedAdmission(bettorB, descriptor, newer, admittedAtMs - 1)).toBeUndefined()
     // Let this exact draw go overdue. Admission must stop before any more wallet inputs are staged.
     await sleep(Math.max(0, timeOfRound(queuedRound) * 1000 - Date.now() + 12_100))
@@ -612,9 +616,10 @@ it('settles six arcade games, isolates a stalled batch and recovers its original
     }, makePoolAdapter(founder), {
       receipt: async id => cache.get(id), recent: async () => [...cache.values()],
       save: async records => { for (const record of records) cache.set(record.orderTxid, record) },
-      admissionHeld: async () => held,
-      rejectedBatch: async () => batch ? attempted : undefined,
-      admissionRejectedAt: async () => rejectedAt,
+      admissionHold: async () => ({
+        held, failed: batch ? attempted : undefined, rejectedAt: batch ? undefined : rejectedAt,
+        recovery: undefined, observedAt: rejectedAt,
+      }),
       clearReplayedAdmission: async (asset, cutoff) => {
         expect(asset).toBe(descriptor.controlAssetId)
         expect(cutoff).toBe(rejectedAt)

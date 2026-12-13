@@ -44,20 +44,16 @@ function initializeSchema(connection: Database.Database): void {
   `)
 
   connection.exec(POOL_SCHEMA)
-  connection.exec(BEACON_SCHEMA)
   const columns = connection.pragma('table_info(beacon_admission_holds)') as { name: string }[]
-  if (!columns.some(column => column.name === 'rejected_at_ms')) {
-    connection.exec('ALTER TABLE beacon_admission_holds ADD COLUMN rejected_at_ms INTEGER')
-  }
-  if (!columns.some(column => column.name === 'resumed_json')) {
-    connection.exec('ALTER TABLE beacon_admission_holds ADD COLUMN resumed_json TEXT')
-  }
-  if (!columns.some(column => column.name === 'rejected_txid')) {
-    connection.transaction(() => {
-      connection.exec('ALTER TABLE beacon_admission_holds ADD COLUMN rejected_txid TEXT')
-      connection.exec('ALTER TABLE beacon_admission_holds ADD COLUMN rejected_round INTEGER')
-    })()
-  }
+  connection.transaction(() => {
+    if (columns.length) {
+      const fields = { rejected_at_ms: 'INTEGER', resumed_json: 'TEXT', rejected_txid: 'TEXT', rejected_round: 'INTEGER', observed_at_ms: 'INTEGER' }
+      for (const [name, type] of Object.entries(fields)) {
+        if (!columns.some(column => column.name === name)) connection.exec(`ALTER TABLE beacon_admission_holds ADD COLUMN ${name} ${type}`)
+      }
+    }
+    connection.exec(BEACON_SCHEMA)
+  })()
 }
 
 export function isLaneId(id: string): boolean {
@@ -94,7 +90,8 @@ export function openLaneDb(id: string, allowNew = true): PoolStorage {
 }
 
 function openDatabase(filename: string, existing: boolean, missingWallet: string): PoolStorage {
-  const connection = new Database(filename, { fileMustExist: existing })
+  // A contended lane retries independently. Never block every keeper on SQLite's synchronous busy wait.
+  const connection = new Database(filename, { fileMustExist: existing, timeout: 0 })
   try {
     if (existing && !connection.prepare('SELECT 1 FROM house_wallet WHERE id = 1').get()) {
       throw new Error(missingWallet)

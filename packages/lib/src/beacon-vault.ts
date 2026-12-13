@@ -326,8 +326,9 @@ async function receipts(client: Client, descriptor: PoolGameDescriptor, head: Po
 }
 /** Recover every ticket when a different keeper settled a rejected batch, including through renewals. */
 export async function recoverIndexedBeaconBatch(client: Client, descriptor: PoolGameDescriptor,
-  snapshot: PoolGameSnapshot, failed: { txid: string; round: number }): Promise<FlipReceipt[] | undefined> {
-  return replaySettledBatch(client, descriptor, snapshot, failed)
+  snapshot: PoolGameSnapshot, failed: { txid: string; round: number },
+  onVerified?: (txids: string[]) => void): Promise<FlipReceipt[] | undefined> {
+  return replaySettledBatch(client, descriptor, snapshot, failed, onVerified)
 }
 
 /** A checked admission can resolve an earlier admission refusal only after its draw settles. */
@@ -339,7 +340,7 @@ export async function recoverCheckedAdmission(client: Client, descriptor: PoolGa
 }
 
 async function replaySettledBatch(client: Client, descriptor: PoolGameDescriptor, snapshot: PoolGameSnapshot,
-  target: { txid: string; round: number } | { admittedAfter: number }) {
+  target: { txid: string; round: number } | { admittedAfter: number }, onVerified?: (txids: string[]) => void) {
   const sources = await settledBatchSources(client, descriptor, snapshot, target)
   if (!sources) return
   const { admission, head, settlement, read, round, admittedAt } = sources
@@ -356,7 +357,9 @@ async function replaySettledBatch(client: Client, descriptor: PoolGameDescriptor
   const count = decodeBeaconBatch(hex.decode(position.state.batch.ticketsHex), MAX_BATCH).length
   if (!count || admission.inputsLength !== count + 1 || settlement.inputsLength !== 1) return
   const checkpoints = await readCheckpoints(admission, count, read)
-  return receipts(client, descriptor, position, settlement, checkpoints)
+  const verified = await receipts(client, descriptor, position, settlement, checkpoints)
+  if (verified.length) onVerified?.(sources.fundedTxids)
+  return verified
 }
 
 export type BeaconAdmission = Pick<FlipReceipt, 'orderTxid' | 'round' | 'slot' | 'stakeSats' | 'code'>

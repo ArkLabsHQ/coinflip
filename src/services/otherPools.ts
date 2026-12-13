@@ -18,6 +18,7 @@ type Refusal = {
   operator: string
   batch?: RejectedBatch
   batchVerified?: boolean
+  verifiedBatch?: { identity: string; round: number; txids: ReadonlySet<string> }
   admission?: { identity: string; rejectedAt?: number; verified?: boolean }
   unbound?: boolean
   retryAt: number
@@ -69,14 +70,12 @@ function unresolved(refusal: Refusal) {
     (refusal.admission && !refusal.admission.verified)
 }
 
-export function observePoolOperator(pools: OtherPools, table: TableStatus) {
+function poolObservation(table: TableStatus) {
   const { receiptVault, poolEvidence } = table
   if (!receiptVault) return
   const operator = operatorKey(receiptVault)
   const key = vaultKey(receiptVault)
   if (!key || !operator) return
-  const records = refusals(pools)
-  const prior = records.get(key)
   const identity = JSON.stringify([receiptVault.operatorUrl, receiptVault.bootstrapTxid, receiptVault.shareAssetId])
   const evidence = poolEvidence && vaultKey(poolEvidence.descriptor) === key &&
     poolEvidence.descriptor.operatorUrl === receiptVault.operatorUrl &&
@@ -84,16 +83,29 @@ export function observePoolOperator(pools: OtherPools, table: TableStatus) {
     poolEvidence.descriptor.shareAssetId === receiptVault.shareAssetId ? poolEvidence : undefined
   const snapshot = evidence?.snapshot
   const head = snapshot?.outpoint.vout === 0 && txidPattern.test(snapshot.outpoint.txid) ? snapshot.outpoint.txid : undefined
+  const round = table.draw?.round
+  const observed = head && snapshot?.phase === 'funded' && round !== undefined && round === snapshot.batch?.round &&
+    table.draw?.issue === 'unsupported-proof' && Number.isSafeInteger(round) && round > 0 && round <= 0xffffffff
+    ? { txid: head, round } : undefined
+  return { receiptVault, operator, key, identity, evidence, snapshot, head, batch: table.rejectedBatch ?? observed }
+}
 
+function verifiedBatchAlias(record: Refusal | undefined, identity: string, batch?: RejectedBatch) {
+  const verified = record?.verifiedBatch
+  return !!batch && verified?.identity === identity && verified.round === batch.round && verified.txids.has(batch.txid)
+}
+
+export function observePoolOperator(pools: OtherPools, table: TableStatus) {
+  const observation = poolObservation(table)
+  if (!observation) return
+  const { receiptVault, operator, key, identity, evidence, snapshot, head, batch: reportedBatch } = observation
+  const records = refusals(pools)
+  const prior = records.get(key)
   if (rejectedProof(table)) {
-    const round = table.draw?.round
-    const observed = head && snapshot?.phase === 'funded' && round !== undefined && round === snapshot.batch?.round &&
-      table.draw?.issue === 'unsupported-proof' && Number.isSafeInteger(round) && round > 0 && round <= 0xffffffff
-      ? { txid: head, round } : undefined
-    const batch = table.rejectedBatch ?? observed
+    const batch = reportedBatch
     if (batch) {
-      if (prior?.batch && (batch.round < prior.batch.round ||
-          (prior.batchVerified && batch.round === prior.batch.round && batch.txid === prior.batch.txid))) return
+      if (verifiedBatchAlias(prior, identity, batch)) return
+      if (prior?.batch && batch.round < prior.batch.round) return
       if (prior) cancelRecovery(prior)
       if (!prior?.batch || prior.batchVerified || batch.round > prior.batch.round) {
         records.set(key, { ...prior, operator, batch, batchVerified: false, unbound: false, retryAt: 0 })
@@ -133,13 +145,19 @@ export function observePoolOperator(pools: OtherPools, table: TableStatus) {
   prior.checking = checking
   if (automatic === undefined) prior.retryAt = Date.now() + RECOVERY_RETRY_MS
   else prior.autoRetryAt = Date.now() + RECOVERY_RETRY_MS
-  const done = (result: PoolCheckResult) => {
+  const done = (result: PoolCheckResult, aliases?: string[]) => {
     if (records.get(key) !== prior || prior.checking !== checking) return
     prior.checking = undefined
     if (result !== 'verified') return
-    records.set(key, batch
-      ? { ...prior, batchVerified: true, retryAt: 0 }
-      : { ...prior, admission: { identity, rejectedAt: recovery?.rejectedAt ?? automatic, verified: true }, retryAt: 0 })
+    if (batch) {
+      const known = prior.verifiedBatch
+      const txids = new Set(known?.identity === identity && known.round === batch.round ? known.txids : undefined)
+      for (const txid of aliases ?? [batch.txid]) txids.add(txid)
+      const verifiedBatch = { identity, round: batch.round, txids }
+      records.set(key, { ...prior, batchVerified: true, verifiedBatch, retryAt: 0 })
+    } else {
+      records.set(key, { ...prior, admission: { identity, rejectedAt: recovery?.rejectedAt ?? automatic, verified: true }, retryAt: 0 })
+    }
   }
   if (batch) checking.cancel = requestBatchRecoveryCheck(evidence, batch, done)
   else if (recovery) checking.cancel = requestAdmissionRecoveryCheck(evidence, recovery, done)
@@ -182,9 +200,12 @@ function suitablePool(pools: OtherPools, source: TableStatus | undefined, pick: 
 }
 
 export function openPoolFor(pools: OtherPools, current: TableStatus, code: number, stake: number | undefined) {
-  const vault = current.receiptVault
-  if (!vault || !(current.settlementDelayed || current.admissionPause) || !stake) return
-  return suitablePool(pools, current, { code, stake }, rejectedProof(current) ? operatorKey(vault) : undefined)
+  if (!(current.settlementDelayed || current.admissionPause) || !stake) return
+  const observation = poolObservation(current)
+  if (!observation) return
+  const { operator, key, identity, batch } = observation
+  const refused = rejectedProof(current) && !verifiedBatchAlias(refusals(pools).get(key), identity, batch)
+  return suitablePool(pools, current, { code, stake }, refused ? operator : undefined)
 }
 
 export function usePoolReview(pools: OtherPools, status: Readonly<Ref<TableStatus | undefined>>) {

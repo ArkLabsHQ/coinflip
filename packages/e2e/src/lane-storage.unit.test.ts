@@ -1,3 +1,4 @@
+import Database from 'better-sqlite3'
 import { existsSync, mkdirSync, mkdtempSync, rmSync, unlinkSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -117,6 +118,41 @@ it('discovers but refuses an existing lane whose database or wallet is missing',
   for (const id of ['primary', '../escape', 'UPPER', 'bad/id', 'newline\n', 'x'.repeat(25)]) {
     expect(() => openLaneDb(id)).toThrow('Invalid Arcade lane ID')
   }
+})
+
+it('fails immediately on a locked lane migration while a sibling keeps writing receipts', async () => {
+  const locked = openLaneDb('locked')
+  const insertWallet = "INSERT INTO house_wallet(id,private_key_hex,public_key_hex) VALUES(1,'saved','saved')"
+  const insertReceipt = "INSERT INTO beacon_receipts VALUES(?,?,0,1,?)"
+  try {
+    await locked.executor.run(insertWallet)
+    await locked.executor.run(insertReceipt, ['locked-order', 'locked-settlement', '{"lane":"locked"}'])
+    await locked.executor.run('DROP TABLE beacon_proof')
+  } finally { locked.close() }
+
+  const sibling = openLaneDb('writable')
+  try {
+    await sibling.executor.run(insertWallet)
+    await sibling.executor.run(insertReceipt, ['old-order', 'old-settlement', '{"lane":"writable"}'])
+    expect(await sibling.executor.get('PRAGMA busy_timeout')).toEqual({ timeout: 0 })
+    const owner = new Database(join(directory, 'lanes', 'lane-locked', 'coinflip.db'), { fileMustExist: true })
+    try {
+      owner.exec('BEGIN IMMEDIATE')
+      await expect(Promise.resolve().then(() => openLaneDb('locked', false).close()))
+        .rejects.toMatchObject({ code: 'SQLITE_BUSY' })
+      await sibling.executor.run(insertReceipt, ['new-order', 'new-settlement', '{"lane":"writable"}'])
+      expect(await sibling.executor.all('SELECT order_txid FROM beacon_receipts ORDER BY order_txid'))
+        .toEqual([{ order_txid: 'new-order' }, { order_txid: 'old-order' }])
+    } finally { owner.close() }
+  } finally { sibling.close() }
+
+  const reopened = openLaneDb('locked', false)
+  try {
+    expect(await reopened.executor.get('PRAGMA busy_timeout')).toEqual({ timeout: 0 })
+    expect(await reopened.executor.get('SELECT public_key_hex FROM house_wallet')).toEqual({ public_key_hex: 'saved' })
+    expect(await reopened.executor.get('SELECT receipt_json FROM beacon_receipts')).toEqual({ receipt_json: '{"lane":"locked"}' })
+    expect(await reopened.executor.get('SELECT count(*) AS rows FROM beacon_proof')).toEqual({ rows: 0 })
+  } finally { reopened.close() }
 })
 
 it('keeps only the latest proof in each lane and repairs a corrupt copy of that round', async () => {

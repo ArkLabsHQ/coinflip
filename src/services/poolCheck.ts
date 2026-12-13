@@ -20,6 +20,18 @@ type Query = PublicCheck | { lots: PoolShareLot[] }
 export type PoolCheckRequest = (PoolEvidence & Query) | { descriptor: PoolGameDescriptor; receipt: FlipReceipt }
 export type SettlementCheck = BeaconReceiptEvidence | 'unavailable' | 'mismatch'
 export type PositionCosts = (bigint | undefined)[] | 'changed' | 'unavailable'
+export interface VerifiedBatchCheck { verifiedBatchTxids: string[] }
+
+function isVerifiedBatchCheck(data: unknown, target: string): data is VerifiedBatchCheck {
+  const aliases = (data as Partial<VerifiedBatchCheck> | null)?.verifiedBatchTxids
+  if (!Array.isArray(aliases) || !aliases.includes(target)) return false
+  const ids = new Set<unknown>(aliases)
+  if (ids.size !== aliases.length) return false
+  for (const id of ids) {
+    if (typeof id !== 'string' || id.length !== 64 || !/^[a-f0-9]{64}$/.test(id)) return false
+  }
+  return true
+}
 
 export function requestPoolCheck(evidence: PoolEvidence, activity: PoolActivityReport, done: (result: PoolCheckResult) => void) {
   return verify(evidence, { activity }, done)
@@ -35,8 +47,12 @@ function verify(evidence: PoolEvidence, query: PublicCheck, done: (result: PoolC
   })
 }
 
-export function requestBatchRecoveryCheck(evidence: PoolEvidence, rejectedBatch: RejectedBatch, done: (result: PoolCheckResult) => void) {
-  return verify(evidence, { rejectedBatch }, done)
+export function requestBatchRecoveryCheck(evidence: PoolEvidence, rejectedBatch: RejectedBatch,
+  done: (result: PoolCheckResult, aliases?: string[]) => void) {
+  return requestIndexCheck({ ...evidence, rejectedBatch }, data => {
+    if (isVerifiedBatchCheck(data, rejectedBatch.txid)) return done('verified', data.verifiedBatchTxids)
+    done(data === 'verified' || data === 'changed' || data === 'mismatch' ? data : 'unavailable')
+  })
 }
 
 export function requestAdmissionRecoveryCheck(evidence: PoolEvidence, admissionRecovery: AdmissionRecovery,
@@ -116,7 +132,7 @@ function requestIndexCheck(request: PoolCheckRequest, done: (data: unknown) => v
   }
   function finish(result: unknown) {
     if (!active) return
-    stop(result === 'verified')
+    stop(result === 'verified' || ('rejectedBatch' in request && isVerifiedBatchCheck(result, request.rejectedBatch.txid)))
     done(result)
   }
   try {

@@ -878,6 +878,56 @@ describe('Beacon server lifecycle', () => {
     expect(replay).toHaveBeenLastCalledWith(expect.anything(), vault, snapshot, replacement)
   })
 
+  it.each(['beacon_admission_holds', 'beacon_last_rejection'])('retries the whole refusal after a failed write to %s', async table => {
+    const gate = new OperatorProofGate()
+    serve(undefined, gate)
+    const asset = descriptor.controlAssetId
+    const clock = jest.spyOn(Date, 'now').mockReturnValue(200_000)
+    await pool.beginBootstrap(setup)
+    await pool.finishBootstrap(descriptor)
+    await receipts.recordRejection(150_000)
+    const batch = { txid: '23'.repeat(32), round: receipt.round }
+    db.exec(`CREATE TRIGGER broken_journal BEFORE INSERT ON ${table} BEGIN SELECT RAISE(ABORT, 'disk error'); END`)
+    const step = jest.mocked(executeBeaconStep)
+    step.mockImplementationOnce(async (_client, _descriptor, options) => {
+      options?.onSettlement?.({ ...batch, vout: 0, outcome: 'unsupported-proof' })
+      return { action: 'refunded' }
+    })
+    await expect(beacon.tick()).resolves.toBe(true)
+    expect(gate.status().rejectedBatches).toBe(1)
+    expect(await beacon.state(true)).toMatchObject({ rejectedBatch: batch, admissionPause: 'unsupported-proof' })
+    expect(await receipts.admissionHeld(asset)).toBe(false)
+    expect(await receipts.lastRejection()).toBe(150_000)
+    db.exec('DROP TRIGGER broken_journal')
+    clock.mockReturnValue(500_000)
+    step.mockResolvedValueOnce({ action: 'waiting' })
+    await beacon.tick()
+    expect(await receipts.rejectedBatch(asset)).toEqual(batch)
+    expect(await receipts.lastRejection()).toBe(200_000)
+    expect(await receipts.clearReplayedBatch(asset, batch, false)).toBe(true)
+    expect(await receipts.lastRejection()).toBe(200_000)
+  })
+
+  it('updates the last refusal without replacing the original rejected output after renewal', async () => {
+    const gate = new OperatorProofGate()
+    serve(undefined, gate)
+    const asset = descriptor.controlAssetId
+    const clock = jest.spyOn(Date, 'now').mockReturnValue(100_000)
+    await pool.beginBootstrap(setup)
+    await pool.finishBootstrap(descriptor)
+    const initial = { txid: '23'.repeat(32), round: receipt.round }
+    for (const [txid, at] of [[initial.txid, 100_000], ['45'.repeat(32), 200_000]] as const) {
+      clock.mockReturnValue(at)
+      jest.mocked(executeBeaconStep).mockImplementationOnce(async (_client, _descriptor, options) => {
+        options?.onSettlement?.({ txid, vout: 0, round: initial.round, outcome: 'unsupported-proof' })
+        return { action: 'waiting' }
+      })
+      await beacon.tick()
+      expect(await receipts.rejectedBatch(asset)).toEqual(initial)
+      expect(await receipts.lastRejection()).toBe(at)
+    }
+  })
+
   it('retains the operator block until both receipt and hold writes succeed', async () => {
     const asset = descriptor.controlAssetId
     const failed = { txid: '24'.repeat(32), round: receipt.round }

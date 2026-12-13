@@ -4,7 +4,7 @@
   "description": "Arcade vault coordinator and operator dashboard",
   "main": "dist/index.js",
   "scripts": {
-    "build": "npm run clean && tsc && node scripts/copy-assets.cjs",
+    "build": "npm run clean && tsc && node scripts/copy-assets.cjs && node scripts/build-fingerprint.cjs",
     "start": "node dist/index.js",
     "dev": "ts-node src/index.ts",
     "clean": "node ../../scripts/clean-dist.mjs server"

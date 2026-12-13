@@ -12,7 +12,13 @@ A successful check covers the operator that accepted that batch. A subsequent op
 
 `GET /api/beacon` returns `busy` during a batch and `delayed` if it is still funded 12 seconds after the scheduled draw. The keeper continues to retry the same proof and process expired unaccepted orders. Keep the existing vault, order journals and Executor watches during recovery. Confirm the original round and ticket against the indexed settlement before reporting a payout.
 
+To check which CoinFlip build is serving a request, compare the `X-CoinFlip-Build` header from `GET /health` with `node packages/server/scripts/build-fingerprint.cjs --print` after building the repository. The digest covers compiled server and library code, the operator dashboard and contract artifacts. It identifies the application build only. The operator’s signer requires separate evidence.
+
 ## Keeping a draw through a restart
+
+Each keeper saves the rejected batch and advances the operator’s last rejection time in one SQLite statement. A failed write rolls back both changes. The running keeper retains the hold and retries. After a restart it uses the latest recorded refusal across all vaults when checking a compatibility transaction. An unreadable history delays new vault creation and manual reopening. It retries independently with a delay of one second, doubling to a maximum of one minute. A database lock in one vault no longer makes the other keepers wait for SQLite’s busy timeout.
+
+When another keeper settles a batch, the browser checks the admission, intervening renewals and settlement against the index. Only after verifying every receipt can it disregard an older refusal for one of those exact funded outputs. Another transaction with the same draw number still needs its own verification.
 
 Before a keeper submits a settlement, it saves the verified public Quicknet signature for that pool in SQLite. The store holds one versioned record per pool. On restart, the keeper reads the funded output from Arkade again. Spellbook checks the stored signature against that exact round and the pinned chain, verifies BLS and derives randomness again. A missing or damaged record sends the reader back to the relays. A slow or unavailable store does not prevent normal settlement. The record contains no wallet keys or proposed payout.
 

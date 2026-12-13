@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { computed, effectScope, shallowRef } from 'vue'
 import { projectTable, unavailable, type TableStatus } from './beaconMarket'
-import { observePoolOperator, operatorRefused, usePoolReview } from './otherPools'
+import { observePoolOperator, openPoolFor, operatorRefused, usePoolReview } from './otherPools'
 import { requestAdmissionRecoveryCheck, requestBatchRecoveryCheck, requestCheckedAdmissionCheck, type PoolCheckResult } from './poolCheck'
 
 vi.mock('./poolCheck', () => ({
@@ -40,7 +40,7 @@ function table(id: string, txid = successor, fundedRound?: number): TableStatus 
   }
 }
 
-let attempts: { done: (result: PoolCheckResult) => void; cancel: ReturnType<typeof vi.fn> }[]
+let attempts: { done: (result: PoolCheckResult, aliases?: string[]) => void; cancel: ReturnType<typeof vi.fn> }[]
 let admissions: typeof attempts
 let automaticAdmissions: typeof attempts
 beforeEach(() => {
@@ -104,6 +104,47 @@ describe('shared operator recovery', () => {
     expect(check.mock.calls[1][1]).toEqual({ txid: renewed, round })
     attempts[1].done('verified')
     expect(operatorRefused(pools, sibling)).toBe(false)
+  })
+
+  it('ignores verified renewal aliases without cancelling a new check for the same round', () => {
+    const pools = { west: table('west') }
+    const original = table('main', failed, round)
+    const renewal = { ...table('main', renewed, round), settlementDelayed: true }
+    const idle = table('main')
+    observePoolOperator(pools, original)
+    observePoolOperator(pools, renewal)
+    observePoolOperator(pools, idle)
+    expect(check).toHaveBeenCalledExactlyOnceWith(idle.poolEvidence, { txid: failed, round }, expect.any(Function))
+    attempts[0].done('verified', [failed, renewed])
+    expect(operatorRefused(pools, pools.west)).toBe(false)
+
+    observePoolOperator(pools, renewal)
+    expect(operatorRefused(pools, pools.west)).toBe(false)
+    expect(openPoolFor(pools, renewal, 0, 500)).toMatchObject({ id: 'west' })
+    const unrelated = 'e'.repeat(64)
+    const current = { ...table('main', unrelated, round), settlementDelayed: true }
+    expect(openPoolFor(pools, current, 0, 500)).toBeUndefined()
+    observePoolOperator(pools, current)
+    expect(operatorRefused(pools, pools.west)).toBe(true)
+    observePoolOperator(pools, idle)
+    expect(check).toHaveBeenLastCalledWith(idle.poolEvidence, { txid: unrelated, round }, expect.any(Function))
+    observePoolOperator(pools, renewal)
+    expect(attempts[1].cancel).not.toHaveBeenCalled()
+  })
+
+  it('scopes verified aliases to their vault and round', () => {
+    const first = { west: table('west') }
+    const second = { west: table('west') }
+    for (const pools of [first, second]) {
+      observePoolOperator(pools, table('main', failed, round))
+      observePoolOperator(pools, table('main'))
+      attempts.at(-1)!.done('verified', [failed, renewed])
+      expect(operatorRefused(pools, pools.west)).toBe(false)
+    }
+    observePoolOperator(first, table('spare', renewed, round))
+    observePoolOperator(second, table('main', renewed, round + 1))
+    expect(operatorRefused(first, first.west)).toBe(true)
+    expect(operatorRefused(second, second.west)).toBe(true)
   })
 
   it('resolves an earlier rejected batch from proof when a later batch is already funded', () => {

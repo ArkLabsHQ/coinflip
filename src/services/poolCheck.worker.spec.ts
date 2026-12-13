@@ -71,7 +71,7 @@ beforeEach(async () => {
 })
 afterEach(() => vi.unstubAllGlobals())
 
-async function check(value: PoolCheckRequest, result: string) {
+async function check(value: PoolCheckRequest, result: string | { verifiedBatchTxids: string[] }) {
   await worker.onmessage!({ data: { id: 1, request: value } })
   expect(worker.postMessage).toHaveBeenCalledExactlyOnceWith({ id: 1, result })
 }
@@ -114,9 +114,26 @@ it('verifies the exact earlier batch against a later funded vault', async () => 
   mocks.recoverIndexedBeaconBatch.mockResolvedValue([{ txid: 'd'.repeat(64), round: rejectedBatch.round }])
   await check({ ...fundedEvidence, rejectedBatch }, 'verified')
   expect(mocks.recoverIndexedBeaconBatch).toHaveBeenCalledExactlyOnceWith(
-    client, evidence.descriptor, fundedEvidence.snapshot, rejectedBatch,
+    client, evidence.descriptor, fundedEvidence.snapshot, rejectedBatch, expect.any(Function),
   )
   expect(mocks.dispose).toHaveBeenCalledTimes(1)
+})
+
+it('returns only the funded outputs verified by indexed recovery', async () => {
+  const aliases = ['b'.repeat(64), rejectedBatch.txid]
+  mocks.recoverIndexedBeaconBatch.mockImplementation(async (_client, _descriptor, _snapshot, _rejectedBatch, verified) => {
+    verified?.(aliases)
+    return [{ txid: 'd'.repeat(64), round: rejectedBatch.round }]
+  })
+  await check({ ...fundedEvidence, rejectedBatch }, { verifiedBatchTxids: aliases })
+})
+
+it('does not forward aliases when replay returns no receipts', async () => {
+  mocks.recoverIndexedBeaconBatch.mockImplementation(async (_client, _descriptor, _snapshot, _rejectedBatch, verified) => {
+    verified?.([rejectedBatch.txid])
+    return []
+  })
+  await check({ ...fundedEvidence, rejectedBatch }, 'unavailable')
 })
 
 it.each([[], undefined])('keeps the rejection when the later funded vault lacks verified receipts %#', async receipts => {

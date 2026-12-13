@@ -99,6 +99,89 @@ it('restores a rejected batch before wallet connection and preserves its proof c
   }
 })
 
+it.each([false, true])('restores the latest admission rejection cutoff from the lane hold (saved=%s)', async saved => {
+  process.env.REQUIRE_EXISTING_WALLET = '0'
+  const controlAssetId = 'ab'.repeat(32) + '0000'
+  const rejectedAt = Date.now() - 15_000
+  const primary = await storage.openPrimaryDb()
+  try {
+    await primary.executor.run('INSERT INTO house_wallet(id,private_key_hex,public_key_hex) VALUES(1,?,?)', ['key', 'main'])
+    await primary.executor.run("INSERT INTO arcade_bootstrap(id,status,request_json,descriptor_json,created_at) VALUES(1,'ready','{}',?,1)",
+      [JSON.stringify({ controlAssetId, beacon: { games: 2, admissionProof: 1 } })])
+    await primary.executor.run('INSERT INTO beacon_admission_holds(control_asset,rejected_at_ms) VALUES(?,?)', [controlAssetId, rejectedAt])
+    if (saved) await new server.SQLiteBeaconReceipts(primary.executor).recordRejection(rejectedAt - 1000)
+  } finally { primary.close() }
+  await seedGreen()
+  jest.spyOn(wallets, 'openWallet').mockImplementation(async () => fakeWallet().wallet)
+  const runtime = await server.bootstrap()
+  try {
+    expect(await readWhenReady(runtime.api, '/api/beacon')).toMatchObject({ status: 200, body: { admissionRejectedAt: rejectedAt } })
+    expect(await readWhenReady(runtime.api, green + '/api/network')).toMatchObject({ status: 200, body: network })
+    const { body } = await request(runtime.api).get('/api/lanes?proofHistory=true').expect(200)
+    expect(body.proofHistory).toMatchObject({ complete: true, rejectedBatches: 0 })
+    expect(body.proofHistory.lastRejectedAtMs).toBeGreaterThanOrEqual(rejectedAt)
+  } finally { await runtime.stop() }
+})
+
+it.each([
+  ['transaction ID', ['bad-transaction', 34757129, null], false, 'bad-transaction'],
+  ['round', ['23'.repeat(32), 0, null], false, undefined],
+  ['admission timestamp', [null, null, 'bad-admission-cutoff'], false, 'bad-admission-cutoff'],
+  ['history timestamp', [null, null, 1000], true, 'bad-shared-cutoff'],
+] as const)('keeps new funding fenced when a lane has an invalid %s and serves the healthy sibling', async (_field, fields, badHistory, secret) => {
+  process.env.REQUIRE_EXISTING_WALLET = '0'
+  const controlAssetId = 'ab'.repeat(32) + '0000'
+  const primary = await storage.openPrimaryDb()
+  try {
+    await primary.executor.run('INSERT INTO house_wallet(id,private_key_hex,public_key_hex) VALUES(1,?,?)', ['key', 'main'])
+    await primary.executor.run("INSERT INTO arcade_bootstrap(id,status,request_json,descriptor_json,created_at) VALUES(1,'ready','{}',?,1)",
+      [JSON.stringify({ controlAssetId, beacon: { games: 2, admissionProof: 1 } })])
+    await primary.executor.run('INSERT INTO beacon_admission_holds(control_asset,rejected_txid,rejected_round,rejected_at_ms) VALUES(?,?,?,?)', [controlAssetId, ...fields])
+    await primary.executor.run('INSERT INTO beacon_last_rejection(slot,at_ms) VALUES(1,?)', [badHistory ? secret : 1000])
+  } finally { primary.close() }
+  await seedGreen()
+  jest.spyOn(wallets, 'openWallet').mockImplementation(async () => fakeWallet().wallet)
+  const runtime = await server.bootstrap()
+  try {
+    const primaryResponse = await readWhenReady(runtime.api, '/api/beacon')
+    expect(primaryResponse).toMatchObject({ status: 200, body: { admissionPause: expect.any(String) } })
+    expect(primaryResponse.body.rejectedBatch).toBeUndefined()
+    expect(await readWhenReady(runtime.api, green + '/api/network')).toMatchObject({ status: 200, body: network })
+    await request(runtime.api).get(green + '/api/beacon').expect(200, {
+      status: 'unconfigured', descriptor: null, snapshot: null, recent: [],
+    })
+    const history = await request(runtime.api).get('/api/lanes?proofHistory=true').expect(200)
+    expect(history.body.proofHistory.complete).toBe(false)
+    if (secret) expect(primaryResponse.text + history.text).not.toContain(secret)
+  } finally { await runtime.stop() }
+})
+
+it('retries a transient proof history read while both lanes serve their wallets', async () => {
+  process.env.REQUIRE_EXISTING_WALLET = '0'
+  const primary = await storage.openPrimaryDb()
+  const cutoff = Date.now() - 10_000
+  try {
+    await primary.executor.run('INSERT INTO house_wallet(id,private_key_hex,public_key_hex) VALUES(1,?,?)', ['key', 'main'])
+    await new server.SQLiteBeaconReceipts(primary.executor).recordRejection(cutoff)
+  } finally { primary.close() }
+  await seedGreen()
+  jest.spyOn(server.SQLiteBeaconReceipts.prototype, 'lastRejection').mockRejectedValueOnce(new Error('Transient read failure'))
+  jest.spyOn(wallets, 'openWallet').mockImplementation(async () => fakeWallet().wallet)
+  jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate', 'queueMicrotask', 'performance'] })
+  const runtime = await server.bootstrap()
+  try {
+    expect(await readWhenReady(runtime.api, '/api/network')).toMatchObject({ status: 200, body: network })
+    expect(await readWhenReady(runtime.api, green + '/api/network')).toMatchObject({ status: 200, body: network })
+    const history = () => request(runtime.api).get('/api/lanes?proofHistory=true').expect(200)
+    expect((await history()).body.proofHistory.complete).toBe(false)
+    await jest.advanceTimersByTimeAsync(5000)
+    expect((await history()).body.proofHistory).toEqual({ complete: true, rejectedBatches: 0, lastRejectedAtMs: cutoff })
+  } finally {
+    await runtime.stop()
+    jest.useRealTimers()
+  }
+})
+
 it('serves a discovered pool when the required Main database is missing and reopens its saved wallet on restart', async () => {
   await seedGreen()
   const opened = jest.spyOn(wallets, 'openWallet').mockImplementation(async db => {

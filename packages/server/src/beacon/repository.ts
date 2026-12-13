@@ -18,12 +18,19 @@ CREATE TABLE IF NOT EXISTS beacon_admission_holds (
   rejected_txid TEXT,
   rejected_round INTEGER,
   rejected_at_ms INTEGER,
+  observed_at_ms INTEGER,
   resumed_json TEXT
 );
 CREATE TABLE IF NOT EXISTS beacon_last_rejection (
   slot INTEGER PRIMARY KEY CHECK (slot = 1),
   at_ms INTEGER NOT NULL
 );
+CREATE TRIGGER IF NOT EXISTS beacon_record_refusal
+AFTER INSERT ON beacon_admission_holds WHEN NEW.observed_at_ms IS NOT NULL
+BEGIN
+  INSERT INTO beacon_last_rejection (slot, at_ms) VALUES (1, NEW.observed_at_ms)
+  ON CONFLICT(slot) DO UPDATE SET at_ms=max(at_ms, excluded.at_ms);
+END;
 CREATE TABLE IF NOT EXISTS beacon_proof (
   slot INTEGER PRIMARY KEY CHECK (slot = 1),
   version INTEGER NOT NULL,
@@ -90,7 +97,9 @@ export class SQLiteBeaconReceipts {
   }
 
   async lastRejection(): Promise<number> {
-    return (await this.db.get<{ at_ms: number }>('SELECT at_ms FROM beacon_last_rejection WHERE slot = 1'))?.at_ms ?? 0
+    const row = await this.db.get<{ at_ms: number }>('SELECT at_ms FROM beacon_last_rejection WHERE slot = 1')
+    if (row && !validTime(row.at_ms)) throw new Error('Invalid stored operator refusal time')
+    return row?.at_ms ?? 0
   }
 
   recordRejection(at: number): Promise<void> {
@@ -98,8 +107,40 @@ export class SQLiteBeaconReceipts {
       'INSERT INTO beacon_last_rejection VALUES (1, ?) ON CONFLICT(slot) DO UPDATE SET at_ms=max(at_ms,excluded.at_ms)', [at])
   }
 
+  async admissionHold(controlAssetId: string) {
+    const row = await this.db.get<{
+      txid: string | null; round: number | null; rejectedAt: number | null; observedAt: number | null; resumed: string | null
+    }>(`SELECT rejected_txid AS txid, rejected_round AS round, rejected_at_ms AS rejectedAt,
+      observed_at_ms AS observedAt, resumed_json AS resumed FROM beacon_admission_holds WHERE control_asset = ?`, [controlAssetId])
+    if (!row) return
+    const { txid, round, rejectedAt, observedAt, resumed } = row
+    if ((rejectedAt !== null && !validTime(rejectedAt)) || (observedAt !== null && !validTime(observedAt))) {
+      throw new Error('Invalid stored refusal time')
+    }
+    let failed: RejectedBatch | undefined
+    if (txid !== null || round !== null) {
+      if (txid === null || round === null || !validHead({ txid, round, vout: 0 }) || rejectedAt !== null || resumed !== null) {
+        throw new Error('Invalid stored rejected batch')
+      }
+      failed = { txid, round }
+    }
+    let recovery: AdmissionRecovery | undefined
+    if (resumed !== null) {
+      const proof = JSON.parse(resumed) as AdmissionRecovery
+      const point = typeof proof?.outpoint === 'string' && /^[a-f0-9]{64}:(0|[1-9][0-9]{0,9})$/.exec(proof.outpoint)
+      if (!validTime(proof?.rejectedAt) || !validTime(proof.fundedAt) || !validTime(proof.resumedAt) ||
+          (rejectedAt !== null && proof.rejectedAt !== rejectedAt) || proof.fundedAt <= proof.rejectedAt ||
+          proof.resumedAt < proof.fundedAt || proof.resumedAt - proof.fundedAt > 15 * 60_000 ||
+          !point || point[0] !== proof.outpoint || Number(point[1]) > 0xffffffff) {
+        throw new Error('Invalid stored admission recovery')
+      }
+      recovery = { outpoint: proof.outpoint, rejectedAt: proof.rejectedAt, fundedAt: proof.fundedAt, resumedAt: proof.resumedAt }
+    }
+    return { held: !recovery, failed, recovery, rejectedAt: rejectedAt ?? undefined, observedAt: observedAt ?? undefined }
+  }
+
   async admissionHeld(controlAssetId: string): Promise<boolean> {
-    return !!await this.db.get('SELECT 1 FROM beacon_admission_holds WHERE control_asset = ? AND resumed_json IS NULL', [controlAssetId])
+    return (await this.admissionHold(controlAssetId))?.held ?? false
   }
 
   async rejectedBatch(controlAssetId: string): Promise<RejectedBatch | undefined> {
@@ -139,7 +180,7 @@ export class SQLiteBeaconReceipts {
       [controlAssetId, rejectedAt])
   }
 
-  async setAdmissionHeld(controlAssetId: string, held: boolean, failed?: RejectedBatch | { rejectedAt: number }, recovery?: AdmissionRecovery): Promise<void> {
+  async setAdmissionHeld(controlAssetId: string, held: boolean, failed?: (RejectedBatch & { observedAt?: number }) | { rejectedAt: number }, recovery?: AdmissionRecovery): Promise<void> {
     if (!held && recovery) {
       const updated = await this.db.get(
         'UPDATE beacon_admission_holds SET resumed_json = ? WHERE control_asset = ? AND resumed_json IS NULL AND rejected_txid IS NULL AND rejected_round IS NULL AND (rejected_at_ms IS NULL OR rejected_at_ms = ?) RETURNING control_asset',
@@ -152,9 +193,11 @@ export class SQLiteBeaconReceipts {
     const batch = failed && 'txid' in failed ? failed : undefined
     if (rejection !== null && !validTime(rejection)) throw new Error('Invalid admission rejection time')
     if (batch && !validHead({ ...batch, vout: 0 })) throw new Error('Invalid rejected batch')
+    const observed = batch ? batch.observedAt ?? Date.now() : rejection
+    if (observed !== null && !validTime(observed)) throw new Error('Invalid proof observation time')
     await this.db.run(
-      'INSERT OR REPLACE INTO beacon_admission_holds (control_asset, rejected_txid, rejected_round, rejected_at_ms) VALUES (?,?,?,?)',
-      [controlAssetId, batch?.txid ?? null, batch?.round ?? null, rejection])
+      'INSERT OR REPLACE INTO beacon_admission_holds (control_asset, rejected_txid, rejected_round, rejected_at_ms, observed_at_ms) VALUES (?,?,?,?,?)',
+      [controlAssetId, batch?.txid ?? null, batch?.round ?? null, rejection, observed])
   }
 
   async recordSettlementAttempt(attempt: BeaconSettlementAttempt, at: number): Promise<void> {

@@ -57,7 +57,8 @@ export async function settledBatchSources(client: arkade.Arkade, descriptor: Poo
   const ids = [points[last].txid, points[last + 1].txid]
   if (first !== last) ids.push(points[first].txid)
   const [head, settlement, admission = head] = await read.requireAll(ids)
-  return { admission, head, settlement, read, round, admittedAt }
+  const fundedTxids = points.slice(first, last + 1).map(point => point.txid)
+  return { admission, head, settlement, read, round, admittedAt, fundedTxids }
 }
 
 async function poolHistory(client: arkade.Arkade, descriptor: PoolGameDescriptor, snapshot: PoolGameSnapshot,

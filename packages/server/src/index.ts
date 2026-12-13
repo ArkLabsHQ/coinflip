@@ -13,6 +13,7 @@ import { SQLiteBeaconReceipts } from './beacon/repository.js'
 import { OperatorProofGate } from './beacon/operator-proof.js'
 import { BeaconService } from './beacon/service.js'
 import { createBeaconRoutes, createBeaconAdminRoutes } from './beacon/routes.js'
+import { buildFingerprint } from './build-fingerprint.js'
 
 export { OperatorProofGate }
 export { SQLiteBeaconReceipts, BEACON_SCHEMA } from './beacon/repository.js'
@@ -26,23 +27,29 @@ const adminHost = process.env.ADMIN_HOST || '127.0.0.1'
 async function openPool(db: SQLExecutor, close: () => void, id: string, proofs: OperatorProofGate) {
   const repo = new SQLitePoolRepository(db)
   const receipts = new SQLiteBeaconReceipts(db)
-  // Restore local evidence before a slow or offline wallet can delay it.
-  try {
-    const saved = await repo.bootstrap()
-    const descriptor = saved?.status === 'ready' && saved.descriptor_json ? JSON.parse(saved.descriptor_json) : undefined
-    const asset = descriptor?.controlAssetId
-    const held = asset && await receipts.admissionHeld(asset)
-    const failed = held && await receipts.rejectedBatch(asset)
-    let last = await receipts.lastRejection()
-    if (!last && (failed || held && descriptor.beacon.admissionProof === 1)) {
-      last = Date.now()
-      await receipts.recordRejection(last)
+  let retry: NodeJS.Timeout | undefined
+  let closed = false
+  const stopHistory = () => { closed = true; clearTimeout(retry) }
+  const restore = async (delay = 1000) => {
+    try {
+      const saved = await repo.bootstrap()
+      const descriptor = saved?.status === 'ready' && saved.descriptor_json ? JSON.parse(saved.descriptor_json) : undefined
+      const asset = descriptor?.controlAssetId
+      const stored = await receipts.lastRejection()
+      const hold = asset ? await receipts.admissionHold(asset) : undefined
+      let last = Math.max(stored, hold?.observedAt ?? 0, hold?.rejectedAt ?? 0, hold?.recovery?.rejectedAt ?? 0)
+      if (!last && (hold?.failed || hold?.held && descriptor.beacon.admissionProof === 1)) last = Date.now()
+      if (last > stored) await receipts.recordRejection(last)
+      if (!closed) proofs.restored(id, last, hold?.failed ? asset : undefined)
+    } catch (error) {
+      if (closed) return
+      if (!retry) console.error('Cannot verify proof history for new liquidity', id, error)
+      retry = setTimeout(() => { void restore(Math.min(delay * 2, 60_000)) }, delay).unref()
     }
-    proofs.restored(id, last, failed ? asset : undefined)
-  } catch (error) {
-    console.error('Cannot verify proof history for new liquidity', id, error)
   }
-  const wallet = await openWallet(db)
+  // Existing vaults can recover while a different lane's proof history is unreadable.
+  await restore()
+  const wallet = await openWallet(db).catch(error => { stopHistory(); throw error })
   try {
     const adapter = makePoolAdapter(wallet)
     const pool = new PoolService(repo, adapter, proofs)
@@ -52,8 +59,9 @@ async function openPool(db: SQLExecutor, close: () => void, id: string, proofs: 
     if (!!publicUrl !== !!adminUrl) console.warn('Configure both Executor endpoints to delegate renewals.')
     const beacon = new BeaconService(wallet, repo, adapter, receipts,
       canStart => pool.maintain(canStart), publicUrl && adminUrl ? { publicUrl, adminUrl } : undefined, proofs)
-    return { wallet, pool, beacon, close }
+    return { wallet, pool, beacon, close: () => { stopHistory(); close() } }
   } catch (error) {
+    stopHistory()
     await wallet.dispose()
     throw error
   }
@@ -83,6 +91,7 @@ export async function bootstrap() {
   api.use(cors())
   api.get('/health', (_req, res) => {
     res.set('Cache-Control', 'no-store')
+    if (buildFingerprint) res.set('X-CoinFlip-Build', buildFingerprint)
     if (!running.size) return res.status(503).json({ status: 'unavailable' })
     const offline = ids.filter(id => !running.has(id))
     res.json({ status: 'ok', ...(offline.length && { offline }), ...(discoveryFailed && { discoveryFailed }) })

@@ -5,12 +5,12 @@ import { matchesPoolActivity, PoolHeadChanged, PoolReportMismatch, readPoolActiv
 import { readIndexedPendingTicket, recoverCheckedAdmission, recoverIndexedBeaconBatch, verifyIndexedBeaconReceipt } from 'arkade-coinflip/beacon-vault'
 import { matchesPendingTicket } from './pendingTicket'
 import { fundedBeaconExposure } from 'arkade-coinflip/beacon-market'
-import type { PoolCheckRequest, PoolCheckResult, PositionCosts, SettlementCheck } from './poolCheck'
+import type { PoolCheckRequest, PoolCheckResult, PositionCosts, SettlementCheck, VerifiedBatchCheck } from './poolCheck'
 import { poolIndexTarget } from './poolIndexTarget'
 
 let provider: { url: string; indexer: PoolIndexer } | undefined
 
-async function verify(request: PoolCheckRequest): Promise<PoolCheckResult | PositionCosts | SettlementCheck> {
+async function verify(request: PoolCheckRequest): Promise<PoolCheckResult | PositionCosts | SettlementCheck | VerifiedBatchCheck> {
   const { descriptor } = request
   const url = poolIndexTarget(descriptor, self.location.hostname)
   if (!url || descriptor.beacon.games !== 2 || ('snapshot' in request && request.snapshot.outpoint.vout !== 0) ||
@@ -30,8 +30,12 @@ async function verify(request: PoolCheckRequest): Promise<PoolCheckResult | Posi
     if ('receipt' in request) return await verifyIndexedBeaconReceipt(client, descriptor, request.receipt)
     const { snapshot } = request
     if ('rejectedBatch' in request) {
-      const receipts = await recoverIndexedBeaconBatch(client, descriptor, snapshot, request.rejectedBatch)
-      return receipts?.length ? 'verified' : 'unavailable'
+      let verifiedBatchTxids: string[] | undefined
+      const receipts = await recoverIndexedBeaconBatch(client, descriptor, snapshot, request.rejectedBatch, txids => {
+        verifiedBatchTxids = txids
+      })
+      if (!receipts?.length) return 'unavailable'
+      return verifiedBatchTxids === undefined ? 'verified' : { verifiedBatchTxids }
     }
     if ('admissionRecovery' in request) {
       const { verifyAdmissionRecovery } = await import('arkade-coinflip/dist/quicknet-check.js')

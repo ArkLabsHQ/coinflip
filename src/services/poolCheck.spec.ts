@@ -139,6 +139,32 @@ describe('pool verification worker', () => {
     expect(done).toHaveBeenCalledExactlyOnceWith('verified')
   })
 
+  it('accepts verified indexed aliases only for the matching rejection request', () => {
+    const rejectedBatch = { txid: 'c'.repeat(64), round: 45 }
+    const alias = 'b'.repeat(64)
+    const done = vi.fn()
+    checks.requestBatchRecoveryCheck(evidence, rejectedBatch, done)
+    const [worker] = CheckWorker.instances
+    expect(worker.latest.request).toEqual({ ...evidence, rejectedBatch })
+    const result = { verifiedBatchTxids: [alias, rejectedBatch.txid] }
+    worker.reply(result, worker.latest.id + 1)
+    expect(done).not.toHaveBeenCalled()
+    worker.reply(result)
+    expect(done).toHaveBeenCalledExactlyOnceWith('verified', result.verifiedBatchTxids)
+  })
+
+  it.each([
+    ['b'.repeat(64)],
+    ['c'.repeat(64), 'bad'],
+    ['c'.repeat(64), 'b'.repeat(64) + '\n'],
+    ['c'.repeat(64), 'c'.repeat(64)],
+  ])('rejects invalid or incomplete worker aliases %#', (...verifiedBatchTxids) => {
+    const done = vi.fn()
+    checks.requestBatchRecoveryCheck(evidence, { txid: 'c'.repeat(64), round: 45 }, done)
+    CheckWorker.instances[0].reply({ verifiedBatchTxids })
+    expect(done).toHaveBeenCalledExactlyOnceWith('unavailable')
+  })
+
   it('sends the observed rejection cutoff to the existing index worker', () => {
     const done = vi.fn()
     checks.requestCheckedAdmissionCheck(reactive(evidence), 1000, done)

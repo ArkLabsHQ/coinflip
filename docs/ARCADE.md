@@ -2,9 +2,11 @@
 
 Arcade vaults accept six games through one drand batch. The ticket fixes the game, selection, stake and payout destination before acceptance. A player can fund an order while the previous batch settles. The vault admits up to six orders, binds them to a future drand round and settles all six with the same verified signature.
 
-If a draw has passed and the batch is still funded, the table shows **Waiting for settlement**. After 12 seconds it pauses new wagers and reports **Settlement delayed**. Your browser keeps checking for the verified payment even while it helps settle the draw. You can leave the game with the ticket saved. The Games page checks confirmed tickets automatically while it is visible. You can play in Practice meanwhile. Only unaccepted orders can be refunded after 45 seconds. An accepted ticket keeps its original round through retries and renewal.
+Once Arkade confirms a ticket’s admission, the browser can show the result before the payout arrives. On evmnet it verifies the signature for the exact round and derives the roll from the committed ticket and its position in the batch. **Settling wager…** means the draw is verified and the wallet is still checking the payment. Only an indexed settlement can confirm a win. If proof retrieval fails, the browser waits for the receipt.
 
-If the operator rejects the draw signature scheme, the table pauses new wagers as soon as it receives that report. The keeper keeps trying the same round. A temporary delay getting a verified proof from Quicknet uses the usual 12-second threshold.
+If the batch is still funded 12 seconds after the draw, the table pauses new wagers and reports **Settlement delayed**. When the index has already recorded a spend, the browser keeps checking for its payout details without submitting another settlement. Your browser keeps checking for the verified payment even while it helps settle the draw. You can leave the game with the ticket saved. The Games page checks confirmed tickets automatically while it is visible. You can play in Practice meanwhile. Only unaccepted orders can be refunded after 45 seconds. An accepted ticket keeps its original round through retries and renewal.
+
+If the operator rejects the draw signature scheme, the table pauses new wagers as soon as it receives that report. The keeper keeps trying the same round. A temporary delay getting a verified proof from drand uses the usual 12-second threshold.
 
 After reopening the game, use **Copy wager ID** on the saved wager to keep a reference for receipt lookup. Keep this browser’s wallet and site data until settlement. The ID alone cannot resume an interrupted funding transaction.
 

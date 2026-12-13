@@ -28,7 +28,8 @@
       <div>
         <strong>Live {{ ticketGame ? games[ticketGame].label : 'wager' }}<template v-if="ticketStake"> · {{ formatAmount(ticketStake) }} sats</template></strong>
         <div class="ticket-status" role="status">
-          <template v-if="!ticket.result">{{ progress }} <RoundClock :started="ticket.started" /></template>
+          <template v-if="ticket.draw">{{ outcomeLabel(ticket.draw.code, ticket.draw.roll) }} · Settling wager</template>
+          <template v-else-if="!ticket.result">{{ progress }} <RoundClock :started="ticket.started" /></template>
           <template v-else-if="ticket.result.receipt">
             {{ outcomeLabel(ticket.result.receipt.code, ticket.result.receipt.roll) }} ·
             {{ ticket.result.receipt.payoutSats ? 'Won ' + formatAmount(ticket.result.receipt.payoutSats) + ' sats' : 'No payout' }}
@@ -49,9 +50,13 @@
               :aria-expanded="showDuel" @click="duelOpen = true">Challenge a friend</button>
           </div>
         </header>
-        <ArcadeStage :key="game" :game="game" :spinning="flipping" :waiting="!practice && waiting" :code="code" :roll="outcome?.roll" :won="outcome && outcome.payout > 0" />
+        <ArcadeStage :key="game" :game="game" :spinning="flipping && !pendingDraw" :waiting="!practice && waiting" :code="code" :roll="pendingDraw?.roll ?? outcome?.roll" :won="outcome && outcome.payout > 0" />
         <div class="casino-result" role="status" aria-live="polite" :data-practice-round="practice && drawingPractice ? practiceDraw?.round : undefined">
-          <template v-if="flipping">
+          <template v-if="pendingDraw">
+            <strong>{{ outcomeLabel(pendingDraw.code, pendingDraw.roll) }}</strong>
+            <span>Settling wager…</span>
+          </template>
+          <template v-else-if="flipping">
             <i class="draw-pulse" aria-hidden="true"></i>
             <strong v-if="practice && practiceDraw">Draw {{ formatAmount(practiceDraw.round) }}…</strong>
             <strong v-else>{{ progress || 'Checking result…' }}</strong>
@@ -346,10 +351,11 @@ function admissionLabel(details: BeaconAdmission) {
 const ticketGame = computed(() => {
   const active = ticket.value
   if (active?.result?.receipt) return iconOf(active.result.receipt)
+  if (active?.draw) return gameForBet(active.draw.code)
   if (active?.selection) return gameForBet(active.selection.code)
   return undefined
 })
-const ticketStake = computed(() => ticket.value?.result?.receipt?.stakeSats ?? ticket.value?.selection?.stake)
+const ticketStake = computed(() => ticket.value?.result?.receipt?.stakeSats ?? ticket.value?.draw?.stakeSats ?? ticket.value?.selection?.stake)
 const faces = [{ id: 'heads', label: 'Heads' }, { id: 'tails', label: 'Tails' }] as const
 function gameFromQuery(value: unknown): ArcadeGame {
   return typeof value === 'string' && menu.includes(value as ArcadeGame) ? value as ArcadeGame : 'slots'
@@ -498,6 +504,10 @@ const capacityNotice = computed<{ message: string; wins?: number; poolLink?: boo
   return { message: cap >= minimumStake ? 'The pool can cover up to ' + formatAmount(cap) + ' sats at these odds.'
     : 'No live stake fits the current pool limits at these odds.' }
 })
+const pendingDraw = computed(() => {
+  const draw = ticket.value?.draw
+  return !practice.value && running.value && draw?.code === code.value ? draw : undefined
+})
 const outcome = computed(() => {
   if (flipping.value) return undefined
   if (practice.value) return practiceResult.value
@@ -545,7 +555,7 @@ function viewTicket() {
   if (!active) return
   practice.value = false
   const receipt = active.result?.receipt
-  const pick = receipt?.code ?? active.selection?.code
+  const pick = receipt?.code ?? active.draw?.code ?? active.selection?.code
   if (pick !== undefined && ticketStake.value !== undefined) restoreWager(pick, ticketStake.value)
   if (active.result) {
     actionError.value = active.result.error

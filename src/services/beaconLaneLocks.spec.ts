@@ -104,6 +104,66 @@ it('shows saved wagers before public reads, bounds stalled reads and ignores lat
   } finally { vi.useRealTimers() }
 })
 
+// Captured from the first evmnet activation on MutinyNet. The order fixes roll 0 in slot 0.
+const drawRound = 23225211
+const signature = '02b338055e58aa37fb4e36798dde01c2d662e711f9461b64c6d83384b377ad1d1ef32a8d559294e0983b0d9a0a7f912aa3d5c970d41310c7010f14a1ba4639e4'
+const ticketHex = '4d3f020effb61cf7f8eedbdddb9c04df5bece03e19974c30d6624e771b3435f9f401000000c70b1f6b007805d34ddd326157958eec3fc817b601'
+
+it.each(['verified', 'wrong round', 'different stake'])('previews only the indexed ticket with a valid evmnet proof (%s)', async mode => {
+  const descriptor = { ...first.descriptor, minHouseEdgeBps: 100, beacon: { ...first.descriptor.beacon, drand: 'evmnet' } }
+  const raw = JSON.stringify({ descriptor, stage: first.stage })
+  localStorage.setItem(main, raw)
+  vi.spyOn(Date, 'now').mockReturnValue(1797196706000)
+  const orderTxid = first.stage.arkTxid
+  const admission = { orderTxid, drand: 'evmnet', round: drawRound, slot: 0, code: 0, stakeSats: mode === 'different stake' ? 501 : 500 }
+  vi.stubGlobal('fetch', async () => Response.json({ round: mode === 'wrong round' ? drawRound + 1 : drawRound, signature }))
+  const report = vi.fn()
+  api.recoverBeaconReceipt.mockImplementationOnce(async (_client, _descriptor, _order, notify) => {
+    notify({ phase: 'admitted', round: drawRound, admission, ticketHex })
+  }).mockImplementationOnce(async () => {
+    expect(localStorage.getItem(main)).toBe(raw)
+    expect(readWagerHistory(main)).toEqual([])
+    return { orderTxid, drand: 'evmnet' }
+  })
+  await resumeTable(tab(), report, orderTxid)
+  const draws = report.mock.calls.flatMap(([, draw]) => draw ? [draw] : [])
+  expect(draws).toEqual(mode === 'verified'
+    ? [{ code: 0, roll: 0, orderTxid, round: drawRound, stakeSats: 500, payoutSats: 990 }] : [])
+  expect(localStorage.getItem(main)).toBeNull()
+})
+
+it('stays on an indexed spend while its payout is publishing and never attempts a second settlement', async () => {
+  localStorage.setItem(main, JSON.stringify(first))
+  const report = vi.fn(), orderTxid = first.stage.arkTxid
+  const now = vi.spyOn(Date, 'now').mockReturnValue(1800000000000)
+  api.recoverBeaconReceipt.mockImplementationOnce(async (_client, _descriptor, _order, notify) => {
+    now.mockReturnValue(1800000005000)
+    notify({ phase: 'admitted', round: 34757129 })
+    notify({ phase: 'verifying', round: 34757129 })
+  }).mockImplementationOnce(async () => ({ orderTxid }))
+  expect(await resumeTable(tab(), report, orderTxid)).toEqual({ orderTxid })
+  expect(report.mock.calls).toEqual([['Joining a batch…'], ['Verifying payout…']])
+  expect(api.recoverBeaconReceipt).toHaveBeenCalledTimes(2)
+  expect(api.submitPoolWalletStage).not.toHaveBeenCalled()
+  expect(arkade.Arkade.connect).toHaveBeenCalledTimes(1)
+})
+
+it('bounds a persistent indexing gap and retains the original funded ticket', async () => {
+  const raw = JSON.stringify(first)
+  localStorage.setItem(main, raw)
+  const now = vi.spyOn(Date, 'now').mockReturnValue(1800000000000)
+  api.recoverBeaconReceipt.mockImplementationOnce(async (_client, _descriptor, _order, notify) => {
+    notify({ phase: 'verifying', round: 34757129 })
+  }).mockImplementationOnce(async (_client, _descriptor, _order, notify) => {
+    now.mockReturnValue(1800000008001)
+    notify({ phase: 'verifying', round: 34757129 })
+  })
+  await expect(resumeTable(tab(), progress, first.stage.arkTxid)).rejects.toThrow('Settlement is delayed')
+  expect(localStorage.getItem(main)).toBe(raw)
+  expect(api.recoverBeaconReceipt).toHaveBeenCalledTimes(2)
+  expect(api.submitPoolWalletStage).not.toHaveBeenCalled()
+})
+
 function installLocks() {
   const active = new Set<string>()
   vi.stubGlobal('navigator', { locks: { request: async (name: string, _opts: LockOptions, run: LockGrantedCallback<unknown>) => {

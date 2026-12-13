@@ -1,5 +1,5 @@
 import { computed, ref, shallowRef, watch } from 'vue'
-import type { BeaconAdmission, FlipReceipt } from '@/services/beaconTable'
+import type { BeaconAdmission, FlipReceipt, VerifiedDraw } from '@/services/beaconTable'
 import { walletTable } from '@/store/modules/ark/walletRuntime'
 import type { useBeaconTable } from './useBeaconTable'
 
@@ -8,6 +8,7 @@ type Ticket = {
   owner: string | null
   started: number
   selection?: Selection
+  draw?: VerifiedDraw
   result?: { receipt?: FlipReceipt; error: string }
 }
 
@@ -90,16 +91,27 @@ export function useArcadeTicket(table: ReturnType<typeof useBeaconTable>) {
     if (pending.value || !wallet.value || running.value) return
     const savedOrder = table.status.value?.pending
     if (!selection && !savedOrder) return
-    const active: Ticket = { owner: owner.value, started: performance.now(), selection }
+    const connectedWallet = wallet.value
+    let active: Ticket = { owner: owner.value, started: performance.now(), selection }
     current.value = active
-    const report = (text: string) => { progress.value = text }
+    const report = (text: string, draw?: VerifiedDraw) => {
+      if (current.value !== active || owner.value !== active.owner || wallet.value !== connectedWallet) return
+      progress.value = text
+      const matches = draw && (selection
+        ? draw.code === selection.code && draw.stakeSats === selection.stake
+        : draw.orderTxid === savedOrder)
+      if (matches && !active.draw) {
+        active = { ...active, draw }
+        current.value = active
+      }
+    }
     const receipt = await perform((connected, { playTable, resumeTable }) => {
       if (!selection) return resumeTable(connected, report, savedOrder!)
       const { code, stake } = selection
       return playTable(connected, stake, code === 0 ? 'heads' : code === 1 ? 'tails' : code, report)
     }, selection ? 'Preparing wager…' : 'Recovering wager…')
     if (receipt) storeReceipt(receipt, active.owner)
-    if (current.value === active) current.value = { ...active, result: { receipt, error: actionError.value } }
+    if (current.value === active) current.value = { ...active, draw: undefined, result: { receipt, error: actionError.value } }
   }
 
   function dismiss() {

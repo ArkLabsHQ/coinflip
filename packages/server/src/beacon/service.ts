@@ -245,7 +245,12 @@ export class BeaconService {
     if (!descriptor) return { status: 'unconfigured', descriptor: null, snapshot: null, recent: [] }
     const recent = await this.receipts.recent()
     try {
-      const snapshot = await this.reader.read(descriptor)
+      let snapshot = await this.reader.read(descriptor)
+      if (!snapshot) {
+        // The spend can reach the index before the replacement control output.
+        await new Promise<void>(resolve => setTimeout(resolve, 250))
+        snapshot = await this.reader.read(descriptor)
+      }
       if (snapshot) {
         const admissionPause = await this.admissionPause(descriptor)
         // A new observation, including an unclassified error, supersedes any saved issue.

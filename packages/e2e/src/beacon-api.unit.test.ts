@@ -151,6 +151,28 @@ describe('Beacon server lifecycle', () => {
     } finally { jest.useRealTimers() }
   })
 
+  it('serves the replacement head when the control output is briefly absent from the index', async () => {
+    await pool.beginBootstrap(setup)
+    await pool.finishBootstrap(descriptor)
+    const replacement = { ...snapshot, outpoint: { ...snapshot.outpoint, txid: '13'.repeat(32) }, navSats: '101000' }
+    adapter.read.mockResolvedValueOnce(undefined).mockResolvedValueOnce(replacement)
+
+    await request(publicApi).get('/api/beacon').expect(200).expect(({ body }) => {
+      expect(body).toMatchObject({ status: 'ready', snapshot: replacement })
+    })
+    expect(adapter.read).toHaveBeenCalledTimes(2)
+  })
+
+  it('reports an unavailable vault if its control output is still absent after one retry', async () => {
+    await pool.beginBootstrap(setup)
+    await pool.finishBootstrap(descriptor)
+    expect(await beacon.state()).toMatchObject({ status: 'ready', snapshot })
+    adapter.read.mockClear().mockResolvedValue(undefined)
+
+    expect(await beacon.state(true)).toMatchObject({ status: 'unavailable', snapshot: null })
+    expect(adapter.read).toHaveBeenCalledTimes(2)
+  })
+
   it('retries stalled history reads without allowing the old read to replace the current report', async () => {
     await pool.beginBootstrap(setup)
     await pool.finishBootstrap(descriptor)
@@ -1000,7 +1022,7 @@ describe('Beacon server lifecycle', () => {
     expect(await beacon.state(true)).toMatchObject({ admissionPause: pause, rejectedBatch: failed })
     beacon.stop()
     serve()
-    adapter.read.mockResolvedValueOnce(undefined)
+    adapter.read.mockResolvedValue(undefined)
     expect(await beacon.state(true)).toMatchObject({ status: 'unavailable', admissionPause: pause, rejectedBatch: failed })
     adapter.read.mockResolvedValue({ ...snapshot, readyForOperations: true })
     const recover = jest.mocked(recoverIndexedBeaconBatch)

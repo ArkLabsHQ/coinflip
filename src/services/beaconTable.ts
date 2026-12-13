@@ -1,12 +1,13 @@
 import { arkade, type Wallet } from '@arkade-os/sdk'
 import { ownedPayoutScripts } from './payoutScripts'
 import { hex } from '@scure/base'
+import { waitForEvmnetRound } from '@arkade-os/spellbook/evmnet'
 import { isRecoveryOnlyVault } from 'arkade-coinflip'
 import { timeOfBeaconRound } from 'arkade-coinflip/beacon-market'
 import type { DrandChain } from './drandChain'
 import { TimeoutError, withTimeout } from '@/utils/withTimeout'
 import {
-  beaconOrderContract, createBeaconReceiptReader, executeBeaconStep, MAX_BEACON_FUNDING_INPUTS, recoverBeaconReceipt, refundExpiredBeaconOrder, settlementDelayed, stageBeaconOrder, verifyFlipReceipt,
+  beaconOrderContract, createBeaconReceiptReader, drawFlip, executeBeaconStep, MAX_BEACON_FUNDING_INPUTS, recoverBeaconReceipt, refundExpiredBeaconOrder, settlementDelayed, stageBeaconOrder, verifyFlipReceipt,
   type BeaconAdmission, type BeaconReceiptEvidence, type BeaconSettlementAttempt, type FlipReceipt, type Side,
 } from 'arkade-coinflip/beacon-vault'
 import {
@@ -26,6 +27,8 @@ import { acceptsDeployment } from './mutinynet'
 import { publicState, projectTable, readGuestTable, unavailable, type PublicState, type TableStatus } from './beaconMarket'
 
 export type { BeaconAdmission, FlipReceipt }
+export type VerifiedDraw = Pick<FlipReceipt, 'code' | 'roll' | 'round' | 'stakeSats' | 'orderTxid' | 'payoutSats'>
+type WagerProgress = (text: string, draw?: VerifiedDraw) => void
 export type { TableStatus } from './beaconMarket'
 interface SavedOrder { descriptor: PoolGameDescriptor; stage: PoolBootstrapStage }
 const RECEIPT_READ_TIMEOUT_MS = 8_000
@@ -264,7 +267,7 @@ function verifySavedVault(wallet: Wallet, client: arkade.Arkade, descriptor: Poo
 }
 
 async function observeFunded(wallet: Wallet, client: arkade.Arkade, key: string, descriptor: PoolGameDescriptor,
-  orderTxid: string, progress: (text: string) => void) {
+  orderTxid: string, progress: WagerProgress) {
   const raw = localStorage.getItem(key)
   const order = saved(key, raw)
   if (!raw || order?.stage.confirmed !== true || order.stage.arkTxid !== orderTxid ||
@@ -310,8 +313,17 @@ async function assistUnadmitted(wallet: Wallet, descriptor: PoolGameDescriptor, 
   })
 }
 
+// A confirmed admission fixes the ticket, slot and round. Only the indexed receipt can confirm payment.
+async function previewDraw(admission: BeaconAdmission, ticketHex: string, edgeBps: number, signal: AbortSignal) {
+  const { round, slot, orderTxid } = admission
+  const proof = await waitForEvmnetRound(round, { signal, timeoutMs: 6000 })
+  const { code, roll, stakeSats, payoutSats } = drawFlip(hex.decode(proof.signature), hex.decode(ticketHex), slot, edgeBps, 'evmnet')
+  if (proof.round !== round || code !== admission.code || stakeSats !== admission.stakeSats) return
+  return { code, roll, round, stakeSats, orderTxid, payoutSats }
+}
+
 async function observeOrder(wallet: Wallet, client: arkade.Arkade, key: string, order: SavedOrder, raw: string,
-  progress: (text: string) => void, signal: AbortSignal) {
+  progress: WagerProgress, signal: AbortSignal) {
   const { descriptor, stage } = order
   const { drand } = descriptor.beacon
   const start = Date.now()
@@ -319,6 +331,8 @@ async function observeOrder(wallet: Wallet, client: arkade.Arkade, key: string, 
   const admitted = new AbortController()
   const unadmitted = AbortSignal.any([signal, admitted.signal])
   let lastAttempt = start
+  let verifyingUntil = 0
+  let previewing = false
   let round: number | undefined, assistedRound: number | undefined
   let rejected: BeaconSettlementAttempt | undefined
   progress('Joining a batch…')
@@ -330,7 +344,26 @@ async function observeOrder(wallet: Wallet, client: arkade.Arkade, key: string, 
       round = event.round
       admitted.abort()
       headTxid = event.headTxid
-      progress(event.phase === 'verifying' ? 'Verifying payout…' : drawProgress(event.round, Date.now(), drand))
+      if (event.phase === 'verifying') {
+        if (!verifyingUntil) {
+          verifyingUntil = Date.now() + RECEIPT_READ_TIMEOUT_MS
+          progress('Verifying payout…')
+        }
+        return
+      }
+      // A settled read also reports its round before the verification phase.
+      if (verifyingUntil) return
+      const { admission, ticketHex } = event
+      if (admission || Date.now() < timeOfBeaconRound(round, drand) * 1000) progress(drawProgress(round, Date.now(), drand))
+      if (admission && !previewing && drand === 'evmnet' && admission.drand === drand && admission.orderTxid === stage.arkTxid &&
+          admission.round === round && ticketHex) {
+        previewing = true
+        void previewDraw(admission, ticketHex, descriptor.minHouseEdgeBps, signal).then(draw => {
+          if (draw && !signal.aborted && round === draw.round && localStorage.getItem(key) === raw) {
+            progress('Confirming settlement…', draw)
+          }
+        }).catch(() => { /* Keep following the indexed receipt if a relay is unavailable. */ })
+      }
     }, Math.min(RECEIPT_READ_TIMEOUT_MS, deadline - Date.now())).catch(error => {
       if (error instanceof TimeoutError) {
         throw new Error('The Arkade index is taking too long. Your wager is saved. Check again without paying twice.')
@@ -344,6 +377,14 @@ async function observeOrder(wallet: Wallet, client: arkade.Arkade, key: string, 
       if (localStorage.getItem(key) !== raw) throw new Error('The saved wager changed. Check the original receipt before continuing.')
       completeWager(key, order)
       return receipt === 'refunded' ? undefined : receipt
+    }
+    // The operator can index the spend before it publishes the settlement and checkpoints.
+    // Wait for that same spend without sending another settlement or resetting the deadline.
+    if (verifyingUntil) {
+      const remaining = Math.min(deadline, verifyingUntil) - Date.now()
+      if (remaining <= 0) break
+      await new Promise(resolve => setTimeout(resolve, Math.min(350, remaining)))
+      continue
     }
     if (failure && failure.round === round && failure.txid === headTxid && failure.vout === 0) {
       throw new Error('The operator could not verify the draw signature. Your wager is saved and will be checked automatically.')
@@ -373,7 +414,7 @@ async function observeOrder(wallet: Wallet, client: arkade.Arkade, key: string, 
     ? 'Your order is saved. Resume to check the indexed outcome or return the unfilled stake.'
     : 'Your ticket is in the draw. Settlement is delayed. Resume this wager to check again without paying twice.')
 }
-export async function playTable(wallet: Wallet, stake: number, side: Side | number, progress: (text: string) => void): Promise<FlipReceipt> {
+export async function playTable(wallet: Wallet, stake: number, side: Side | number, progress: WagerProgress): Promise<FlipReceipt> {
   const key = await orderKey(wallet)
   return exclusive(journalLock(key), async () => {
     if (saved(key)) throw new Error('Resume your previous wager first.')
@@ -421,7 +462,7 @@ async function connectSaved(wallet: Wallet) {
   }
 }
 
-export async function resumeTable(wallet: Wallet, progress: (text: string) => void, expectedOrder: string) {
+export async function resumeTable(wallet: Wallet, progress: WagerProgress, expectedOrder: string) {
   const key = await orderKey(wallet)
   return exclusive(journalLock(key), async () => {
     const raw = localStorage.getItem(key), order = saved(key, raw)

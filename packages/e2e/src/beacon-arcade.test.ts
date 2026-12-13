@@ -204,7 +204,7 @@ it('settles six arcade games, isolates a stalled batch and recovers its original
       })
       expect(calls).toHaveLength(1)
       expect(calls[0][0]).toMatchObject({
-        phase: 'admitted', round: acceptedRound, headTxid: accepted.txid,
+        phase: 'admitted', round: acceptedRound, headTxid: accepted.txid, ticketHex: hex.encode(selected[slot].ticket),
         admission: { orderTxid, round: acceptedRound, stakeSats, code, slot },
       })
       expect(calls[0][0]).not.toHaveProperty('receipt')

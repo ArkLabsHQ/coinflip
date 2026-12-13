@@ -228,7 +228,7 @@ it('skips a rejected refund during guarded recovery, then settles the eligible b
     expect(milestones).toEqual([])
     expect(await recoverBeaconReceipt(player, descriptor, oldest, event => milestones.push(event))).toBeUndefined()
     expect(milestones).toEqual([{ phase: 'admitted', round: admitted.state.batch!.round, headTxid: admitted.coin.txid,
-      admission: { orderTxid: oldest, round: admitted.state.batch!.round, code: 0, stakeSats: 1000, slot: 0 } }])
+      ticketHex: hex.encode(coins[0].ticket), admission: { orderTxid: oldest, round: admitted.state.batch!.round, code: 0, stakeSats: 1000, slot: 0 } }])
     await sleep(Math.max(0, timeOfRound(admitted.state.batch!.round) * 1000 - Date.now() + 1400))
 
     const settlementRecovery = new BeaconOrderRetries()

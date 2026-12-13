@@ -447,7 +447,7 @@ async function replaySettledBatch(client: Client, descriptor: PoolGameDescriptor
 
 export type BeaconAdmission = Pick<FlipReceipt, 'orderTxid' | 'round' | 'slot' | 'stakeSats' | 'code' | 'drand'>
 /** Admission identifies the funded order. Only a settled receipt proves an outcome. */
-export type BeaconReceiptProgress = { phase: 'admitted' | 'verifying'; round: number; drand?: BeaconDrand; admission?: BeaconAdmission; headTxid?: string }
+export type BeaconReceiptProgress = { phase: 'admitted' | 'verifying'; round: number; drand?: BeaconDrand; admission?: BeaconAdmission; headTxid?: string; ticketHex?: string }
 
 /** One proof read. Renewal changes the current head, never the original admission time. */
 export type BeaconReceiptEvidence = BeaconAdmission & ReturnType<typeof quicknetOrderTiming> & {
@@ -575,7 +575,7 @@ async function indexedReceipt(client: Client, resolve: ReceiptVault, orderTxid: 
     if (!checkpoints.every((tx): tx is Transaction => !!tx)) return undefined
     const details = identify(checkpoints)
     observe?.(evidence(details))
-    report?.({ phase: 'admitted', round: batch.round, ...chain, headTxid: head.coin.txid, admission: details })
+    report?.({ phase: 'admitted', round: batch.round, ...chain, headTxid: head.coin.txid, admission: details, ticketHex: hex.encode(ticket) })
     return undefined
   }
   report?.({ phase: 'admitted', round: batch.round, ...chain })

@@ -670,6 +670,42 @@ describe('Beacon casino', () => {
     await vi.waitFor(() => expect(table.text()).toContain('Wager ticket'))
   })
 
+  it('reveals an indexed live draw while keeping the wager locked until settlement', async () => {
+    const settlement = Promise.withResolvers<unknown>()
+    const draw = { orderTxid: 'a'.repeat(64), round: 45, stakeSats: 500, code: 0, roll: 24, payoutSats: 990 }
+    let report!: (text: string, preview?: typeof draw) => void
+    api.playTable.mockImplementation((_wallet, _stake, _code, progress) => {
+      report = progress
+      return settlement.promise
+    })
+    const table = await mount(BeaconTableView, true, '/?game=coin')
+    await table.submit('Live')
+    await table.submit('Place wager')
+    const stage = table.view.querySelector('.arcade-stage')!
+    const result = () => table.view.querySelector('.casino-result')?.textContent
+    try {
+      expect(stage.classList.contains('is-drawing')).toBe(true)
+      report('Waiting for draw…', { ...draw, code: 1 })
+      await nextTick()
+      expect(stage.classList.contains('is-drawing')).toBe(true)
+      report('Draw verified', draw)
+      report('Verifying payout…')
+      await nextTick()
+      expect(stage.classList.contains('is-drawing')).toBe(false)
+      expect(stage.classList.contains('is-won')).toBe(false)
+      expect(result()).toContain('Heads')
+      expect(result()).toContain('Settling wager')
+      expect(result()).not.toContain('Won')
+      expect(table.button('Live · 500 sats')?.disabled).toBe(true)
+    } finally {
+      settlement.resolve({
+        ...draw, side: 'heads', result: 'heads', txid: 'settlement',
+        signature: 'signature', randomness: 'randomness', slot: 0, ticketHex: 'ticket', edgeBps: 100,
+      })
+    }
+    await vi.waitFor(() => expect(result()).toContain('Won 990 sats'))
+  })
+
   it('uses combined wallet outputs for a wager and keeps dust change out of the stake', async () => {
     api.readTable.mockResolvedValue({ ...arcade, funding: { fresh: [700, 700], renewable: [] } })
     const table = await mount(BeaconTableView)

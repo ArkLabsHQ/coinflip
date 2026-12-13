@@ -19,6 +19,10 @@ try {
   const state = { status: 'unconfigured' }
   const refundedOutpoint = 'bb'.repeat(32) + ':0'
   const checkedOutpoint = 'cc'.repeat(32) + ':0'
+  const proofRejection = {
+    kind: 'unsupported-proof', candidateTxid: 'ee'.repeat(32), position: 229,
+    observedAt: Date.now(), rayId: '0123456789abcdef',
+  }
   let quicknet = { status: 'ready', address: 'quicknet-address', round: 34757129, amount: 1000, revision: '1'.repeat(64) }
   function reportQuicknet(status, revision, fields = {}) {
     quicknet = { status, address: quicknet.address, round: quicknet.round, amount: quicknet.amount, revision: revision.repeat(64), ...fields }
@@ -38,11 +42,9 @@ try {
         quicknetCalls.push(body)
         if (body.revision !== quicknet.revision) return route.fulfill({ status: 409, json: { error: 'Check state changed' } })
         if (body.action === 'run' && quicknet.status === 'ready') {
-          reportQuicknet('funded', '2', { outpoint: refundedOutpoint, issue: 'Signer rejected the Quicknet proof.' })
-          return route.fulfill({ status: 409, json: { error: quicknet.issue } })
-        }
-        if (body.action === 'retry' && quicknet.status === 'funded') {
-          reportQuicknet('funded', '3', { outpoint: refundedOutpoint, issue: 'Signer rejected the Quicknet proof.' })
+          reportQuicknet('funded', '2', { outpoint: refundedOutpoint, rejection: proofRejection })
+        } else if (body.action === 'retry' && quicknet.status === 'funded') {
+          reportQuicknet('funded', '3', { outpoint: refundedOutpoint, rejection: proofRejection })
         } else if (body.action === 'refund' && quicknet.status === 'funded') {
           reportQuicknet('refunded', '4', { outpoint: refundedOutpoint })
         } else if (body.action === 'run' && quicknet.status === 'refunded') {
@@ -152,18 +154,33 @@ try {
   assert.deepEqual(quicknetCalls, [])
   await runCheck.click()
   const approvedRun = checkDialog.getByRole('button', { name: 'Send 1,000 sats for check' })
-  assert.equal((await actionResult(approvedRun, 'run')).status(), 409)
+  assert((await actionResult(approvedRun, 'run')).ok())
   await retryCheck.waitFor()
   await refundCheck.waitFor()
   await checkStatus.getByText('Check funded.', { exact: false }).waitFor()
-  await checkPanel.getByText('Signer rejected the Quicknet proof.', { exact: false }).waitFor()
+  const rejectionMessage = checkPanel.getByText('The operator rejected the Quicknet signature scheme.', { exact: false })
+  await rejectionMessage.waitFor()
+  assert.match(await rejectionMessage.innerText(), /same 1,000 sats remain/)
+  await page.locator('#quicknet-receipt summary').click()
+  assert.equal(await page.locator('#quicknet-candidate').innerText(), proofRejection.candidateTxid)
+  assert.match(await page.locator('#quicknet-rejection-detail').innerText(), /OP_CHECKSIGFROMSTACK at byte 229/)
+  assert.match(await page.locator('#quicknet-ray').innerText(), new RegExp(proofRejection.rayId))
   assert.equal(await review.isEnabled(), false)
   await refresh()
   await retryCheck.waitFor()
   assert.equal(quicknetCalls.length, 1)
   await refreshQuicknet()
   assert.equal(quicknetCalls.length, 1)
+  await rejectionMessage.waitFor()
+  reportQuicknet('funded', '2', {
+    outpoint: refundedOutpoint, issue: 'raw provider error should stay hidden',
+    rejection: { ...proofRejection, candidateTxid: '<invalid>' },
+  })
+  await refreshQuicknet()
+  await rejectionMessage.waitFor({ state: 'hidden' })
+  assert.equal(await checkPanel.getByText('raw provider error should stay hidden').count(), 0)
   assert((await actionResult(retryCheck, 'retry')).ok())
+  await rejectionMessage.waitFor()
   await refundCheck.click()
   await refundDialog.waitFor()
   assert.equal(quicknetCalls.length, 2)

@@ -161,6 +161,12 @@
             <code id="quicknet-funding"></code>
             <p class="muted" id="quicknet-return-label">Return transaction</p>
             <code id="quicknet-return"></code>
+            <div id="quicknet-rejection" hidden>
+              <p class="muted">Rejected proof transaction</p>
+              <code id="quicknet-candidate"></code>
+              <p class="muted" id="quicknet-rejection-detail"></p>
+              <code id="quicknet-ray" hidden></code>
+            </div>
           </details>
           <details id="quicknet-advanced">
             <summary>Use an existing check</summary>
@@ -339,21 +345,40 @@
     } else if (status === 'funded' || status === 'funding') {
       detail = 'Retry uses the original funding transaction. It will not start a second check.'
     }
+    const rejection = quicknet?.rejection
+    if (rejection) detail = 'The operator rejected the Quicknet signature scheme. The same 1,000 sats remain in the check. Retry or refund them.'
     set('quicknet-detail', quicknetError || quicknet?.issue || detail)
     byId('quicknet-receipt').hidden = !checkedOutpoint(quicknet?.outpoint)
     set('quicknet-funding', quicknet?.outpoint)
     byId('quicknet-return-label').hidden = byId('quicknet-return').hidden = !quicknet?.txid
     set('quicknet-return', quicknet?.txid)
+    byId('quicknet-rejection').hidden = !rejection
+    set('quicknet-candidate', rejection?.candidateTxid)
+    set('quicknet-rejection-detail', rejection ?
+      'OP_CHECKSIGFROMSTACK at byte ' + rejection.position + ' · ' + new Date(rejection.observedAt).toISOString() : '')
+    byId('quicknet-ray').hidden = !rejection?.rayId
+    set('quicknet-ray', rejection?.rayId ? 'Cloudflare Ray ID ' + rejection.rayId : '')
   }
 
   function readCheck(observed) {
     if (!checkMessages.has(observed.status) || observed.amount !== 1000 || typeof observed.revision !== 'string') {
       throw new Error('The server returned an invalid Quicknet status.')
     }
-    if (observed.status === 'funded' && observed.outpoint === quicknet?.outpoint && !observed.issue && quicknet?.issue) {
-      observed.issue = quicknet.issue
-    }
-    quicknet = observed
+    const funded = observed.status === 'funded' && checkedOutpoint(observed.outpoint)
+    const { kind, candidateTxid, position, observedAt, rayId } = observed.rejection ?? {}
+    const rejection = funded && kind === 'unsupported-proof' && isTraceHash(candidateTxid) &&
+      Number.isSafeInteger(position) && position >= 0 && position < 100_000_000 &&
+      Number.isSafeInteger(observedAt) && observedAt > 0 && observedAt <= Date.now() + 30_000
+      ? { candidateTxid, position, observedAt,
+        rayId: typeof rayId === 'string' && /^[a-f0-9]{16}$/.test(rayId) ? rayId : undefined }
+      : undefined
+    const knownIssues = [
+      'Refund not confirmed. Refresh to check the original output.',
+      'The operator did not confirm the proof. Retry this check or refund the same 1,000 sats.',
+    ]
+    const issue = funded && (knownIssues.includes(observed.issue) ? observed.issue
+      : observed.outpoint === quicknet?.outpoint ? quicknet.issue : undefined)
+    quicknet = { ...observed, rejection, issue: rejection && issue !== knownIssues[0] ? undefined : issue }
     quicknetError = undefined
   }
 

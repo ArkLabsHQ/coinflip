@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import request from 'supertest'
 import { assertRecentQuicknetCheck, quicknetCheck } from 'arkade-coinflip/dist/quicknet-check'
+import { QUICKNET } from '@arkade-os/spellbook/quicknet'
 import { BEACON_SCHEMA } from 'arkade-coinflip-server'
 import { KeeperFinalizer } from 'arkade-coinflip-server/dist/beacon/finalizer.js'
 import { SQLiteFinalizations } from 'arkade-coinflip-server/dist/beacon/finalization-store.js'
@@ -61,16 +62,29 @@ it.each(['normal', 'rejected proof', 'lost funding confirmation'] as const)(
       const submit = provider.submitTx.bind(provider)
       const fundingAttempts: string[] = []
       const proofAttempts: string[] = []
+      const proofSubmissions: string[] = []
+      const proofPositions: number[] = []
       const submitted = jest.spyOn(provider, 'submitTx').mockImplementation(async (psbt, checkpoints) => {
         const tx = Transaction.fromPSBT(base64.decode(psbt))
         const outputs = Array.from({ length: tx.outputsLength }, (_, index) => tx.getOutput(index))
         if (outputs.some(out => out.amount === BigInt(check.amount) && out.script && hex.encode(out.script) === checkScript)) {
           fundingAttempts.push(tx.id)
         }
-        if (outputs.some(out => out.script && Extension.isExtension(out.script)) && Extension.fromTx(tx).getPacketByType(45)) {
+        const extension = outputs.some(out => out.script && Extension.isExtension(out.script)) && Extension.fromTx(tx)
+        if (extension && extension.getPacketByType(45)) {
           proofAttempts.push(tx.id)
-          if (mode === 'rejected proof' && proofAttempts.length === 1) {
-            throw new ArkError(1, 'unsupported pubkey scheme', 'INVALID_ARK_PSBT', { tx: psbt })
+          if (mode === 'rejected proof') {
+            const script = extension.getEmulatorPacket()!.entries[0].script
+            const operation = '4c6113' + QUICKNET.publicKey + '7c58d7d9a852797b7b7ccc'
+            const start = hex.encode(script).indexOf(operation)
+            const position = start < 0 ? -1 : (start + operation.length) / 2 - 1
+            proofPositions.push(position)
+            proofSubmissions.push(psbt)
+            const reportedPosition = proofAttempts.length === 2 ? position - 1 : position
+            const echo = proofAttempts.length === 3 ? checkpoints[0] : psbt
+            throw new ArkError(1,
+              `input 0: failed to execute arkade script: script=1 opcode=OP_CHECKSIGFROMSTACK position=${reportedPosition}: unsupported pubkey scheme`,
+              'INVALID_ARK_PSBT', { tx: echo })
           }
         }
         return submit(psbt, checkpoints)
@@ -92,8 +106,20 @@ it.each(['normal', 'rejected proof', 'lost funding confirmation'] as const)(
       expect(finalized).not.toHaveBeenCalled()
 
       const run = { action: 'run', revision: ready.revision }
-      await api.post(endpoint).send(run).expect(mode === 'lost funding confirmation' ? 503 : 200)
+      const started = Date.now()
+      const runResponse = await api.post(endpoint).send(run).expect(mode === 'lost funding confirmation' ? 503 : 200)
       expect(fundingAttempts).toHaveLength(1)
+      if (mode === 'rejected proof') {
+        expect(proofPositions).toEqual([229])
+        expect(runResponse.body.rejection).toEqual({
+          kind: 'unsupported-proof', candidateTxid: proofAttempts[0], position: 229, observedAt: expect.any(Number),
+        })
+        expect(Number.isSafeInteger(runResponse.body.rejection.observedAt)).toBe(true)
+        expect(runResponse.body.rejection.observedAt).toBeGreaterThanOrEqual(started)
+        expect(runResponse.body.rejection.observedAt).toBeLessThanOrEqual(Date.now())
+        expect(runResponse.text).not.toContain(proofSubmissions[0])
+        expect(runResponse.text).not.toContain('INVALID_ARK_PSBT')
+      }
       invalid((await api.post(endpoint).send(run)).status)
       expect(fundingAttempts).toHaveLength(1)
 
@@ -116,8 +142,20 @@ it.each(['normal', 'rejected proof', 'lost funding confirmation'] as const)(
       if (mode === 'rejected proof') {
         expect(resumed.status).toBe('funded')
         expect(proofAttempts).toHaveLength(1)
+        expect(resumed.rejection).toEqual(runResponse.body.rejection)
         await expect(assertRecentQuicknetCheck(client, resumed.outpoint)).rejects.toThrow('indexed Quicknet proof spend')
-        await api.post(endpoint).send({ action: 'refund', revision: resumed.revision }).expect(200)
+        let current = resumed
+        for (const attempt of [2, 3]) {
+          const retried = await api.post(endpoint).send({ action: 'retry', revision: current.revision }).expect(200)
+          expect(proofAttempts).toHaveLength(attempt)
+          expect(retried.body).toMatchObject({ status: 'funded', outpoint: resumed.outpoint })
+          expect(retried.body.rejection).toBeUndefined()
+          expect(retried.text).not.toContain(proofSubmissions[attempt - 1])
+          expect(retried.text).not.toContain('INVALID_ARK_PSBT')
+          current = await read()
+          expect(current.rejection).toBeUndefined()
+        }
+        await api.post(endpoint).send({ action: 'refund', revision: current.revision }).expect(200)
         expected = 'refunded'
       } else if (mode === 'lost funding confirmation') {
         expect(lost).toBe(true)
@@ -131,6 +169,7 @@ it.each(['normal', 'rejected proof', 'lost funding confirmation'] as const)(
       })
       expect(result.outpoint).toBe(resumed.outpoint)
       expect(result.txid).toMatch(/^[a-f0-9]{64}$/)
+      expect(result.rejection).toBeUndefined()
       const returned = await waitForIndexedResult('Quicknet return output', async () => {
         const { vtxos } = await indexer.getVtxos({ outpoints: [{ txid: result.txid, vout: 0 }], spendableOnly: false })
         return vtxos[0]
@@ -141,7 +180,7 @@ it.each(['normal', 'rejected proof', 'lost funding confirmation'] as const)(
       } else {
         await expect(assertRecentQuicknetCheck(client, resumed.outpoint)).rejects.toThrow('indexed Quicknet proof spend')
       }
-      expect(proofAttempts).toHaveLength(1)
+      expect(proofAttempts).toHaveLength(mode === 'rejected proof' ? 3 : 1)
       expect(fundingAttempts).toHaveLength(1)
     } finally {
       await work.drain()

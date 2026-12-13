@@ -94,12 +94,30 @@ export function unsupportedQuicknet(error: unknown) {
 
 // The deployed compiler emits these instructions between the tagged key and
 // CHECKSIGFROMSTACK. Compare the reported byte offset, never just the error name.
-export function quicknetCheckAt(script: Uint8Array, position: number, entry: 'admit' | 'settle') {
+export function quicknetCheckAt(script: Uint8Array, position: number, entry: 'admit' | 'settle' | 'check') {
   if (!Number.isSafeInteger(position) || position < 0 || position >= script.length) return false
-  const suffix = entry === 'settle' ? '7858d7d9a858797b7b7ccc' : '7b58d7d9a87b7b7b7ccc'
+  const suffix = { settle: '7858d7d9a858797b7b7ccc', admit: '7b58d7d9a87b7b7b7ccc', check: '7c58d7d9a852797b7b7ccc' }[entry]
   const check = '4c6113' + QUICKNET.publicKey + suffix
   const from = position + 1 - check.length / 2
   return from >= 0 && hex.encode(script.subarray(from, position + 1)) === check
+}
+
+export function rejectedQuicknetCheck(error: unknown) {
+  if (!(error instanceof ArkError)) return
+  const sent = observed.get(error)
+  const position = schemeFailure(error)
+  if (position === undefined || sent?.digests.operatorEcho !== 'identical') return
+  try {
+    const reply = error.metadata?.tx
+    if (typeof reply !== 'string' || reply.length > 262144) return
+    const bytes = base64.decode(reply)
+    if (hex.encode(sha256(bytes)) !== sent.digests.arkPsbtSha256) return
+    const tx = Transaction.fromPSBT(bytes)
+    const entries = Extension.fromTx(tx).getEmulatorPacket()?.entries
+    if (entries?.length !== 1 || entries[0].vin !== 0 || !quicknetCheckAt(entries[0].script, position, 'check')) return
+    return { kind: 'unsupported-proof' as const, candidateTxid: sent.candidateTxid,
+      position, observedAt: Date.now(), rayId: sent.digests.rayId }
+  } catch { return }
 }
 
 export function rejectedAdmission(error: unknown, script: Uint8Array) {

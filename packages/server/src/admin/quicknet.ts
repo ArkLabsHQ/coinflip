@@ -7,12 +7,16 @@ import { quicknetCheck } from 'arkade-coinflip/dist/quicknet-check.js'
 import {
   poolInputPolicy, signPoolWalletStage, submitPoolWalletStage, verifyPoolWalletStage, type PoolBootstrapStage,
 } from 'arkade-coinflip/dist/pool-game-vault.js'
+import { observeKeeperSubmissions, rejectedQuicknetCheck } from 'arkade-coinflip/dist/beacon-recovery.js'
+import { traceKeeperSubmit } from '../beacon/submit-trace.js'
+import { operatorUrl } from '../wallet.js'
 import type { SQLExecutor } from '../db.js'
 import type { AdminWork } from '../shutdown.js'
 import type { BeaconService } from '../beacon/service.js'
 
 type Check = ReturnType<typeof quicknetCheck>
 type Saved = { id: string; address: string; stage: string }
+type CheckFunding = PoolBootstrapStage & { rejection?: ReturnType<typeof rejectedQuicknetCheck> }
 type Action = 'run' | 'retry' | 'refund'
 class CheckError extends Error {}
 
@@ -64,6 +68,16 @@ async function prepare(wallet: Wallet, client: arkade.Arkade, check: Check, reci
   return signPoolWalletStage(wallet, built)
 }
 
+function rejectionDetail(value: CheckFunding['rejection']) {
+  if (value?.kind !== 'unsupported-proof') return
+  const { candidateTxid, position, observedAt, rayId } = value
+  if (typeof candidateTxid !== 'string' || !/^[a-f0-9]{64}$/.test(candidateTxid) ||
+      !Number.isSafeInteger(position) || position < 0 || position > 99999999 ||
+      !Number.isSafeInteger(observedAt) || observedAt <= 0 ||
+      (rayId !== undefined && (typeof rayId !== 'string' || !/^[a-f0-9]{16}$/.test(rayId)))) return
+  return { kind: value.kind, candidateTxid, position, observedAt, rayId }
+}
+
 async function inspect(wallet: Wallet, check: Check, saved: Saved | undefined, cutoff: number) {
   const { address, amount, round } = check
   const view = (status: string, txid?: string, fundedAt?: number) => ({
@@ -72,7 +86,7 @@ async function inspect(wallet: Wallet, check: Check, saved: Saved | undefined, c
     revision: createHash('sha256').update(JSON.stringify([address, saved?.id, status])).digest('hex'),
   })
   if (!saved) return view('ready')
-  const stage = JSON.parse(saved.stage) as PoolBootstrapStage
+  const stage = JSON.parse(saved.stage) as CheckFunding
   const tx = Transaction.fromPSBT(base64.decode(stage.arkTx))
   if (saved.address !== address || tx.id !== saved.id || tx.id !== stage.arkTxid ||
       tx.getOutput(0).amount !== BigInt(amount) ||
@@ -86,7 +100,8 @@ async function inspect(wallet: Wallet, check: Check, saved: Saved | undefined, c
     if (at === undefined || !Number.isSafeInteger(at) || at > Date.now()) return view('pending', result.txid)
     if (at <= cutoff || Date.now() - at > 900_000) return view('expired', result.txid, at)
   }
-  return view(result.status, result.txid, at)
+  const rejection = result.status === 'funded' && rejectionDetail(stage.rejection)
+  return { ...view(result.status, result.txid, at), ...(rejection && { rejection }) }
 }
 
 export function createQuicknetRoutes(wallet: Wallet, db: SQLExecutor, work: AdminWork,
@@ -95,7 +110,8 @@ export function createQuicknetRoutes(wallet: Wallet, db: SQLExecutor, work: Admi
   let busy = false
   async function run(action?: Action, revision?: string) {
     if (!['mutinynet', 'regtest'].includes(wallet.network.name ?? '')) throw new CheckError('Only MutinyNet and regtest support this check.')
-    const provider = beacon.checkProvider
+    const provider = observeKeeperSubmissions(beacon.checkProvider,
+      (send, capture) => traceKeeperSubmit(operatorUrl, send, capture))
     const info = await provider.getInfo()
     if (info.network !== wallet.network.name) throw new CheckError('Wallet and operator networks differ.')
     const client = await arkade.Arkade.connect({ arkade: { getInfo: async () => info,
@@ -126,10 +142,10 @@ export function createQuicknetRoutes(wallet: Wallet, db: SQLExecutor, work: Admi
       }
       if (!saved) throw new CheckError('No check funding to resume.')
       const { id } = saved
-      const stage = JSON.parse(saved.stage) as PoolBootstrapStage
+      let stage = JSON.parse(saved.stage) as CheckFunding
       if (!stage.confirmed) {
         reserve(wallet, stage.inputOutpoints)
-        await submitPoolWalletStage(wallet, stage, async next => {
+        stage = await submitPoolWalletStage(wallet, stage, async next => {
           const updated = await db.get<Saved>('UPDATE beacon_operator_check SET stage=? WHERE slot=1 AND id=? RETURNING id,address,stage',
             [JSON.stringify(next), id])
           if (!updated) throw new CheckError('The saved funding changed. Refresh the check.')
@@ -138,11 +154,19 @@ export function createQuicknetRoutes(wallet: Wallet, db: SQLExecutor, work: Admi
       }
       release(wallet)
       let issue: string | undefined
+      let rejection: CheckFunding['rejection']
       try {
         await check.submit({ txid: id, vout: 0 }, action === 'refund' ? 'refund' : 'check')
-      } catch {
-        issue = action === 'refund' ? 'Refund not confirmed. Refresh to check the original output.'
+      } catch (error) {
+        if (action !== 'refund') rejection = rejectedQuicknetCheck(error)
+        if (!rejection) issue = action === 'refund' ? 'Refund not confirmed. Refresh to check the original output.'
           : 'The operator did not confirm the proof. Retry this check or refund the same 1,000 sats.'
+      }
+      if (rejection || stage.rejection) {
+        const updated = await db.get<Saved>('UPDATE beacon_operator_check SET stage=? WHERE slot=1 AND id=? AND stage=? RETURNING id,address,stage',
+          [JSON.stringify({ ...stage, rejection }), id, saved.stage])
+        if (!updated) throw new CheckError('The saved check changed. Refresh its status.')
+        saved = updated
       }
       const result = await read()
       return result.status === 'funded' && issue ? { ...result, issue } : result

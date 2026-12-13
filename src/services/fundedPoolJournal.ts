@@ -38,8 +38,9 @@ export function reserveFundedPoolInputs(wallet: Wallet, id: string, outpoints: P
   return hold
 }
 
-export function releaseFundedPoolInput(wallet: Wallet, id: string): void {
+export function releaseFundedPoolInput(wallet: Wallet, id: string, expected?: VtxoReservation): void {
   const holds = walletHolds.get(wallet)
+  if (expected && holds?.get(id) !== expected) return
   holds?.get(id)?.release()
   holds?.delete(id)
   journalHolds.get(wallet)?.delete(id)

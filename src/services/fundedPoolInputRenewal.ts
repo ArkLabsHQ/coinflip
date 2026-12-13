@@ -4,7 +4,7 @@ import { hex } from '@scure/base'
 import type { PoolRenewalSessionJournal } from 'arkade-coinflip/dist/pool-renewal-session.js'
 import type { PoolBatchReplayJournal } from 'arkade-coinflip/dist/pool-batch-replay.js'
 import type { PoolInputRenewalJournal, PoolInputRenewalPersistence } from 'arkade-coinflip/dist/pool-input-renewal.js'
-import { fundedPoolContextKey, refreshPoolHolds, releaseFundedPoolInput, reserveFundedPoolInput, type FundedPoolContext } from './fundedPoolJournal'
+import { fundedPoolContextKey, refreshPoolHolds, releaseFundedPoolInput, reserveFundedPoolInputs, type FundedPoolContext } from './fundedPoolJournal'
 import type { FundedPoolInputRenewalDisplay, FundedPoolInputRenewalQuote } from './fundedPoolTypes'
 import { availablePoolInputs, database, pointKey, REPLAY, saveRenewal as save, SESSIONS, STORE, type SavedRenewal } from './poolInputClaims'
 
@@ -18,13 +18,20 @@ async function records(context: FundedPoolContext): Promise<SavedRenewal[]> {
     request.onsuccess = () => resolve((request.result as SavedRenewal[]).filter(record => fundedPoolContextKey(record.context) === fundedPoolContextKey(context)))
   })
 }
+// Reopening the same saved quote must retain the exact SDK reservation.
+const renewalHandles = new WeakMap<VtxoReservation, VtxoReservation>()
 function hold(wallet: Wallet, quote: FundedPoolInputRenewalQuote): VtxoReservation {
-  try { quote.inputs.forEach((input, index) => reserveFundedPoolInput(wallet, `wallet-renew:${quote.id}:${index}`, input.outpoint)) }
-  catch (error) { release(wallet, quote); throw error }
-  return { outpoints: quote.inputs.map(input => input.outpoint), release: () => release(wallet, quote) }
+  const id = `wallet-renew:${quote.id}`
+  const sdk = reserveFundedPoolInputs(wallet, id, quote.inputs.map(input => input.outpoint))
+  let handle = renewalHandles.get(sdk)
+  if (!handle) {
+    handle = { outpoints: sdk.outpoints, release: () => releaseFundedPoolInput(wallet, id, sdk) }
+    renewalHandles.set(sdk, handle)
+  }
+  return handle
 }
 function release(wallet: Wallet, quote: FundedPoolInputRenewalQuote): void {
-  quote.inputs.forEach((_, index) => releaseFundedPoolInput(wallet, `wallet-renew:${quote.id}:${index}`))
+  releaseFundedPoolInput(wallet, `wallet-renew:${quote.id}`)
 }
 export async function releaseTerminalRenewals(wallet: Wallet, context: FundedPoolContext): Promise<SavedRenewal[]> {
   const rows = await records(context)

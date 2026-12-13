@@ -67,6 +67,42 @@ async function savedRenewals(context: FundedPoolContext): Promise<SavedRenewal[]
 }
 
 describe('reviewed wallet input renewal', () => {
+  it('recovers a delayed registration after controller disposal using the same two held inputs', async () => {
+    const f = await fixture([{ value: 330, shares: 500n }, { value: 1000 }])
+    const quote = await f.service.prepare({ kind: 'shares', amount: 500n })
+    let deliver!: (id: string) => void
+    const reply = new Promise<string>(resolve => { deliver = resolve })
+    f.registerIntent.mockImplementationOnce(async () => { f.service.dispose(); return reply })
+    await expect(f.service.confirm(quote)).rejects.toThrow()
+    expect(f.join).not.toHaveBeenCalled()
+    const resumed = createFundedPoolInputRenewal(f.options)
+    await expect(resumed.recover()).rejects.toThrow('registration is unknown')
+    deliver('delayed-registration')
+    await f.registerIntent.mock.results[0].value
+    await resumed.refresh()
+    expect((await savedRenewals(f.context))[0].journal?.intentId).toBeUndefined()
+    await expect(resumed.recover()).rejects.toThrow('batch stream interrupted')
+    expect((await savedRenewals(f.context))[0].journal?.intentId).toBe('delayed-registration')
+    expect(f.createBatchHandler.mock.calls[0][0]).toBe('delayed-registration')
+    expect(f.registerIntent).toHaveBeenCalledOnce()
+    expect(f.sign).toHaveBeenCalledOnce()
+    expect(f.reserveVtxos).toHaveBeenCalledOnce()
+    expect(f.releases[0]).not.toHaveBeenCalled()
+  })
+
+  it('does not rejoin an expired registration while checking for its indexed outcome', async () => {
+    const f = await fixture()
+    await expect(f.service.confirm(await f.service.prepare())).rejects.toThrow('batch stream interrupted')
+    const row = (await savedRenewals(f.context))[0]
+    const now = vi.spyOn(Date, 'now').mockReturnValue(row.journal!.message.expire_at * 1000)
+    try {
+      await expect(f.service.recover()).rejects.toThrow('expired')
+      expect(f.join).toHaveBeenCalledOnce()
+      expect(f.registerIntent).toHaveBeenCalledOnce()
+      expect(f.releases[0]).not.toHaveBeenCalled()
+    } finally { now.mockRestore() }
+  })
+
   it('persists only the three context strings when the runtime context also owns a callback-bearing wallet', async () => {
     const f = await fixture(), runtimeContext = { ...f.context, wallet: f.wallet, eventCallback: (txs: Transaction[]) => txs }
     expect(() => structuredClone(runtimeContext)).toThrow()

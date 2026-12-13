@@ -2,6 +2,7 @@ import { ArkAddress, asset, Batch, Estimator, Extension, isVtxoSpent, Proof, Tra
   toOffchainInputFeeParams, type NormalizedExtendedVirtualCoin, type SignerSession, type VtxoReservation, type Wallet } from '@arkade-os/sdk'
 import { base64, hex } from '@scure/base'
 import { sha256 } from '@scure/btc-signer/utils.js'
+import { openRenewalTransport, recoveredRenewalIntent } from './pool-renewal-transport'
 import { createDurablePoolRenewalSession, PoolRenewalAbandonedError, renewalAbandonable, withIndexedState, type PoolRenewalSessionPersistence } from './pool-renewal-session'
 export { isPoolRenewalAbandoned, renewalAbandonable } from './pool-renewal-session'
 import { createDurablePoolBatchReplay, createPoolTreeNonceReplayGuard, type PoolBatchReplayPersistence } from './pool-batch-replay'
@@ -179,28 +180,31 @@ export async function renewPoolInputs(wallet: Wallet, persistence: PoolInputRene
       hold!.proof = proofId(journal)
       await persistence.save(journal)
     }
-    if (journal.registrationAttempted && !journal.intentId) throw new Error('Wallet renewal registration is unknown; retain its exact intent and inputs for operator recovery')
-    if (!journal.intentId && journal.message.expire_at <= Math.floor(Date.now() / 1000)) throw new Error('The saved wallet input renewal expired without a proven batch outcome')
+    if (!hold) throw new Error('Wallet input renewal has no active reservation')
+    const recovered = recoveredRenewalIntent(hold, journal)
+    if (journal.registrationAttempted && !journal.intentId && !recovered) throw new Error('Wallet renewal registration is unknown; retain its exact intent and inputs for operator recovery')
+    if (journal.message.expire_at <= Math.floor(Date.now() / 1000)) throw new Error('The saved wallet input renewal expired without a proven batch outcome')
     if (journal.message.cosigners_public_keys[0] !== hex.encode(await session.getPublicKey())) throw new Error('Wallet renewal signing session does not match its saved proof')
     const coins = await wallet.getVtxos({ withRecoverable: true })
     const stored = journal.sources.map(source => coins.find(coin => key(coin) === key(source) && equal(sourcesFor([coin])[0], source)))
     const inputs = stored.some(input => !input) ? [] : await withIndexedState(wallet.indexerProvider, stored as NormalizedExtendedVirtualCoin[])
     if (!inputs.length || inputs.some(input => isVtxoSpent(input) || input.isUnrolled)) throw new Error('Wallet renewal inputs are unavailable; reconcile the exact saved intent')
-    const controller = new AbortController(), abort = () => controller.abort(options.signal?.reason)
-    options.signal?.addEventListener('abort', abort, { once: true }); if (options.signal?.aborted) abort()
-    const timeout = setTimeout(() => controller.abort(new Error('Wallet renewal is waiting for operator recovery')), 120_000)
-    const topics = [...journal.message.cosigners_public_keys, ...journal.sources.map(key)], stream = wallet.arkProvider.getEventStream(controller.signal, topics), firstNext = stream.next()
-    void firstNext.catch(() => {})
-    const primed = (async function* () { const first = await firstNext; if (!first.done) yield first.value; yield* stream })()
+    const topics = [...journal.message.cosigners_public_keys, ...journal.sources.map(key)]
+    const transport = openRenewalTransport(wallet.arkProvider, topics, options.signal)
+    const { controller, events: primed } = transport
     try {
       if (!journal.intentId) {
-        controller.signal.throwIfAborted()
-        journal = { ...journal, registrationAttempted: true }; await persistence.save(journal)
-        controller.signal.throwIfAborted()
-        mayHaveRegistered = true
-        const intentId = await wallet.arkProvider.registerIntent({ proof: journal.proof, message: journal.message })
-        journal = { ...journal, intentId }; await persistence.save(journal)
+        if (!recovered) {
+          controller.signal.throwIfAborted()
+          journal = { ...journal, registrationAttempted: true }
+          await persistence.save(journal)
+          mayHaveRegistered = true
+        }
+        const intentId = recovered ?? await transport.register(hold, journal)
+        journal = { ...journal, intentId }
+        await persistence.save(journal)
       }
+      transport.checkJoin(journal)
       const replay = await createDurablePoolBatchReplay({ load: persistence.loadReplay, save: persistence.saveReplay }, { intentId: journal.intentId! }), savedEvents = replay.savedEvents()
       const guard = createPoolTreeNonceReplayGuard(session, savedEvents)
       const base = wallet.createBatchHandler(journal.intentId!, inputs as NormalizedExtendedVirtualCoin[], recipientsFor(journal).map(value => ({ address: journal!.address, amount: Number(value.amount), assets: value.assets })), guard.session)
@@ -213,7 +217,7 @@ export async function renewPoolInputs(wallet: Wallet, persistence: PoolInputRene
         await new Promise(resolve => setTimeout(resolve, 1000))
       }
       throw new Error('Wallet renewal awaits exact returned bitcoin and asset evidence')
-    } finally { clearTimeout(timeout); options.signal?.removeEventListener('abort', abort); controller.abort(); await stream.return?.() }
+    } finally { transport.close() }
   } catch (error) {
     if (hold && !mayHaveRegistered) {
       const stored = await persistence.load()

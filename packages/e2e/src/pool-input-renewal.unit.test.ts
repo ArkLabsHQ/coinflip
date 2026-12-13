@@ -1,4 +1,4 @@
-import { DefaultVtxo, SingleKey, Transaction, type NormalizedExtendedVirtualCoin, type VtxoReservation, type Wallet } from '@arkade-os/sdk'
+import { DefaultVtxo, SettlementEventType, type SettlementEvent, SingleKey, Transaction, type NormalizedExtendedVirtualCoin, type VtxoReservation, type Wallet } from '@arkade-os/sdk'
 import { hex } from '@scure/base'
 import { renewPoolInputs, restorePoolInputRenewalHolds, type PoolInputRenewalJournal,
   type PoolInputRenewalPersistence, type PoolInputRenewalPlan } from 'arkade-coinflip/dist/pool-input-renewal'
@@ -142,4 +142,114 @@ it('releases the new reservation if a reused wallet coin fails before registrati
   expect(current.proof).not.toBe(earlier.proof)
   expect(replacement.release).toHaveBeenCalledTimes(1)
   expect(registerIntent).not.toHaveBeenCalled()
+})
+
+function pendingRegistration() {
+  const { persistence } = interruptedBeforeRegister()
+  let saved: PoolInputRenewalJournal | undefined
+  persistence.load = async () => saved && structuredClone(saved)
+  persistence.save = async journal => { saved = structuredClone(journal) }
+  return persistence
+}
+
+async function within<T>(action: Promise<T>) {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const stuck = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error('Renewal still owns the worker')), 1500)
+  })
+  try { return await Promise.race([action, stuck]) } finally { clearTimeout(timer) }
+}
+
+it('returns control after a stuck registration, protects the coins and recovers its exact late reply once', async () => {
+  const { wallet, plan, reserve, outpoints } = await fixture()
+  const persistence = pendingRegistration()
+  const deadline = new AbortController()
+  let reply!: (id: string) => void
+  const pending = new Promise<string>(resolve => { reply = resolve })
+  const register = jest.spyOn(wallet.arkProvider, 'registerIntent').mockImplementationOnce(async () => {
+    expect((await persistence.load())?.registrationAttempted).toBe(true)
+    deadline.abort(new Error('Registration deadline'))
+    return pending
+  })
+  const reservation = reserve(outpoints)
+  await expect(within(renewPoolInputs(wallet, persistence, { plan, reservation, signal: deadline.signal }))).rejects.toThrow('Registration deadline')
+  expect(reservation.release).not.toHaveBeenCalled()
+  const original = (await persistence.load())!
+  expect(original.intentId).toBeUndefined()
+  await expect(renewPoolInputs(wallet, persistence)).rejects.toThrow('registration is unknown')
+  reply('the-exact-id')
+  await new Promise(resolve => setImmediate(resolve))
+  expect(await persistence.load()).toEqual(original)
+  const save = persistence.save
+  // A stale journal with different registration terms cannot claim the reply.
+  await save({ ...original, message: { ...original.message, expire_at: original.message.expire_at + 1 } })
+  await expect(renewPoolInputs(wallet, persistence)).rejects.toThrow('registration is unknown')
+  await save(original)
+  persistence.save = async value => {
+    await save(value)
+    if (value.intentId) throw new Error('Stopped after saving recovered ID')
+  }
+  await expect(renewPoolInputs(wallet, persistence)).rejects.toThrow('Stopped after saving recovered ID')
+  expect(await persistence.load()).toEqual({ ...original, intentId: 'the-exact-id' })
+  expect(reservation.release).not.toHaveBeenCalled()
+  expect(register).toHaveBeenCalledTimes(1)
+})
+
+it('never waits for stream cleanup to return after registration failed', async () => {
+  const { wallet, plan, registerIntent } = await fixture()
+  const persistence = pendingRegistration()
+  let open!: () => void
+  const block = new Promise<void>(resolve => { open = resolve })
+  const close = jest.fn(async () => { await block; return { done: true as const, value: undefined } })
+  const stream = (async function* () { await block })()
+  Object.assign(stream, { return: close })
+  jest.spyOn(wallet.arkProvider, 'getEventStream').mockReturnValue(stream)
+  registerIntent.mockRejectedValueOnce(new Error('Operator refused'))
+  try {
+    await expect(within(renewPoolInputs(wallet, persistence, { plan }))).rejects.toThrow('Operator refused')
+    expect(close).toHaveBeenCalledTimes(1)
+    await expect(renewPoolInputs(wallet, persistence)).rejects.toThrow('registration is unknown')
+    expect(registerIntent).toHaveBeenCalledTimes(1)
+  } finally { open() }
+})
+
+it.each([0, 1])('stops waiting on a silent event stream after %i events without registering again', async count => {
+  const { wallet, plan, reserve, outpoints } = await fixture()
+  const persistence = pendingRegistration()
+  persistence.saveReplay = async () => true
+  const stop = new AbortController()
+  let unblock!: () => void
+  const stalled = new Promise<void>(resolve => { unblock = resolve })
+  const stream = (async function* () {
+    if (count) yield { type: SettlementEventType.StreamStarted, id: '' } as SettlementEvent
+    await stalled
+  })()
+  const close = jest.spyOn(stream, 'return')
+  jest.spyOn(wallet.arkProvider, 'getEventStream').mockReturnValue(stream)
+  const register = jest.spyOn(wallet.arkProvider, 'registerIntent').mockResolvedValueOnce('accepted-intent')
+  Object.assign(wallet, { createBatchHandler: () => {
+    setImmediate(() => stop.abort(new Error('Event deadline')))
+    return {}
+  } })
+  const reservation = reserve(outpoints)
+  try {
+    await expect(within(renewPoolInputs(wallet, persistence, { plan, reservation, signal: stop.signal }))).rejects.toThrow('Event deadline')
+    expect((await persistence.load())?.intentId).toBe('accepted-intent')
+    expect(reservation.release).not.toHaveBeenCalled()
+    expect(close).toHaveBeenCalledTimes(1)
+    expect(register).toHaveBeenCalledTimes(1)
+  } finally { unblock() }
+})
+
+it('will not send after cancellation during the write of the registration marker', async () => {
+  const { wallet, plan, registerIntent } = await fixture()
+  const persistence = pendingRegistration()
+  const save = persistence.save, controller = new AbortController()
+  persistence.save = async journal => {
+    await save(journal)
+    if (journal.registrationAttempted) controller.abort(new Error('Marker cancelled'))
+  }
+  await expect(renewPoolInputs(wallet, persistence, { plan, signal: controller.signal })).rejects.toThrow('Marker cancelled')
+  expect(registerIntent).not.toHaveBeenCalled()
+  await expect(renewPoolInputs(wallet, persistence)).rejects.toThrow('registration is unknown')
 })

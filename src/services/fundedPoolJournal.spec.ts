@@ -42,6 +42,17 @@ describe('Arcade wallet input holds', () => {
     expect(reserveFundedPoolInput(wallet, 'wager', second)).not.toBe(reservation)
   })
 
+  it('ignores a late release for a replaced handle under the same reservation name', () => {
+    const { wallet } = fixture()
+    const old = reserveFundedPoolInputs(wallet, 'same', [first, second])
+    releaseFundedPoolInput(wallet, 'same', old)
+    const current = reserveFundedPoolInputs(wallet, 'same', [first, second])
+    releaseFundedPoolInput(wallet, 'same', old)
+    expect(reserveFundedPoolInputs(wallet, 'same', [first, second])).toBe(current)
+    expect(current.release).not.toHaveBeenCalled()
+    expect(old.release).toHaveBeenCalledOnce()
+  })
+
   it('separates durable wallet contexts by identity, network and operator', () => {
     expect(new Set([
       context,

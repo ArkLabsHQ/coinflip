@@ -19,6 +19,7 @@ import checkedArtifact from './artifact/beacon_arcade_checked.json'
 import orderArtifact from './artifact/beacon_order.json'
 import memberArtifact from './artifact/beacon_member.json'
 import { assertVaultFundingAllowed, POOL_RESERVE_SATS, POOL_SHARE_UNITS_PER_SAT, validateBeaconVaultPolicy, type BeaconVaultPolicy, type PoolBootstrapRequest } from './pool-protocol'
+import { openRenewalTransport, recoveredRenewalIntent } from './pool-renewal-transport'
 import { createDurablePoolRenewalSession, PoolRenewalAbandonedError, renewalAbandonable, withIndexedState, type PoolRenewalSessionPersistence } from './pool-renewal-session'
 import { createDurablePoolBatchReplay, createPoolTreeNonceReplayGuard, type PoolBatchReplayPersistence } from './pool-batch-replay'
 import { assetFields, POOL_FRESH_MIN_TTL, poolFreshInputContext, poolInputPolicy, type PoolFreshAuthorization } from './fresh-pool-input'
@@ -982,7 +983,10 @@ export async function renewPool(wallet: Wallet, descriptor: PoolGameDescriptor, 
       renewalSessions.get(wallet)?.delete(proofId)
       throw new PoolRenewalAbandonedError('Saved pool renewal intent lapsed without a batch outcome; a fresh renewal may start')
     }
-    if (journal.registrationAttempted && !journal.intentId) throw new Error('Pool renewal registration result is unknown; retain this exact intent until completion or a proven abort')
+    const hold = renewalHolds.get(wallet)?.get(proofId)
+    if (!hold) throw new Error('Pool renewal has no active reservation')
+    const recovered = recoveredRenewalIntent(hold, journal)
+    if (journal.registrationAttempted && !journal.intentId && !recovered) throw new Error('Pool renewal registration result is unknown; retain this exact intent until completion or a proven abort')
     if (!draft && durableSession) draft = await restoreRenewalDraft(wallet, contract, descriptor, journal, durableSession)
     if (!draft) throw new Error('Pool renewal needs recovery: the saved batch signing session is unavailable; reservations remain held')
     if (journal.message.expire_at <= Math.floor(Date.now() / 1000)) throw new Error('Pool renewal intent expired; reconcile its exact batch before starting another attempt')
@@ -1005,25 +1009,21 @@ export async function renewPool(wallet: Wallet, descriptor: PoolGameDescriptor, 
         approvedTransaction(transaction, signed)
         return signed
       } }
-    const abortController = new AbortController(), abort = () => abortController.abort(options.signal?.reason)
-    options.signal?.addEventListener('abort', abort, { once: true })
-    if (options.signal?.aborted) abort()
     const topics = [...journal.message.cosigners_public_keys, ...draft.inputs.map(input => `${input.txid}:${input.vout}`)]
-    const stream = wallet.arkProvider.getEventStream(abortController.signal, topics), firstNext = stream.next()
-    void firstNext.catch(() => {})
-    const primedStream = (async function* () {
-      const first = await firstNext
-      if (!first.done) yield first.value
-      yield* stream
-    })()
+    const transport = openRenewalTransport(wallet.arkProvider, topics, options.signal)
+    const { controller: abortController, events: primedStream } = transport
     try {
       if (!journal.intentId) {
-        journal = { ...journal, registrationAttempted: true }
-        await persistence.save(journal)
-        const intentId = await wallet.arkProvider.registerIntent({ proof: journal.proof, message: journal.message })
+        if (!recovered) {
+          abortController.signal.throwIfAborted()
+          journal = { ...journal, registrationAttempted: true }
+          await persistence.save(journal)
+        }
+        const intentId = recovered ?? await transport.register(hold, journal)
         journal = { ...journal, intentId, status: 'registered' }
         await persistence.save(journal)
       }
+      transport.checkJoin(journal)
       const replay = persistence.loadReplay && persistence.saveReplay
         ? await createDurablePoolBatchReplay({ load: persistence.loadReplay, save: persistence.saveReplay }, { intentId: journal.intentId! }) : undefined
       const savedEvents = replay?.savedEvents() ?? []
@@ -1035,6 +1035,6 @@ export async function renewPool(wallet: Wallet, descriptor: PoolGameDescriptor, 
       journal = { ...journal, commitmentTxid }
       await persistence.save(journal)
       return await waitFor(confirm, 'renewed pool control output')
-    } finally { options.signal?.removeEventListener('abort', abort); abortController.abort(); await stream.return?.() }
+    } finally { transport.close() }
   } finally { renewalRunning.delete(wallet); await client?.dispose() }
 }

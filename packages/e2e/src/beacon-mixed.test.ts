@@ -200,6 +200,7 @@ it('commits LP deposits and withdrawals with wagers, leaves rejected requests re
         return coin
       })
       const reserve = jest.spyOn(adapter, 'reserveRenewalSponsor')
+      const perform = adapter.renew.bind(adapter)
       const renew = jest.spyOn(adapter, 'renew')
       const supervisor = new PoolService(repo, adapter)
       try {
@@ -208,12 +209,40 @@ it('commits LP deposits and withdrawals with wagers, leaves rejected requests re
         expect(reserve).not.toHaveBeenCalled()
         expect(renew).not.toHaveBeenCalled()
         expect((await head(funded.coin)).state).toEqual(funded.state)
+        // Lose the first observer after arkd accepts a real vault renewal.
+        // Its delayed acknowledgement cannot update SQLite on its own.
+        const provider = founder.arkProvider, register = provider.registerIntent.bind(provider)
+        const deadline = new AbortController()
+        let deliver!: () => void, acceptedId: string | undefined
+        const delayed = new Promise<void>(resolve => { deliver = resolve })
+        const submitted = jest.spyOn(provider, 'registerIntent').mockImplementationOnce(async intent => {
+          acceptedId = await register(intent)
+          deadline.abort(new Error('Vault registration reply delayed'))
+          await delayed
+          return acceptedId
+        })
+        renew.mockImplementationOnce((policy, persistence, sponsor, signal, reservation) =>
+          perform(policy, persistence, sponsor, AbortSignal.any([signal!, deadline.signal]), reservation))
+        try {
+          await expect(supervisor.maintain(async () => true)).rejects.toThrow('Vault registration reply delayed')
+          const unknown = await repo.activeRenewal()
+          expect(unknown?.status).toBe('unknown')
+          expect(JSON.parse(unknown!.renewal_journal_json!).registrationAttempted).toBe(true)
+          expect(JSON.parse(unknown!.renewal_journal_json!).intentId).toBeUndefined()
+          expect(acceptedId).toBeTruthy()
+          await expect(supervisor.maintain(async () => true)).rejects.toThrow('registration result is unknown')
+          expect(submitted).toHaveBeenCalledTimes(1)
+        } finally { deliver() }
+        await submitted.mock.results[0].value
+        expect(JSON.parse((await repo.activeRenewal())!.renewal_journal_json!).intentId).toBeUndefined()
         await supervisor.maintain(async () => true)
+        expect(submitted).toHaveBeenCalledTimes(1)
+        submitted.mockRestore()
       } finally { release() }
       await Promise.all(discovery.mock.results.map(call => call.value))
       expect(discovery).toHaveBeenCalledTimes(2)
       expect(reserve).toHaveBeenCalledTimes(1)
-      expect(renew).toHaveBeenCalledTimes(1)
+      expect(renew).toHaveBeenCalledTimes(3)
       expect(await repo.activeRenewal()).toBeUndefined()
       const rows = db.prepare('SELECT status,renewal_receipt_json FROM arcade_renewals ORDER BY rowid').all() as
         { status: string; renewal_receipt_json: string | null }[]

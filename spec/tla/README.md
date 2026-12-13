@@ -20,6 +20,7 @@ Run `npm run test:models` with Node 22+ and Java 21. It runs the same checks as 
 | [ProofResume](ProofResume.tla) | 581,416 | Separate keeper restart from lazy hold loading. Check freshness and operator history across two vaults before manually resuming. |
 | [AuditWindow](AuditWindow.tla) | 2,064 | Reject a restart audit spanning a registry restart, an incomplete history or an outdated compatibility check. |
 | [ProofHistory](ProofHistory.tla) | 694 | Keep matched diagnostic evidence separate from the current attempt, the admission hold and renewal. Recheck the exact funded output after restart. |
+| [RenewalTransport](RenewalTransport.tla) | 29 | Resume inspection despite a lost registration reply, event or iterator close. Protect the original reservation. |
 | [RenewalGeneration](RenewalGeneration.tla) | 11 | A stale confirmation cannot release a newer renewal of the same coins. |
 | [SignerWarning](SignerWarning.tla) | 20 | Report a single matching warning without treating it as proof of the serving peer. |
 | [RenewalWindow](RenewalWindow.tla) | 345 | Executor handoff, unresolved registration, keeper priority and a conflicting renewal under a time-based expiry. |
@@ -434,6 +435,21 @@ stateDiagram-v2
   or withhold review. [Unit regressions](../../packages/e2e/src/pool-input-renewal.unit.test.ts)
   and the [funded test](../../packages/e2e/src/beacon-input-renewal.test.ts)
   exercise signed proofs and same-input reuse.
+
+## Renewal after a delayed operator response
+
+[RenewalTransport](RenewalTransport.tla) follows one keeper or wallet registration. The aim is to return control for reconciliation while retaining the reservation. A timeout cannot tell us whether arkd registered an intent. The model permits a registration reply to arrive after the observer stops, and permits the registration, an event read or stream cleanup to stay silent forever.
+
+| Model step | Corresponding behavior |
+| --- | --- |
+| Prepare, Flush, Send | [Vault](../../packages/lib/src/pool-game-vault.ts) and [wallet](../../packages/lib/src/pool-input-renewal.ts) save the attempt marker before sending. Cancellation during that write prevents the call. Recovery preserves a committed marker even if the request never left. |
+| Reply, Read, Expire, Abort | [Renewal transport](../../packages/lib/src/pool-renewal-transport.ts) starts listening before registration. A timer or caller cancellation stops waiting on provider replies. No concurrent signer or journal writer is created. |
+| Close | Abort the stream and request its closure without awaiting an iterator queued behind a stalled read. The underlying provider may still own a request. |
+| ObserveLate, Retry | A delayed response may fill only a private slot. Recovery using the same reservation, proof and registration message may persist the ID. A changed request cannot use that response. [Browser recovery](../../src/services/fundedPoolInputRenewal.ts) reuses the whole quote's reservation across controllers. |
+
+The initial check covered 29 states with up to two events. All ten mutations failed as expected. The larger simulation used 12 events, seed 34757129, 20,000 traces and depth 100. It visited 324,375 simulation states. The three stuck waits and a lost timer each violate `CanReconcile`. The safety checks cover cancellation, journaling, retention, matching replies and duplicate registration.
+
+The progress claim ends when another local attempt can inspect the journal. It assumes fair local scheduling, a working timeout, exclusive ownership, intact persistence and completion of storage, signing callbacks and index operations. It does not imply that a lost ID can be recovered after restart, that missed batch events will be replayed, or that a rejecting operator will renew a vault. Existing expiry and indexed-successor checks remain separate. The [wallet](../../packages/e2e/src/beacon-input-renewal.test.ts) and [mixed vault](../../packages/e2e/src/beacon-mixed.test.ts) funded tests delay a real acknowledgement, revisit the unresolved marker, deliver the original response and require a single registration. [Provider regressions](../../packages/e2e/src/pool-input-renewal.unit.test.ts) exercise silent first and subsequent reads. [Browser tests](../../src/services/fundedPoolInputRenewal.spec.ts) cover recovery after disposal and refusal to rejoin after expiry.
 
 ## Distinguish signer warnings from serving evidence
 

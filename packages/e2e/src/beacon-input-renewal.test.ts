@@ -94,7 +94,32 @@ it('renews real wallet-owned shares without issuance and returns its sponsor as 
     await wallet.dispose(); wallets.splice(wallets.indexOf(wallet), 1)
     wallet = await createTestWallet(identity); wallets.push(wallet)
     await waitCoin(wallet, coin => coin.txid === member.txid && coin.vout === member.vout)
+    // arkd accepts the real intent, but its response arrives only after the
+    // worker has timed out. The same wallet may adopt that exact response.
+    const provider = wallet.arkProvider, register = provider.registerIntent.bind(provider)
+    const timeout = new AbortController()
+    let deliver!: () => void, acceptedId: string | undefined
+    const delayed = new Promise<void>(resolve => { deliver = resolve })
+    const submitted = jest.spyOn(provider, 'registerIntent').mockImplementationOnce(async intent => {
+      acceptedId = await register(intent)
+      timeout.abort(new Error('Registration reply delayed'))
+      await delayed
+      return acceptedId
+    })
+    try {
+      await expect(renewPoolInputs(wallet, persistence, { signal: timeout.signal })).rejects.toThrow('Registration reply delayed')
+      expect(acceptedId).toBeTruthy()
+      expect((await persistence.load())!.registrationAttempted).toBe(true)
+      expect((await persistence.load())!.intentId).toBeUndefined()
+      expect(() => wallet.reserveVtxos(points)).toThrow()
+      await expect(renewPoolInputs(wallet, persistence)).rejects.toThrow('registration is unknown')
+      expect(submitted).toHaveBeenCalledTimes(1)
+    } finally { deliver() }
+    await submitted.mock.results[0].value
+    expect((await persistence.load())!.intentId).toBeUndefined()
     await expect(renewPoolInputs(wallet, persistence)).rejects.toThrow('Lost aggregate nonce journal acknowledgement')
+    expect(submitted).toHaveBeenCalledTimes(1)
+    expect((await persistence.load())!.intentId).toBe(acceptedId)
     const registeredId = (await persistence.load())!.intentId, savedNonces = Object.values(load<PoolRenewalSessionJournal>('session.json')!.nonces).map(value => value.publicNonce)
     expect(registeredId).toBeTruthy()
     await wallet.dispose(); wallets.splice(wallets.indexOf(wallet), 1)

@@ -2,20 +2,23 @@
 EXTENDS Naturals
 
 \* BeginScan, ScanTime, CompleteScan, FailScan: BeaconService.renewalBusy and supervise.
-\* RecoverRenewal: PoolRenewalSupervisor.tick and its durable journal.
+\* CompleteScan alternates durable claim and recovery from PoolRenewalSupervisor.tick.
+\* StartReplay: BeaconService.duringMaintenance.
 \* KeeperTurn: BeaconService.runTick after renewalBusy and activeRenewal checks.
 CONSTANTS Lanes, Interval, BreakStartClock, BreakScanFence, BreakJournalFence,
-          BreakSupervisor
+          BreakSupervisor, BreakAwaitReplay
 VARIABLES lane
 vars == <<lane>>
 
 Ids == 1..Lanes
 Stalled == Lanes
 Healthy == Ids \ {Stalled}
+ReplayDuration == Interval + 1
+Decrement(n) == IF n > 0 THEN n - 1 ELSE 0
 
 Init ==
   lane = [i \in Ids |-> [
-    scan |-> "idle", elapsed |-> 0, cooldown |-> 0,
+    scan |-> "idle", elapsed |-> 0, cooldown |-> 0, replay |-> 0,
     journal |-> FALSE, keeper |-> FALSE, maintenance |-> FALSE,
     crossedScan |-> FALSE, crossedJournal |-> FALSE
   ]]
@@ -31,7 +34,13 @@ ScanTime(i) ==
   /\ lane[i].scan = "reading"
   /\ lane[i].elapsed < Interval
   /\ lane' = [lane EXCEPT ![i].elapsed = @ + 1,
-       ![i].cooldown = IF @ > 0 THEN @ - 1 ELSE 0]
+       ![i].cooldown = Decrement(@), ![i].replay = Decrement(@)]
+
+StartReplay(i) ==
+  /\ i \in Healthy
+  /\ lane[i].scan = "reading"
+  /\ lane[i].replay = 0
+  /\ lane' = [lane EXCEPT ![i].replay = ReplayDuration]
 
 CanFinish(i) ==
   /\ lane[i].scan = "reading"
@@ -52,20 +61,21 @@ FailScan(i) ==
 CooldownTime(i) ==
   /\ lane[i].scan = "idle"
   /\ lane[i].cooldown > 0
-  /\ lane' = [lane EXCEPT ![i].cooldown = @ - 1]
+  /\ lane' = [lane EXCEPT ![i].cooldown = @ - 1, ![i].replay = Decrement(@)]
 
 KeeperTurn(i) ==
   /\ i \in Healthy
   /\ \/ lane[i].scan = "idle" /\ lane[i].cooldown > 0
      \/ BreakScanFence /\ lane[i].scan = "reading"
   /\ BreakJournalFence \/ ~lane[i].journal
+  /\ ~BreakAwaitReplay \/ lane[i].replay = 0
   /\ lane' = [lane EXCEPT ![i].keeper = ~@,
        ![i].crossedScan = @ \/ lane[i].scan = "reading",
        ![i].crossedJournal = @ \/ lane[i].journal]
 
 Next ==
   \E i \in Ids : BeginScan(i) \/ ScanTime(i) \/ CompleteScan(i) \/
-    FailScan(i) \/ CooldownTime(i) \/ KeeperTurn(i)
+    FailScan(i) \/ StartReplay(i) \/ CooldownTime(i) \/ KeeperTurn(i)
 
 Spec ==
   /\ Init /\ [][Next]_vars
@@ -78,6 +88,7 @@ Spec ==
 TypeOK ==
   lane \in [Ids -> [
     scan : {"idle", "reading"}, elapsed : 0..Interval, cooldown : 0..Interval,
+    replay : 0..ReplayDuration,
     journal : BOOLEAN, keeper : BOOLEAN, maintenance : BOOLEAN,
     crossedScan : BOOLEAN, crossedJournal : BOOLEAN
   ]]

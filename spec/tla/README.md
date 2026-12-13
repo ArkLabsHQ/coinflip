@@ -23,7 +23,7 @@ Run `npm run test:models` with Node 22+ and Java 21. It runs the same checks as 
 | [PoolRenewal](PoolRenewal.tla) | 70 | Journal persistence, sponsor hold and competing claims on the same head. |
 | [ReceiptRead](ReceiptRead.tla) | 532 | Preserve verified guest receipt evidence across failed and superseded reads. Return within the retry budget and keep a healthy lookup independent of one stalled order. |
 | [RenewalSponsor](RenewalSponsor.md) | 254 | Bound discovery of a fee-paying coin. Ignore a late read, preserve prepared and newer claims, and let settlement run after an unprepared timeout. |
-| [MaintenanceTurn](MaintenanceTurn.tla) | 1,152 | Give the keeper a turn after slow renewal scans and keep renewal supervision independent of a stalled keeper. |
+| [MaintenanceTurn](MaintenanceTurn.tla) | 3,648 | Give the keeper a turn after slow renewal scans or during a delayed recovery read. Keep renewal supervision independent of a stalled keeper. |
 | [WorkerConnect](WorkerConnect.tla) | 36,288 | Give each of four roles a connection retry despite a lost reply. Bound outstanding requests and discard obsolete replies. |
 
 These are separate abstractions. The counts measure each model independently. TLC checks every reachable state at these bounds. It does not execute the VM, a relay, browser storage, the enclave or real-time scheduling. Cryptography, the authoritative index, valid signatures, the funding inputs and the approved bootstrap identity are inputs to these models. The six games share the same admission and settlement machinery. The accounting fixture uses coin and dice tickets, with all subsets of winners. Separate [game tests](../../packages/e2e/src/beacon-games.unit.test.ts) exercise the payout rules.
@@ -224,20 +224,21 @@ Restoring the old shared four-slot limit produces a trace where two expired liqu
 
 ### Keeper turns after slow renewal scans
 
-[MaintenanceTurn](MaintenanceTurn.tla) models a slow scan that returns after the keeper's deadline and takes at least one full interval. In [BeaconService](../../packages/server/src/beacon/service.ts), the interval begins when a scan settles. An unfinished scan and a durable active renewal each prevent a new keeper turn. The supervisor can run while the keeper is waiting on its own work.
+[MaintenanceTurn](MaintenanceTurn.tla) models a slow scan that returns after the keeper's deadline and takes at least one full interval. In [BeaconService](../../packages/server/src/beacon/service.ts), the interval begins when a scan settles. An unfinished scan and a durable active renewal each prevent a new keeper turn. The supervisor can run while the keeper is waiting on its own work. An inspection of a rejected batch can start during a scan and still be running when the scan finishes. The recurring keeper can resume during that inspection once both fences clear.
 
 ~~~mermaid
 stateDiagram-v2
   [*] --> Due
   Due --> Scanning: supervisor or keeper starts a scan
+  Scanning --> Scanning: start a bounded recovery inspection
   Scanning --> Cooldown: scan succeeds or fails
   Cooldown --> Cooldown: keeper turn if no active journal
   Cooldown --> Due: interval elapses
 ~~~
 
-The two-lane check assumes slow scans eventually return, durable renewals eventually reconcile, and a healthy keeper runs in a recurring interval with no journal. The successful completion transition alternates opening and recovering a journal to model repeated renewals under those assumptions. The scheduler cannot guarantee progress if the operator refuses settlement or the index never reveals the required state. This model checks new keeper turns and leaves already submitted spends to the reconciliation models.
+The two-lane check assumes slow scans eventually return, durable renewals eventually reconcile, and a healthy keeper runs in a recurring interval with no journal. The successful completion transition alternates opening and recovering a journal to model repeated renewals under those assumptions. The scheduler cannot guarantee progress if the operator refuses settlement or the index never reveals the required state. The model covers recurring keeper turns with at most one recovery inspection per lane in flight. Manual ticks may wait for inspection. Transaction validity, recovery publication and already submitted spends are covered separately.
 
-Starting the clock at the beginning of each slow scan makes every completion immediately due for another scan. The keeper never starts in the resulting loop even when the journal has cleared. Separate mutations drop the unresolved-scan fence, drop the active-journal fence or prevent the supervisor from starting when the keeper is stalled. The four-lane simulation with a five-step interval checked 4,278,425 states over 20,000 traces at depth 100 with seed 34757129.
+Starting the clock at the beginning of each slow scan makes every completion immediately due for another scan. Even with the completion-based clock, waiting for the recovery inspection can consume the whole interval in which the journal is clear. TLC found recurring starvation under either mutation. Three other mutations drop the unresolved-scan fence, drop the active-journal fence or prevent the supervisor from starting when the keeper is stalled. The four-lane simulation with a five-step interval checked 4,468,364 states over 20,000 traces at depth 100 with seed 34757129.
 
 ## Wider checks
 

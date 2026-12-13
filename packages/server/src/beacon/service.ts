@@ -64,6 +64,7 @@ export class BeaconService {
   private priorError?: string
   private nextMaintenance = 0
   private maintenance?: Promise<void>
+  private maintenanceReplay?: Promise<void>
   private readonly retries = new BeaconOrderRetries({ waitForRefundMs: 1000, onLateError: error => this.logError(error) })
   private readonly scanningRefunds = new Set<RefundQueue>()
   private supervisor?: AbortController
@@ -366,9 +367,15 @@ export class BeaconService {
 
   private async duringMaintenance(descriptor: PoolGameDescriptor) {
     // Renewal reserves the vault for spending. Indexed payouts and independent refunds can still progress.
-    const replay = this.recoverRejectedBatch(descriptor, 'inspect').catch(error => this.logError(error))
+    if (!this.maintenanceReplay) {
+      this.maintenanceReplay = this.recoverRejectedBatch(descriptor, 'inspect')
+        .catch(error => this.logError(error)).finally(() => { this.maintenanceReplay = undefined })
+      this.trackWrite(this.maintenanceReplay)
+    }
+    // A slow history read must not consume the next settlement turn. Manual ticks await both jobs.
+    if (!this.stopped) return false
+    const replay = this.maintenanceReplay
     try {
-      if (!this.stopped) return false
       const result = await refundNextBeaconOrder(await this.connect(), descriptor, this.retries)
       return result.action === 'refunded'
     } finally { await replay }
@@ -461,7 +468,7 @@ export class BeaconService {
       const failed = this.admissionHold?.id === descriptor.controlAssetId && this.admissionHold.failed
       let replay: Promise<void> | undefined
       const reconcile = (snapshot?: PoolGameSnapshot) => {
-        if (replay) return
+        if (replay || this.maintenanceReplay) return
         // The next order scan can fail independently of an already indexed payout.
         if (failed) replay = this.recoverRejectedBatch(descriptor, snapshot)
         else if (snapshot) replay = this.recoverAdmission(descriptor, snapshot)

@@ -1488,6 +1488,40 @@ describe('Beacon server lifecycle', () => {
     expect(await receipts.rejectedBatch(descriptor.controlAssetId)).toEqual({ txid: attempt.txid, round: attempt.round })
   })
 
+  it('does not spend every available keeper turn waiting on a rejected batch inspection', async () => {
+    await pool.beginBootstrap(setup)
+    await pool.finishBootstrap(descriptor)
+    const failed = { txid: snapshot.outpoint.txid, round: receipt.round }
+    await receipts.setAdmissionHeld(descriptor.controlAssetId, true, failed)
+    maintain.mockImplementation(async () => { await new Promise(resolve => setTimeout(resolve, 2000)) })
+    const step = jest.mocked(executeBeaconStep).mockResolvedValue({ action: 'waiting' })
+    const refund = jest.mocked(refundNextBeaconOrder).mockResolvedValue({ action: 'waiting' })
+    jest.spyOn(console, 'error').mockImplementation(() => {})
+    let active = 0, peak = 0
+    adapter.read.mockImplementation(async () => {
+      peak = Math.max(peak, ++active)
+      await new Promise(resolve => setTimeout(resolve, 5900))
+      active--
+      throw new Error('Temporary inspection failure')
+    })
+    jest.useFakeTimers()
+    try {
+      beacon.start()
+      await jest.advanceTimersByTimeAsync(30_000)
+      expect(adapter.read.mock.calls.length).toBeGreaterThan(1)
+      expect(peak).toBe(1)
+      expect(step.mock.calls.length).toBeGreaterThan(1)
+      expect(step.mock.calls.every(([, , options]) => options?.recoveryOnly)).toBe(true)
+      expect(await receipts.rejectedBatch(descriptor.controlAssetId)).toEqual(failed)
+    } finally {
+      beacon.stop()
+      await jest.advanceTimersByTimeAsync(7000)
+      step.mockReset()
+      refund.mockReset()
+      jest.useRealTimers()
+    }
+  })
+
   it.each(['success', 'failure'])('gives the keeper a turn between repeated slow maintenance scans (%s)', async mode => {
     await pool.beginBootstrap(setup)
     await pool.finishBootstrap(descriptor)

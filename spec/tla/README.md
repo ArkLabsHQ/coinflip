@@ -338,3 +338,103 @@ node <tla-model>/scripts/tla.mjs check spec/tla/PoolAvailability --coverage
 node <tla-model>/scripts/tla.mjs trace spec/tla/PoolAvailability --cfg PoolAvailability_ProbeUsesReadiness.cfg
 node <tla-model>/scripts/tla.mjs sim spec/tla/PoolAvailability --cfg PoolAvailability_Sim.cfg --num 20000 --depth 100 --seed 34757129
 ```
+
+## Finalization cleanup when recovery is full
+
+`FinalizationCleanup.tla` starts after a restart with every normal recovery slot
+occupied by an indexed transaction awaiting operator or checkpoint preflight.
+If every normal read is stalled on the initial index lookup, the keeper avoids
+adding more index work. The other queues still run. Some preflights can advance to an
+operator POST that stays outstanding. An independent row already has indexed
+completion. The inspector may skip a transaction with an active preflight and
+may overlap an outstanding POST. It removes a row only after verifying its
+indexed successor or replacement. The original slot stays occupied while its
+request remains outstanding.
+
+```mermaid
+stateDiagram-v2
+  [*] --> Full: all recovery slots held
+  Full --> Inspect: next independent scan
+  Inspect --> Full: completion cannot be verified
+  Inspect --> Reconciled: verify indexed successor or replacement
+  note right of Inspect
+    Skip active preflight rows
+    Inspect indexed state only
+  end note
+```
+
+TLC explored 104 reachable states with two occupied normal slots and two
+inspection slots. It caught six faults. The original cleanup guard requires an
+outstanding POST. The counterexample has two stalled preflights, no outstanding
+POST and an indexed third row. Repeated recovery turns leave that row in the
+journal. Other mutations remove periodic scan fairness or completion of
+inspection reads, attempt cleanup during preflight, remove a row without an
+indexed successor, or permit cleanup to send.
+
+Liveness assumes periodic recovery turns, fair traversal of a bounded journal,
+and completion of inspection reads. The model starts with a fixed set of rows
+and normal jobs that may remain occupied indefinitely. `FinalizationScan`
+covers cursor movement and a growing journal. `KeeperFinalize` covers checkpoint
+validation and transaction recovery. The [funded restart regression](../../packages/e2e/src/keeper-finalizer.test.ts)
+holds two operator information reads after reopening the journal. It finalizes
+the third transaction independently and verifies cleanup before releasing either
+read.
+
+| Action | Owning source |
+| --- | --- |
+| `BeginPost` | `KeeperFinalizer.reconcile` in `packages/server/src/beacon/finalizer.ts` |
+| `StartInspection` | `KeeperFinalizer.recover`, `RecoverySweep.scan`, and `KeeperFinalizer.visit` in the same file |
+| `Indexed`, `FinishInspection` | Operator and index visibility, `KeeperFinalizer.reconcile`, and `SQLiteFinalizations.remove` |
+
+```text
+node <tla-model>/scripts/tla.mjs check spec/tla/FinalizationCleanup --coverage
+node <tla-model>/scripts/tla.mjs trace spec/tla/FinalizationCleanup --cfg FinalizationCleanup_OldGuard.cfg
+node <tla-model>/scripts/tla.mjs sim spec/tla/FinalizationCleanup --cfg FinalizationCleanup_Sim.cfg --num 20000 --depth 100 --seed 34757129
+```
+
+## Wallet recovery during a stalled refresh
+
+`WalletRecoveryRead.tla` models a wallet context with a saved wager or transfer
+and its vault descriptor. A local projection can show the pending order while a
+public state request, activation verification or spendable-output read is
+unavailable. The local view carries recovery information only. Checking or
+resuming the order still requires the corresponding vault verification.
+New funding requires the normal verified table and funding checks.
+
+```mermaid
+stateDiagram-v2
+  [*] --> Hidden
+  Hidden --> Saved: load current wallet journal
+  Hidden --> Ready: publish current verified table
+  Saved --> Ready: publish current verified table
+  Saved --> Saved: refresh fails or expires
+  Ready --> Ready: discard stale reply
+  Saved --> Hidden: change wallet context
+  Ready --> Hidden: change wallet context
+```
+
+The exhaustive check covered 536 states and all nine actions. The model
+groups wallet, network and lane into one identity and treats a successful
+remote read as a verified result. An expired request or one older than the
+published generation cannot update the view. A failure keeps the locally
+published order visible. The view and recovery verification reset on a context
+change. The model abstracts amounts, wallet connection, request capacity and
+funded transaction execution. It assumes the browser still has the valid saved
+journal for the current context, the wallet context eventually stabilizes, and
+the local read receives a turn. Remote replies and recovery verification may
+stall indefinitely. The liveness property concerns access to the saved order.
+Settlement and refunds still need their own working dependencies.
+
+The previous network dependency allows a counterexample where wallet context
+changes, both refreshes time out, and late results are discarded while the
+journal stays hidden. Mutations also catch lost local scheduling, an obsolete
+reply, a reply for another wallet, funding from saved state, recovery before
+verification and a rejected refresh clearing a visible order. The wider
+simulation checked 2,357,062 states at depth 100 with up to four wallet contexts
+and five reads.
+
+```sh
+node <tla-model>/scripts/tla.mjs check spec/tla/WalletRecoveryRead --coverage
+node <tla-model>/scripts/tla.mjs trace spec/tla/WalletRecoveryRead --cfg WalletRecoveryRead_Generation.cfg
+node <tla-model>/scripts/tla.mjs sim spec/tla/WalletRecoveryRead --cfg WalletRecoveryRead_Sim.cfg --num 20000 --depth 100 --seed 34757129
+```

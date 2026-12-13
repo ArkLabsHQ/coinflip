@@ -46,7 +46,7 @@ export interface TableStatus {
     delayed: boolean
     exposure?: ReturnType<typeof fundedBeaconExposure>
   }
-  missingSnapshot?: 'unconfigured' | 'offline' | 'indexing'
+  missingSnapshot?: 'unconfigured' | 'offline' | 'indexing' | 'recovering'
   reason?: string
   navSats: number
   supply: bigint

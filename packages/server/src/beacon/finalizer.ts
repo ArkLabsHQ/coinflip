@@ -50,7 +50,7 @@ class RecoverySweep {
 }
 
 function queue(store: SQLiteFinalizations, capacity: number) {
-  return { store, recovery: new RecoverySweep(capacity), cleanup: new RecoverySweep(2), writing: new Map<string, { observed: boolean }>() }
+  return { store, recovery: new RecoverySweep(capacity), cleanup: new RecoverySweep(2), accepted: new Set<string>(), writing: new Map<string, { observed: boolean }>() }
 }
 
 type Queue = ReturnType<typeof queue>
@@ -139,6 +139,9 @@ export class KeeperFinalizer {
       return
     }
     if (inspectOnly || this.acknowledged.has(txid)) return
+    // The index answered. Further reads (operator info, checkpoints) can
+    // stall independently, so inspection of unrelated rows is worthwhile.
+    queue.accepted.add(txid)
     // An accepted projection also occurs when only the output index lags.
     // Retry only on versions checked for transaction-scoped idempotence.
     const { version, network } = await this.operator.getInfo()
@@ -172,14 +175,15 @@ export class KeeperFinalizer {
     if (this.busy.has(txid) || this.inspecting.has(txid)) return
     this.busy.add(txid)
     return this.reconcile(queue, intent, false, signal).catch(() => this.warning())
-      .finally(() => this.busy.delete(txid))
+      .finally(() => { queue.accepted.delete(txid); this.busy.delete(txid) })
   }
 
   async recover(signal?: AbortSignal): Promise<void> {
     await Promise.all(Object.values(this.queues).map(async current => {
-      // Stalled POSTs retain their slots. A separate, read-only pass can
-      // still recognize indexed completions, without granting another send.
-      const inspectOnly = current.recovery.full && current.writing.size > 0
+      // Preflight reads can also fill every slot. The independent pass can
+      // retire other indexed rows, but never interrupt a preflight or send.
+      // If every slot is waiting on the index itself, don't add more reads.
+      const inspectOnly = current.recovery.full && current.accepted.size > 0
       const sweep = inspectOnly ? current.cleanup : current.recovery
       await sweep.scan(current.store, intent => this.visit(current, intent, inspectOnly, signal), signal)
     }))

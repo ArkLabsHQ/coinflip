@@ -300,6 +300,9 @@ const recoveryReview = computed(() => {
 })
 const poolNotice = computed(() => {
   const market = status.value
+  if (market?.missingSnapshot === 'recovering') {
+    return { label: 'Connecting', title: 'Checking pool', detail: 'Your saved request is available while the pool connects.' }
+  }
   if (statusError.value || market?.missingSnapshot === 'offline') {
     return { label: 'Connection issue', title: 'Couldn’t reach the pool', detail: statusError.value || market?.reason, retry: true }
   }

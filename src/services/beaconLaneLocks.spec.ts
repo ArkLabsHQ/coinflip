@@ -71,6 +71,38 @@ it('rechecks the approved deployment and unresolved batch before staging a wager
   expect(api.stageBeaconOrder).not.toHaveBeenCalled()
 })
 
+it('shows saved wagers before public reads, bounds stalled reads and ignores late replies', async () => {
+  vi.useFakeTimers()
+  const wallet = tab(), slow = Promise.withResolvers<Response>(), next = Promise.withResolvers<Response>()
+  localStorage.setItem(main, JSON.stringify(first))
+  localStorage.setItem(main + ':vault', JSON.stringify(first.descriptor))
+  const fetcher = vi.fn().mockReturnValueOnce(slow.promise).mockReturnValueOnce(next.promise)
+  vi.stubGlobal('fetch', fetcher)
+  const early = vi.fn()
+  try {
+    const blocked = readTable(wallet, early)
+    await vi.advanceTimersByTimeAsync(0)
+    expect(early).toHaveBeenCalledWith(expect.objectContaining({
+      available: false, pending: first.stage.arkTxid, admissionPause: 'recovery-only', missingSnapshot: 'recovering',
+    }))
+    await vi.advanceTimersByTimeAsync(8000)
+    await expect(blocked).resolves.toMatchObject({ available: false, pending: first.stage.arkTxid })
+    const secondRead = readTable(wallet)
+    await vi.advanceTimersByTimeAsync(8000)
+    await expect(secondRead).resolves.toMatchObject({ pending: first.stage.arkTxid })
+    await expect(readTable(wallet)).resolves.toMatchObject({ pending: first.stage.arkTxid })
+    expect(fetcher).toHaveBeenCalledTimes(2)
+    const reply = () => Response.json({ descriptor: { ...first.descriptor, name: 'late' }, snapshot: {}, recent: [] })
+    slow.resolve(reply())
+    next.resolve(reply())
+    await vi.advanceTimersByTimeAsync(0)
+    expect(localStorage.getItem(main + ':vault:' + first.descriptor.controlAssetId)).toBeNull()
+    expect(localStorage.getItem(main + ':vault')).toBe(JSON.stringify(first.descriptor))
+    expect(localStorage.getItem(main)).toBe(JSON.stringify(first))
+    expect(api.stageBeaconOrder).not.toHaveBeenCalled()
+  } finally { vi.useRealTimers() }
+})
+
 function installLocks() {
   const active = new Set<string>()
   vi.stubGlobal('navigator', { locks: { request: async (name: string, _opts: LockOptions, run: LockGrantedCallback<unknown>) => {

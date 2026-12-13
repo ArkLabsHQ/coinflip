@@ -181,3 +181,96 @@ it('observes both indexed returns while every wager recovery POST is still waiti
     await wallet.dispose()
   }
 }, 120_000)
+
+it('clears an indexed wager while both restart recovery slots wait for operator info', async () => {
+  expect(['localhost', '127.0.0.1', '[::1]']).toContain(new URL(regtest.ark).hostname)
+  const wallet = await createTestWallet(SingleKey.fromRandomBytes())
+  const dir = mkdtempSync(join(tmpdir(), 'coinflip-keeper-preflight-'))
+  const filename = join(dir, 'keeper.sqlite')
+  let db = new Database(filename)
+  const { arkProvider: provider, indexerProvider: indexer, network } = wallet
+  let client: arkade.Arkade | undefined
+  let reader: KeeperFinalizer | undefined
+  let pass: Promise<void> | undefined
+  let release!: () => void
+  const held = new Promise<void>(resolve => { release = resolve })
+  try {
+    expect((await wallet.getArkadeInfo({ requireLive: true })).network).toBe('regtest')
+    const keeper = new KeeperFinalizer(provider, indexer, finalizations(db))
+    client = await arkade.Arkade.connect({ arkade: keeper.providerFor('wager'), indexer, network })
+    const recipient = hex.encode(ArkAddress.decode(await wallet.getAddress()).pkScript)
+    const check = quicknetCheck(client, recipient)
+    const script = hex.encode(ArkAddress.decode(check.address).pkScript)
+    await fundWallet(wallet, 15_000)
+    for (let i = 0; i < 3; i++) await wallet.send({ recipients: [{ address: check.address, amount: check.amount }] })
+    const points = await waitForIndexedResult('three probe inputs', async () => {
+      const owned = (await getAllNormalizedVtxos(indexer, [script], { spendableOnly: true })).filter(coin => coin.value === check.amount)
+      return owned.length === 3 ? owned.map(({ txid, vout }) => ({ txid, vout })) : undefined
+    })
+
+    const finalize = provider.finalizeTx.bind(provider)
+    const submitted = jest.spyOn(provider, 'submitTx')
+    const blocked = jest.spyOn(provider, 'finalizeTx').mockRejectedValue(new Error('dropped before finalize'))
+    try {
+      for (const point of points) await expect(check.submit(point, 'check')).rejects.toThrow('dropped before finalize')
+    } finally { blocked.mockRestore() }
+
+    db.close()
+    db = new Database(filename)
+    const store = finalizations(db)
+    const wagers = store.scoped('wager')
+    const rows = await wagers.page(0, 4)
+    expect(rows).toHaveLength(3)
+    const [first, second, indexed] = rows.map(row => row.intent)
+    const recoveryIds = [first.txid, second.txid]
+    expect(indexed.signed).toBeDefined()
+    expect(await store.page(0, 4)).toHaveLength(0)
+    await waitForIndexedResult('three accepted inputs', async () => {
+      const states = await Promise.all(points.map(point => check.inspect(point)))
+      return states.every(state => state.status === 'pending') ? true : undefined
+    })
+
+    const info = await provider.getInfo()
+    const preflight = jest.spyOn(provider, 'getInfo').mockImplementation(async () => { await held; return info })
+    const posted = jest.spyOn(provider, 'finalizeTx')
+    reader = new KeeperFinalizer(provider, indexer, store)
+    pass = reader.recover()
+    await waitForIndexedResult('two held recovery reads', async () => preflight.mock.calls.length === 2 ? true : undefined)
+
+    // Let the operator complete the third intent while both recovery workers await getInfo.
+    await finalize(indexed.txid, indexed.signed!)
+    await waitForIndexedResult('third probe return', async () => {
+      const result = await check.inspect(points[2])
+      return result.status === 'verified' && result.txid === indexed.txid ? result : undefined
+    })
+    await reader.recover()
+    expect((await wagers.page(0, 4)).map(row => row.intent.txid)).toEqual(recoveryIds)
+    expect(preflight).toHaveBeenCalledTimes(2)
+    expect(posted).not.toHaveBeenCalled()
+    expect(submitted).toHaveBeenCalledTimes(3)
+
+    release()
+    await pass
+    expect(posted.mock.calls.map(([txid]) => txid).sort()).toEqual(recoveryIds.sort())
+    await waitForIndexedResult('remaining probe returns', async () => {
+      const states = await Promise.all(points.slice(0, 2).map(point => check.inspect(point)))
+      return states.every(state => state.status === 'verified') ? true : undefined
+    })
+    // The writer's old page horizon ended at the removed third row. Cross it
+    // and let the next normal sweep revisit the first two indexed returns.
+    await reader.recover()
+    await reader.recover()
+    expect((await wagers.page(0, 4)).map(row => row.intent.txid)).toEqual([])
+    expect(posted).toHaveBeenCalledTimes(2)
+    expect(submitted).toHaveBeenCalledTimes(3)
+  } finally {
+    release()
+    await pass
+    await reader?.drain()
+    jest.restoreAllMocks()
+    db.close()
+    await client?.dispose()
+    await wallet.dispose()
+    rmSync(dir, { recursive: true, force: true })
+  }
+}, 120_000)

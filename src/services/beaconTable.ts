@@ -13,7 +13,7 @@ import {
   type PoolBootstrapStage, type PoolGameDescriptor,
 } from 'arkade-coinflip/dist/pool-game-vault.js'
 import {
-  checkVaultLiquidity, depositVaultLiquidity, pendingVaultLiquidity, queueVaultLiquidity, savedLiquidityOrder, recoverVaultLiquidity, vaultLiquidityCoins, withdrawVaultLiquidity, type ShareLotOutpoint,
+  captureLiquidityRequest, checkVaultLiquidity, depositVaultLiquidity, pendingVaultLiquidity, queueVaultLiquidity, savedLiquidityOrder, recoverVaultLiquidity, vaultLiquidityCoins, withdrawVaultLiquidity, type ShareLotOutpoint,
 } from './beaconLiquidity'
 import { nextReceiptCheckMs, scanBeaconQueue, scanBeaconRefund, shouldAssistQueue } from './beaconQueue'
 import { readWagerHistory, rememberWager, wagerHistoryKey } from './wagerHistory'
@@ -82,18 +82,60 @@ export function restoreBeaconOrder(wallet: Wallet, context: FundedPoolContext) {
 async function connect(wallet: Wallet) {
   return arkade.Arkade.connect({ arkade: wallet.arkProvider, indexer: wallet.indexerProvider, network: wallet.network })
 }
-export async function readTable(wallet?: Wallet): Promise<TableStatus> {
+// The wallet journal is local. Show it without waiting for the site, index or
+// spendable balance. This projection never selects a vault for new funding.
+async function savedRecovery(wallet: Wallet, key: string): Promise<TableStatus | undefined> {
+  const descriptor = cachedVault(localStorage.getItem(key + ':vault'))
+  const liquidity = descriptor && descriptor.network === wallet.network.name && await pendingVaultLiquidity(wallet, descriptor)
+    ? descriptor : undefined
+  const liquidityOrder = liquidity ? await savedLiquidityOrder(wallet, liquidity) : undefined
+  const pending = saved(key)?.stage.arkTxid
+  if (!pending && !liquidity) return
+  return {
+    ...unavailable, pending, liquidityPending: !!liquidity, liquidityOrder, admissionPause: 'recovery-only',
+    missingSnapshot: 'offline', reason: 'Your request is saved. You can check it while the pool reconnects.',
+  }
+}
+
+// A timed-out SDK read can still finish. Charge it until it actually returns,
+// and let only the current read select a vault, update the cache or enable a quote.
+const walletReads = new WeakMap<Wallet, { active: number; latest?: symbol }>()
+export async function readTable(wallet?: Wallet, onSaved?: (status: TableStatus) => void): Promise<TableStatus> {
   if (!wallet) return readGuestTable()
+  const reads = walletReads.get(wallet) ?? { active: 0 }
+  walletReads.set(wallet, reads)
+  const id = Symbol()
+  reads.latest = id
+  const current = () => reads.latest === id
   const key = await orderKey(wallet)
+  const recovery = await savedRecovery(wallet, key)
+  if (recovery && current()) onSaved?.({ ...recovery, missingSnapshot: 'recovering' })
+  try {
+    if (!current() || reads.active >= 2) throw new Error('Pool checks are busy. Try again shortly.')
+    reads.active++
+    const read = readWalletTable(wallet, key, current).finally(() => { reads.active-- })
+    return await withTimeout(read, RECEIPT_READ_TIMEOUT_MS, 'Pool refresh')
+  } catch (error) {
+    if (current()) {
+      reads.latest = undefined
+      table.delete(wallet)
+      liquidityPolicy.delete(wallet)
+      const latest = await savedRecovery(wallet, key)
+      if (latest) return latest
+    }
+    throw error
+  } finally {
+    if (current()) reads.latest = undefined
+  }
+}
+
+async function readWalletTable(wallet: Wallet, key: string, current: () => boolean): Promise<TableStatus> {
   const pending = saved(key)?.stage.arkTxid
   const cached = localStorage.getItem(key + ':vault')
   const known = cachedVault(cached)
   let state: PublicState, direct = false
   try { state = await publicState() } catch (error) {
-    if (!known) {
-      if (!pending) throw error
-      return { ...unavailable, pending, missingSnapshot: 'offline', reason: 'Table offline. You can still recover your wager.' }
-    }
+    if (!known) throw error
     state = { descriptor: null, snapshot: null, recent: [] }
   }
   const offered = state.descriptor
@@ -105,7 +147,7 @@ export async function readTable(wallet?: Wallet): Promise<TableStatus> {
     state = { descriptor: known, snapshot: null, recent: [] }
     direct = true
   } else if (unapproved) {
-    table.delete(wallet)
+    if (current()) table.delete(wallet)
     return projectTable(state, state.snapshot, { pending })
   }
   const { descriptor } = state
@@ -130,7 +172,11 @@ export async function readTable(wallet?: Wallet): Promise<TableStatus> {
     }
     funding = { fresh: coins.plainCoins.map(c => c.value), renewable: coins.renewable.map(c => c.value) }
     liquidityPending = await pendingVaultLiquidity(wallet, descriptor)
+    const status = projectTable(state, snapshot, { pending: saved(key)?.stage.arkTxid, shareLots, liquidityPending, direct, funding })
+    if (liquidityPending) status.liquidityOrder = await savedLiquidityOrder(wallet, descriptor)
+    if (!current()) return status
     table.set(wallet, descriptor)
+    liquidityPolicy.set(wallet, status)
     const entry = key + ':vault', raw = JSON.stringify(descriptor)
     if (snapshot && raw !== cached) {
       const previous = known?.network === descriptor.network && known.controlAssetId !== descriptor.controlAssetId ? known : undefined
@@ -139,11 +185,8 @@ export async function readTable(wallet?: Wallet): Promise<TableStatus> {
       }
     }
     writeVaultCache(`${entry}:${descriptor.controlAssetId}`, raw)
+    return status
   } finally { client.dispose() }
-  const status = projectTable(state, snapshot, { pending, shareLots, liquidityPending, direct, funding })
-  liquidityPolicy.set(wallet, status)
-  if (liquidityPending) status.liquidityOrder = await savedLiquidityOrder(wallet, descriptor)
-  return status
 }
 
 function journalLock(key: string) {
@@ -365,7 +408,7 @@ export async function playTable(wallet: Wallet, stake: number, side: Side | numb
 async function connectSaved(wallet: Wallet) {
   const pending = connect(wallet)
   try {
-    return await withTimeout(pending, RECEIPT_READ_TIMEOUT_MS, 'Saved wager connection')
+    return await withTimeout(pending, RECEIPT_READ_TIMEOUT_MS, 'Saved request connection')
   } catch (error) {
     if (error instanceof TimeoutError) void pending.then(client => client.dispose()).catch(() => {})
     throw error
@@ -533,16 +576,32 @@ export async function withdrawTable(wallet: Wallet, shares: bigint, minimum: big
   try { return await queueVaultLiquidity(wallet, client, descriptor, 'withdraw', shares, minimum, shareLot) }
   finally { client.dispose() }
 }
+// A cold reconnect may have no selected table yet. An archived descriptor
+// can only recover its existing journal and must pass independent verification.
+async function withLiquidityRecovery<T>(wallet: Wallet,
+  action: (client: arkade.Arkade, vault: PoolGameDescriptor, current: () => boolean) => Promise<T>) {
+  const key = await orderKey(wallet)
+  const cached = cachedVault(localStorage.getItem(key + ':vault'))
+  const descriptor = cached && cached.network === wallet.network.name && await pendingVaultLiquidity(wallet, cached)
+    ? cached : selected(wallet)
+  if (descriptor.network !== wallet.network.name) throw new Error('Select the vault’s network to recover this transfer.')
+  const current = await captureLiquidityRequest(wallet, descriptor)
+  if (!current) return
+  const client = await connectSaved(wallet)
+  try {
+    if (JSON.stringify(table.get(wallet)) !== JSON.stringify(descriptor)) {
+      await verifySavedVault(wallet, client, descriptor)
+    }
+    return await action(client, descriptor, current)
+  } finally { client.dispose() }
+}
+
 export async function checkLiquidity(wallet: Wallet) {
-  const descriptor = selected(wallet), controller = new AbortController()
-  const check = async () => {
-    const client = await connect(wallet)
-    try { return await checkVaultLiquidity(wallet, client, descriptor, controller.signal) }
-    finally { client.dispose() }
-  }
-  try { return await withTimeout(check(), RECEIPT_READ_TIMEOUT_MS, 'Checking liquidity') }
+  const controller = new AbortController()
+  const check = withLiquidityRecovery(wallet, (client, d, current) => checkVaultLiquidity(wallet, client, d, controller.signal, current))
+  try { return await withTimeout(check, RECEIPT_READ_TIMEOUT_MS, 'Checking liquidity') }
   finally { controller.abort() }
 }
 export function resumeLiquidity(wallet: Wallet) {
-  return liquidity(wallet, (client, d) => recoverVaultLiquidity(wallet, client, d))
+  return withLiquidityRecovery(wallet, (client, d, current) => recoverVaultLiquidity(wallet, client, d, current))
 }

@@ -62,10 +62,14 @@ export function useBeaconTable() {
     reading += 1
     const walletAtStart = wallet.value
     const ownerAtStart = owner.value
-    const isCurrent = () => !disposed && request > published && wallet.value === walletAtStart && owner.value === ownerAtStart
+    const isCurrent = () => !disposed && request === requested && request > published && wallet.value === walletAtStart && owner.value === ownerAtStart
     try {
       const current = walletAtStart
-        ? await walletTable(walletAtStart).readTable(walletAtStart)
+        ? await walletTable(walletAtStart).readTable(walletAtStart, saved => {
+          if (!isCurrent() || status.value) return
+          status.value = saved
+          statusError.value = ''
+        })
         : await readGuestTable()
       if (isCurrent()) {
         published = request

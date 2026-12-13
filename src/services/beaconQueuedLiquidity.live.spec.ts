@@ -133,7 +133,29 @@ it('queues liquidity in the browser, verifies mixed fills after reconnect, and r
     const finalizeTx = restored.arkProvider.finalizeTx.bind(restored.arkProvider)
     const finalize = vi.spyOn(restored.arkProvider, 'finalizeTx')
     serving = false
-    expect(await readTable(restored)).toMatchObject({ liquidityPending: true, liquidityOrder: queued })
+    // A cold wallet may have an exact journal and healthy order-specific index
+    // while the website and its unrelated spendable coin scan are unavailable.
+    let release!: () => void
+    const held = new Promise<void>(resolve => { release = resolve })
+    const coins = vi.spyOn(restored, 'getSpendableVtxos').mockImplementationOnce(async () => {
+      await held
+      throw new Error('Wallet scan unavailable')
+    })
+    const early = vi.fn()
+    const reading = readTable(restored, early)
+    try {
+      await waitForIndexedResult('wallet scan started', async () => coins.mock.calls.length ? true : undefined)
+      expect(early).toHaveBeenCalledWith(expect.objectContaining({
+        available: false, liquidityOrder: queued, liquidityPending: true, admissionPause: 'recovery-only',
+      }))
+      await expect(checkLiquidity(restored)).resolves.toBeUndefined()
+      await expect(depositTable(restored, 10_000, deposit.mintedShares)).rejects.toThrow()
+    } finally {
+      release()
+      coins.mockRestore()
+      await reading.catch(() => {})
+    }
+    expect(await reading).toMatchObject({ available: false, liquidityPending: true, liquidityOrder: queued })
     await expect(checkLiquidity(restored)).resolves.toBeUndefined()
     expect(submit).not.toHaveBeenCalled()
     expect(finalize).not.toHaveBeenCalled()

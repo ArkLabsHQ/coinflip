@@ -121,6 +121,14 @@ export function restoreBeaconLiquidityHolds(wallet: Wallet, context: FundedPoolC
   }
 }
 
+// Bind the entire saved stage before connecting. Another tab may replace or
+// advance the journal while this tab verifies the vault.
+export async function captureLiquidityRequest(wallet: Wallet, descriptor: PoolGameDescriptor) {
+  const key = await operationKey(wallet, descriptor)
+  const raw = localStorage.getItem(key)
+  return raw ? () => localStorage.getItem(key) === raw : undefined
+}
+
 export async function pendingVaultLiquidity(wallet: Wallet, descriptor: PoolGameDescriptor): Promise<boolean> {
   return localStorage.getItem(await operationKey(wallet, descriptor)) !== null
 }
@@ -423,18 +431,21 @@ async function resolveQueued(ctx: Context, journal: BatchJournal, observation?: 
   return observation ? exclusive(key, finish) : finish()
 }
 
-export async function checkVaultLiquidity(wallet: Wallet, client: arkade.Arkade, descriptor: PoolGameDescriptor, signal: AbortSignal) {
+export async function checkVaultLiquidity(wallet: Wallet, client: arkade.Arkade, descriptor: PoolGameDescriptor,
+  signal: AbortSignal, current?: () => boolean) {
   const key = await operationKey(wallet, descriptor), raw = localStorage.getItem(key)
-  if (!raw || signal.aborted) return
+  if (!raw || signal.aborted || (current && !current())) return
   const journal = load(key, raw)
   if (journal?.version === 2 && journal.stage.confirmed && !journal.collect) {
     return resolveQueued({ wallet, client, descriptor, key }, journal, { raw, signal })
   }
 }
 
-export async function recoverVaultLiquidity(wallet: Wallet, client: arkade.Arkade, descriptor: PoolGameDescriptor): Promise<LiquidityOutcome | undefined> {
+export async function recoverVaultLiquidity(wallet: Wallet, client: arkade.Arkade, descriptor: PoolGameDescriptor,
+  current?: () => boolean): Promise<LiquidityOutcome | undefined> {
   const key = await operationKey(wallet, descriptor)
   return exclusive(key, async () => {
+    if (current && !current()) throw new Error('The saved transfer changed. Refresh before resuming.')
     const journal = load(key)
     if (!journal) return undefined
     if (journal.version === 2) return resolveQueued({ wallet, client, descriptor, key }, journal)

@@ -860,6 +860,20 @@ describe('Beacon casino', () => {
     await vi.waitFor(() => expect(table.text()).toContain('Stake returned to your wallet.'))
   })
 
+  it('keeps a saved deposit checkable while the wallet scan is still in progress', async () => {
+    const stale = Promise.withResolvers<TableStatus>()
+    const preview: TableStatus = { ...ready, available: false, liquidityPending: true,
+      liquidityOrder: queuedTransfer(), missingSnapshot: 'recovering', admissionPause: 'recovery-only' }
+    api.readTable.mockImplementationOnce((_wallet, publish) => { publish(preview); return stale.promise })
+    const pool = await mount(BeaconPoolView)
+    await vi.waitFor(() => expect(pool.text()).toContain('Deposit queued'))
+    expect(pool.button('Check transfer')?.disabled).toBe(false)
+    expect(pool.view.querySelector('form.casino-form')).toBeNull()
+    expect(api.depositTable).not.toHaveBeenCalled()
+    stale.resolve({ ...preview, missingSnapshot: 'offline' })
+    await nextTick()
+  })
+
   it('shows indexed admission on the saved wager without revealing an outcome', async () => {
     const admission = { orderTxid: 'a'.repeat(64), round: 34_757_129, slot: 0, code: 1, stakeSats: 500 }
     api.readTable.mockResolvedValue({ ...ready, pending: admission.orderTxid })

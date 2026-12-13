@@ -19,7 +19,7 @@ import { availablePoolInputs, stageWriter, walletInputOwner } from './poolInputC
 import { guardJournal } from './guardJournal'
 import { nextReceiptCheckMs, scanBeaconQueue, scanBeaconRefund, shouldAssistQueue } from './beaconQueue'
 import { readWagerHistory, rememberWager, wagerHistoryKey } from './wagerHistory'
-import { releaseFundedPoolInput, reserveFundedPoolInputs, type FundedPoolContext } from './fundedPoolJournal'
+import { holdSavedStage, refreshPoolHolds, releaseFundedPoolInput, stageId, stageWithWalletHold, type FundedPoolContext, type SavedStage } from './fundedPoolJournal'
 import { poolId, validPool } from './arcadeLane'
 import { acceptsDeployment } from './mutinynet'
 import { publicState, projectTable, readGuestTable, unavailable, type PublicState, type TableStatus } from './beaconMarket'
@@ -73,11 +73,13 @@ function completeWager(key: string, order: SavedOrder) {
   rememberWager(key, stage.arkTxid)
   localStorage.removeItem(key)
 }
-export function restoreBeaconOrder(wallet: Wallet, context: FundedPoolContext) {
+export function savedWagerStages(context: FundedPoolContext) {
+  const stages: SavedStage[] = []
   for (const key of journalKeys(prefix + context.network + ':' + context.publicKey)) {
     const order = saved(key)
-    if (order && order.stage.confirmed !== true) reserveFundedPoolInputs(wallet, key, order.stage.inputOutpoints)
+    if (order) stages.push({ key, stage: order.stage })
   }
+  return stages
 }
 async function connect(wallet: Wallet) {
   return arkade.Arkade.connect({ arkade: wallet.arkProvider, indexer: wallet.indexerProvider, network: wallet.network })
@@ -130,6 +132,7 @@ export async function readTable(wallet?: Wallet, onSaved?: (status: TableStatus)
 }
 
 async function readWalletTable(wallet: Wallet, key: string, current: () => boolean): Promise<TableStatus> {
+  await refreshPoolHolds(wallet)
   const pending = saved(key)?.stage.arkTxid
   const cached = localStorage.getItem(key + ':vault')
   const known = cachedVault(cached)
@@ -266,7 +269,7 @@ async function observeFunded(wallet: Wallet, client: arkade.Arkade, key: string,
       JSON.stringify(order.descriptor) !== JSON.stringify(descriptor)) {
     throw new Error('The saved wager changed. Check the original receipt before continuing.')
   }
-  releaseFundedPoolInput(wallet, key)
+  releaseFundedPoolInput(wallet, stageId(key, order.stage))
   const assist = new AbortController()
   try { return await observeOrder(wallet, client, key, order, raw, progress, assist.signal) }
   finally { assist.abort() }
@@ -376,6 +379,7 @@ export async function playTable(wallet: Wallet, stake: number, side: Side | numb
       // Only serialize the journal for this vault. A different vault or LP
       // request can proceed while the first submission waits for its reply.
       const owner = await walletInputOwner(wallet)
+      await refreshPoolHolds(wallet)
       const available = await availablePoolInputs(owner)
       if (saved(key)) throw new Error('Resume your previous wager first.')
       const retired = localStorage.getItem(key)
@@ -391,10 +395,11 @@ export async function playTable(wallet: Wallet, stake: number, side: Side | numb
       })
       let orderTxid: string
       try {
-        orderTxid = await stageBeaconOrder(wallet, client, descriptor, stake, side, persist, undefined, record.assertCurrent, available)
+        orderTxid = await stageWithWalletHold(wallet, key, () =>
+          stageBeaconOrder(wallet, client, descriptor, stake, side, persist, undefined, record.assertCurrent, available))
       } catch (error) {
         const order = saved(key)
-        if (order && order.stage.confirmed !== true) reserveFundedPoolInputs(wallet, key, order.stage.inputOutpoints)
+        if (order && order.stage.confirmed !== true) holdSavedStage(wallet, key, order.stage)
         throw error
       }
       const receipt = await observeFunded(wallet, client, key, descriptor, orderTxid, progress)

@@ -2,9 +2,65 @@ import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
 import { test } from 'node:test'
 import { observePublicReads, readPublicJson } from './public-read.mjs'
+import { auditProofHistory, poolAuditRegistry } from './pool-audit-history.mjs'
 
 const url = 'https://coinflip.example/api/beacon/receipts/order?ignore=private#fragment'
 const wallNow = () => Date.UTC(2026, 11, 13, 10)
+
+const auditBuild = 'ab'.repeat(32)
+const auditInstance = 'cbfc8d0b-a6fe-4670-a741-a53c85666535'
+
+function auditRegistry({ lanes = ['primary', 'east'], complete = true, rejectedBatches = 0, lastRejectedAtMs = 100,
+  build = auditBuild, instance = auditInstance } = {}) {
+  const headers = new Headers()
+  if (build !== null) headers.set('x-coinflip-build', build)
+  if (instance !== null) headers.set('x-coinflip-instance', instance)
+  return poolAuditRegistry({ lanes, proofHistory: { complete, rejectedBatches, lastRejectedAtMs } }, headers)
+}
+
+test('requires a completed history and a single application instance around the index reads', () => {
+  const first = auditRegistry()
+  for (const final of [
+    undefined, auditRegistry({ complete: false }), auditRegistry({ rejectedBatches: -1 }),
+    auditRegistry({ rejectedBatches: 1, lastRejectedAtMs: 0 }),
+    auditRegistry({ lanes: ['primary', 'east', 'west'] }), auditRegistry({ lanes: ['primary', 'primary'] }),
+    auditRegistry({ instance: '7673d528-eeb8-430e-bf6c-e3a541846c62' }),
+    auditRegistry({ instance: 'not-an-instance' }), auditRegistry({ instance: null }),
+    auditRegistry({ build: 'cd'.repeat(32) }), auditRegistry({ build: auditBuild.toUpperCase() }),
+    auditRegistry({ build: null }),
+  ]) {
+    const report = auditProofHistory(first, final, 101)
+    assert(report.blockers.includes('operator-history-unconfirmed'))
+    assert.equal(report.proofHistoryObservations.final, final ?? null)
+  }
+  assert.deepEqual(auditProofHistory(auditRegistry({ complete: false }), first, 101).blockers, ['operator-history-unconfirmed'])
+  assert.deepEqual(auditProofHistory(first, first, 101).blockers, [])
+})
+
+test('retains the preceding cutoff and active rejection when the final registry moves backward', () => {
+  const first = auditRegistry({ lastRejectedAtMs: 200, rejectedBatches: 1 })
+  const final = auditRegistry({ lastRejectedAtMs: 100 })
+  const report = auditProofHistory(first, final, 150)
+  assert.deepEqual(report.blockers, ['operator-history-unconfirmed', 'check-predates-rejection'])
+  assert.equal(report.rejected, true)
+  assert.deepEqual(report.proofHistory, final.proofHistory)
+  assert.deepEqual(report.proofHistoryObservations, { initial: first, final })
+  assert(auditProofHistory(first, auditRegistry({ lastRejectedAtMs: 201 }), 202).blockers.includes('operator-history-unconfirmed'))
+  assert(auditProofHistory(auditRegistry({ lastRejectedAtMs: 200 }), final, 201).blockers.includes('operator-history-unconfirmed'))
+})
+
+test('keeps an active refusal during consistent retries and requires a check newer than the latest cutoff', () => {
+  const first = auditRegistry({ rejectedBatches: 1 })
+  const final = auditRegistry({ rejectedBatches: 1, lastRejectedAtMs: 110 })
+  const report = auditProofHistory(first, final)
+  assert.equal(report.rejected, true)
+  assert.deepEqual(report.blockers, [])
+  assert.deepEqual(auditProofHistory(first, final, 110).blockers, ['check-predates-rejection'])
+  assert.equal(auditProofHistory(first, final, 111).rejected, true)
+  const clean = auditRegistry({ lastRejectedAtMs: 110 })
+  assert.deepEqual(auditProofHistory(clean, clean, 110).blockers, ['check-predates-rejection'])
+  assert.equal(auditProofHistory(clean, clean, 111).rejected, false)
+})
 
 const run = (outcomes, timeoutMs = 10_000) => {
   const failures = [], waits = [], calls = []

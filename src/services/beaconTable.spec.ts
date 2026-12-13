@@ -1,9 +1,11 @@
+import 'fake-indexeddb/auto'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { Wallet } from '@arkade-os/sdk'
 import { hex } from '@scure/base'
 import { encodeBeaconTicket } from '@arkade-os/spellbook/beacon-order'
 import { timeOfRound } from '@arkade-os/spellbook/quicknet'
-import { drawProgress, readTable, restoreBeaconOrder, type FlipReceipt } from './beaconTable'
+import { drawProgress, readTable, type FlipReceipt } from './beaconTable'
+import { restorePoolHolds } from './fundedPoolJournal'
 
 const context = { publicKey: 'aa'.repeat(32), network: 'regtest', operatorUrl: 'http://localhost:37770' }
 const key = 'coinflip:beacon-order:v1:' + context.network + ':' + context.publicKey
@@ -30,39 +32,39 @@ afterEach(() => {
 })
 
 describe('Arcade wager recovery', () => {
-  it('leaves coin-only journals intact without restoring their holds', () => {
+  it('leaves coin-only journals intact without restoring their holds', async () => {
     const { wallet, reserveVtxos } = fixture()
     const old = saveOrder(undefined)
-    restoreBeaconOrder(wallet, context)
+    await restorePoolHolds(wallet, context)
     expect(reserveVtxos).not.toHaveBeenCalled()
     expect(localStorage.getItem(key)).toBe(old)
   })
 
-  it('restores an unconfirmed Arcade wager with its exact inputs', () => {
+  it('restores an unconfirmed Arcade wager with its exact inputs', async () => {
     const { wallet, reserveVtxos } = fixture()
     const order = saveOrder(2)
-    restoreBeaconOrder(wallet, context)
+    await restorePoolHolds(wallet, context)
     expect(reserveVtxos).toHaveBeenCalledExactlyOnceWith([point])
     expect(localStorage.getItem(key)).toBe(order)
   })
 
-  it('restores holds from another pool without confusing its cached vault with a ticket', () => {
+  it('restores holds from another pool without confusing its cached vault with a ticket', async () => {
     const { wallet, reserveVtxos } = fixture()
     const other = key + ':lane:north'
     const unconfirmed = saveOrder(2)
     localStorage.setItem(other, unconfirmed)
     localStorage.setItem(other + ':vault', JSON.stringify({ beacon: { games: 2 } }))
     const confirmed = saveOrder(2, true)
-    restoreBeaconOrder(wallet, context)
+    await restorePoolHolds(wallet, context)
     expect(reserveVtxos).toHaveBeenCalledExactlyOnceWith([point])
     expect(localStorage.getItem(other)).toBe(unconfirmed)
     expect(localStorage.getItem(key)).toBe(confirmed)
   })
 
-  it('does not reserve inputs of an already confirmed Arcade wager', () => {
+  it('does not reserve inputs of an already confirmed Arcade wager', async () => {
     const { wallet, reserveVtxos } = fixture()
     saveOrder(2, true)
-    restoreBeaconOrder(wallet, context)
+    await restorePoolHolds(wallet, context)
     expect(reserveVtxos).not.toHaveBeenCalled()
   })
 })

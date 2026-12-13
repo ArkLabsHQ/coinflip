@@ -7,7 +7,7 @@ import { base64, hex } from '@scure/base'
 import { quoteVaultDeposit, quoteVaultWithdrawal } from 'arkade-coinflip'
 import { executeBeaconStep, stageBeaconOrder, verifyFlipReceipt } from 'arkade-coinflip/beacon-vault'
 import { timeOfRound } from 'arkade-coinflip/beacon'
-import { readLiquidityOrder } from 'arkade-coinflip/liquidity-input'
+import { readLiquidityOrder, stageLiquidityOrder } from 'arkade-coinflip/liquidity-input'
 import { readPoolActivity } from 'arkade-coinflip/dist/pool-activity.js'
 import {
   bootstrapPool, createPoolGameVault, poolGameSnapshot, readPoolGamePosition,
@@ -15,6 +15,7 @@ import {
 } from 'arkade-coinflip/dist/pool-game-vault.js'
 import { expect, it, vi } from 'vitest'
 import { checkLiquidity, depositTable, playTable, readTable, resumeLiquidity, withdrawTable } from './beaconTable'
+import { restorePoolHolds } from './fundedPoolJournal'
 
 it('queues liquidity in the browser, verifies mixed fills after reconnect, and resumes interrupted funding', async () => {
   const envFile = process.env.REGTEST_ENV ?? fileURLToPath(new URL('../../.env.regtest.quicknet', import.meta.url))
@@ -47,6 +48,7 @@ it('queues liquidity in the browser, verifies mixed fills after reconnect, and r
 
   let founder: Wallet | undefined
   let member: Wallet | undefined
+  let memberTab: Wallet | undefined
   let player: Wallet | undefined
   let playerTab: Wallet | undefined
   let keeper: arkade.Arkade | undefined
@@ -114,8 +116,49 @@ it('queues liquidity in the browser, verifies mixed fills after reconnect, and r
     const started = await readTable(member)
     expect(started).toMatchObject({ navSats: 100_000, liquidityPending: false })
     const deposit = quoteVaultDeposit(100_000n, started.supply!, 10_000n, descriptor.beacon.depositFeeBps)
+
+    const observer = memberTab = await createTestWallet(memberKey)
+    const context = { publicKey: hex.encode(await memberKey.xOnlyPublicKey()), network: 'regtest', operatorUrl: ark }
+    const expiredKey = `coinflip:beacon-liquidity:v1:regtest:${descriptor.controlAssetId}:${context.publicKey}`
+    const ownerSubmit = vi.spyOn(member.arkProvider, 'submitTx')
+    const ownerFinalize = vi.spyOn(member.arkProvider, 'finalizeTx')
+    const interruptedSave = new Error('Interrupted before recording liquidity submission')
+    let prepared: PoolBootstrapStage | undefined
+    await expect(stageLiquidityOrder(member, house, descriptor, 'deposit', 10_000n, deposit.mintedShares, async stage => {
+      if (stage.submitted) throw interruptedSave
+      prepared = stage
+      storage.set(expiredKey, JSON.stringify({ version: 2, stage }))
+    }, 3)).rejects.toBe(interruptedSave)
+    expect(prepared).toMatchObject({ submitted: false })
+    const expiredStage = prepared!
+    expect(expiredStage.inputOutpoints).toHaveLength(1)
+    const source = expiredStage.inputOutpoints[0]
+    const seeSource = async () => (await observer.getSpendableVtxos({
+      withRecoverable: false, requireSynced: true, genericallySpendableOnly: true,
+    })).some(coin => coin.txid === source.txid && coin.vout === source.vout)
+    await waitForIndexedResult('LP input before restoring the journal', async () => await seeSource() ? true : undefined)
+    await restorePoolHolds(observer, context)
+    expect(await seeSource()).toBe(false)
+
+    const unsubmitted = (await readTable(member)).liquidityOrder!
+    expect(unsubmitted).toMatchObject({ confirmed: false, orderTxid: expiredStage.arkTxid })
+    const untilExpiry = (unsubmitted.expires + 1) * 1000 - Date.now()
+    if (untilExpiry > 0) await sleep(untilExpiry)
+    await expect(resumeLiquidity(member, unsubmitted.revision)).resolves.toBeUndefined()
+    expect(storage.has(expiredKey)).toBe(false)
+    expect(ownerSubmit).not.toHaveBeenCalled()
+    expect(ownerFinalize).not.toHaveBeenCalled()
+    expect(await seeSource()).toBe(false)
+
+    await member.dispose()
+    member = observer
+    memberTab = undefined
     const stageSubmit = vi.spyOn(member.arkProvider, 'submitTx')
     const stageFinalize = vi.spyOn(member.arkProvider, 'finalizeTx')
+    expect(await readTable(observer)).toMatchObject({ liquidityPending: false })
+    expect(await seeSource()).toBe(true)
+    expect(stageSubmit).not.toHaveBeenCalled()
+    expect(stageFinalize).not.toHaveBeenCalled()
     paused = true
     await expect(depositTable(member, 10_000, deposit.mintedShares)).rejects.toThrow('paused')
     expect(stageSubmit).not.toHaveBeenCalled()
@@ -126,6 +169,8 @@ it('queues liquidity in the browser, verifies mixed fills after reconnect, and r
     if (typeof queued === 'string') throw new Error('Atomic deposit returned a completed transfer before admission')
     expect(queued).toMatchObject({ queued: true, kind: 'deposit', confirmed: true, amount: '10000', minimum: String(deposit.mintedShares) })
     expect(stageSubmit).toHaveBeenCalledTimes(1)
+    const submittedInput = Transaction.fromPSBT(base64.decode(stageSubmit.mock.calls[0][1][0])).getInput(0)
+    expect({ txid: hex.encode(submittedInput.txid!), vout: submittedInput.index }).toEqual(source)
     const initialFinalizations = stageFinalize.mock.calls.length
     expect(initialFinalizations).toBeLessThanOrEqual(1)
     expect(await readTable(member)).toMatchObject({ liquidityPending: true, liquidityOrder: queued })
@@ -406,7 +451,7 @@ it('queues liquidity in the browser, verifies mixed fills after reconnect, and r
   } finally {
     keeper?.dispose()
     playerClient?.dispose()
-    await Promise.all([founder?.dispose(), member?.dispose(), player?.dispose(), playerTab?.dispose()])
+    await Promise.all([founder?.dispose(), member?.dispose(), memberTab?.dispose(), player?.dispose(), playerTab?.dispose()])
     vi.restoreAllMocks()
     vi.unstubAllEnvs()
     vi.unstubAllGlobals()

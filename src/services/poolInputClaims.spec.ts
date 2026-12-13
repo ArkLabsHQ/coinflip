@@ -24,6 +24,8 @@ it('admits only one of two overlapping stale selections, without stranding the l
 it('includes an unconfirmed cash release and isolates networks and wallets', async () => {
   localStorage.setItem(lp, JSON.stringify({ stage: { confirmed: true, inputOutpoints: [one] }, cashRelease: { inputOutpoints: [shared] } }))
   expect([one, shared].map(await availablePoolInputs(owner))).toEqual([true, false])
+  localStorage.setItem(lp, JSON.stringify({ stage: { confirmed: 'false', inputOutpoints: [shared] } }))
+  expect((await availablePoolInputs(owner))(shared)).toBe(false)
   expect((await availablePoolInputs({ ...owner, network: 'mutinynet' }))(shared)).toBe(true)
   expect((await availablePoolInputs({ ...owner, publicKey: 'bb'.repeat(32) }))(shared)).toBe(true)
   await expect(claimPoolInputs(owner, [one], () => { throw new Error('disk full') })).rejects.toThrow('disk full')

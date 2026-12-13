@@ -52,6 +52,7 @@ const settleOnce = singleFlight(async (eventCallback?: (event: SettlementEvent) 
 // client heals itself instead of stranding the user on "not connected".
 let reconnectTimer: ReturnType<typeof setTimeout> | null = null
 let reconnectAttempts = 0
+let stopJournalWatch: (() => void) | undefined
 let incomingFundsStop: (() => void) | null = null
 // Coalesce indexer events from one settlement into at most one trailing refresh.
 const REFRESH_QUIET_MS = 1200
@@ -78,6 +79,8 @@ async function releaseWallet(): Promise<void> {
   if (refreshTrailing) { clearTimeout(refreshTrailing); refreshTrailing = null }
   if (refreshMaxWait) { clearTimeout(refreshMaxWait); refreshMaxWait = null }
   refreshQuiet = true
+  stopJournalWatch?.()
+  stopJournalWatch = undefined
   const stop = incomingFundsStop
   const wallet = sdkWallet
   incomingFundsStop = null
@@ -137,7 +140,7 @@ async function connectWallet({ commit, state, rootState, dispatch }: ArkCtx) {
 
     const operatorInfo = await wallet.getArkadeInfo()
     if (operatorInfo.network !== network) throw new Error('Wallet operator does not match the game network')
-    const { restorePoolHolds } = await import('@/services/fundedPoolJournal')
+    const { restorePoolHolds, reconcilePoolHolds } = await import('@/services/fundedPoolJournal')
     await restorePoolHolds(wallet, { publicKey: hex.encode(await wallet.identity.xOnlyPublicKey()), network, operatorUrl })
     if (!current()) return null
 
@@ -159,6 +162,24 @@ async function connectWallet({ commit, state, rootState, dispatch }: ArkCtx) {
       sessionDuration: String(operatorInfo.sessionDuration),
     }
     rememberWalletNetwork(publicKey, config)
+    // Close the address-lookup gap and re-read storage on every notification.
+    // A queued storage event can describe a request that has already changed.
+    reconcilePoolHolds(wallet)
+    const sync = () => {
+      if (!current()) return
+      try { reconcilePoolHolds(wallet) }
+      catch { /* Keep reservations on a failed read. The next table read retries. */ }
+    }
+    const changed = (event: StorageEvent) => {
+      if (event.key?.startsWith('coinflip:beacon-order:v1:') ||
+          event.key?.startsWith('coinflip:beacon-liquidity:v1:')) sync()
+    }
+    window.addEventListener('storage', changed)
+    document.addEventListener('visibilitychange', sync)
+    stopJournalWatch = () => {
+      window.removeEventListener('storage', changed)
+      document.removeEventListener('visibilitychange', sync)
+    }
     sdkWallet = wallet
     operations = table
     candidate = undefined

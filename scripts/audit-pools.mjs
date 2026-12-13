@@ -6,6 +6,7 @@ import { PoolHeadChanged } from 'arkade-coinflip/dist/pool-activity.js'
 import { inspectPoolReadiness, inspectRetiredPool, reportedProofRejection, summarizePoolReadiness } from 'arkade-coinflip/dist/pool-readiness.js'
 import { assertRecentQuicknetCheck } from 'arkade-coinflip/dist/quicknet-check.js'
 import { inspectLiveWager } from './inspect-live-wager.mjs'
+import { auditProofHistory, poolAuditRegistry } from './pool-audit-history.mjs'
 
 const original = '16c317b3ad1e2a27c5927a7353aa24338572c2eb1c834da0648861d7fd67ae1f'
 const mutinynet = JSON.parse(readFileSync(new URL('../src/services/mutinynet.json', import.meta.url), 'utf8'))
@@ -82,10 +83,15 @@ async function inspect(id, originalTicket) {
   return result({ failure: 'head-changed' })
 }
 
-const registry = '/api/lanes?proofHistory=true'
-const { lanes } = await json(registry)
-assert(Array.isArray(lanes) && lanes.includes('primary') && new Set(lanes).size === lanes.length &&
-  lanes.every(id => typeof id === 'string' && /^[a-z][a-z0-9-]{0,23}$/.exec(id)?.[0] === id), 'Invalid public pool registry')
+async function registry() {
+  const response = await fetch(app + '/api/lanes?proofHistory=true')
+  if (!response.ok) throw new Error('Public pool registry unavailable')
+  return poolAuditRegistry(await response.json(), response.headers)
+}
+
+const initialRegistry = await registry()
+const { lanes } = initialRegistry
+assert(lanes, 'Invalid public pool registry')
 const originalTicket = values.regtest ? undefined : inspectLiveWager(original, { traceRejection: true }).catch(() => undefined)
 const [rows, ticket, proofAt] = await Promise.all([
   Promise.all(lanes.map(id => inspect(id, originalTicket).catch(() => ({ id, failure: 'unavailable' })))),
@@ -94,16 +100,8 @@ const [rows, ticket, proofAt] = await Promise.all([
 ])
 const summary = summarizePoolReadiness(rows, Date.now(), values.regtest ? undefined : mutinynet.activations)
 const blockers = []
-let proofHistory
-if (!values.regtest) {
-  const latest = await json(registry)
-  proofHistory = latest.proofHistory
-  if (JSON.stringify(latest.lanes) !== JSON.stringify(lanes) || proofHistory?.complete !== true ||
-      !Number.isSafeInteger(proofHistory.lastRejectedAtMs) || proofHistory.lastRejectedAtMs < 0 ||
-      !Number.isSafeInteger(proofHistory.rejectedBatches) || proofHistory.rejectedBatches < 0) {
-    blockers.push('operator-history-unconfirmed')
-  } else if (proofAt && proofAt <= proofHistory.lastRejectedAtMs) blockers.push('check-predates-rejection')
-}
+const history = values.regtest ? undefined : auditProofHistory(initialRegistry, await registry().catch(() => undefined), proofAt)
+blockers.push(...(history?.blockers ?? []))
 const { indexed: primary, retired } = summary.pools.find(row => row.id === 'primary')
 if (!values.regtest) {
   if (ticket?.status === 'pending') blockers.push('original-settlement-pending')
@@ -117,12 +115,13 @@ if (!values.regtest) {
   }
   if (!retired && primary?.admissionPause !== 'recovery-only') blockers.push('recovery-hold-unconfirmed')
 }
-if (summary.reportingProofRejection.length || proofHistory?.rejectedBatches > 0) blockers.push('operator-proof-rejection')
+if (summary.reportingProofRejection.length || history?.rejected) blockers.push('operator-proof-rejection')
 if (summary.checkedIdle.length < 2) blockers.push('fewer-than-two-independent-checked-vaults')
 if (summary.coverage.some(item => !item.pools.length)) blockers.push('missing-game-coverage')
 if (proofAt === null || (proofAt !== undefined && Date.now() - proofAt > 900000)) blockers.push('invalid-or-stale-check')
 else if (!values.regtest && proofAt === undefined) blockers.push('recent-check-required')
 const report = { network, operator, observedAt: new Date().toISOString(), restartReady: !blockers.length,
-  blockers, proofHistory, proofFundedAt: proofAt, originalTicket: ticket, ...summary }
+  blockers, proofHistory: history?.proofHistory, proofHistoryObservations: history?.proofHistoryObservations,
+  proofFundedAt: proofAt, originalTicket: ticket, ...summary }
 console.log(JSON.stringify(report, null, 2))
 if (blockers.length) process.exitCode = 2

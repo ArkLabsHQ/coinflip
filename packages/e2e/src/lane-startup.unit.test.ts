@@ -143,9 +143,15 @@ it.each(['unsupported-proof', 'settled'] as const)('saves a late %s after shutdo
     return { action: 'waiting' }
   })
   const runtime = await server.bootstrap()
-  let shutdown: Promise<void> | undefined
+  let shutdown: Promise<void> | undefined, firstInstance: string
   try {
     expect((await readWhenReady(runtime.api, '/api/beacon')).status).toBe(200)
+    const registry = await request(runtime.api).get('/api/lanes?proofHistory=true').expect(200)
+    firstInstance = registry.headers['x-coinflip-instance']
+    expect(firstInstance).toMatch(/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/)
+    expect((await request(runtime.api).get('/api/lanes')).headers['x-coinflip-instance']).toBe(firstInstance)
+    const live = await request(runtime.api).get('/live').expect(204)
+    expect(registry.headers['x-coinflip-build']).toBe(live.headers['x-coinflip-build'])
     runtime.start()
     await entered.pending
     let completed = 0
@@ -166,6 +172,9 @@ it.each(['unsupported-proof', 'settled'] as const)('saves a late %s after shutdo
   try {
     expect((await readWhenReady(restarted.api, '/api/beacon')).status).toBe(200)
     expect((await readWhenReady(restarted.api, green + '/api/network')).status).toBe(200)
+    const after = await request(restarted.api).get('/api/lanes?proofHistory=true').expect(200)
+    expect(after.headers['x-coinflip-instance']).toBeDefined()
+    expect(after.headers['x-coinflip-instance']).not.toBe(firstInstance)
     if (outcome === 'settled') {
       await request(restarted.api).get('/api/beacon/receipts/' + settledReceipt.orderTxid)
         .expect(200, { status: 'settled', receipt: settledReceipt })

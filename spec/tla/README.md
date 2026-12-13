@@ -18,6 +18,7 @@ Run `npm run test:models` with Node 22+ and Java 21. It runs the same checks as 
 | [KeeperFinalize](KeeperFinalize.tla) | 13,245 | Losing an accepted transaction reply or a finalize request across restart. Keep signed checkpoints, resolve by indexed evidence and make progress with a stalled sibling. |
 | [GenesisGate](GenesisGate.tla) | 366 | Interrupt a journal write, delay the index or invalidate the check. Keep one issuance plan and require a completed check before sending. |
 | [ProofResume](ProofResume.tla) | 581,416 | Separate keeper restart from lazy hold loading. Check freshness and operator history across two vaults before manually resuming. |
+| [AuditWindow](AuditWindow.tla) | 2,064 | Reject a restart audit spanning a registry restart, an incomplete history or an outdated compatibility check. |
 | [ProofHistory](ProofHistory.tla) | 694 | Keep matched diagnostic evidence separate from the current attempt, the admission hold and renewal. Recheck the exact funded output after restart. |
 | [RenewalWindow](RenewalWindow.tla) | 345 | Executor handoff, unresolved registration, keeper priority and a conflicting renewal under a time-based expiry. |
 | [PoolRenewal](PoolRenewal.tla) | 70 | Journal persistence, sponsor hold and competing claims on the same head. |
@@ -28,6 +29,7 @@ Run `npm run test:models` with Node 22+ and Java 21. It runs the same checks as 
 | [PoolAvailability](PoolAvailability.tla) | 86 | Keep receipt lookup available through startup while requiring readiness for writes. |
 | [WalletRecoveryRead](WalletRecoveryRead.tla) | 536 | Keep local recovery visible during wallet scans and reject stale network replies. |
 | [TransferRevision](TransferRevision.tla) | 153 | Bind an LP action to the visible request and stage across a concurrent change or completion. |
+| [WalletHoldReconcile](WalletHoldReconcile.tla) | 20 | Refresh local wallet reservations after another tab completes or replaces a signed request. |
 | [WalletInputClaim](WalletInputClaim.tla) | 168 | Reserve overlapping wallet inputs once and let a disjoint deposit proceed despite a lost reply. |
 | [WorkerConnect](WorkerConnect.tla) | 36,288 | Give each of four roles a connection retry despite a lost reply. Bound outstanding requests and discard obsolete replies. |
 
@@ -396,6 +398,72 @@ node <tla-model>/scripts/tla.mjs check spec/tla/FinalizationCleanup --coverage
 node <tla-model>/scripts/tla.mjs trace spec/tla/FinalizationCleanup --cfg FinalizationCleanup_OldGuard.cfg
 node <tla-model>/scripts/tla.mjs sim spec/tla/FinalizationCleanup --cfg FinalizationCleanup_Sim.cfg --num 20000 --depth 100 --seed 34757129
 ```
+
+## Check a consistent restart window
+
+[AuditWindow](AuditWindow.tla) puts two reads of the public pool registry around
+the index checks. It holds the independent vault, original ticket, game coverage
+and proof age checks true so that a mistake in the registry check is visible.
+
+```mermaid
+stateDiagram-v2
+  [*] --> Initial: Read registry and proof history
+  Initial --> Final: Inspect lanes and read registry again
+  Final --> Blocked: Registry changed or history incomplete
+  Final --> Blocked: Rejected batch or outdated check
+  Final --> Eligible: Same process and fresh compatible proof
+```
+
+- **Read** corresponds to the two calls in [audit-pools.mjs](../../scripts/audit-pools.mjs).
+  The initial record is chosen in `Init`. The two responses can come from
+  different builds or instances. A missing or malformed response cannot count
+  as a complete record. Failure to obtain the initial registry stops the command.
+- **Decide** maps to [auditProofHistory](../../scripts/pool-audit-history.mjs).
+  The compatibility funding time is 2 in a clock bounded at 3. Either active
+  rejection, a decrease in the last rejection time, or a check no newer than
+  that time blocks readiness. The real check also compares the lane lists.
+- Fair completion of both reads and the decision gives a verdict. Seven
+  model mutations exercise process, build, initial history, timestamp,
+  active rejection, proof cutoff and scheduling assumptions. The
+  [registry tests](../../scripts/test-public-read.mjs) check the corresponding
+  report data. The model omits clock skew, lies by a server,
+  changes between identical observations and failures after the audit.
+  A matching process ID covers the CoinFlip registry responses only. It
+  cannot establish which signer handled a request. The keeper must still
+  recheck admission before spending.
+
+## Follow local reservations through replacement
+
+[WalletHoldReconcile](WalletHoldReconcile.tla) checks two generations of a
+journal slot, an unrelated signing draft and a local SDK reservation. The
+first tab can disappear after posting and never receive an answer.
+
+```mermaid
+stateDiagram-v2
+  [*] --> Saved
+  Saved --> Unknown: Send without a reply
+  Saved --> Closed: Clear expired unsubmitted request
+  Unknown --> Closed: Verified confirmation
+  Closed --> Saved: Replacement transaction
+```
+
+- **Scan** re-reads both journals in [reconcilePoolHolds](../../src/services/fundedPoolJournal.ts).
+  A current, unconfirmed stage holds its inputs. Cleanup uses the journal key
+  and signed transaction ID. An SDK reservation still owned by an active
+  signing call is separate. **ReadFailure** leaves the existing holds intact.
+- **Late** represents old cleanup. A delayed storage notification only requests
+  a new scan. The [wallet runtime](../../src/store/modules/ark/walletRuntime.ts)
+  watches storage and visibility until disconnect. A table read or funding
+  attempt repairs missed events. The [funded regression](../../src/services/beaconQueuedLiquidity.live.spec.ts)
+  restores a real signed LP request in a second wallet and reuses the same
+  input after the owner clears it without submitting.
+- With a finite number of changes, an available wallet and fair successful
+  scans, the local hold eventually matches the durable stage. The six
+  mutations use stale notifications, clear the wrong generation, discard an
+  unknown submission, release on failed reads, release a signing draft or
+  withhold scans. Storage loss, other devices and non-cooperating writers
+  are outside this model. Removal assumes the normal validated completion
+  or unsubmitted expiry path. A timeout never authorizes removal.
 
 ## Reserve wallet inputs across tabs
 

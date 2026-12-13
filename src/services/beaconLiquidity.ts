@@ -13,7 +13,7 @@ import {
   readPoolFreshInput, readPoolGamePosition, signPoolWalletStage, submitPoolWalletStage, verifyPoolBootstrap, verifyPoolWalletStage,
   type PoolBootstrapStage, type PoolFreshBuilt, type PoolFreshInput, type PoolGameDescriptor,
 } from 'arkade-coinflip/dist/pool-game-vault.js'
-import { releaseFundedPoolInput, reserveFundedPoolInputs, type FundedPoolContext } from './fundedPoolJournal'
+import { holdSavedStage, refreshPoolHolds, releaseFundedPoolInput, reserveFundedPoolInputs, stageWithWalletHold, type FundedPoolContext, type SavedStage } from './fundedPoolJournal'
 
 interface CovenantDraft {
   arkTxid: string
@@ -103,21 +103,26 @@ function load(key: string, saved = localStorage.getItem(key)): Journal | undefin
 
 function holdInput(wallet: Wallet, key: string, stage: PoolBootstrapStage): string {
   if (!stage.inputOutpoints.length || stage.inputOutpoints.length > MAX_BEACON_FUNDING_INPUTS) throw new Error('Invalid liquidity wallet inputs')
-  const id = `${key}:${stage.arkTxid}`
-  reserveFundedPoolInputs(wallet, id, stage.inputOutpoints)
-  return id
+  return holdSavedStage(wallet, key, stage)
 }
 
-export function restoreBeaconLiquidityHolds(wallet: Wallet, context: FundedPoolContext): void {
+export function savedLiquidityStages(context: FundedPoolContext) {
+  const stages: SavedStage[] = []
   const prefix = `${JOURNAL_PREFIX}${context.network}:`
-  for (let i = 0; i < localStorage.length; i++) {
-    const key = localStorage.key(i)
-    if (!key?.startsWith(prefix) || !key.endsWith(`:${context.publicKey}`)) continue
+  for (const key of Object.keys(localStorage)) {
+    if (!key.startsWith(prefix) || !key.endsWith(`:${context.publicKey}`)) continue
     const journal = load(key)
     if (!journal) continue
-    if (!journal.stage.confirmed) holdInput(wallet, key, journal.stage)
-    if (journal.cashRelease && !journal.cashRelease.confirmed) holdInput(wallet, key, journal.cashRelease)
+    for (const stage of [journal.stage, journal.cashRelease]) {
+      if (!stage) continue
+      const points = stage.inputOutpoints
+      if (!/^[0-9a-f]{64}$/.test(stage.arkTxid) || !Array.isArray(points) || !points.length || points.length > MAX_BEACON_FUNDING_INPUTS ||
+          points.some(p => !p || !/^[0-9a-f]{64}$/.test(p.txid) || !Number.isSafeInteger(p.vout) || p.vout < 0) ||
+          new Set(points.map(p => p.txid + ':' + p.vout)).size !== points.length) throw new Error('Invalid liquidity wallet inputs')
+      stages.push({ key, stage })
+    }
   }
+  return stages
 }
 
 // Include wallet, network, vault and every persisted stage. The view receives
@@ -381,6 +386,7 @@ export async function queueVaultLiquidity(wallet: Wallet, client: arkade.Arkade,
     if (load(key)) throw new Error('Recover the pending liquidity operation before starting another')
     const record = guardJournal(key, null, changed)
     const owner = await walletInputOwner(wallet)
+    await refreshPoolHolds(wallet)
     const available = await availablePoolInputs(owner)
     let saved: BatchJournal | undefined
     const persist = stageWriter(owner, stage => {
@@ -389,7 +395,8 @@ export async function queueVaultLiquidity(wallet: Wallet, client: arkade.Arkade,
       saved = next
     })
     try {
-      await stageLiquidityOrder(wallet, client, descriptor, kind, amount, minimum, persist, 30, shareLot, record.assertCurrent, available)
+      await stageWithWalletHold(wallet, key, () =>
+        stageLiquidityOrder(wallet, client, descriptor, kind, amount, minimum, persist, 30, shareLot, record.assertCurrent, available))
       if (!saved) throw new Error('Missing liquidity funding transaction')
       return summary(saved, await revisionOf(key, JSON.stringify(saved)))
     } finally {
@@ -494,6 +501,7 @@ async function changeLiquidity(wallet: Wallet, client: arkade.Arkade, descriptor
     const ctx = { wallet, client, descriptor, key, record: guardJournal(key, null, changed) }
     const { contract, position } = await activeHead(ctx)
     const owner = await walletInputOwner(wallet)
+    await refreshPoolHolds(wallet)
     const [{ plainCoins, shareCoins }, available] = await Promise.all([
       vaultLiquidityCoins(wallet, client, descriptor), availablePoolInputs(owner),
     ])

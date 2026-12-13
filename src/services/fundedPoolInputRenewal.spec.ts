@@ -5,7 +5,7 @@ import { ArkAddress, asset, Batch, DefaultVtxo, Extension, SettlementEventType, 
 import { base64, hex } from '@scure/base'
 import { createFundedPoolInputRenewal, restorePoolInputRenewalHolds } from './fundedPoolInputRenewal'
 import { saveRenewal, type SavedRenewal } from './poolInputClaims'
-import type { FundedPoolContext } from './fundedPoolJournal'
+import { refreshPoolHolds, restorePoolHolds, type FundedPoolContext } from './fundedPoolJournal'
 import type { FundedPoolInputRenewalDisplay } from './fundedPoolTypes'
 
 vi.mock('arkade-coinflip/dist/pool-input-renewal.js', () => import('../../packages/lib/src/pool-input-renewal'))
@@ -242,6 +242,29 @@ describe('reviewed wallet input renewal', () => {
     expect(f.releases[0]).not.toHaveBeenCalled()
     await plain.refresh()
     expect(f.states.at(-1)?.status).toBe('idle')
+  })
+
+  it('releases a terminal renewal before restoring the next tab’s saved wager on that same coin', async () => {
+    const f = await fixture(), quote = await f.service.prepare()
+    await expect(f.service.confirm(quote)).rejects.toThrow('batch stream interrupted')
+    const observer = await fixture()
+    await restorePoolHolds(observer.wallet, f.context)
+    expect(observer.reserveVtxos).toHaveBeenCalledOnce()
+    await refreshPoolHolds(observer.wallet)
+    expect(observer.releases[0]).not.toHaveBeenCalled()
+    const [active] = await savedRenewals(f.context)
+    await saveRenewal({ ...active, state: 'aborted' })
+    const key = 'coinflip:beacon-order:v1:regtest:' + f.context.publicKey
+    const stage = { arkTxid: '22'.repeat(32), submitted: true, inputOutpoints: [quote.inputs[0].outpoint] }
+    localStorage.setItem(key, JSON.stringify({ descriptor: { beacon: { games: 2 } }, stage }))
+    try {
+      await refreshPoolHolds(observer.wallet)
+      expect(observer.releases[0]).toHaveBeenCalledOnce()
+      expect(observer.reserveVtxos).toHaveBeenCalledTimes(2)
+      expect(observer.releases[1]).not.toHaveBeenCalled()
+      expect(observer.registerIntent).not.toHaveBeenCalled()
+      expect(observer.sign).not.toHaveBeenCalled()
+    } finally { localStorage.removeItem(key) }
   })
 
   it('resumes only by explicit recovery using the saved session and accepted intent', async () => {

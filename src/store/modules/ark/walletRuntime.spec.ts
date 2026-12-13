@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { checkConnection, disconnect, getSDKWallet, refreshBalance, walletTable } from './walletRuntime'
 
-const mocks = vi.hoisted(() => ({ create: vi.fn(), restore: vi.fn(), sdkLoads: 0, tableLoads: 0, read: vi.fn() }))
+const mocks = vi.hoisted(() => ({ create: vi.fn(), restore: vi.fn(), sync: vi.fn(), sdkLoads: 0, tableLoads: 0, read: vi.fn() }))
 vi.mock('@/services/beaconTable', () => {
   mocks.tableLoads++
   return { readTable: mocks.read }
@@ -16,7 +16,7 @@ vi.mock('@arkade-os/sdk', () => {
     EsploraProvider: class {},
   }
 })
-vi.mock('@/services/fundedPoolJournal', () => ({ restorePoolHolds: mocks.restore }))
+vi.mock('@/services/fundedPoolJournal', () => ({ restorePoolHolds: mocks.restore, reconcilePoolHolds: mocks.sync }))
 vi.mock('@/services/walletNetwork', () => ({
   getWalletNetwork: async () => ({ network: 'regtest', operatorUrl: 'http://operator.test', esploraUrl: null }),
   rememberWalletNetwork: () => true,
@@ -64,6 +64,25 @@ describe('Arcade wallet connection', () => {
     expect(mocks.sdkLoads).toBe(sdkLoads)
     expect(mocks.tableLoads).toBe(tableLoads)
     expect(mocks.create).not.toHaveBeenCalled()
+  })
+
+  it('re-reads current reservations on other-tab updates and detaches the observer on disconnect', async () => {
+    await checkConnection(context() as unknown as WalletContext)
+    expect(mocks.sync).toHaveBeenCalledWith(wallet)
+    mocks.sync.mockClear()
+    const changed = (key: string) => window.dispatchEvent(new StorageEvent('storage', { key, newValue: 'stale' }))
+    changed('other')
+    expect(mocks.sync).not.toHaveBeenCalled()
+    mocks.sync.mockImplementationOnce(() => { throw new Error('read failed') })
+    changed('coinflip:beacon-order:v1:regtest:member')
+    changed('coinflip:beacon-liquidity:v1:regtest:pool:member')
+    document.dispatchEvent(new Event('visibilitychange'))
+    expect(mocks.sync).toHaveBeenCalledTimes(3)
+    expect(mocks.sync).toHaveBeenLastCalledWith(wallet)
+    await disconnect()
+    changed('coinflip:beacon-order:v1:regtest:member')
+    document.dispatchEvent(new Event('visibilitychange'))
+    expect(mocks.sync).toHaveBeenCalledTimes(3)
   })
 
   it('restores funded input holds before it publishes a connected wallet', async () => {

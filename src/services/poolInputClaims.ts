@@ -51,7 +51,7 @@ function heldInputs({ network, publicKey }: Owner, renewals: SavedRenewal[]) {
     const entry = JSON.parse(raw) as { stage: PoolBootstrapStage; cashRelease?: PoolBootstrapStage; descriptor?: { beacon?: { games: number } } }
     if (order && entry.descriptor?.beacon && entry.descriptor.beacon.games !== 2) continue
     for (const stage of [entry.stage, entry.cashRelease]) {
-      if (!stage || stage.confirmed) continue
+      if (!stage || stage.confirmed === true) continue
       for (const input of stage.inputOutpoints) add(input)
     }
   }

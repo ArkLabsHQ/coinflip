@@ -2,6 +2,7 @@ import { EventSource } from 'eventsource'
 import express from 'express'
 import cors from 'cors'
 import path from 'node:path'
+import { randomUUID } from 'node:crypto'
 import { openPrimaryDb, type PoolStorage, isLaneId, listLaneIds, openLaneDb, type SQLExecutor } from './db.js'
 import { openWallet, operatorUrl } from './wallet.js'
 import { adminAccess } from './admin/access.js'
@@ -95,6 +96,9 @@ export async function bootstrap() {
   const lifetime = new AbortController()
   let started = false
   let shutdown: Promise<void> | undefined
+  // Bind both registry reads of a restart audit to this running service.
+  // This public identifier says nothing about the downstream signer.
+  const instance = randomUUID()
   const api = express()
   api.use(cors())
   // The listener can serve the site and saved receipts while every wallet is still starting.
@@ -115,6 +119,8 @@ export async function bootstrap() {
   admin.use(express.json({ limit: '16kb' }))
   for (const app of [api, admin]) {
     app.get('/api/lanes', (req, res) => {
+      res.set('X-CoinFlip-Instance', instance)
+      if (buildFingerprint) res.set('X-CoinFlip-Build', buildFingerprint)
       res.set('Cache-Control', 'no-store').json({ lanes: ids,
         ...(req.query.proofHistory === 'true' && { proofHistory: proofs.status() }) })
     })

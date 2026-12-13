@@ -4,7 +4,7 @@ import { hex } from '@scure/base'
 import type { PoolRenewalSessionJournal } from 'arkade-coinflip/dist/pool-renewal-session.js'
 import type { PoolBatchReplayJournal } from 'arkade-coinflip/dist/pool-batch-replay.js'
 import type { PoolInputRenewalJournal, PoolInputRenewalPersistence } from 'arkade-coinflip/dist/pool-input-renewal.js'
-import { fundedPoolContextKey, releaseFundedPoolInput, reserveFundedPoolInput, type FundedPoolContext } from './fundedPoolJournal'
+import { fundedPoolContextKey, refreshPoolHolds, releaseFundedPoolInput, reserveFundedPoolInput, type FundedPoolContext } from './fundedPoolJournal'
 import type { FundedPoolInputRenewalDisplay, FundedPoolInputRenewalQuote } from './fundedPoolTypes'
 import { availablePoolInputs, database, pointKey, REPLAY, saveRenewal as save, SESSIONS, STORE, type SavedRenewal } from './poolInputClaims'
 
@@ -26,12 +26,18 @@ function hold(wallet: Wallet, quote: FundedPoolInputRenewalQuote): VtxoReservati
 function release(wallet: Wallet, quote: FundedPoolInputRenewalQuote): void {
   quote.inputs.forEach((_, index) => releaseFundedPoolInput(wallet, `wallet-renew:${quote.id}:${index}`))
 }
-export async function restorePoolInputRenewalHolds(wallet: Wallet, context: FundedPoolContext): Promise<void> {
-  for (const record of await records(context)) {
+export async function releaseTerminalRenewals(wallet: Wallet, context: FundedPoolContext): Promise<SavedRenewal[]> {
+  const rows = await records(context)
+  for (const record of rows) {
     if (record.version !== 3 || record.key !== `${fundedPoolContextKey(context)}:${record.quote.id}`) throw new Error('Invalid wallet renewal recovery context')
-    if (record.state === 'pending') hold(wallet, record.quote)
-    else release(wallet, record.quote)
+    if (!['confirmed', 'aborted', 'pending'].includes(record.state)) throw new Error('Invalid wallet renewal recovery state')
   }
+  for (const row of rows) if (row.state !== 'pending') release(wallet, row.quote)
+  return rows
+}
+export async function restorePoolInputRenewalHolds(wallet: Wallet, context: FundedPoolContext): Promise<void> {
+  const rows = await releaseTerminalRenewals(wallet, context)
+  for (const row of rows) if (row.state === 'pending') hold(wallet, row.quote)
 }
 async function loadRevision<T>(store: string, key: string): Promise<T | undefined> {
   const db = await database()
@@ -93,7 +99,10 @@ export function createFundedPoolInputRenewal(options: {
   const eligible = (coin: NormalizedExtendedVirtualCoin) => (!options.beacon || !coin.isSwept) && !coin.isUnrolled && !isVtxoSpent(coin) &&
     (plainOnly ? !coin.assets?.length && !coin.isSwept :
       !coin.assets?.length || coin.assets.length === 1 && coin.assets[0].assetId === options.shareAssetId && coin.assets[0].amount > 0n)
-  const spendable = () => wallet.getSpendableVtxos({ requireSynced: true, withRecoverable: !plainOnly && !options.beacon, genericallySpendableOnly: true })
+  const spendable = async () => {
+    await refreshPoolHolds(wallet)
+    return wallet.getSpendableVtxos({ requireSynced: true, withRecoverable: !plainOnly && !options.beacon, genericallySpendableOnly: true })
+  }
   function persistence(record: SavedRenewal): PoolInputRenewalPersistence {
     return {
       load: async () => (await records(context)).find(value => value.key === record.key)?.journal,
@@ -105,9 +114,8 @@ export function createFundedPoolInputRenewal(options: {
     }
   }
   async function pendingHere() {
-    const rows = await records(context)
+    const rows = await releaseTerminalRenewals(wallet, context)
     assertCurrent()
-    for (const row of rows) if (row.state !== 'pending') release(wallet, row.quote)
     return rows.filter(row => row.state === 'pending' && row.quote.inputs.every(input =>
       input.assets.every(asset => asset.assetId === options.shareAssetId)))
   }

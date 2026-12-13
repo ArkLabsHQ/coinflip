@@ -16,6 +16,10 @@ CoinFlip treats a MutinyNet vault without checked admission as recovery only, ev
 
 To check which CoinFlip build is serving a request, compare the `X-CoinFlip-Build` header from `GET /health` with `node packages/server/scripts/build-fingerprint.cjs --print` after building the repository. The digest covers compiled server and library code, the operator dashboard and contract artifacts. It identifies the application build only. The operator’s signer requires separate evidence.
 
+## Pool safety checks
+
+Run `npm run test:models` to check the [TLA+ models, failure cases and progress assumptions](../spec/tla/README.md). Expired player and LP requests share cleanup turns even when the head is unavailable, recovering or retired. Losing verifier support after admission can still keep an already funded round locked.
+
 ## Atomic liquidity and wager admission
 
 Only a **new vault** with `beacon.admissionProof = 1` and `beacon.atomicLiquidity = 1` accepts liquidity orders. Select **Batch liquidity transfers with wagers** in the operator console when creating the vault. The review dialog shows the selected mode. On those vaults the browser queues deposits and partial withdrawals even while a healthy batch settles. A paused or archived vault still allows a direct redemption when idle. The last LP uses a separate retirement transaction. Do not edit the descriptor of an existing vault. The new scripts produce different addresses.

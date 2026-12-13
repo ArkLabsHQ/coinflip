@@ -594,22 +594,28 @@ async function tryRefund(client: Client, descriptor: PoolGameDescriptor, order: 
 }
 
 // A slow LP index must never gate the player queue. Share a pending read across keeper ticks.
-const lpScans = new WeakMap<Client, Map<string, Promise<FundedLiquidityOrder[]>>>()
+interface LiquidityScan { read: Promise<FundedLiquidityOrder[]>; expires: number }
+const lpScans = new WeakMap<Client, Map<string, LiquidityScan>>()
 async function liquidityCandidates(client: Client, descriptor: PoolGameDescriptor) {
   if (descriptor.beacon.atomicLiquidity !== 1) return []
-  const scans = lpScans.get(client) ?? new Map<string, Promise<FundedLiquidityOrder[]>>()
+  const scans = lpScans.get(client) ?? new Map<string, LiquidityScan>()
   lpScans.set(client, scans)
   const id = descriptor.bootstrapTxid
-  let read = scans.get(id)
-  if (!read) {
-    read = discoverLiquidityOrders(client, descriptor).catch(() => []).finally(() => scans.delete(id))
-    scans.set(id, read)
+  let scan = scans.get(id)
+  if (!scan || Date.now() >= scan.expires) {
+    const next: LiquidityScan = { read: discoverLiquidityOrders(client, descriptor).catch(() => []), expires: Infinity }
+    // A result that missed the player deadline must remain observable on the next tick.
+    void next.read.then(() => { next.expires = Date.now() + 5000 })
+    scans.set(id, next)
+    scan = next
   }
   let timer: ReturnType<typeof setTimeout> | undefined
   try {
-    return await Promise.race([read, new Promise<FundedLiquidityOrder[]>(resolve => {
-      timer = setTimeout(() => resolve([]), 750)
+    const result = await Promise.race([scan.read, new Promise<undefined>(resolve => {
+      timer = setTimeout(() => resolve(undefined), 750)
     })])
+    if (result && scans.get(id) === scan) scans.delete(id)
+    return result ?? []
   } finally { clearTimeout(timer) }
 }
 
@@ -627,10 +633,23 @@ function compatibleLiquidity(client: Client, descriptor: PoolGameDescriptor, hea
   }
 }
 
-async function refundLiquidity(client: Client, descriptor: PoolGameDescriptor, candidates: FundedLiquidityOrder[],
-  retries?: BeaconOrderRetries): Promise<Step> {
+const preferLiquidity = new WeakMap<Client, Set<string>>()
+
+async function chooseRefund(client: Client, descriptor: PoolGameDescriptor, wager: BeaconOrder | undefined,
+  candidates: FundedLiquidityOrder[], retries?: BeaconOrderRetries): Promise<Step> {
+  if (retries?.spends.draining) return { action: 'waiting' }
   const expired = candidates.find(lp => lp.order.expires <= clock() && retries?.ready('refund', lp.coin.txid) !== false)
+  const id = descriptor.bootstrapTxid
+  const next = preferLiquidity.get(client) ?? new Set<string>()
+  if (wager && (!expired || !next.has(id))) {
+    if (descriptor.beacon.atomicLiquidity === 1) {
+      next.add(id)
+      preferLiquidity.set(client, next)
+    }
+    return tryRefund(client, descriptor, wager, retries)
+  }
   if (!expired) return { action: 'waiting' }
+  next.delete(id)
   const submit = async (): Promise<Step> => {
     const tx = buildLiquidityRefund(client, descriptor, expired)
     const result = await (retries ? retries.spends.send(tx, index(client)) : tx.send())
@@ -642,9 +661,13 @@ async function refundLiquidity(client: Client, descriptor: PoolGameDescriptor, c
 export async function refundNextBeaconOrder(client: Client, descriptor: PoolGameDescriptor, retries?: BeaconOrderRetries,
   signal?: AbortSignal): Promise<Step> {
   if (signal?.aborted) return { action: 'waiting' }
-  const [order, requests] = await Promise.all([firstRefund(client, descriptor, retries), liquidityCandidates(client, descriptor)])
+  const [order, requests] = await Promise.allSettled([firstRefund(client, descriptor, retries), liquidityCandidates(client, descriptor)])
   if (signal?.aborted || retries?.spends.draining) return { action: 'waiting' }
-  return order ? tryRefund(client, descriptor, order, retries) : refundLiquidity(client, descriptor, requests, retries)
+  const result = await chooseRefund(client, descriptor, order.status === 'fulfilled' ? order.value : undefined,
+    requests.status === 'fulfilled' ? requests.value : [], retries)
+  if (result.action === 'waiting' && order.status === 'rejected') throw order.reason
+  if (result.action === 'waiting' && requests.status === 'rejected') throw requests.reason
+  return result
 }
 
 export async function refundExpiredBeaconOrder(client: Client, descriptor: PoolGameDescriptor, orderTxid: string, signal?: AbortSignal): Promise<Step> {
@@ -742,7 +765,6 @@ export async function executeBeaconStep(client: Client, descriptor: PoolGameDesc
     return { action: 'settled', txid: settled.txid, receipts: await receipts(client, descriptor, head, tx) }
   }
   if (expected !== undefined) return { action: 'waiting', drawAtMs }
-  let expired: BeaconOrder | undefined
   if (!head) relayOptions?.onMissingHead?.()
   else if (!batch) relayOptions?.onIdle?.(poolGameSnapshot(head))
   if (head && !batch && !relayOptions?.recoveryOnly && !isRecoveryOnlyVault(descriptor, client.network?.name) &&
@@ -754,7 +776,7 @@ export async function executeBeaconStep(client: Client, descriptor: PoolGameDesc
     if (retries?.spends.draining) return { action: 'waiting' }
     const selected = plan.selected.filter(order => timely(order, poolInputPolicy(client).minTTL, clock()))
     const lp = requests.length ? compatibleLiquidity(client, descriptor, head, requests, selected, retries) : undefined
-    expired = plan.expired
+    const expired = plan.expired
     if (lp && !selected.length) {
       const fill = buildLiquidityFill(client, descriptor, head, lp)
       try {
@@ -766,8 +788,8 @@ export async function executeBeaconStep(client: Client, descriptor: PoolGameDesc
         throw error
       }
     }
-    if (!selected.length && !expired && requests.length && relayOptions?.refundOrders !== false) {
-      return refundLiquidity(client, descriptor, requests, retries)
+    if (!selected.length && relayOptions?.refundOrders !== false) {
+      return chooseRefund(client, descriptor, expired, requests, retries)
     }
     if (selected.length) {
       // The next round strictly after two seconds is 3–5 whole seconds ahead.
@@ -795,13 +817,17 @@ export async function executeBeaconStep(client: Client, descriptor: PoolGameDesc
         // A full batch can end selection before the first expired order is visible.
         const refundable = expired ?? await firstRefund(client, descriptor, retries)
         relayOptions?.signal?.throwIfAborted()
-        if (refundable) return tryRefund(client, descriptor, refundable, retries)
+        const refund = await chooseRefund(client, descriptor, refundable, requests, retries)
+        if (refund.action === 'refunded') return refund
         throw error
       }
       if (descriptor.beacon.admissionProof === 1) relayOptions?.onAdmissionProof?.('accepted')
       return { action: 'admitted', txid: result.txid }
     }
-  } else if (relayOptions?.refundOrders !== false) expired = await firstRefund(client, descriptor, retries)
-  relayOptions?.signal?.throwIfAborted()
-  return expired && relayOptions?.refundOrders !== false ? tryRefund(client, descriptor, expired, retries) : { action: 'waiting', drawAtMs }
+  } else if (relayOptions?.refundOrders !== false) {
+    const refund = await refundNextBeaconOrder(client, descriptor, retries, relayOptions?.signal)
+    relayOptions?.signal?.throwIfAborted()
+    if (refund.action === 'refunded') return refund
+  }
+  return { action: 'waiting', drawAtMs }
 }

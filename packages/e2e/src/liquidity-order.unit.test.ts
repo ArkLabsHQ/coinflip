@@ -1,3 +1,4 @@
+import { encodeTicket, quoteBeaconBatch } from 'arkade-coinflip/dist/beacon-vault.js'
 import { decodeLiquidityOrder, encodeLiquidityOrder, quoteLiquidityOrder, type LiquidityOrder } from 'arkade-coinflip/dist/liquidity-order'
 
 const deposit: LiquidityOrder = {
@@ -58,6 +59,26 @@ describe('liquidity order encoding', () => {
 })
 
 describe('liquidity order quotes', () => {
+  it('matches the LiquidityBatch model at the mixed admission exposure boundary', () => {
+    const script = Uint8Array.of(0x51, 0x20, ...deposit.payout)
+    const tickets = [
+      encodeTicket(script, 500, 'heads', deposit.expires, new Uint8Array(16).fill(1)),
+      encodeTicket(script, 575, 80, deposit.expires, new Uint8Array(16).fill(2)),
+    ]
+    const terms = { minHouseEdgeBps: 100, maxStakeBps: 2000 }
+    const opening = { navSats: 10_000n, supply: 10_000n }
+    const added = quoteLiquidityOrder(policy, opening, { ...deposit, amount: 1200n, minimum: 1190n }, { value: 1530n, shares: 0n })
+    const removed = quoteLiquidityOrder(policy, opening, { ...withdraw, amount: 1000n, minimum: 800n }, { value: 330n, shares: 1500n })
+    expect(added).toMatchObject({ nextNavSats: 11200n, memberShares: 1194n, feeSats: 6n })
+    expect(removed).toMatchObject({ nextNavSats: 9008n, memberShares: 500n, feeSats: 8n })
+    expect(quoteBeaconBatch(terms, Number(added.nextNavSats), tickets)).toMatchObject({
+      stakeSats: 1075, exposureSats: 2202, limitSats: 2240,
+    })
+    for (const nav of [opening.navSats, removed.nextNavSats]) {
+      expect(() => quoteBeaconBatch(terms, Number(nav), tickets)).toThrow(/exposure/)
+    }
+  })
+
   const subscribe = { ...deposit, amount: 10_000n, minimum: 9_950_000_000n }
   const cash = { value: 10_330n, shares: 0n }
 

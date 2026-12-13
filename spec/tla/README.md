@@ -1,4 +1,67 @@
-# Arcade vault renewal
+# CoinFlip pool safety and progress
+
+A player can go offline after staging an order. No second signature from that player is needed to admit, settle or refund the order. A funded batch still consumes the only control output of its vault. If the settlement verifier remains unavailable forever, that vault cannot progress safely. A keeper must retain its round, renew the output and retry. A separate checked vault can proceed when its verifier works. Multiple vaults still share that external dependency.
+
+## Reproduce the checks
+
+Run `npm run test:models` with Node 22+ and Java 21. It runs the same checks as the **Pool model checks** CI job. The runner checks the SHA-256 of TLC 1.7.4 from the local cache, `TLA_JAR` or the official release download. It rejects missing expected failures, unexpected failures, unexercised actions and timeouts. Simulation configurations are separate.
+
+| Finite model | Exhaustive states | What it checks |
+| --- | ---: | --- |
+| [CasinoProgress](CasinoProgress.tla) | 6,786 | Two workers, one outstanding round and a separate vault. Refuse an incompatible scheme before admission, skip a rejected input, refresh stale heads, keep draws fixed, verify before opening. |
+| [OrderRecovery](OrderRecovery.md) | 305,008 | Wallet crash and resume, delayed acknowledgments, stale and incomplete index results, refund or fill, explicit withdrawal collection. |
+| [LiquidityBatch](LiquidityBatch.md) | 56 | One LP and up to two wagers. Check minimum returns, fees, share supply, owner, exposure after the LP change and conservation across settlement. |
+| [RefundScheduling](RefundScheduling.tla) | 60 | An eligible ticket and LP request both get service in recovery, retirement, maintenance and proof failure despite replenished queues. |
+| [RenewalWindow](RenewalWindow.tla) | 345 | Executor handoff, unresolved registration, keeper priority and a conflicting renewal under a time-based expiry. |
+| [PoolRenewal](PoolRenewal.tla) | 70 | Journal persistence, sponsor hold and competing claims on the same head. |
+
+These are separate abstractions. The counts measure each model independently. TLC checks every reachable state at these bounds. It does not execute the VM, a relay, browser storage, the enclave or real-time scheduling. Cryptography, the authoritative index, valid signatures, the funding inputs and the approved bootstrap identity are inputs to these models. The six games share the same admission and settlement machinery. The accounting fixture uses coin and dice tickets, with all subsets of winners. Separate [game tests](../../packages/e2e/src/beacon-games.unit.test.ts) exercise the payout rules.
+
+```mermaid
+stateDiagram-v2
+  [*] --> Staged: wallet saves exact funding
+  Staged --> Refunded: unfilled after deadline
+  Staged --> Deferred: participant refused
+  Deferred --> Refunded: deadline
+  Deferred --> Staged: retry same order
+  Staged --> Checked: current indexed head
+  Checked --> Staged: conflicting spend or unsupported proof
+  Checked --> Funded: atomic LP change and wager admission
+  Funded --> Funded: renewal preserves round and tickets
+  Funded --> Held: proof rejected
+  Held --> Held: renewal or retry same round
+  Held --> Paid: verified settlement
+  Funded --> Paid: verified settlement
+  Paid --> Recorded: indexed receipts and reconciliation
+  Refunded --> Recorded: exact indexed return
+```
+
+## What can still stall
+
+**The original incident.** A verified Quicknet signature can meet an incompatible verifier. The `Outage` configuration leaves repair unavailable and violates eventual payment. A checked admission also cannot promise future verifier behavior. In `Regress`, TLC reached the following trace with all normal guards enabled.
+
+| Step | Event |
+| ---: | --- |
+| 1 | Original batch funded. A separate checked vault has two requests. |
+| 2 | Keeper reads the second vault. |
+| 3 | One participant is refused and deferred. |
+| 4 | Keeper reads again. |
+| 5 | The remaining request passes the scheme check and funds. |
+| 6 | The operator loses support for the scheme before settlement. |
+
+The progress check assumes eventual access to each exact proof, eventual operator compatibility and a responsive index. A continuously enabled settlement and refresh must eventually run. A worker able to submit repeatedly must eventually get a turn. A healthy request represents continuing eligible demand, not a guarantee of inclusion for every finite-lived order. A failed pool's reconciliation gates new genesis and manual resumption. It cannot consume a sibling's control output. A recent compatibility check only covers the tested operation at its observed time.
+
+**Stale reads.** With refresh disabled, two keepers read the same head, renewal replaces it, and neither can use its old plan. A proven replacement invalidates the plan. A timeout alone cannot release a submitted spend. [The regression](../../packages/e2e/src/beacon-submit.unit.test.ts) exercises two missing replies and a renewal before admitting the still-unspent ticket against a fresh head.
+
+**Independent cleanup.** A previous recovery-only tick checked wagers alone. An expired LP withdrawal stayed queued even without player demand. Always preferring wagers also lets a sustained backlog starve LPs. The [funded regression](../../packages/e2e/src/beacon-mixed.test.ts) delays the LP scan beyond the player deadline, then expects a ticket refund, an LP refund and the other ticket refund on an unchanged vault. The scheduling model assumes front-of-queue requests, finite dropped reads and dispatches that resolve. It checks class fairness on cleanup turns. It makes no bound on arrival rates, funding ambiguities or an indefinitely unavailable index.
+
+**Renewal.** Executor gets the first window. A clear watch permits fallback ten minutes later. Pending or unknown watches give way after another ten minutes. The keeper must re-read the same outpoint and expiry. The model allows a competing Executor completion between observation and claim. It assumes one final supervisor inspection and a response before cutoff, an available sponsor and a functioning renewal path. The `Late` and `Operator` configurations show expiry when those assumptions fail. A registered watch alone guarantees nothing. [Keeper tests](../../packages/e2e/src/beacon-api.unit.test.ts) exercise unresolved watches, restart and independent maintenance during blocked settlement.
+
+## Wider checks
+
+With the TLA+ skill runner, use `node <runner> sim spec/tla/<name> --cfg <name>_Sim.cfg --num 20000 --depth 100 --seed <seed>`. Seeds for CasinoProgress, RenewalWindow and RefundScheduling are 34757129, 425 and 46. These runs examined 2,070,230, 389,174 and 159,586 simulation states respectively. For a shortest safety failure use `node <runner> trace spec/tla/CasinoProgress --cfg CasinoProgress_Regress.cfg`. A changed guard should include its counterexample and a matching test against the owning code.
+
+## Durable renewal of the pool head
 
 `PoolRenewal.tla` bounds two maintenance workers competing with a capital or game transaction for one canonical head. Its durable claim survives a lost registration response and a process restart. A fresh proof cannot replace a saved uncertain proof. Sponsor reservation and saved intent must precede the external send. The model abstracts Arkd, cryptography and the durable MuSig implementation; it makes no claim that a lost signing session can always complete.
 
@@ -24,7 +87,7 @@ The exhaustive run reaches 70 distinct states at depth 12; every action is reach
 | --- | --- |
 | Claim / Save / reject unsigned | `pool/repository.ts`: `claimRenewal`, `saveRenewalJournal`, `rejectUnpreparedRenewal` |
 | Hold / Send / Recover / Confirm | `pool/renewal.ts`: `PoolRenewalSupervisor` |
-| Normal claim | `pool/repository.ts`: `claimOperation` |
+| Normal claim | Abstract competing spend of the current output. The live keeper checks the indexed conflict in `packages/lib/src/beacon-submit.ts` and re-reads in `executeBeaconStep`. |
 
 ```text
 node <tla-model>/scripts/tla.mjs check spec/tla/PoolRenewal --coverage

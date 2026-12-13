@@ -1,5 +1,6 @@
 import { arkade, asset, isVtxoSpent, SingleKey, UnknownPacket, type Wallet } from '@arkade-os/sdk'
 import { hex } from '@scure/base'
+import * as liquidity from 'arkade-coinflip/dist/liquidity-input.js'
 import { encodeBeaconBatch } from '@arkade-os/spellbook/beacon-order'
 import { quoteVaultDeposit, quoteVaultWithdrawal } from 'arkade-coinflip'
 import { QUICKNET, futureRound, timeOfRound } from 'arkade-coinflip/dist/beacon'
@@ -232,15 +233,39 @@ it('commits LP deposits and withdrawals with wagers, leaves rejected requests re
     const wagerOnly = await head({ txid: accepted.txid!, vout: 0 })
     expect(wagerOnly.state.supply).toBe(lpOnly.state.supply)
     expect(wagerOnly.state.navSats).toBe(lpOnly.state.navSats)
-    await settle(wagerOnly, [singlePlayer])
-    const until = (pendingWithdrawal.order.expires + 1) * 1000 - Date.now()
+    const lastIdle = await settle(wagerOnly, [singlePlayer])
+    const backlog = []
+    for (const side of ['heads', 'tails'] as const) {
+      backlog.push(await stageBeaconOrder(player, playerClient, descriptor, 500, side, async () => {}, 4))
+    }
+    const tickets = await Promise.all(backlog.map(order))
+    const until = (Math.max(pendingWithdrawal.order.expires, ...tickets.map(item => item.expires)) + 1) * 1000 - Date.now()
     if (until > 0) await sleep(until)
-    const returned = await refundNextBeaconOrder(keeper, descriptor, retries)
+    const cleanup = () => executeBeaconStep(keeper, descriptor, { retries, recoveryOnly: true })
+    let release!: () => void
+    const slow = new Promise<void>(resolve => { release = resolve })
+    const scan = jest.spyOn(liquidity, 'discoverLiquidityOrders').mockImplementationOnce(async () => {
+      await slow
+      return [pendingWithdrawal]
+    })
+    const firstReturn = await cleanup()
+    expect(firstReturn.action).toBe('refunded')
+    expect((await vtxo(firstReturn.txid!, 0)).value).toBe(500)
+    release()
+    await sleep(20)
+    const returned = await cleanup()
+    expect(scan).toHaveBeenCalledTimes(1)
+    scan.mockRestore()
     expect(returned.action).toBe('refunded')
     const back = await vtxo(returned.txid!, 0)
     expect(back.script).toBe(ownerScript(pendingWithdrawal.order.payout))
     expect(back.assets).toEqual(paid.assets)
     expect(back.value).toBe(paid.value)
+    const secondReturn = await cleanup()
+    expect(secondReturn.action).toBe('refunded')
+    expect(new Set([firstReturn.txid, returned.txid, secondReturn.txid]).size).toBe(3)
+    for (const ticket of backlog) expect(await recoverBeaconReceipt(playerClient, descriptor, ticket)).toBe('refunded')
+    expect((await head(lastIdle.coin)).state).toEqual(lastIdle.state)
     expect(await recoverLiquidityOutcome(keeper, descriptor, queued)).toMatchObject({
       txid: returned.txid, refunded: true, memberSats: BigInt(paid.value), memberShares: quote.mintedShares - burn,
     })

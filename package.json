@@ -9,6 +9,7 @@
     "prebuild": "npm run build:server",
     "build": "vue-tsc --noEmit && vite build",
     "lint": "eslint --ext .ts,.vue src",
+    "test:models": "node scripts/check-pool-models.mjs",
     "test:unit": "vitest run",
     "test:unit:watch": "vitest",
     "test:guest-start": "node scripts/test-guest-start.mjs",

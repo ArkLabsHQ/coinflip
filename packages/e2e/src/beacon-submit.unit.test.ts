@@ -1,6 +1,7 @@
 import { Transaction, type VirtualCoin } from '@arkade-os/sdk'
 import { base64, hex } from '@scure/base'
 import { indexedPoolSpend, PoolSpendConflict } from 'arkade-coinflip/dist/pool-transactions.js'
+import { BeaconOrderRetries } from 'arkade-coinflip/dist/beacon-recovery.js'
 import { KeeperSpendMonitor } from 'arkade-coinflip/dist/beacon-submit.js'
 
 const monitor = new KeeperSpendMonitor()
@@ -202,6 +203,30 @@ describe('Lost keeper submission reply', () => {
     for (const resolve of release) resolve()
     await jest.advanceTimersByTimeAsync(20000)
     expect(indexer.getVtxos).toHaveBeenCalledTimes(2)
+    expect(jest.getTimerCount()).toBe(0)
+  })
+
+  it('releases two stale admission reads after renewal without losing the still-unspent ticket', async () => {
+    const workers = [new BeaconOrderRetries(), new BeaconOrderRetries()]
+    const old = workers.map(() => fixture())
+    const ticket = old[0].inputs[1].txid
+    const attempts = workers.map((worker, i) => {
+      const { builder, inputs, indexer } = old[i]
+      Object.assign(inputs[0], { settledBy: 'aa'.repeat(32), spentBy: '', arkTxId: '' })
+      Object.assign(inputs[1], { isSpent: false, spentBy: '', arkTxId: '' })
+      return expect(worker.admit([ticket], () => worker.spends.send(builder, indexer))).rejects.toBeInstanceOf(PoolSpendConflict)
+    })
+    expect(workers.every(worker => !worker.ready('admit', ticket))).toBe(true)
+    await jest.advanceTimersByTimeAsync(2000)
+    await Promise.all(attempts)
+    expect(workers.every(worker => worker.ready('admit', ticket))).toBe(true)
+    const fresh = fixture('33')
+    expect(fresh.inputs[1].txid).toBe(ticket)
+    const next = workers[0].admit([ticket], () => workers[0].spends.send(fresh.builder, fresh.indexer))
+    for (const previous of old) previous.fail(new Error('late rejection on superseded head'))
+    fresh.finish(fresh.reply)
+    await expect(next).resolves.toEqual(fresh.reply)
+    expect(workers[0].ready('admit', ticket)).toBe(false)
     expect(jest.getTimerCount()).toBe(0)
   })
 

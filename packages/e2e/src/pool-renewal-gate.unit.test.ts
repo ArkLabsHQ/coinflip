@@ -24,6 +24,7 @@ function fixture() {
   const adapter = {
     read: jest.fn().mockResolvedValue(head),
     renew: jest.fn(),
+    findRenewalSponsor: jest.fn(),
     reserveRenewalSponsor: jest.fn(),
   }
   const supervisor = new PoolRenewalSupervisor(repo as unknown as SQLitePoolRepository, adapter as unknown as PoolAdapter)
@@ -107,17 +108,17 @@ describe('Pool renewal handoff', () => {
     expect(repo.claimRenewal).not.toHaveBeenCalled()
   })
 
-  it('releases an unused sponsor if shutdown interrupts coin selection', async () => {
+  it('never reserves a sponsor if shutdown interrupts coin selection', async () => {
     const { repo, adapter, supervisor } = fixture()
     repo.claimRenewal.mockResolvedValueOnce(true)
     repo.operation.mockResolvedValueOnce({ operation_id: 'renew:claimed' })
-    const release = jest.fn()
-    adapter.reserveRenewalSponsor.mockImplementationOnce(async () => {
+    adapter.findRenewalSponsor.mockImplementationOnce(async signal => {
       supervisor.stop()
-      return { reservation: { release } }
+      expect(signal.aborted).toBe(true)
+      return { txid: '12'.repeat(32), vout: 0 }
     })
     await supervisor.tick()
-    expect(release).toHaveBeenCalledTimes(1)
+    expect(adapter.reserveRenewalSponsor).not.toHaveBeenCalled()
     expect(adapter.renew).not.toHaveBeenCalled()
   })
 
@@ -154,6 +155,7 @@ describe('Pool renewal handoff', () => {
     expect(adapter.read).not.toHaveBeenCalled()
     expect(gate).not.toHaveBeenCalled()
     expect(repo.claimRenewal).not.toHaveBeenCalled()
+    expect(adapter.findRenewalSponsor).not.toHaveBeenCalled()
     expect(adapter.reserveRenewalSponsor).not.toHaveBeenCalled()
     expect(adapter.renew).toHaveBeenCalledTimes(1)
     expect(repo.finishRenewal).toHaveBeenCalledWith(saved.operation_id, receipt)

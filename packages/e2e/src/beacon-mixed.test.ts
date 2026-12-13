@@ -1,7 +1,9 @@
 import { arkade, asset, isVtxoSpent, SingleKey, UnknownPacket, type Wallet } from '@arkade-os/sdk'
 import Database from 'better-sqlite3'
 import { KeeperFinalizer } from 'arkade-coinflip-server/dist/beacon/finalizer.js'
-import { finalizations } from './test-helpers/keeper-store'
+import { POOL_SCHEMA, PoolService, SQLitePoolRepository } from 'arkade-coinflip-server'
+import { makePoolAdapter } from 'arkade-coinflip-server/dist/pool/adapter.js'
+import { finalizations, sqlite } from './test-helpers/keeper-store'
 import { hex } from '@scure/base'
 import * as liquidity from 'arkade-coinflip/dist/liquidity-input.js'
 import { encodeBeaconBatch } from '@arkade-os/spellbook/beacon-order'
@@ -16,8 +18,8 @@ import {
 } from 'arkade-coinflip/dist/liquidity-input.js'
 import { readPoolActivity } from 'arkade-coinflip/dist/pool-activity'
 import {
-  bootstrapPool, createPoolGameVault, poolGameSnapshot, poolStatePackets, readPoolGamePosition, renewPool,
-  type PoolBootstrapJournal, type PoolRenewalJournal,
+  bootstrapPool, createPoolGameVault, poolGameSnapshot, poolStatePackets, readPoolGamePosition,
+  type PoolBootstrapJournal, type PoolRenewalReceipt,
 } from 'arkade-coinflip/dist/pool-game-vault'
 import { waitForIndexedResult, waitForVaultHead } from './test-helpers/await-beacon-index'
 import { createTestWallet, fundWallet, regtest, sleep } from './helpers'
@@ -178,10 +180,45 @@ it('commits LP deposits and withdrawals with wagers, leaves rejected requests re
 
     let active = funded
     if (process.env.BEACON_TEST_RENEWAL === '1') {
-      let renewal: PoolRenewalJournal | undefined
-      const renewed = await renewPool(founder, descriptor, {
-        load: async () => renewal, save: async j => { renewal = structuredClone(j) },
+      db.exec(POOL_SCHEMA)
+      const repo = new SQLitePoolRepository(sqlite(db))
+      await repo.beginBootstrap({ beacon: descriptor.beacon })
+      await repo.finishBootstrap(descriptor)
+      const adapter = makePoolAdapter(founder)
+      const read = adapter.read
+      // Advance only the supervisor's scheduling threshold. Both head reads and the spend use the actual vault.
+      adapter.read = async policy => {
+        const state = await read(policy)
+        return state && { ...state, requiredLifetimeSeconds: 7200 }
+      }
+      const find = adapter.findRenewalSponsor
+      let release!: () => void
+      const stalled = new Promise<void>(resolve => { release = resolve })
+      const discovery = jest.spyOn(adapter, 'findRenewalSponsor').mockImplementationOnce(async signal => {
+        const coin = await find(signal)
+        await stalled
+        return coin
       })
+      const reserve = jest.spyOn(adapter, 'reserveRenewalSponsor')
+      const renew = jest.spyOn(adapter, 'renew')
+      const supervisor = new PoolService(repo, adapter)
+      try {
+        await expect(supervisor.maintain(async () => true)).rejects.toThrow(/deadline/)
+        expect(await repo.activeRenewal()).toBeUndefined()
+        expect(reserve).not.toHaveBeenCalled()
+        expect(renew).not.toHaveBeenCalled()
+        expect((await head(funded.coin)).state).toEqual(funded.state)
+        await supervisor.maintain(async () => true)
+      } finally { release() }
+      await Promise.all(discovery.mock.results.map(call => call.value))
+      expect(discovery).toHaveBeenCalledTimes(2)
+      expect(reserve).toHaveBeenCalledTimes(1)
+      expect(renew).toHaveBeenCalledTimes(1)
+      expect(await repo.activeRenewal()).toBeUndefined()
+      const rows = db.prepare('SELECT status,renewal_receipt_json FROM arcade_renewals ORDER BY rowid').all() as
+        { status: string; renewal_receipt_json: string | null }[]
+      expect(rows.map(row => row.status)).toEqual(['rejected', 'confirmed'])
+      const renewed = JSON.parse(rows[1].renewal_receipt_json!) as PoolRenewalReceipt
       expect(renewed.nextHead.txid).not.toBe(funded.coin.txid)
       active = await head(renewed.nextHead)
       expect(active.state).toEqual(funded.state)
@@ -408,4 +445,4 @@ it('commits LP deposits and withdrawals with wagers, leaves rejected requests re
     for (const client of clients) client.dispose()
     for (const wallet of wallets) await wallet.dispose()
   }
-})
+}, 180_000)

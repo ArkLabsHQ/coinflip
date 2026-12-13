@@ -249,6 +249,10 @@ Open the receipt link and choose **Check wager with Arkade**. A browser worker c
 
 Before a new local claim, the keeper reads the vault again after the handoff check. The outpoint and time-based expiry must still match. If another keeper settled or renewed the vault, the old output is ineligible. A saved local renewal follows its original intent and signing journal through recovery. No handoff timeout clears that journal.
 
+Renewal scans leave a five-second interval after each check finishes, including after a slow or failed check. The keeper can use that interval for settlement only when no renewal is active. The independent supervisor keeps checking renewal eligibility if a settlement request stalls.
+
+When a new local renewal needs to look for an operator coin to cover fees, wallet and index discovery have a combined eight-second deadline. A timeout ends only the matching claim with no saved renewal intent. The supervisor checks ownership again before it reserves a coin. Late results cannot reserve funds. An unfinished read still consumes one of two discovery slots. If both remain stuck, settlement can still run when there is no active renewal, but a new local renewal needs at least one read to finish. A prepared renewal keeps its journal and reservations until reconciliation. See [renewal sponsor recovery](../spec/tla/RenewalSponsor.md).
+
 Eligibility does not establish that a watch is active or that the output has been renewed. A renewal preserves the committed tickets, stakes and round. A block-based expiry is displayed as a height without estimating a date.
 
 ### Opening the table or a shared link

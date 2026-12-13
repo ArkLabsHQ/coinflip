@@ -17,7 +17,8 @@ export interface PoolAdapter {
   bootstrap(request: PoolBootstrapRequest, persistence: PoolBootstrapPersistence): Promise<{ descriptor: PoolGameDescriptor; snapshot: PoolGameSnapshot }>
   restoreBootstrapHolds(journal: PoolBootstrapJournal): void
   restoreRenewalHolds(journal: PoolRenewalJournal): void
-  reserveRenewalSponsor(): Promise<{ sponsor: NormalizedExtendedVirtualCoin; reservation: PoolInputReservation } | undefined>
+  findRenewalSponsor(signal: AbortSignal): Promise<NormalizedExtendedVirtualCoin | undefined>
+  reserveRenewalSponsor(sponsor: NormalizedExtendedVirtualCoin): PoolInputReservation
   renew(descriptor: PoolGameDescriptor, persistence: PoolRenewalPersistence, sponsor?: NormalizedExtendedVirtualCoin, signal?: AbortSignal, reservation?: PoolInputReservation): Promise<PoolRenewalReceipt>
 }
 
@@ -33,18 +34,19 @@ export function makePoolAdapter(wallet: Wallet): PoolAdapter {
     }, persistence),
     restoreBootstrapHolds: journal => restorePoolBootstrapHolds(wallet, journal),
     restoreRenewalHolds: journal => restorePoolRenewalHolds(wallet, journal),
-    reserveRenewalSponsor: async () => {
+    findRenewalSponsor: async signal => {
       const coins = (await wallet.getSpendableVtxos({ requireSynced: true, genericallySpendableOnly: true }))
         .filter(coin => !coin.assets?.length && coin.value >= 330).sort((a, b) => b.value - a.value)
+      signal.throwIfAborted()
       if (!coins.length) return
       const { vtxos } = await wallet.indexerProvider.getVtxos({
         outpoints: coins.map(({ txid, vout }) => ({ txid, vout })),
         spendableOnly: true,
       })
-      const sponsor = coins.find(coin => vtxos.some(current => current.txid === coin.txid && current.vout === coin.vout &&
+      return coins.find(coin => vtxos.some(current => current.txid === coin.txid && current.vout === coin.vout &&
         !isVtxoSpent(current) && !current.isSwept && !current.isUnrolled))
-      if (sponsor) return { sponsor, reservation: wallet.reserveVtxos([{ txid: sponsor.txid, vout: sponsor.vout }]) }
     },
+    reserveRenewalSponsor: sponsor => wallet.reserveVtxos([{ txid: sponsor.txid, vout: sponsor.vout }]),
     renew: (descriptor, persistence, sponsor, signal, sponsorReservation) =>
       renewPool(wallet, descriptor, persistence, { sponsor, sponsorReservation, signal }),
   }

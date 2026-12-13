@@ -14,6 +14,8 @@ export class PoolRenewalSupervisor {
   private running = false
   private stopping = false
   private readonly headReads = new PoolReads(8000, 2)
+  private readonly sponsorReads = new PoolReads(8000, 2)
+  private discovery?: AbortController
   private readonly sponsorHolds = new Map<string, PoolInputReservation>()
   constructor(private readonly repo: SQLitePoolRepository, private readonly adapter: PoolAdapter) {}
 
@@ -24,7 +26,20 @@ export class PoolRenewalSupervisor {
     }
   }
 
-  stop() { this.stopping = true }
+  stop() {
+    this.stopping = true
+    this.discovery?.abort()
+  }
+
+  private async findSponsor(asset: string) {
+    const read = this.discovery = new AbortController()
+    try {
+      return await this.sponsorReads.run(asset, () => this.adapter.findRenewalSponsor(read.signal))
+    } finally {
+      read.abort()
+      this.discovery = undefined
+    }
+  }
 
   async tick(canStart?: PoolRenewalGate): Promise<void> {
     if (this.stopping || this.running) return
@@ -54,12 +69,15 @@ export class PoolRenewalSupervisor {
       }
       if (this.stopping) return
       const operationId = claimed.operation_id
-      const selected = !claimed.renewal_journal_json ? await this.adapter.reserveRenewalSponsor() : undefined
-      if (this.stopping) {
-        selected?.reservation.release()
-        return
+      const sponsor = !claimed.renewal_journal_json ? await this.findSponsor(descriptor.controlAssetId) : undefined
+      if (this.stopping) return
+      if (!claimed.renewal_journal_json) {
+        const owner = await this.repo.activeRenewal()
+        if (this.stopping || owner?.operation_id !== operationId || owner.renewal_journal_json) return
       }
-      if (selected) this.sponsorHolds.set(operationId, selected.reservation)
+      // Only a timely read for the same unprepared claim may acquire a wallet hold.
+      const reservation = sponsor && this.adapter.reserveRenewalSponsor(sponsor)
+      if (reservation) this.sponsorHolds.set(operationId, reservation)
       const receipt = await this.adapter.renew(descriptor, {
         load: async () => {
           const saved = (await this.repo.operation(operationId))?.renewal_journal_json
@@ -81,7 +99,7 @@ export class PoolRenewalSupervisor {
           return saved ? JSON.parse(saved) : undefined
         },
         saveReplay: (replay, expectedRevision) => this.repo.saveRenewalReplay(operationId, replay, expectedRevision),
-      }, selected?.sponsor, AbortSignal.timeout(120_000), selected?.reservation)
+      }, sponsor, AbortSignal.timeout(120_000), reservation)
       const stored = (await this.repo.operation(operationId))!
       if (!stored.renewal_journal_json || receipt.proofTxid !== stored.ark_txid ||
           !receipt.nextHead || receipt.nextHead.txid === stored.head_txid && receipt.nextHead.vout === stored.head_vout) {

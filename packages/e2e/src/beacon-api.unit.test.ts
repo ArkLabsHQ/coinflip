@@ -12,7 +12,7 @@ import {
   BEACON_SCHEMA, BeaconService, OperatorProofGate, POOL_SCHEMA, PoolService, SQLiteBeaconReceipts, SQLitePoolRepository,
   createBeaconAdminRoutes, createBeaconRoutes,
 } from 'arkade-coinflip-server'
-import type { PoolAdapter } from 'arkade-coinflip-server/dist/pool/adapter.js'
+import { makePoolAdapter, type PoolAdapter } from 'arkade-coinflip-server/dist/pool/adapter.js'
 
 jest.mock('arkade-coinflip/dist/quicknet-check.js', () => ({ assertRecentQuicknetCheck: jest.fn() }))
 jest.mock('arkade-coinflip/dist/beacon-vault.js', () => ({
@@ -1486,6 +1486,184 @@ describe('Beacon server lifecycle', () => {
     } finally { released.resolve(); await ending }
     expect(persist).toHaveBeenCalledTimes(2)
     expect(await receipts.rejectedBatch(descriptor.controlAssetId)).toEqual({ txid: attempt.txid, round: attempt.round })
+  })
+
+  it.each(['success', 'failure'])('gives the keeper a turn between repeated slow maintenance scans (%s)', async mode => {
+    await pool.beginBootstrap(setup)
+    await pool.finishBootstrap(descriptor)
+    const step = jest.mocked(executeBeaconStep).mockResolvedValue({ action: 'waiting' })
+    const refund = jest.mocked(refundNextBeaconOrder).mockResolvedValue({ action: 'waiting' })
+    jest.spyOn(console, 'error').mockImplementation(() => {})
+    let scanning = false
+    const overlaps: boolean[] = []
+    step.mockImplementation(async () => { overlaps.push(scanning); return { action: 'waiting' } })
+    maintain.mockImplementation(async () => {
+      scanning = true
+      await new Promise(resolve => setTimeout(resolve, 6100))
+      scanning = false
+      if (mode === 'failure') throw new Error('Temporary head read failure')
+    })
+    jest.useFakeTimers()
+    try {
+      beacon.start()
+      await jest.advanceTimersByTimeAsync(6100)
+      expect(step).not.toHaveBeenCalled()
+      await jest.advanceTimersByTimeAsync(4100)
+      expect(maintain).toHaveBeenCalledTimes(1)
+      expect(step).toHaveBeenCalled()
+      const first = step.mock.calls.length
+      await jest.advanceTimersByTimeAsync(12_000)
+      expect(maintain).toHaveBeenCalledTimes(2)
+      expect(step.mock.calls.length).toBeGreaterThan(first)
+      expect(overlaps.every(active => !active)).toBe(true)
+      expect(refund).toHaveBeenCalled()
+    } finally {
+      beacon.stop()
+      step.mockReset()
+      refund.mockReset()
+      jest.useRealTimers()
+    }
+  })
+
+  it.each(['wallet', 'index'])('a stalled sponsor %s read cannot hold up settlement or reserve a coin later', async stalled => {
+    await pool.beginBootstrap(setup)
+    await pool.finishBootstrap(descriptor)
+    const sponsor = { txid: '41'.repeat(32), vout: 0, value: 5000 }
+    const blocked = deferred<void>()
+    const reserveVtxos = jest.fn()
+    const wallet = {
+      getSpendableVtxos: async () => {
+        if (stalled === 'wallet') await blocked.pending
+        return [sponsor]
+      },
+      indexerProvider: { getVtxos: async () => {
+        if (stalled === 'index') await blocked.pending
+        return { vtxos: [sponsor] }
+      } },
+      reserveVtxos,
+    } as unknown as Wallet
+    const renew = jest.fn()
+    const supervisor = new PoolService(pool, { ...makePoolAdapter(wallet), renew, read: async () => ({
+      ...snapshot, phase: 'funded', expiresAt: Date.now() + 500_000, expiresAtHeight: null, requiredLifetimeSeconds: 2400,
+    }) })
+    beacon = new BeaconService(wallet, pool, adapter, receipts, gate => supervisor.maintain(gate))
+    const step = jest.mocked(executeBeaconStep).mockResolvedValueOnce({ action: 'settled', txid: receipt.txid, receipts: [receipt] })
+    jest.mocked(refundNextBeaconOrder).mockResolvedValueOnce({ action: 'waiting' })
+    jest.spyOn(console, 'error').mockImplementation(() => {})
+    jest.useFakeTimers()
+    try {
+      const first = beacon.tick()
+      await jest.advanceTimersByTimeAsync(7999)
+      await first
+      const claim = await pool.activeRenewal()
+      expect(claim?.status).toBe('submitting')
+      expect(step).not.toHaveBeenCalled()
+      await jest.advanceTimersByTimeAsync(1)
+      expect(await pool.activeRenewal()).toBeUndefined()
+      expect((await pool.operation(claim!.operation_id))?.status).toBe('rejected')
+      expect(await beacon.tick()).toBe(true)
+      expect(await receipts.receipt(receipt.orderTxid)).toEqual(receipt)
+      blocked.resolve()
+      await jest.advanceTimersByTimeAsync(0)
+      expect(renew).not.toHaveBeenCalled()
+      expect(reserveVtxos).not.toHaveBeenCalled()
+    } finally {
+      blocked.resolve()
+      step.mockReset()
+      await jest.advanceTimersByTimeAsync(0)
+      jest.useRealTimers()
+    }
+  })
+
+  it('charges expired sponsor reads until they return without leaving a renewal claim', async () => {
+    await pool.beginBootstrap(setup)
+    await pool.finishBootstrap(descriptor)
+    const lost = [deferred<undefined>(), deferred<undefined>()]
+    const find = jest.fn().mockReturnValueOnce(lost[0].pending).mockReturnValueOnce(lost[1].pending)
+      .mockRejectedValueOnce(new Error('Fresh discovery reached'))
+    const renew = jest.fn()
+    const reserve = jest.fn()
+    const supervisor = new PoolService(pool, {
+      ...makePoolAdapter({} as Wallet), renew, findRenewalSponsor: find, reserveRenewalSponsor: reserve,
+      read: async () => ({ ...snapshot, expiresAt: Date.now() + 500_000, expiresAtHeight: null, requiredLifetimeSeconds: 2400 }),
+    })
+    jest.useFakeTimers()
+    try {
+      for (let i = 0; i < 2; i++) {
+        const scan = expect(supervisor.maintain()).rejects.toThrow(/deadline/)
+        await jest.advanceTimersByTimeAsync(8000)
+        await scan
+        expect(find.mock.calls[i][0].aborted).toBe(true)
+        expect(await pool.activeRenewal()).toBeUndefined()
+      }
+      await expect(supervisor.maintain()).rejects.toThrow(/busy/)
+      expect(find).toHaveBeenCalledTimes(2)
+      expect(await pool.activeRenewal()).toBeUndefined()
+      lost[0].resolve(undefined)
+      await jest.advanceTimersByTimeAsync(0)
+      await expect(supervisor.maintain()).rejects.toThrow('Fresh discovery reached')
+      expect(find).toHaveBeenCalledTimes(3)
+      expect(await pool.activeRenewal()).toBeUndefined()
+      expect(reserve).not.toHaveBeenCalled()
+      expect(renew).not.toHaveBeenCalled()
+    } finally { lost[1].resolve(undefined); jest.useRealTimers() }
+  })
+
+  it.each(['prepared', 'replacement'])('cannot reserve or release a sponsor after a %s claim takes over', async mode => {
+    await pool.beginBootstrap(setup)
+    await pool.finishBootstrap(descriptor)
+    const reserve = jest.fn()
+    const renew = jest.fn()
+    const candidate = deferred<void>()
+    const started = deferred<void>()
+    const supervisor = new PoolService(pool, {
+      ...makePoolAdapter({} as Wallet), renew, reserveRenewalSponsor: reserve,
+      read: async () => ({ ...snapshot, expiresAt: Date.now() + 500_000, expiresAtHeight: null, requiredLifetimeSeconds: 2400 }),
+      findRenewalSponsor: async () => {
+        started.resolve()
+        await candidate.pending
+        return { txid: receipt.txid, vout: 0 } as Awaited<ReturnType<PoolAdapter['findRenewalSponsor']>>
+      },
+    })
+    const pending = supervisor.maintain()
+    await started.pending
+    const id = (await pool.activeRenewal())!.operation_id
+    if (mode === 'prepared') {
+      db.prepare("UPDATE arcade_renewals SET status='pending',renewal_journal_json='{}' WHERE operation_id=?").run(id)
+    } else {
+      expect(await pool.rejectUnpreparedRenewal(id)).toBe(true)
+      expect(await pool.claimRenewal('replacement', snapshot.outpoint)).toBe(true)
+    }
+    candidate.resolve()
+    await pending
+    expect(reserve).not.toHaveBeenCalled()
+    expect(renew).not.toHaveBeenCalled()
+    expect(await pool.rejectUnpreparedRenewal(id)).toBe(false)
+    expect(await pool.activeRenewal()).toMatchObject(mode === 'prepared'
+      ? { operation_id: id, status: 'pending', renewal_journal_json: '{}' }
+      : { operation_id: 'replacement', status: 'submitting' })
+  })
+
+  it('keeps the journal fence during the interval after a slow maintenance scan', async () => {
+    await pool.beginBootstrap(setup)
+    await pool.finishBootstrap(descriptor)
+    const scan = deferred<void>()
+    maintain.mockReturnValueOnce(scan.pending)
+    const cleanup = jest.mocked(refundNextBeaconOrder).mockResolvedValue({ action: 'waiting' })
+    jest.useFakeTimers()
+    try {
+      const first = beacon.tick()
+      await jest.advanceTimersByTimeAsync(6100)
+      await first
+      expect(await pool.claimRenewal('active', snapshot.outpoint)).toBe(true)
+      db.prepare("UPDATE arcade_renewals SET status='pending',renewal_journal_json='{}' WHERE operation_id='active'").run()
+      scan.resolve()
+      await jest.advanceTimersByTimeAsync(2000)
+      expect(await beacon.tick()).toBe(false)
+      expect(maintain).toHaveBeenCalledTimes(1)
+      expect(executeBeaconStep).not.toHaveBeenCalled()
+      expect(cleanup).toHaveBeenCalledTimes(2)
+    } finally { scan.resolve(); cleanup.mockReset(); jest.useRealTimers() }
   })
 
   it('keeps processing refunds during slow maintenance without starting another vault operation', async () => {

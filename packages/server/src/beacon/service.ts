@@ -339,12 +339,15 @@ export class BeaconService {
   private async renewalBusy(observer?: AbortSignal): Promise<boolean> {
     if (this.maintenance) return true
     if (Date.now() >= this.nextMaintenance) {
-      this.nextMaintenance = Date.now() + 5000
       const pending = this.maintain(this.executor || observer ? async head => {
         if (observer?.aborted) return false
         const allowed = await this.canStartLocalRenewal(head)
         return allowed && !observer?.aborted
-      } : undefined)
+      } : undefined).finally(() => {
+        // Even a scan longer than the interval must leave time for a normal keeper turn.
+        this.nextMaintenance = Date.now() + 5000
+        this.maintenance = undefined
+      })
       this.maintenance = pending
       let timer: ReturnType<typeof setTimeout> | undefined
       let background = false
@@ -354,10 +357,7 @@ export class BeaconService {
         })])
       } finally {
         clearTimeout(timer)
-        // Keep the vault fenced until the original attempt finishes, even after the scan returns.
-        if (background) {
-          void pending.catch(error => this.logError(error)).finally(() => { this.maintenance = undefined })
-        } else this.maintenance = undefined
+        if (background) void pending.catch(error => this.logError(error))
       }
       if (background) return true
     }

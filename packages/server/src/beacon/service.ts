@@ -1,7 +1,7 @@
 import { arkade, type Wallet } from '@arkade-os/sdk'
 import { QUICKNET, verifyStoredQuicknetProof, type QuicknetProofRecord } from '@arkade-os/spellbook/quicknet'
 import { assertRecentQuicknetCheck, type AdmissionRecovery } from 'arkade-coinflip/dist/quicknet-check.js'
-import { readPoolActivity } from 'arkade-coinflip/dist/pool-activity.js'
+import { readPoolActivity, readRetiredPoolActivity } from 'arkade-coinflip/dist/pool-activity.js'
 import { poolKeeperPriorityAt, poolRenewalSchedule, WATCH_REFRESH_MS, type PoolRenewalWatch, type PoolGameDescriptor, type PoolGameSnapshot } from 'arkade-coinflip'
 import { canReplayRejectedBatch } from 'arkade-coinflip/dist/pool-protocol.js'
 import type { OperatorProofGate } from './operator-proof.js'
@@ -43,6 +43,7 @@ export class BeaconService {
   private readonly snapshots = new PoolReads(TABLE_RESPONSE_TIMEOUT_MS, 2)
   private readonly batchRecovery = new PoolReads(INDEX_RESPONSE_TIMEOUT_MS, 2)
   private readonly histories = new PoolReads(INDEX_RESPONSE_TIMEOUT_MS, 4)
+  private readonly retiredHistories = new PoolReads(INDEX_RESPONSE_TIMEOUT_MS, 2)
   private readonly tickets = new PoolReads(INDEX_RESPONSE_TIMEOUT_MS, 24)
   private timer?: ReturnType<typeof setTimeout>
   private running = false
@@ -60,6 +61,7 @@ export class BeaconService {
   private admissionHold?: { id: string; held: boolean; dirty: boolean; retryWrite?: boolean; since: number; rejectedAt?: number; recovery?: AdmissionRecovery; failed?: RejectedBatch; retryAt?: number; inspectedHead?: string }
   private lastAttempt?: BeaconSettlementAttempt & { observedAt: number }
   private ledger?: { head: string; result: ReturnType<typeof readPoolActivity> }
+  private retiredLedger?: { descriptor: string; retryAt: number; result: ReturnType<typeof readRetiredPoolActivity> }
   private registering = false
   private nextRegistration = 0
   private registrationDelay = 5000
@@ -240,6 +242,31 @@ export class BeaconService {
       if (this.ledger?.result === result) this.ledger = undefined
       throw error
     }
+  }
+
+  async retirement() {
+    const { descriptor, snapshot } = await this.state()
+    if (!descriptor || snapshot) return
+    const key = JSON.stringify(descriptor)
+    if (this.retiredLedger?.descriptor !== key || Date.now() >= this.retiredLedger.retryAt) {
+      const entry = {
+        descriptor: key,
+        retryAt: Infinity,
+        result: this.retiredHistories.run(key, async () =>
+          readRetiredPoolActivity(await this.connect('guest'), descriptor),
+        ).catch(error => {
+          entry.retryAt = Date.now() + 30_000
+          throw error
+        }),
+      }
+      this.retiredLedger = entry
+    }
+    const entry = this.retiredLedger
+    const report = await entry.result
+    const current = await this.state()
+    if (current.snapshot) return
+    if (this.retiredLedger !== entry || JSON.stringify(await this.descriptor()) !== key) throw new Error('Pool descriptor changed')
+    return report
   }
 
   async receipt(orderTxid: string): Promise<BeaconReceiptState> {

@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { reactive } from 'vue'
-import type { AdmissionRecovery, PendingTicket, PoolCheckRequest, PoolEvidence } from './poolCheck'
+import type { AdmissionRecovery, PendingTicket, PoolCheckRequest, PoolEvidence, RetiredPoolActivity } from './poolCheck'
 
 const head = 'a'.repeat(64)
 const evidence = {
@@ -9,6 +9,11 @@ const evidence = {
 } as PoolEvidence
 const activity = { head } as Extract<PoolCheckRequest, { activity: unknown }>['activity']
 const ticket = { timeline: { headTxid: head } } as PendingTicket
+const retirement: RetiredPoolActivity = {
+  lastIdleTxid: head, burnTxid: 'b'.repeat(64), sharesBurned: '1000000', finalWithdrawalSats: '950',
+  initialSats: '1000', initialSupply: '1000000', depositsSats: '100', withdrawalsSats: '1050', feesSats: '3',
+  stakedSats: '500', paidSats: '550', gamePnlSats: '-50', lockedStakeSats: '0', equitySats: '0', supply: '0',
+}
 
 class CheckWorker {
   static instances: CheckWorker[] = []
@@ -180,6 +185,46 @@ describe('pool verification worker', () => {
     const result = { verifiedBatchTxids: [head, retiredBatch.txid] }
     CheckWorker.instances[1].reply(result)
     expect(done).toHaveBeenCalledExactlyOnceWith('verified', result.verifiedBatchTxids)
+  })
+
+  it('uses the verified final withdrawal only for the matching worker request', () => {
+    const done = vi.fn()
+    checks.requestRetiredPoolCheck(reactive(evidence.descriptor), done)
+    const [worker] = CheckWorker.instances
+    expect(worker.latest.request).toEqual({ descriptor: evidence.descriptor, retirement: true })
+    worker.reply({ retirement }, worker.latest.id + 1)
+    expect(done).not.toHaveBeenCalled()
+    worker.reply({ retirement })
+    expect(done).toHaveBeenCalledExactlyOnceWith(retirement)
+  })
+
+  it.each([
+    'verified', 'mismatch', 'unavailable', { retirement: {} },
+    { retirement: { ...retirement, burnTxid: head } },
+    { retirement: { ...retirement, equitySats: '100' } },
+    { retirement: { ...retirement, supply: '1' } },
+    { retirement: { ...retirement, lockedStakeSats: '1' } },
+    { retirement: { ...retirement, withdrawalsSats: '950' } },
+    { retirement: { ...retirement, paidSats: '549' } },
+    { retirement: { ...retirement, finalWithdrawalSats: '1051' } },
+  ])('does not report retirement without valid indexed evidence %#', result => {
+    const done = vi.fn()
+    checks.requestRetiredPoolCheck(evidence.descriptor, done)
+    const [worker] = CheckWorker.instances
+    worker.reply(result)
+    expect(done).toHaveBeenCalledExactlyOnceWith(undefined)
+    expect(worker.terminate).toHaveBeenCalledTimes(1)
+  })
+
+  it('ignores a final withdrawal result after the caller cancelled', () => {
+    const done = vi.fn()
+    const cancel = checks.requestRetiredPoolCheck(evidence.descriptor, done)
+    const [worker] = CheckWorker.instances
+    const reply = worker.onmessage
+    cancel()
+    reply?.({ data: { id: worker.latest.id, result: { retirement } } })
+    expect(worker.terminate).toHaveBeenCalledTimes(1)
+    expect(done).not.toHaveBeenCalled()
   })
 
   it('sends the observed rejection cutoff to the existing index worker', () => {

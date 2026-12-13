@@ -1,6 +1,6 @@
 import type { BeaconAdmission, BeaconReceiptEvidence, FlipReceipt } from 'arkade-coinflip/beacon-vault'
 import type { WagerTimelineData } from './beaconReceiptLookup'
-import type { PoolActivityReport, PoolShareLot } from 'arkade-coinflip/dist/pool-activity.js'
+import type { PoolActivityReport, PoolShareLot, readRetiredPoolActivity } from 'arkade-coinflip/dist/pool-activity.js'
 import type { PoolGameDescriptor, PoolGameSnapshot } from 'arkade-coinflip/dist/pool-game-vault.js'
 import type { AdmissionRecovery } from 'arkade-coinflip/dist/quicknet-check.js'
 
@@ -18,10 +18,12 @@ type PublicCheck = { activity: PoolActivityReport } | { ticket: PendingTicket } 
   { admissionRecovery: AdmissionRecovery } | { checkedAdmissionAfter: number }
 type Query = PublicCheck | { lots: PoolShareLot[] }
 export type PoolCheckRequest = (PoolEvidence & Query) | { descriptor: PoolGameDescriptor; receipt: FlipReceipt } |
-  { descriptor: PoolGameDescriptor; retiredBatch: RejectedBatch }
+  { descriptor: PoolGameDescriptor; retiredBatch: RejectedBatch } | { descriptor: PoolGameDescriptor; retirement: true }
 export type SettlementCheck = BeaconReceiptEvidence | 'unavailable' | 'mismatch'
 export type PositionCosts = (bigint | undefined)[] | 'changed' | 'unavailable'
 export interface VerifiedBatchCheck { verifiedBatchTxids: string[] }
+export type RetiredPoolActivity = Awaited<ReturnType<typeof readRetiredPoolActivity>>
+export interface RetirementCheck { retirement: RetiredPoolActivity }
 
 function isVerifiedBatchCheck(data: unknown, target: string): data is VerifiedBatchCheck {
   const aliases = (data as Partial<VerifiedBatchCheck> | null)?.verifiedBatchTxids
@@ -32,6 +34,28 @@ function isVerifiedBatchCheck(data: unknown, target: string): data is VerifiedBa
     if (typeof id !== 'string' || id.length !== 64 || !/^[a-f0-9]{64}$/.test(id)) return false
   }
   return true
+}
+
+function verifiedRetirement(data: unknown): RetiredPoolActivity | undefined {
+  const report = (data as Partial<RetirementCheck> | null)?.retirement
+  if (!report || report.supply !== '0' || report.equitySats !== '0' || report.lockedStakeSats !== '0' ||
+      report.lastIdleTxid === report.burnTxid ||
+      ![report.lastIdleTxid, report.burnTxid].every(id => typeof id === 'string' && /^[a-f0-9]{64}$/.test(id))) return
+  const { initialSats, initialSupply, sharesBurned, finalWithdrawalSats, depositsSats, withdrawalsSats,
+    feesSats, stakedSats, paidSats, gamePnlSats } = report
+  const positive = [initialSats, initialSupply, sharesBurned, finalWithdrawalSats]
+  const nonnegative = [depositsSats, withdrawalsSats, feesSats, stakedSats, paidSats]
+  if (!positive.every(value => typeof value === 'string' && /^[1-9]\d{0,31}$/.test(value)) ||
+      !nonnegative.every(value => typeof value === 'string' && /^(0|[1-9]\d{0,31})$/.test(value)) ||
+      typeof gamePnlSats !== 'string' || !/^(0|-?[1-9]\d{0,31})$/.test(gamePnlSats)) return
+  const pnl = BigInt(gamePnlSats), withdrawals = BigInt(withdrawalsSats)
+  if (BigInt(finalWithdrawalSats) > withdrawals || pnl !== BigInt(stakedSats) - BigInt(paidSats) ||
+      BigInt(initialSats) + BigInt(depositsSats) + pnl !== withdrawals) return
+  return report
+}
+
+export function requestRetiredPoolCheck(descriptor: PoolGameDescriptor, done: (report: RetiredPoolActivity | undefined) => void) {
+  return requestIndexCheck({ descriptor, retirement: true }, data => done(verifiedRetirement(data)))
 }
 
 export function requestPoolCheck(evidence: PoolEvidence, activity: PoolActivityReport, done: (result: PoolCheckResult) => void) {
@@ -142,7 +166,9 @@ function requestIndexCheck(request: PoolCheckRequest, done: (data: unknown) => v
   function finish(result: unknown) {
     if (!active) return
     const batch = 'rejectedBatch' in request ? request.rejectedBatch : 'retiredBatch' in request ? request.retiredBatch : undefined
-    stop((result === 'verified' && !('retiredBatch' in request)) || !!batch && isVerifiedBatchCheck(result, batch.txid))
+    const reusable = 'retirement' in request ? !!verifiedRetirement(result) :
+      result === 'verified' && !('retiredBatch' in request) || !!batch && isVerifiedBatchCheck(result, batch.txid)
+    stop(reusable)
     done(result)
   }
   try {

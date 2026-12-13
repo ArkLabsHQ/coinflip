@@ -12,6 +12,7 @@ const mocks = vi.hoisted(() => ({
   recoverCheckedAdmission: vi.fn(),
   recoverIndexedBeaconBatch: vi.fn(),
   recoverRetiredBeaconBatch: vi.fn(),
+  readRetiredPoolActivity: vi.fn(),
 }))
 vi.mock('@arkade-os/sdk', async original => ({
   ...await original<object>(),
@@ -23,6 +24,7 @@ vi.mock('@arkade-os/sdk', async original => ({
 }))
 vi.mock('arkade-coinflip/dist/pool-indexer.js', () => ({ PoolIndexer: class {} }))
 vi.mock('arkade-coinflip/dist/pool-activity.js', () => ({
+  readRetiredPoolActivity: mocks.readRetiredPoolActivity,
   withCurrentPoolHistory: mocks.inspectIndex,
   PoolHeadChanged: class extends Error {},
   PoolReportMismatch: class extends Error {},
@@ -73,10 +75,35 @@ beforeEach(async () => {
 })
 afterEach(() => vi.unstubAllGlobals())
 
-async function check(value: PoolCheckRequest, result: string | { verifiedBatchTxids: string[] }) {
+async function check(value: PoolCheckRequest, result: unknown) {
   await worker.onmessage!({ data: { id: 1, request: value } })
   expect(worker.postMessage).toHaveBeenCalledExactlyOnceWith({ id: 1, result })
 }
+
+it('verifies retirement and returns the indexed final withdrawal report without a snapshot', async () => {
+  const retirement = { lastIdleTxid: outpoint.txid, burnTxid: 'b'.repeat(64), supply: '0', equitySats: '0' }
+  mocks.readRetiredPoolActivity.mockResolvedValue(retirement)
+  await check({ descriptor: evidence.descriptor, retirement: true }, { retirement })
+  expect(mocks.operator).toHaveBeenCalledExactlyOnceWith(policy.operator)
+  expect(mocks.readRetiredPoolActivity).toHaveBeenCalledExactlyOnceWith(client, evidence.descriptor)
+  expect(mocks.dispose).toHaveBeenCalledTimes(1)
+})
+
+it('requires a verified final spend to report retirement', async () => {
+  mocks.readRetiredPoolActivity.mockRejectedValue(new Error('No unique final vault spend'))
+  await check({ descriptor: evidence.descriptor, retirement: true }, 'unavailable')
+  expect(mocks.readRetiredPoolActivity).toHaveBeenCalledExactlyOnceWith(client, evidence.descriptor)
+  expect(mocks.dispose).toHaveBeenCalledTimes(1)
+})
+
+it.each([
+  { ...evidence.descriptor, operatorUrl: 'https://other.invalid' },
+  { ...evidence.descriptor, bootstrapTxid: 'b'.repeat(64) },
+])('rejects unauthorized retirement requests before connecting %#', async descriptor => {
+  await check({ descriptor, retirement: true }, 'mismatch')
+  expect(mocks.getInfo).not.toHaveBeenCalled()
+  expect(mocks.readRetiredPoolActivity).not.toHaveBeenCalled()
+})
 
 it('verifies the recovery proof and current vault history through the pinned operator', async () => {
   await check(request, 'verified')

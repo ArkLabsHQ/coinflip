@@ -3,7 +3,8 @@
     <header class="casino-page-heading">
       <div>
         <h1>Liquidity pool</h1>
-        <p>Provide Bitcoin for live wagers and own a share of the pool.</p>
+        <p v-if="retirement">All shares have been redeemed. You can still check receipts and recover saved transfers.</p>
+        <p v-else>Provide Bitcoin for live wagers and own a share of the pool.</p>
       </div>
       <span class="casino-tag">
         <span class="casino-dot" :class="{ 'is-live': !poolNotice && status?.available && !status.busy && !status.admissionPause }"></span>
@@ -18,8 +19,8 @@
           <p>{{ poolNotice.detail }}</p>
         </div>
         <RouterLink v-if="status?.missingSnapshot === 'unconfigured' && !statusError" class="casino-link" to="/">Play practice games</RouterLink>
-        <button v-else-if="poolNotice.retry" type="button" class="casino-secondary" @click="refresh">Retry</button>
-        <a v-if="recoveryReview" class="casino-link" :href="poolLink(recoveryReview.id, '/pool')">Review {{ recoveryReview.id }} pool →</a>
+        <button v-else-if="poolNotice.retry" type="button" class="casino-secondary" @click="retryPool">Retry</button>
+        <a v-if="recoveryReview" class="casino-link" :href="poolLink(recoveryReview.id, '/pool')">Review {{ recoveryReview.id === 'primary' ? 'Main' : recoveryReview.id }} pool →</a>
       </section>
       <div v-else-if="status" class="casino-pool-overview">
         <div class="casino-pool-hero">
@@ -103,7 +104,7 @@
           New wagers and deposits are paused. You can still withdraw shares when the pool is ready.
         </p>
         <p v-else-if="!poolNotice && status?.reason" class="casino-message" role="status">{{ status.reason }}</p>
-        <a v-if="!poolNotice && recoveryReview" class="casino-link" :href="poolLink(recoveryReview.id, '/pool')">Review {{ recoveryReview.id }} pool →</a>
+        <a v-if="!poolNotice && recoveryReview" class="casino-link" :href="poolLink(recoveryReview.id, '/pool')">Review {{ recoveryReview.id === 'primary' ? 'Main' : recoveryReview.id }} pool →</a>
         <p v-if="!poolNotice" class="casino-muted casino-form-note">{{ withdrawing ? 'Share value changes with the pool’s results.' : 'Shares gain value when the pool wins and can lose value when players win.' }}</p>
         <div v-if="txid" class="casino-transaction" role="status">
           <strong>{{ completion }}</strong>
@@ -115,9 +116,9 @@
     </div>
 
     <LiveDrawStatus v-if="status?.draw && !poolNotice" :draw="status.draw" :snapshot="status.poolEvidence?.snapshot" />
-    <PoolActivity v-if="!status || status.poolHead" :head="status?.poolHead" :evidence="status?.poolEvidence" :nav-sats="status?.navSats" :supply="status?.supply" />
+    <PoolActivity v-if="retirement || !status || status.poolHead" :retired="retirement" :head="status?.poolHead" :evidence="status?.poolEvidence" :nav-sats="status?.navSats" :supply="status?.supply" />
 
-    <section class="casino-ledger" aria-labelledby="pool-rules-heading">
+    <section v-if="!retirement" class="casino-ledger" aria-labelledby="pool-rules-heading">
       <div class="casino-section-heading">
         <div>
           <h2 id="pool-rules-heading">How shares work</h2>
@@ -134,7 +135,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, defineAsyncComponent, inject, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, inject, ref, shallowRef, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import VaultRenewal from '@/components/arcade/VaultRenewal.vue'
 import PoolPosition from '@/components/arcade/PoolPosition.vue'
@@ -142,8 +143,9 @@ import PoolActivity from '@/components/arcade/PoolActivity.vue'
 import LiveDrawStatus from '@/components/arcade/LiveDrawStatus.vue'
 import { formatAmount, needsCoinRenewal, parseSats, percentage, useBeaconTable, type TableAction } from '@/composables/useBeaconTable'
 import type { ShareLotOutpoint } from '@/services/beaconLiquidity'
-import { poolId, poolLink } from '@/services/arcadeLane'
-import { otherPoolsKey, usePoolReview } from '@/services/otherPools'
+import { requestRetiredPoolCheck, type RetiredPoolActivity } from '@/services/poolCheck'
+import { poolLink } from '@/services/arcadeLane'
+import { canReviewRecovery, otherPoolsKey, usePoolReview } from '@/services/otherPools'
 import { quoteVaultDeposit, quoteVaultWithdrawal } from 'arkade-coinflip/token-vault'
 import { POOL_SHARE_UNITS_PER_SAT } from 'arkade-coinflip'
 
@@ -163,12 +165,47 @@ const quoteChanged = ref(false)
 const txid = ref('')
 const completion = ref('')
 const reviewPool = usePoolReview(inject(otherPoolsKey, {}), status)
-const recoveryReview = computed(() => {
+const retirement = shallowRef<RetiredPoolActivity>()
+const retry = ref(0)
+const retirementKey = computed(() => {
   const market = status.value
-  if (poolId !== 'primary' || initialized.value || wallet.value || pending.value || renewing.value ||
-      market?.pending || market?.liquidityPending || review.value || txid.value || actionError.value) return
-  return statusError.value || market?.missingSnapshot === 'offline' || market?.admissionPause === 'recovery-only'
-    ? reviewPool() : undefined
+  if (!statusError.value && market?.missingSnapshot === 'indexing' && !market.available && !market.poolHead && !market.poolEvidence) {
+    return JSON.stringify(market.receiptVault)
+  }
+  return undefined
+})
+watch([retirementKey, retry], ([key], _, cleanup) => {
+  retirement.value = undefined
+  const descriptor = status.value?.receiptVault
+  if (!key || !descriptor) return
+  let active = true
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const recheck = () => {
+    if (document.hidden) timer = setTimeout(recheck, 30_000)
+    else retry.value++
+  }
+  const cancel = requestRetiredPoolCheck(descriptor, report => {
+    if (!active || retirementKey.value !== key) return
+    if (report) retirement.value = report
+    else timer = setTimeout(recheck, 30_000)
+  })
+  cleanup(() => {
+    active = false
+    clearTimeout(timer)
+    cancel?.()
+  })
+}, { immediate: true })
+
+async function retryPool() {
+  const key = retirementKey.value
+  await refresh()
+  if (key && key === retirementKey.value && !retirement.value) retry.value++
+}
+
+const recoveryReview = computed(() => {
+  if (pending.value || renewing.value || review.value || txid.value || actionError.value) return
+  if (canReviewRecovery(status.value, !!statusError.value, initialized.value, !!wallet.value)) return reviewPool()
+  return undefined
 })
 const poolNotice = computed(() => {
   const market = status.value
@@ -180,6 +217,12 @@ const poolNotice = computed(() => {
   }
   if (market.missingSnapshot === 'unconfigured') {
     return { label: 'Setup pending', title: 'Waiting for pool funding', detail: 'Deposits and live wagers open after the first pool funding is confirmed.' }
+  }
+  if (retirement.value) {
+    const shares = formatShares(BigInt(retirement.value.sharesBurned))
+    const payout = formatAmount(BigInt(retirement.value.finalWithdrawalSats))
+    return { label: 'Pool closed', title: 'Final withdrawal verified',
+      detail: `The last provider redeemed ${shares} shares for ${payout} sats. The pool has no remaining equity or outstanding shares.` }
   }
   if (market.missingSnapshot === 'indexing') {
     return { label: 'Sync pending', title: 'Syncing pool state', detail: market.reason, retry: true }

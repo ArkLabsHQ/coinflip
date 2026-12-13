@@ -352,7 +352,15 @@ The [reader](../packages/lib/src/pool-activity.ts) checks the bootstrap, follows
 
 The pool page retries a transient network failure, HTTP 502, 503 or 504, or a stale output up to four times. A hidden tab pauses scheduled retries. When visible again, the page resumes the same retry budget for that vault. A malformed report or an accounting mismatch remains unavailable.
 
-The report covers the active vault through its current control output. It does not reconstruct a retired vault after a final burn. The activity API exposes aggregate economics and transaction IDs without identifying share owners. Verify particular wagers with the receipt tools below.
+The activity report covers the active vault through its current control output. It exposes aggregate economics and transaction IDs without identifying share owners. Verify particular wagers with the receipt tools below.
+
+### After the final withdrawal
+
+When the current output disappears, the pool page checks the approved vault directly against the Arkade index in a browser worker. It marks the pool closed only after the history, final share burn, payout and reserve reconcile. The page shows the withdrawal transaction and lifetime totals. The final payout is already included in withdrawals. Remaining equity and outstanding shares are both zero. The final payout excludes the share carrier and reserve.
+
+A missing output or incomplete proof leaves the pool syncing. The browser cancels obsolete checks when the vault changes or a live head returns. Saved transfers stay recoverable, and recent wagers remain available for receipt verification. When a pool is syncing, closed or restricted to recovery, both guests and connected wallets can review another checked pool. A saved wager, pending transfer or open receipt keeps the user on the original pool. Following a link never moves tickets or shares. A rejected proof still blocks suggestions for that operator.
+
+For automated readers, request `GET /api/beacon/retirement` on the pool’s own path. It returns the verified closing report, HTTP 404 for an active or unconfigured pool, or HTTP 503 when verification cannot finish. The server coalesces concurrent reads and waits 30 seconds before repeating a failed index replay. The browser verifies the withdrawal independently. Neither read clears a settlement hold or opens a new pool.
 
 ## Receipt recovery across renewals
 

@@ -135,6 +135,13 @@ describe('public Arcade table', () => {
     expect(await readTable()).toMatchObject({ available: false, recent: [] })
   })
 
+  it('keeps valid historical receipts available for verification after the head disappears', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => Response.json({
+      descriptor: { beacon: { games: 2 } }, snapshot: null, recent: [null, receipt, { ...receipt, roll: 64 }],
+    })))
+    expect(await readTable()).toMatchObject({ available: false, missingSnapshot: 'indexing', recent: [receipt] })
+  })
+
   it('shows only receipts with valid Arcade codes and draws', async () => {
     serveTable(2)
     expect(await readTable()).toMatchObject({ available: true, recent: [receipt] })

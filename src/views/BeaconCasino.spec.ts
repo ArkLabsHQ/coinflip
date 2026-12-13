@@ -22,6 +22,15 @@ const api = vi.hoisted(() => ({
   withdrawTable: vi.fn(),
   resumeLiquidity: vi.fn(),
 }))
+const retirementCheck = vi.hoisted(() => vi.fn())
+vi.mock('@/services/poolCheck', async importOriginal => ({
+  ...await importOriginal<typeof import('@/services/poolCheck')>(), requestRetiredPoolCheck: retirementCheck,
+}))
+const retiredPool = {
+  initialSupply: '100000000000', initialSats: '100000', depositsSats: '0', withdrawalsSats: '99510', feesSats: '0',
+  stakedSats: '500', paidSats: '990', gamePnlSats: '-490', lockedStakeSats: '0', equitySats: '0', supply: '0',
+  sharesBurned: '100000000000', finalWithdrawalSats: '99510', lastIdleTxid: 'c'.repeat(64), burnTxid: 'd'.repeat(64),
+}
 const requestProof = vi.hoisted(() => vi.fn())
 vi.mock('@/services/roundProof', () => ({ requestRoundProof: requestProof }))
 const connected = vi.hoisted(() => ({ wallet: vi.fn() }))
@@ -1220,6 +1229,91 @@ describe('Beacon casino', () => {
     expect(pool.text()).not.toContain('Waiting for pool funding')
     await pool.submit('Retry')
     await vi.waitFor(() => expect(pool.text()).toContain('Pool active'))
+  })
+
+  it.each([false, true])('keeps new wagers closed and offers a checked alternate during indexing (wallet %s)', async initialized => {
+    const market = { ...guestPool('primary'), available: false, missingSnapshot: 'indexing', maxStakeSats: 0 }
+    api.readTable.mockResolvedValue(market)
+    const west = guestPool('west')
+    const table = await mount(BeaconTableView, initialized, '/?game=coin', { west })
+    const link = () => table.view.querySelector('a[href^="/lanes/"]')
+    await vi.waitFor(() => expect(link()?.getAttribute('href')).toBe('/lanes/west/?game=coin'))
+    expect(table.button('Live')?.disabled).toBe(true)
+    expect(table.router.currentRoute.value.fullPath).toBe('/?game=coin')
+    expect(api.playTable).not.toHaveBeenCalled()
+    expect(retirementCheck).not.toHaveBeenCalled()
+    api.readTable.mockResolvedValue({ ...market, liquidityPending: true })
+    await table.submit('Retry')
+    await vi.waitFor(() => expect(link()).toBeNull())
+  })
+
+  it('lets a connected wallet review another pool after recovery and never redirects a saved wager', async () => {
+    const current = { ...guestPool('primary'), admissionPause: 'recovery-only' }
+    api.readTable.mockResolvedValue(current)
+    const pools = { west: guestPool('west') }
+    const pool = await mount(BeaconPoolView, true, '/pool', pools)
+    await vi.waitFor(() => expect(pool.view.querySelector('a[href="/lanes/west/pool"]')).not.toBeNull())
+    expect(pool.view.querySelector('#pool-amount')).not.toBeNull()
+    const table = await mount(BeaconTableView, true, '/?game=coin', pools)
+    await vi.waitFor(() => expect(table.view.querySelector('a[href="/lanes/west/?game=coin"]')).not.toBeNull())
+    api.readTable.mockResolvedValue({ ...current, pending: 'saved' })
+    await table.submit('Check again')
+    await vi.waitFor(() => expect(table.view.querySelector('a[href^="/lanes/"]')).toBeNull())
+    expect(table.router.currentRoute.value.fullPath).toBe('/?game=coin')
+    expect(api.playTable).not.toHaveBeenCalled()
+  })
+
+  it('distinguishes a verified final withdrawal from an index outage and keeps saved transfers recoverable', async () => {
+    const market = { ...guestPool('primary'), available: false, missingSnapshot: 'indexing', liquidityPending: true }
+    api.readTable.mockResolvedValue(market)
+    retirementCheck.mockImplementationOnce((_, done) => { done(undefined); return vi.fn() })
+    const pool = await mount(BeaconPoolView, true, '/pool', { west: guestPool('west') })
+    await vi.waitFor(() => expect(retirementCheck).toHaveBeenCalledTimes(1))
+    expect(pool.text()).toContain('Syncing pool state')
+    expect(pool.text()).not.toContain('Final withdrawal')
+    await pool.submit('Retry')
+    await vi.waitFor(() => expect(retirementCheck).toHaveBeenCalledTimes(2))
+    expect(retirementCheck.mock.calls[1][0]).toEqual(market.receiptVault)
+    retirementCheck.mock.calls[1][1](retiredPool)
+    await nextTick()
+    expect(pool.text()).toContain('Pool closed')
+    expect(pool.text()).toContain('Final withdrawal verified')
+    expect(pool.text()).toContain('99,510 sats')
+    expect(pool.text()).toContain(retiredPool.burnTxid)
+    expect(pool.text()).toContain('Game profit or loss-490')
+    expect(pool.text()).toContain('Paid on withdrawals99,510 sats')
+    expect(pool.text()).not.toContain('Value per share')
+    expect(pool.view.querySelector('#pool-amount')).toBeNull()
+    expect(pool.view.querySelector('a[href^="/lanes/"]')).toBeNull()
+    api.resumeLiquidity.mockResolvedValue({ refunded: true, txid: 'refund-tx' })
+    await pool.submit('Resume pool transfer')
+    await vi.waitFor(() => expect(pool.text()).toContain('Pool transfer refunded'))
+    expect(api.resumeLiquidity).toHaveBeenCalledExactlyOnceWith(wallet)
+    expect(retirementCheck).toHaveBeenCalledTimes(2)
+  })
+
+  it('cancels a stale burn check on a descriptor change and when an active head returns', async () => {
+    const missing = { ...guestPool('primary'), available: false, missingSnapshot: 'indexing' }
+    api.readTable.mockResolvedValue(missing)
+    const cancel = vi.fn()
+    retirementCheck.mockReturnValue(cancel)
+    const pool = await mount(BeaconPoolView, false, '/pool', { west: guestPool('west') })
+    await vi.waitFor(() => expect(retirementCheck).toHaveBeenCalledTimes(1))
+    expect(pool.view.querySelector('a[href="/lanes/west/pool"]')).not.toBeNull()
+    api.readTable.mockResolvedValue({ ...missing, receiptVault: { ...missing.receiptVault, bootstrapTxid: 'new' } })
+    await pool.submit('Retry')
+    await vi.waitFor(() => expect(retirementCheck).toHaveBeenCalledTimes(2))
+    expect(cancel).toHaveBeenCalledTimes(1)
+    retirementCheck.mock.calls[0][1](retiredPool)
+    await nextTick()
+    expect(pool.text()).not.toContain('Pool closed')
+    api.readTable.mockResolvedValue(ready)
+    await pool.submit('Retry')
+    await vi.waitFor(() => expect(cancel).toHaveBeenCalledTimes(2))
+    retirementCheck.mock.calls[1][1](retiredPool)
+    await nextTick()
+    expect(pool.text()).toContain('Pool active')
+    expect(pool.text()).not.toContain(retiredPool.burnTxid)
   })
 
   it('keeps recovery accessible while the vault snapshot is missing', async () => {

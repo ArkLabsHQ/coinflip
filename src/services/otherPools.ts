@@ -218,6 +218,12 @@ export function openPoolFor(pools: OtherPools, current: TableStatus, code: numbe
   return suitablePool(pools, current, { code, stake }, refused ? operator : undefined)
 }
 
+export function canReviewRecovery(table: TableStatus | undefined, offline: boolean, initialized: boolean, connected: boolean) {
+  if (table?.pending || table?.liquidityPending || initialized && !connected) return false
+  if (offline || table?.missingSnapshot === 'offline') return !initialized && !connected && poolId === 'primary'
+  return !!table?.receiptVault && (table.missingSnapshot === 'indexing' || table.admissionPause === 'recovery-only')
+}
+
 export function usePoolReview(pools: OtherPools, status: Readonly<Ref<TableStatus | undefined>>) {
   let source: TableStatus | undefined
   watch(status, current => {

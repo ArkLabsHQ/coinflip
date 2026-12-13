@@ -1,5 +1,5 @@
 <template>
-  <section v-if="head" class="casino-ledger pool-performance" aria-label="Pool performance">
+  <section v-if="head || retired" class="casino-ledger pool-performance" aria-label="Pool performance">
     <header class="casino-section-heading">
       <div>
         <h2>Pool performance</h2>
@@ -7,12 +7,12 @@
       </div>
     </header>
 
-    <p v-if="loading" class="casino-empty" role="status">Reading pool history…</p>
-    <div v-else-if="failed" class="activity-unavailable" role="status">
+    <p v-if="!retired && loading" class="casino-empty" role="status">Reading pool history…</p>
+    <div v-else-if="!retired && failed" class="activity-unavailable" role="status">
       <p>Pool history is unavailable or still syncing.</p>
       <button type="button" class="casino-secondary" @click="retry++">Retry history</button>
     </div>
-    <template v-else-if="activity">
+    <template v-else-if="report">
       <section v-if="price" class="pool-price" aria-label="Share value">
         <div>
           <h3>Value per share</h3>
@@ -28,19 +28,31 @@
         <dl class="performance-result">
           <div>
             <dt>Game profit or loss</dt>
-            <dd :class="resultColor(activity.gamePnlSats)">{{ signed(activity.gamePnlSats) }} <small>sats</small></dd>
+            <dd :class="resultColor(report.gamePnlSats)">{{ signed(report.gamePnlSats) }} <small>sats</small></dd>
           </div>
-          <div><dt>Settled stakes</dt><dd>{{ sats(activity.stakedSats) }}</dd></div>
-          <div><dt>Paid to players</dt><dd>{{ sats(activity.paidSats) }}</dd></div>
-          <div><dt>Pending player stakes</dt><dd>{{ sats(activity.lockedStakeSats) }}</dd></div>
+          <div><dt>Settled stakes</dt><dd>{{ sats(report.stakedSats) }}</dd></div>
+          <div><dt>Paid to players</dt><dd>{{ sats(report.paidSats) }}</dd></div>
+          <div><dt>Pending player stakes</dt><dd>{{ sats(report.lockedStakeSats) }}</dd></div>
         </dl>
         <dl class="performance-transfers">
-          <div><dt>Opening equity</dt><dd>{{ sats(activity.initialSats) }}</dd></div>
-          <div><dt>Deposits</dt><dd>{{ sats(activity.depositsSats) }}</dd></div>
-          <div><dt>Paid on withdrawals</dt><dd>{{ sats(activity.withdrawalsSats) }}</dd></div>
-          <div><dt>Fees kept by pool</dt><dd>{{ sats(activity.feesSats) }}</dd></div>
+          <div><dt>Opening equity</dt><dd>{{ sats(report.initialSats) }}</dd></div>
+          <div><dt>Deposits</dt><dd>{{ sats(report.depositsSats) }}</dd></div>
+          <div><dt>Paid on withdrawals</dt><dd>{{ sats(report.withdrawalsSats) }}</dd></div>
+          <div><dt>Fees kept by pool</dt><dd>{{ sats(report.feesSats) }}</dd></div>
         </dl>
       </div>
+      <template v-if="retired">
+        <h3>Final withdrawal</h3>
+        <p class="casino-muted">Your browser verified the withdrawal and share burn with Arkade. The payout is included in total withdrawals.</p>
+        <dl class="activity-details">
+          <div><dt>Final payout</dt><dd>{{ sats(retired.finalWithdrawalSats) }}</dd></div>
+          <div><dt>Pool equity</dt><dd>{{ sats(retired.equitySats) }}</dd></div>
+          <div><dt>Shares left</dt><dd>{{ retired.supply }}</dd></div>
+          <div><dt>Transaction ID</dt><dd><code>{{ retired.burnTxid }}</code></dd></div>
+        </dl>
+      </template>
+    </template>
+    <template v-if="!retired && activity">
       <PoolIndexCheck v-if="evidence" :evidence="evidence" :activity="activity" />
       <h3>Recent pool activity</h3>
       <p v-if="!activity.events.length" class="casino-empty">No pool activity yet.</p>
@@ -86,10 +98,10 @@ import { guestRequest } from '@/services/guestRequest'
 import { computed, onScopeDispose, ref, shallowRef, watch } from 'vue'
 import { POOL_SHARE_UNITS_PER_SAT } from 'arkade-coinflip'
 import { assertVaultActivityTotals, vaultSharePerformance, type TokenVaultActivityTotals } from '@arkade-os/spellbook/token-vault'
-import type { PoolEvidence } from '@/services/poolCheck'
+import type { PoolEvidence, RetiredPoolActivity } from '@/services/poolCheck'
 import PoolIndexCheck from './PoolIndexCheck.vue'
 
-const props = defineProps<{ head?: string; navSats?: number; supply?: bigint; evidence?: PoolEvidence }>()
+const props = defineProps<{ head?: string; navSats?: number; supply?: bigint; evidence?: PoolEvidence; retired?: RetiredPoolActivity }>()
 const amount = new Intl.NumberFormat()
 const pageSize = 6
 const labels = {
@@ -103,6 +115,7 @@ const labels = {
 const totals = ['initialSats', 'depositsSats', 'withdrawalsSats', 'feesSats', 'stakedSats', 'paidSats', 'gamePnlSats', 'lockedStakeSats'] as const
 type ActivityEvent = Activity['events'][number]
 const activity = shallowRef<Activity>()
+const report = computed(() => props.retired ?? activity.value)
 const price = computed(() => {
   const snapshot = activity.value
   if (!snapshot || !props.navSats || !props.supply || snapshot.supply !== String(props.supply)) return
@@ -170,7 +183,7 @@ async function readHistory(signal: AbortSignal): Promise<HistoryRead> {
 // On a cold visit, start with the snapshot read. On a return visit, wait for
 // the fresh snapshot to determine whether there is anything to fetch.
 const first = new AbortController()
-let initial = props.head || cached?.url === historyUrl ? undefined : readHistory(first.signal)
+let initial = props.retired || props.head || cached?.url === historyUrl ? undefined : readHistory(first.signal)
 onScopeDispose(() => first.abort())
 
 const vaultId = () => props.evidence?.descriptor.controlAssetId

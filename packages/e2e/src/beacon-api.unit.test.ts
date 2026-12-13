@@ -7,7 +7,7 @@ import type { PoolGameDescriptor, PoolGameSnapshot } from 'arkade-coinflip'
 import { executeBeaconStep, recoverCheckedAdmission, recoverIndexedBeaconBatch, recoverBeaconReceipt, refundNextBeaconOrder, type FlipReceipt } from 'arkade-coinflip/dist/beacon-vault.js'
 import { registerBeaconRenewals } from 'arkade-coinflip/dist/beacon-executor.js'
 import { assertRecentQuicknetCheck } from 'arkade-coinflip/dist/quicknet-check.js'
-import { readPoolActivity } from 'arkade-coinflip/dist/pool-activity.js'
+import { readPoolActivity, readRetiredPoolActivity } from 'arkade-coinflip/dist/pool-activity.js'
 import {
   BEACON_SCHEMA, BeaconService, OperatorProofGate, POOL_SCHEMA, PoolService, SQLiteBeaconReceipts, SQLitePoolRepository,
   createBeaconAdminRoutes, createBeaconRoutes,
@@ -24,7 +24,10 @@ jest.mock('arkade-coinflip/dist/beacon-vault.js', () => ({
   refundNextBeaconOrder: jest.fn(),
 }))
 jest.mock('arkade-coinflip/dist/beacon-executor.js', () => ({ registerBeaconRenewals: jest.fn() }))
-jest.mock('arkade-coinflip/dist/pool-activity.js', () => ({ readPoolActivity: jest.fn() }))
+jest.mock('arkade-coinflip/dist/pool-activity.js', () => ({
+  readPoolActivity: jest.fn(),
+  readRetiredPoolActivity: jest.fn(),
+}))
 
 const setup = { name: 'Local Beacon vault', initialNavSats: '100000', beacon: { depositFeeBps: 50, withdrawalFeeBps: 75, games: 2 as const } }
 const descriptor: PoolGameDescriptor = {
@@ -36,6 +39,12 @@ const descriptor: PoolGameDescriptor = {
 const snapshot = {
   outpoint: { txid: '66'.repeat(32), vout: 0 }, phase: 'idle', navSats: '100000',
 } as PoolGameSnapshot
+const retiredReport: Awaited<ReturnType<typeof readRetiredPoolActivity>> = {
+  lastIdleTxid: snapshot.outpoint.txid, burnTxid: '76'.repeat(32), sharesBurned: '100000000000',
+  finalWithdrawalSats: '99510', withdrawalsSats: '99510', equitySats: '0',
+  initialSupply: '100000000000', supply: '0', initialSats: '100000', depositsSats: '0', stakedSats: '500',
+  paidSats: '990', feesSats: '0', gamePnlSats: '-490', lockedStakeSats: '0',
+}
 const receipt: FlipReceipt = {
   round: 45, slot: 0, txid: '77'.repeat(32), orderTxid: 'aa'.repeat(32),
   signature: '89'.repeat(48), randomness: 'ab'.repeat(32), stakeSats: 1000, payoutSats: 1980,
@@ -237,6 +246,71 @@ describe('Beacon server lifecycle', () => {
     await beacon.state(true)
     await request(publicApi).get(url).expect(200).expect({ ...report, head: next })
     expect(read).toHaveBeenCalledTimes(3)
+  })
+
+  it('serves verified retirement only after the control output disappears', async () => {
+    const url = '/api/beacon/retirement'
+    const read = jest.mocked(readRetiredPoolActivity).mockResolvedValue(retiredReport)
+    await request(publicApi).get(url).expect(404).expect('Cache-Control', 'no-store')
+    await request(app).post('/api/admin/beacon/bootstrap').send(setup).expect(200)
+    await request(publicApi).get(url).expect(404)
+    expect(read).not.toHaveBeenCalled()
+
+    adapter.read.mockResolvedValue(undefined)
+    await beacon.state(true)
+    await Promise.all([1, 2].map(() => request(publicApi).get(url).expect(200, retiredReport).expect('Cache-Control', 'no-store')))
+    expect(read).toHaveBeenCalledTimes(1)
+    expect(read).toHaveBeenLastCalledWith(expect.anything(), descriptor)
+    await request(publicApi).get('/api/beacon').expect(200).expect(({ body }) => {
+      expect(body).toMatchObject({ status: 'unavailable', snapshot: null })
+    })
+    adapter.read.mockResolvedValue(snapshot)
+    await beacon.state(true)
+    await request(publicApi).get(url).expect(404)
+    expect(read).toHaveBeenCalledTimes(1)
+  })
+
+  it('throttles incomplete retirement reads and retries after the deadline', async () => {
+    await pool.beginBootstrap(setup)
+    await pool.finishBootstrap(descriptor)
+    adapter.read.mockResolvedValue(undefined)
+    const read = jest.mocked(readRetiredPoolActivity)
+      .mockRejectedValueOnce(new Error('private index failure'))
+      .mockResolvedValue(retiredReport)
+    const url = '/api/beacon/retirement'
+    await request(publicApi).get(url).expect(503, { error: 'Pool retirement has not been verified' })
+      .expect('Cache-Control', 'no-store')
+    await request(publicApi).get(url).expect(503, { error: 'Pool retirement has not been verified' })
+    expect(read).toHaveBeenCalledTimes(1)
+
+    const now = Date.now()
+    jest.spyOn(Date, 'now').mockReturnValue(now + 31_000)
+    await request(publicApi).get(url).expect(200, retiredReport)
+    expect(read).toHaveBeenCalledTimes(2)
+  })
+
+  it('cannot publish or reuse an earlier retirement after a descriptor change', async () => {
+    await pool.beginBootstrap(setup)
+    await pool.finishBootstrap(descriptor)
+    adapter.read.mockResolvedValue(undefined)
+    const old = deferred<typeof retiredReport>()
+    const started = deferred<void>()
+    const laterReport = { ...retiredReport, burnTxid: '87'.repeat(32) }
+    const read = jest.mocked(readRetiredPoolActivity).mockImplementationOnce(() => {
+      started.resolve()
+      return old.pending
+    }).mockResolvedValue(laterReport)
+    const original = expect(beacon.retirement()).rejects.toThrow()
+    await started.pending
+
+    const next = { ...descriptor, bootstrapTxid: '98'.repeat(32) }
+    db.prepare('UPDATE arcade_bootstrap SET descriptor_json=? WHERE id=1').run(JSON.stringify(next))
+    await beacon.state(true)
+    expect(await beacon.retirement()).toEqual(laterReport)
+    old.resolve(retiredReport)
+    await original
+    expect(await beacon.retirement()).toEqual(laterReport)
+    expect(read.mock.calls.map(([, observed]) => observed)).toEqual([descriptor, next])
   })
 
   it('reports a late funded batch without discarding its indexed head or disabling recovery', async () => {
@@ -948,7 +1022,7 @@ describe('Beacon server lifecycle', () => {
       replay.mockResolvedValueOnce([receipt])
       return beacon.tick()
     }
-    await expect(attempt()).rejects.toThrow('write failed')
+    await expect(attempt()).rejects.toMatchObject({ code: 'SQLITE_CONSTRAINT_TRIGGER', message: 'write failed' })
     expect(await receipts.rejectedBatch(asset)).toEqual(failed)
     expect((await beacon.state(true)).rejectedBatch).toEqual(failed)
     expect(gate.status().rejectedBatches).toBe(1)

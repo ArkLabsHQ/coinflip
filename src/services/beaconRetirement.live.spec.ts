@@ -169,6 +169,12 @@ it('replays a rejected batch after an external settlement and final LP withdrawa
         expect(await restarted.receipts.rejectedBatch(asset)).toBeUndefined()
         expect(await restarted.receipts.admissionHeld(asset)).toBe(false)
         expect(await restarted.pool.activeRenewal()).toEqual(renewal)
+        const report = await restarted.keeper.retirement()
+        expect(report).toMatchObject({
+          lastIdleTxid: settlement.txid, burnTxid: burn, sharesBurned: idle.state.supply.toString(),
+          finalWithdrawalSats: idle.state.navSats.toString(), withdrawalsSats: idle.state.navSats.toString(),
+          supply: '0', equitySats: '0', paidSats: String(paid), gamePnlSats: String(1000 - paid), lockedStakeSats: '0',
+        })
         expect(await restarted.keeper.state()).toMatchObject({
           snapshot: null, recent: expect.arrayContaining(settlement.receipts),
         })

@@ -6,6 +6,7 @@ const orderTxid = 'ab'.repeat(32)
 const reads = [
   ['/api/beacon', 'state', 4000, 'Beacon table is unavailable', { status: 'ready' }],
   ['/api/beacon/activity', 'activity', 6000, 'Pool history is incomplete. Retry after the index updates.', { events: [] }],
+  ['/api/beacon/retirement', 'retirement', 6000, 'Pool retirement has not been verified', { equitySats: '0' }],
   ['/api/beacon/receipts/' + orderTxid.toUpperCase(), 'receipt', 6000, 'Receipt lookup is unavailable', { status: 'pending' }],
 ] as const
 
@@ -16,7 +17,7 @@ it.each(reads)('%s times out a stalled response and serves the read when it fini
     const started = new Promise<void>(resolve => { start = resolve })
     let finish!: (value: typeof body) => void
     const read = new Promise<typeof body>(resolve => { finish = resolve })
-    const beacon = { state: jest.fn(), activity: jest.fn(), receipt: jest.fn() }
+    const beacon = { state: jest.fn(), activity: jest.fn(), retirement: jest.fn(), receipt: jest.fn() }
     beacon[method].mockImplementation(() => {
       start()
       return read

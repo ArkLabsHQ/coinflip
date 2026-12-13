@@ -157,7 +157,8 @@ export function projectTable(state: PublicState, snapshot = state.snapshot, acco
   const admissionRecoveryReady = checked && !admissionPause && state.status === 'ready' &&
     snapshot?.phase === 'idle' && snapshot.readyForOperations
   const admissionRecovery = admissionRecoveryReady ? reportedAdmissionRecovery(state.admissionRecovery) : undefined
-  if (!snapshot) return { ...unavailable, pending, admissionPause, admissionRejectedAt, rejectedBatch, liquidityPending, receiptVault: descriptor, shareAssetId: descriptor.shareAssetId,
+  const plays = Array.isArray(recent) ? recent.slice(0, 30).filter(readableReceipt) : []
+  if (!snapshot) return { ...unavailable, recent: plays, pending, admissionPause, admissionRejectedAt, rejectedBatch, liquidityPending, receiptVault: descriptor, shareAssetId: descriptor.shareAssetId,
     edgeBps: descriptor.minHouseEdgeBps, missingSnapshot: 'indexing', reason: 'Waiting for the indexed vault.' }
   const navSats = Number(snapshot.navSats), maxStakeSats = maxBeaconStake(navSats, descriptor.maxStakeBps)
   const sameBatch = snapshot.phase === 'funded' && snapshot.batch && state.snapshot?.batch?.round === snapshot.batch.round &&
@@ -193,6 +194,6 @@ export function projectTable(state: PublicState, snapshot = state.snapshot, acco
     shareLots, supply: BigInt(snapshot.supply), busy: snapshot.phase !== 'idle', shareAssetId: descriptor.shareAssetId,
     edgeBps: descriptor.minHouseEdgeBps, depositFeeBps: descriptor.beacon.depositFeeBps,
     withdrawalFeeBps: descriptor.beacon.withdrawalFeeBps, expiresAt: snapshot.expiresAt ?? undefined,
-    pending, liquidityPending, funding, recent: Array.isArray(recent) ? recent.slice(0, 30).filter(readableReceipt) : [],
+    pending, liquidityPending, funding, recent: plays,
   }
 }

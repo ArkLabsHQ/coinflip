@@ -1,19 +1,20 @@
 import { arkade, RestOperatorProvider } from '@arkade-os/sdk'
 import { canReplayRejectedBatch } from 'arkade-coinflip/dist/pool-protocol.js'
 import { PoolIndexer } from 'arkade-coinflip/dist/pool-indexer.js'
-import { matchesPoolActivity, PoolHeadChanged, PoolReportMismatch, readPoolActivity, readPoolLotCosts, withCurrentPoolHistory } from 'arkade-coinflip/dist/pool-activity.js'
+import { matchesPoolActivity, PoolHeadChanged, PoolReportMismatch, readPoolActivity, readPoolLotCosts, readRetiredPoolActivity, withCurrentPoolHistory } from 'arkade-coinflip/dist/pool-activity.js'
 import { readIndexedPendingTicket, recoverCheckedAdmission, recoverIndexedBeaconBatch, recoverRetiredBeaconBatch, verifyIndexedBeaconReceipt } from 'arkade-coinflip/beacon-vault'
 import { matchesPendingTicket } from './pendingTicket'
 import { fundedBeaconExposure } from 'arkade-coinflip/beacon-market'
-import type { PoolCheckRequest, PoolCheckResult, PositionCosts, SettlementCheck, VerifiedBatchCheck } from './poolCheck'
+import type { PoolCheckRequest, PoolCheckResult, PositionCosts, RetirementCheck, SettlementCheck, VerifiedBatchCheck } from './poolCheck'
 import { poolIndexTarget } from './poolIndexTarget'
 
 let provider: { url: string; indexer: PoolIndexer } | undefined
 
-async function verify(request: PoolCheckRequest): Promise<PoolCheckResult | PositionCosts | SettlementCheck | VerifiedBatchCheck> {
+async function verify(request: PoolCheckRequest): Promise<PoolCheckResult | PositionCosts | SettlementCheck | VerifiedBatchCheck | RetirementCheck> {
   const { descriptor } = request
   const url = poolIndexTarget(descriptor, self.location.hostname)
   if (!url || descriptor.beacon.games !== 2 || ('snapshot' in request && request.snapshot.outpoint.vout !== 0) ||
+      ('retirement' in request && request.retirement !== true) ||
       ('rejectedBatch' in request && !canReplayRejectedBatch(request.snapshot, request.rejectedBatch)) ||
       ('retiredBatch' in request && (typeof request.retiredBatch?.txid !== 'string' || request.retiredBatch.txid.length !== 64 ||
         !/^[a-f0-9]{64}$/.test(request.retiredBatch.txid) || !Number.isSafeInteger(request.retiredBatch.round) ||
@@ -31,6 +32,7 @@ async function verify(request: PoolCheckRequest): Promise<PoolCheckResult | Posi
   })
   try {
     if ('receipt' in request) return await verifyIndexedBeaconReceipt(client, descriptor, request.receipt)
+    if ('retirement' in request) return { retirement: await readRetiredPoolActivity(client, descriptor) }
     if ('retiredBatch' in request) {
       let verifiedBatchTxids: string[] | undefined
       const receipts = await recoverRetiredBeaconBatch(client, descriptor, request.retiredBatch, txids => {

@@ -88,7 +88,7 @@
             <p v-else-if="status.admissionPause === 'unsupported-proof' && !status.settlementDelayed">The operator could not verify the Quicknet signature. Unadmitted orders can be refunded after their deadline.</p>
           </div>
           <div v-if="recoveryReview" class="pool-alternative">
-            <a class="casino-link" :href="poolLink(recoveryReview.id, '/', game)">Review {{ recoveryReview.id }} pool →</a>
+            <a class="casino-link" :href="poolLink(recoveryReview.id, '/', game)">Review {{ recoveryReview.id === 'primary' ? 'Main' : recoveryReview.id }} pool →</a>
           </div>
           <div v-else-if="alternative" class="pool-alternative">
             <a class="casino-link" :href="poolLink(alternative.id, '/', game)">Review {{ alternative.id === 'primary' ? 'Main' : alternative.id }} pool →</a>
@@ -102,7 +102,7 @@
         <div v-else-if="recoveryReview" class="live-pause">
           <strong role="status">Live table unavailable</strong>
           <div class="live-pause-actions">
-            <a class="casino-link" :href="poolLink(recoveryReview.id, '/', game)">Review {{ recoveryReview.id }} pool →</a>
+            <a class="casino-link" :href="poolLink(recoveryReview.id, '/', game)">Review {{ recoveryReview.id === 'primary' ? 'Main' : recoveryReview.id }} pool →</a>
             <button type="button" class="casino-text-button" :disabled="checkingLive" @click="checkLive">{{ checkingLive ? 'Checking…' : 'Retry' }}</button>
           </div>
         </div>
@@ -286,8 +286,8 @@
 <script setup lang="ts">
 import { computed, defineAsyncComponent, inject, nextTick, onBeforeUnmount, onMounted, watch, ref, shallowRef } from 'vue'
 import { useRouter } from 'vue-router'
-import { otherPoolsKey, openPoolFor, usePoolReview } from '@/services/otherPools'
-import { poolId, poolLink } from '@/services/arcadeLane'
+import { canReviewRecovery, otherPoolsKey, openPoolFor, usePoolReview } from '@/services/otherPools'
+import { poolLink } from '@/services/arcadeLane'
 import { formatAmount, needsCoinRenewal, parseSats, useBeaconTable } from '@/composables/useBeaconTable'
 import { useRecentPlays } from '@/composables/useRecentPlays'
 import { useWagerHistory } from '@/composables/useWagerHistory'
@@ -438,10 +438,8 @@ const reviewConflict = computed(() => locked.value || pending.value || ticket.va
   status.value?.liquidityPending || lookupBusy.value || lookupInput.value.trim() || lastReceipt.value ||
   actionError.value || recovered.value || showDuel.value || router.currentRoute.value.hash)
 const recoveryReview = computed(() => {
-  const market = status.value
-  if (poolId !== 'primary' || initialized.value || wallet.value || reviewConflict.value) return
-  return statusError.value || market?.missingSnapshot === 'offline' || market?.admissionPause === 'recovery-only'
-    ? reviewPool({ code: code.value, stake: validStake.value }) : undefined
+  if (reviewConflict.value || !canReviewRecovery(status.value, !!statusError.value, initialized.value, !!wallet.value)) return
+  return reviewPool({ code: code.value, stake: validStake.value })
 })
 const capacityReview = computed(() => {
   const market = status.value

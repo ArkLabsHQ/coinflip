@@ -432,6 +432,7 @@ export interface PoolBootstrapJournal {
   complete?: boolean
 }
 export interface PoolBootstrapPersistence {
+  assertProofCurrent?(fundedAt: number): void
   load(): Promise<PoolBootstrapJournal | undefined>
   save(journal: PoolBootstrapJournal): Promise<void>
 }
@@ -570,6 +571,19 @@ export async function bootstrapPool(wallet: Wallet, options: PoolBootstrapReques
       await persistence.save(next)
       journal = next
     }
+    let proofAt: number | undefined
+    const assertCurrent = () => {
+      if (proofAt === undefined) return
+      const age = Date.now() - proofAt
+      if (age < 0 || age > 15 * 60_000) throw new Error('Quicknet check funding must be from the last 15 minutes')
+      persistence.assertProofCurrent?.(proofAt)
+    }
+    const checkFunding = async () => {
+      if (info.network !== 'mutinynet' && options.quicknetCheck === undefined) return
+      if (preview.beacon.admissionProof !== 1) throw new Error('A Quicknet admission check is required for new vaults')
+      proofAt = await assertRecentQuicknetCheck(client!, options.quicknetCheck)
+      assertCurrent()
+    }
     const confirm = async (name: 'genesis' | 'activation') => {
       let stage = journal![name]!
       const key = `${optionsHash}:${name}`
@@ -577,6 +591,12 @@ export async function bootstrapPool(wallet: Wallet, options: PoolBootstrapReques
       if (!await bootstrapAccepted(wallet, stage)) {
         if (stage.finalizeCheckpointTxs) await wallet.arkProvider.finalizeTx(stage.arkTxid, stage.finalizeCheckpointTxs)
         else {
+          // A saved signature is still uncommitted. Once submitted, always
+          // reconcile that exact transaction even if the verifier later fails.
+          if (name === 'genesis' && stage.submitted === false && !stage.confirmed && !journal!.activation) {
+            if (proofAt === undefined) await checkFunding()
+            assertCurrent()
+          }
           stage = { ...stage, submitted: true }
           await save({ ...journal!, [name]: stage })
           const response = await wallet.arkProvider.submitTx(stage.arkTx, stage.checkpointTxs)
@@ -601,10 +621,7 @@ export async function bootstrapPool(wallet: Wallet, options: PoolBootstrapReques
     }
     const supply = initialNavSats * POOL_SHARE_UNITS_PER_SAT
     if (!journal.genesis) {
-      if (info.network === 'mutinynet' || options.quicknetCheck !== undefined) {
-        if (preview.beacon.admissionProof !== 1) throw new Error('A Quicknet admission check is required for new vaults')
-        await assertRecentQuicknetCheck(client, options.quicknetCheck)
-      }
+      await checkFunding()
       const target = initialNavSats + 660n, coins: NormalizedExtendedVirtualCoin[] = []
       const plain = (await wallet.getSpendableVtxos({ requireSynced: true, genericallySpendableOnly: true })).filter(coin => !coin.assets?.length)
       const minimumExpiry = Date.now() + (poolInputPolicy(client).minTTL + 120) * 1000
@@ -620,6 +637,7 @@ export async function bootstrapPool(wallet: Wallet, options: PoolBootstrapReques
       const genesisPacket = Packet.create([AssetGroup.create(null, null, [], [AssetOutput.create(0, 1n)], []), AssetGroup.create(null, AssetRef.fromGroupIndex(0), [], [AssetOutput.create(1, supply)], [])])
       const outputs = [{ script, amount: initialNavSats + 330n }, { script, amount: founderCarrier }, ...(change >= 330n ? [{ script, amount: change }] : []), Extension.create([genesisPacket]).txOut()]
       const built = buildOffchainTx(coins.map(coin => ({ txid: coin.txid, vout: coin.vout, value: coin.value, tapTree: coin.tapTree, tapLeafScript: coin.forfeitTapLeafScript })), outputs, client.checkpoint)
+      assertCurrent()
       const genesis = await signBootstrapStage(wallet, built)
       const descriptor = { ...preview, controlAssetId: AssetId.create(genesis.arkTxid, 0).toString(), shareAssetId: AssetId.create(genesis.arkTxid, 1).toString() }
       await save({ ...journal, descriptor, genesis })

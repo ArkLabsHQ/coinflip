@@ -1,4 +1,5 @@
-import { arcadeApi } from './arcadeLane'
+import { arcadeApi, poolId } from './arcadeLane'
+import { acceptsDeployment } from './mutinynet'
 import { drawProofFor } from './drawProof'
 import { guestRequest } from './guestRequest'
 import { poolRenewalSchedule, reportedPoolWatch, type PoolRenewalWatch } from 'arkade-coinflip'
@@ -116,7 +117,7 @@ export function projectTable(state: PublicState, snapshot = state.snapshot, acco
   shareLots?: TableStatus['shareLots']
   liquidityPending?: boolean
   funding?: TableStatus['funding']
-}): TableStatus {
+}, lane = poolId): TableStatus {
   const { pending, shareLots = [], liquidityPending = false, direct = false, funding } = account ?? {}
   const { descriptor, recent } = state
   if (descriptor?.beacon?.games !== 2) {
@@ -125,9 +126,13 @@ export function projectTable(state: PublicState, snapshot = state.snapshot, acco
     }
     return { ...unavailable, pending, reason: 'No Arcade vault is open on this network.' }
   }
-  const admissionPause = state.admissionPause === 'unsupported-proof' || state.admissionPause === 'keeper-delayed' ? state.admissionPause
-    : direct || state.admissionPause === 'recovery-only' || state.status === 'paused' ? 'recovery-only' : undefined
+  const approved = acceptsDeployment(descriptor, lane)
   const rejectedBatch = reportedRejection(state.rejectedBatch)
+  if (!approved && !direct) return { ...unavailable, pending, reason: 'This vault does not match the approved pool.' }
+  const recoveryOnly = direct || (descriptor.network === 'mutinynet' && descriptor.beacon.admissionProof !== 1)
+  const admissionPause = recoveryOnly || state.admissionPause === 'recovery-only' ? 'recovery-only'
+    : rejectedBatch || state.admissionPause === 'unsupported-proof' ? 'unsupported-proof'
+      : state.admissionPause === 'keeper-delayed' ? 'keeper-delayed' : state.status === 'paused' ? 'recovery-only' : undefined
   if (!snapshot) return { ...unavailable, pending, admissionPause, rejectedBatch, liquidityPending, receiptVault: descriptor, shareAssetId: descriptor.shareAssetId,
     edgeBps: descriptor.minHouseEdgeBps, missingSnapshot: 'indexing', reason: 'Waiting for the indexed vault.' }
   const navSats = Number(snapshot.navSats), maxStakeSats = maxBeaconStake(navSats, descriptor.maxStakeBps)

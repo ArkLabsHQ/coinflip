@@ -3,7 +3,7 @@ import { reportedPoolWatch, WATCH_REFRESH_MS } from 'arkade-coinflip'
 import { PoolHeadChanged, readPoolActivity, type PoolActivityReport } from 'arkade-coinflip/dist/pool-activity.js'
 import { createPoolGameVault, poolGameSnapshot, poolInputPolicy, readPoolSnapshot, type PoolGamePosition } from 'arkade-coinflip/dist/pool-game-vault.js'
 import {
-  defaultStakeLimits, inspectPoolReadiness, summarizePoolReadiness, type PoolReadinessClaim,
+  defaultStakeLimits, inspectPoolReadiness, reportedProofRejection, summarizePoolReadiness, type PoolReadinessClaim,
 } from 'arkade-coinflip/dist/pool-readiness.js'
 
 jest.mock('arkade-coinflip/dist/pool-game-vault.js', () => ({
@@ -107,6 +107,41 @@ it('keeps an unresolved rejected batch distinct from the latest transient operat
   const report = summarizePoolReadiness([{ id: 'primary', indexed }], now)
   expect(report.reportingProofRejection).toEqual(['primary'])
   expect(report.checkedIdle).toEqual([])
+})
+
+it('retains explicit operator refusal when a vault is unavailable or moves during verification', async () => {
+  const active = await fixture(1, 160_000).inspect()
+  const moved = await fixture(2, 160_000).inspect()
+  const rejectedBatch = { txid: txid(72), round: 34757129 }
+  const outage = { id: 'east', failure: 'no-snapshot', reportedProofRejection: reportedProofRejection({ rejectedBatch }) }
+  const earlier = reportedProofRejection({ admissionPause: 'unsupported-proof' })
+  const report = summarizePoolReadiness([
+    { id: 'north', indexed: active }, outage,
+    { id: 'south', indexed: moved, reportedProofRejection: earlier },
+    { id: 'west', failure: 'unexpected-operator' },
+  ], now)
+  expect(report.reportingProofRejection).toEqual(['east', 'south'])
+  expect(report.checkedIdle).toEqual(['north'])
+  expect(report.coverage.every(row => row.pools.join() === 'north')).toBe(true)
+  expect(report.pools).toContainEqual(outage)
+  expect(reportedProofRejection({ settlementIssue: 'unsupported-proof' })).toEqual({ settlementIssue: 'unsupported-proof' })
+  expect(reportedProofRejection({ admissionPause: 'recovery-only', settlementIssue: 'proof-unavailable' })).toBeUndefined()
+  expect(reportedProofRejection({ rejectedBatch: { ...rejectedBatch, txid: 'bad' } })).toBeUndefined()
+  expect(reportedProofRejection({ rejectedBatch: { ...rejectedBatch, round: 0 } })).toBeUndefined()
+})
+
+it('reports inspected vaults and requires an exact activation pin per public lane to count readiness', async () => {
+  const north = await fixture(1, 160_000).inspect()
+  const south = await fixture(2, 160_000).inspect()
+  const west = await fixture(3, 160_000).inspect()
+  const rows = [{ id: 'north', indexed: north }, { id: 'south', indexed: south }, { id: 'west', indexed: west }]
+  const report = summarizePoolReadiness(rows, now, { north: north.bootstrapTxid, south: west.bootstrapTxid })
+  expect(report.checkedIdle).toEqual(['north'])
+  expect(report.pools).toEqual([
+    rows[0], { id: 'south', indexed: { ...south, blockers: ['unapproved-activation'] } },
+    { id: 'west', indexed: { ...west, blockers: ['unapproved-activation'] } },
+  ])
+  expect(summarizePoolReadiness(rows, now).checkedIdle).toEqual(['north', 'south', 'west'])
 })
 
 it('preserves original recovery and offline rows while reporting an independent pool for each game', async () => {

@@ -10,9 +10,11 @@ import { SQLitePoolRepository } from './pool/repository.js'
 import { PoolService } from './pool/service.js'
 import { makePoolAdapter } from './pool/adapter.js'
 import { SQLiteBeaconReceipts } from './beacon/repository.js'
+import { OperatorProofGate } from './beacon/operator-proof.js'
 import { BeaconService } from './beacon/service.js'
 import { createBeaconRoutes, createBeaconAdminRoutes } from './beacon/routes.js'
 
+export { OperatorProofGate }
 export { SQLiteBeaconReceipts, BEACON_SCHEMA } from './beacon/repository.js'
 export { BeaconService, type BeaconPublicState, type BeaconReceiptState } from './beacon/service.js'
 export { createBeaconRoutes, createBeaconAdminRoutes } from './beacon/routes.js'
@@ -21,18 +23,35 @@ export { SQLitePoolRepository, POOL_SCHEMA } from './pool/repository.js'
 
 const adminHost = process.env.ADMIN_HOST || '127.0.0.1'
 
-async function openPool(db: SQLExecutor, close: () => void) {
+async function openPool(db: SQLExecutor, close: () => void, id: string, proofs: OperatorProofGate) {
+  const repo = new SQLitePoolRepository(db)
+  const receipts = new SQLiteBeaconReceipts(db)
+  // Restore local evidence before a slow or offline wallet can delay it.
+  try {
+    const saved = await repo.bootstrap()
+    const descriptor = saved?.status === 'ready' && saved.descriptor_json ? JSON.parse(saved.descriptor_json) : undefined
+    const asset = descriptor?.controlAssetId
+    const held = asset && await receipts.admissionHeld(asset)
+    const failed = held && await receipts.rejectedBatch(asset)
+    let last = await receipts.lastRejection()
+    if (!last && (failed || held && descriptor.beacon.admissionProof === 1)) {
+      last = Date.now()
+      await receipts.recordRejection(last)
+    }
+    proofs.restored(id, last, failed ? asset : undefined)
+  } catch (error) {
+    console.error('Cannot verify proof history for new liquidity', id, error)
+  }
   const wallet = await openWallet(db)
   try {
-    const repo = new SQLitePoolRepository(db)
     const adapter = makePoolAdapter(wallet)
-    const pool = new PoolService(repo, adapter)
+    const pool = new PoolService(repo, adapter, proofs)
     await pool.restoreStartupHolds()
     const publicUrl = process.env.BEACON_EXECUTOR_URL?.trim()
     const adminUrl = process.env.BEACON_EXECUTOR_ADMIN_URL?.trim()
     if (!!publicUrl !== !!adminUrl) console.warn('Configure both Executor endpoints to delegate renewals.')
-    const beacon = new BeaconService(wallet, repo, adapter, new SQLiteBeaconReceipts(db),
-      canStart => pool.maintain(canStart), publicUrl && adminUrl ? { publicUrl, adminUrl } : undefined)
+    const beacon = new BeaconService(wallet, repo, adapter, receipts,
+      canStart => pool.maintain(canStart), publicUrl && adminUrl ? { publicUrl, adminUrl } : undefined, proofs)
     return { wallet, pool, beacon, close }
   } catch (error) {
     await wallet.dispose()
@@ -55,6 +74,7 @@ export async function bootstrap() {
     console.error('Cannot list independent pools', error)
   }
   const ids = ['primary', ...new Set([...discovered, ...requested].sort())]
+  const proofs = new OperatorProofGate(ids, discoveryFailed)
   const running = new Map<string, Lane>()
   const pending = new Set<Promise<void>>()
   const retries = new Map<string, NodeJS.Timeout>()
@@ -71,8 +91,9 @@ export async function bootstrap() {
   admin.use(protect)
   admin.use(express.json({ limit: '16kb' }))
   for (const app of [api, admin]) {
-    app.get('/api/lanes', (_req, res) => {
-      res.set('Cache-Control', 'no-store').json({ lanes: ids })
+    app.get('/api/lanes', (req, res) => {
+      res.set('Cache-Control', 'no-store').json({ lanes: ids,
+        ...(req.query.proofHistory === 'true' && { proofHistory: proofs.status() }) })
     })
   }
   const offline = (res: express.Response) => res.status(503).set('Cache-Control', 'no-store').json({ error: 'Pool is offline' })
@@ -117,7 +138,7 @@ export async function bootstrap() {
       try {
         storage = primary ? await openPrimaryDb(!allowNew || discovered.length > 0) : openLaneDb(id, allowNew)
         allowNew = false
-        const lane = await openPool(storage.executor, storage.close)
+        const lane = await openPool(storage.executor, storage.close, id, proofs)
         if (closing) {
           await dispose(lane)
           return

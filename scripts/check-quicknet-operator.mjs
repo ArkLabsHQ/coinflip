@@ -1,21 +1,23 @@
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import { arkade, networks, RestIndexerProvider, RestOperatorProvider } from '@arkade-os/sdk'
 import { quicknetCheck } from 'arkade-coinflip/dist/quicknet-check.js'
 import { createPoolGameVault, verifyPoolBootstrap } from 'arkade-coinflip/dist/pool-game-vault.js'
 
-const operator = 'https://mutinynet.arkade.sh'
+const policy = JSON.parse(readFileSync(new URL('../src/services/mutinynet.json', import.meta.url), 'utf8'))
+const operator = policy.operator
 const [mode = 'inspect', raw, ...extra] = process.argv.slice(2)
 assert(['inspect', 'check', 'refund'].includes(mode) && !extra.length)
 assert((mode === 'inspect' && raw === undefined) || /^[a-f0-9]{64}:(?:0|[1-9][0-9]{0,9})$/.test(raw),
   'Use inspect, check or refund with the exact funding transaction ID and output number separated by a colon')
-const response = await fetch('https://coinflip.mutinynet.arkade.sh/api/beacon', {
+const response = await fetch('https://' + policy.site + '/api/beacon', {
   signal: AbortSignal.timeout(10000), redirect: 'error',
 })
 assert(response.ok, 'Pool unavailable')
 const { descriptor } = await response.json()
 assert.equal(descriptor.network, 'mutinynet')
 assert.equal(descriptor.operatorUrl.replace(/\/$/, ''), operator)
-assert.equal(descriptor.bootstrapTxid, 'b9ee504c7b6dfe5771ed8e83ebcb19e7c63e2c545be10041fad0be7a30206c78')
+assert.equal(descriptor.bootstrapTxid, policy.activations.primary)
 const indexer = new RestIndexerProvider(operator)
 const client = await arkade.Arkade.connect({ arkade: new RestOperatorProvider(operator), indexer, network: networks.mutinynet })
 try {

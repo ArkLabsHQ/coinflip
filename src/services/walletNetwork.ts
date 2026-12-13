@@ -1,4 +1,5 @@
 import { arcadeApi } from './arcadeLane'
+import { MUTINYNET_OPERATOR, MUTINYNET_SITE } from '@/services/mutinynet'
 
 export interface WalletNetwork {
   network: string
@@ -20,11 +21,19 @@ function parseNetwork(value: WalletNetwork, usePageHost = false): WalletNetwork 
   if (!value || typeof value.network !== 'string' || !/^[a-z][a-z0-9_-]{0,31}$/.test(value.network)) {
     throw new Error('Invalid wallet network')
   }
+  const operatorUrl = endpoint(value.operatorUrl, usePageHost)
+  if (onMutinyNetDeployment() && (value.network !== 'mutinynet' || operatorUrl !== MUTINYNET_OPERATOR)) {
+    throw new Error('Wallet configuration does not match the MutinyNet deployment')
+  }
   return {
     network: value.network,
-    operatorUrl: endpoint(value.operatorUrl, usePageHost),
+    operatorUrl,
     esploraUrl: value.esploraUrl ? endpoint(value.esploraUrl, usePageHost) : null,
   }
+}
+
+function onMutinyNetDeployment() {
+  return typeof location !== 'undefined' && location.hostname === MUTINYNET_SITE
 }
 
 function storageKey(publicKey: string, operatorUrl: string): string {
@@ -40,11 +49,12 @@ export async function getWalletNetwork(publicKey: string, operatorUrl: string): 
     return parseNetwork(await response.json(), true)
   } catch (failure) {
     if (!publicKey) throw failure
-    const cached = localStorage.getItem(storageKey(publicKey, operatorUrl))
+    const expected = onMutinyNetDeployment() ? MUTINYNET_OPERATOR : endpoint(operatorUrl)
+    const cached = localStorage.getItem(storageKey(publicKey, expected))
     if (!cached) throw failure
     if (cached.length > 10_000) throw new Error('Saved wallet connection exceeds its size limit')
     const saved = parseNetwork(JSON.parse(cached))
-    if (saved.operatorUrl !== endpoint(operatorUrl)) throw new Error('Saved connection does not match the wallet operator')
+    if (saved.operatorUrl !== expected) throw new Error('Saved connection does not match the wallet operator')
     const response = await fetch(saved.operatorUrl + '/v1/info', { signal: AbortSignal.timeout(12000) })
     if (!response.ok) throw new Error('The saved wallet operator is unavailable')
     if ((await response.json()).network !== saved.network) throw new Error('The saved wallet operator reports a different network')
@@ -55,7 +65,8 @@ export async function getWalletNetwork(publicKey: string, operatorUrl: string): 
 export function rememberWalletNetwork(publicKey: string, network: WalletNetwork): boolean {
   if (!publicKey) return false
   try {
-    localStorage.setItem(storageKey(publicKey, network.operatorUrl), JSON.stringify(parseNetwork(network)))
+    const verified = parseNetwork(network)
+    localStorage.setItem(storageKey(publicKey, verified.operatorUrl), JSON.stringify(verified))
     return true
   } catch { return false }
 }

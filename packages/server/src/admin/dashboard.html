@@ -189,7 +189,8 @@
   let reviewedPlan
 
   function needsQuicknetCheck() {
-    return state?.status === 'unconfigured' && wallet?.network === 'mutinynet'
+    return wallet?.network === 'mutinynet' && (state?.status === 'unconfigured' ||
+      (state?.status === 'initializing' && state.awaitingGenesisCheck))
   }
 
   function fundingGap() {

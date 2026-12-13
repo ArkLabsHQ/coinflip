@@ -40,7 +40,8 @@ async function check(id: string) {
   const request = new AbortController()
   checking.set(id, request)
   try {
-    const table = projectTable(await get(poolPrefix(id) + '/api/beacon', request.signal))
+    const state = await get(poolPrefix(id) + '/api/beacon', request.signal)
+    const table = projectTable(state, state.snapshot, undefined, id)
     if (request.signal.aborted || document.hidden) return
     observePoolOperator(pools, table)
     if (table.available && !table.busy && !table.settlementDelayed && !table.admissionPause) pools[id] = table

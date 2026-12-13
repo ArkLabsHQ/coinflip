@@ -1,6 +1,7 @@
 import { shallowReactive, watch, type InjectionKey, type Ref } from 'vue'
 import { maxBeaconStake } from 'arkade-coinflip/beacon-market'
 import { poolId, validPool } from './arcadeLane'
+import { acceptsDeployment } from './mutinynet'
 import type { TableStatus } from './beaconMarket'
 import { requestBatchRecoveryCheck, type RejectedBatch } from './poolCheck'
 
@@ -113,7 +114,8 @@ function suitablePool(pools: OtherPools, source: TableStatus | undefined, pick: 
   if (vault && !operatorOrigin(vault.operatorUrl)) return
   for (const [id, table] of Object.entries(pools)) {
     const other = table.receiptVault
-    if (!validPool(id) || id === poolId || !other || !table.available || table.busy || table.settlementDelayed || table.admissionPause ||
+    if (!validPool(id) || id === poolId || !other || !acceptsDeployment(other, id) ||
+        !table.available || table.busy || table.settlementDelayed || table.admissionPause ||
         !table.maxStakeBps || !other.network || !other.controlAssetId || !other.shareAssetId ||
         other.controlAssetId === other.shareAssetId || other.beacon?.games !== 2 || other.beacon.admissionProof !== 1 ||
         rejectedProof(table)) continue

@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { arkade, type Wallet } from '@arkade-os/sdk'
 import { checkSavedWager, playTable, readTable, resumeTable } from './beaconTable'
+import policy from './mutinynet.json'
 import { readWagerHistory } from './wagerHistory'
 
 const api = vi.hoisted(() => ({
@@ -49,6 +50,25 @@ afterEach(() => {
   vi.unstubAllGlobals()
   vi.restoreAllMocks()
   localStorage.clear()
+})
+
+it('rechecks the approved deployment and unresolved batch before staging a wager', async () => {
+  vi.stubGlobal('location', { hostname: policy.site })
+  const wallet = { ...tab(), network: { name: 'mutinynet' } } as unknown as Wallet
+  const pinned = { ...first.descriptor, network: 'mutinynet', operatorUrl: policy.operator, bootstrapTxid: policy.activations.primary }
+  const state = { descriptor: pinned, snapshot: {}, recent: [] }
+  const fetcher = vi.fn().mockImplementationOnce(async () => Response.json(state))
+    .mockImplementationOnce(async () => Response.json({ ...state, descriptor: { ...pinned, bootstrapTxid: 'aa'.repeat(32) } }))
+    .mockImplementationOnce(async () => Response.json({ ...state, rejectedBatch: { txid: 'aa'.repeat(32), round: 34_757_129 } }))
+    .mockImplementationOnce(async () => Response.json({ ...state, descriptor: { ...pinned, beacon: { games: 2 } } }))
+  vi.stubGlobal('fetch', fetcher)
+  await readTable(wallet)
+  await expect(playTable(wallet, 500, 'heads', progress)).rejects.toThrow('Pool changed')
+  await expect(playTable(wallet, 500, 'heads', progress)).rejects.toThrow('are paused')
+  expect(await readTable(wallet)).toMatchObject({ admissionPause: 'recovery-only' })
+  await expect(playTable(wallet, 500, 'heads', progress)).rejects.toThrow('are paused')
+  expect(fetcher).toHaveBeenCalledTimes(4)
+  expect(api.stageBeaconOrder).not.toHaveBeenCalled()
 })
 
 function installLocks() {

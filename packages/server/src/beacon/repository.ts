@@ -17,6 +17,10 @@ CREATE TABLE IF NOT EXISTS beacon_admission_holds (
   rejected_txid TEXT,
   rejected_round INTEGER
 );
+CREATE TABLE IF NOT EXISTS beacon_last_rejection (
+  slot INTEGER PRIMARY KEY CHECK (slot = 1),
+  at_ms INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS beacon_proof (
   slot INTEGER PRIMARY KEY CHECK (slot = 1),
   version INTEGER NOT NULL,
@@ -80,6 +84,15 @@ export class SQLiteBeaconReceipts {
           excluded.signature IS NOT beacon_proof.signature))`,
       [proof.version, proof.chainHash, proof.round, proof.signature],
     ),
+  }
+
+  async lastRejection(): Promise<number> {
+    return (await this.db.get<{ at_ms: number }>('SELECT at_ms FROM beacon_last_rejection WHERE slot = 1'))?.at_ms ?? 0
+  }
+
+  recordRejection(at: number): Promise<void> {
+    return this.db.run(
+      'INSERT INTO beacon_last_rejection VALUES (1, ?) ON CONFLICT(slot) DO UPDATE SET at_ms=max(at_ms,excluded.at_ms)', [at])
   }
 
   async admissionHeld(controlAssetId: string): Promise<boolean> {

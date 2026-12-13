@@ -1,17 +1,18 @@
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import { parseArgs } from 'node:util'
 import { arkade, RestIndexerProvider, RestOperatorProvider } from '@arkade-os/sdk'
 import { PoolHeadChanged } from 'arkade-coinflip/dist/pool-activity.js'
-import { inspectPoolReadiness, summarizePoolReadiness } from 'arkade-coinflip/dist/pool-readiness.js'
+import { inspectPoolReadiness, reportedProofRejection, summarizePoolReadiness } from 'arkade-coinflip/dist/pool-readiness.js'
 import { assertRecentQuicknetCheck } from 'arkade-coinflip/dist/quicknet-check.js'
 import { inspectLiveWager } from './inspect-live-wager.mjs'
 
 const original = '16c317b3ad1e2a27c5927a7353aa24338572c2eb1c834da0648861d7fd67ae1f'
-const bootstrap = 'b9ee504c7b6dfe5771ed8e83ebcb19e7c63e2c545be10041fad0be7a30206c78'
+const mutinynet = JSON.parse(readFileSync(new URL('../src/services/mutinynet.json', import.meta.url), 'utf8'))
 const { values } = parseArgs({ options: { regtest: { type: 'boolean' }, check: { type: 'string' } } })
 const network = values.regtest ? 'regtest' : 'mutinynet'
-let app = 'https://coinflip.mutinynet.arkade.sh'
-let operator = 'https://mutinynet.arkade.sh'
+let app = 'https://' + mutinynet.site
+let operator = mutinynet.operator
 if (values.regtest) {
   const { checkProject, stack } = await import('./beacon-regtest.mjs')
   checkProject()
@@ -46,25 +47,33 @@ async function withIndexer(run) {
 
 async function inspect(id) {
   const path = (id === 'primary' ? '' : '/lanes/' + id) + '/api/beacon'
+  let observedRejection
+  const result = details => ({ id, ...details, ...(observedRejection && { reportedProofRejection: observedRejection }) })
   for (let attempt = 0; attempt < 2; attempt++) {
     const [state, report] = await Promise.all([json(path).catch(() => undefined), json(path + '/activity').catch(() => undefined)])
-    if (!state) return { id, failure: 'offline' }
+    if (!state) return result({ failure: 'offline' })
     const { descriptor, snapshot } = state
-    if (!descriptor || !snapshot) return { id, failure: state.status === 'unconfigured' ? 'unfunded' : 'no-snapshot' }
+    if (!descriptor) return result({ failure: state.status === 'unconfigured' ? 'unfunded' : 'no-snapshot' })
     if (descriptor.network !== network || typeof descriptor.operatorUrl !== 'string' ||
-        descriptor.operatorUrl.replace(/\/$/, '') !== operator) return { id, failure: 'unexpected-operator' }
-    if (!values.regtest && id === 'primary' && descriptor.bootstrapTxid !== bootstrap) return { id, failure: 'primary-changed' }
+        descriptor.operatorUrl.replace(/\/$/, '') !== operator) return result({ failure: 'unexpected-operator' })
+    if (!values.regtest && id === 'primary' && descriptor.bootstrapTxid !== mutinynet.activations.primary) {
+      return result({ failure: 'primary-changed' })
+    }
+    const rejection = values.regtest ? undefined : reportedProofRejection(state)
+    if (rejection) observedRejection = { ...observedRejection, ...rejection }
+    if (!snapshot) return result({ failure: state.status === 'unconfigured' ? 'unfunded' : 'no-snapshot' })
     try {
       const indexed = await withIndexer(client => inspectPoolReadiness(client, state, report))
-      return { id, indexed }
+      return result({ indexed })
     } catch (error) {
-      if (!(error instanceof PoolHeadChanged)) return { id, failure: 'unverified' }
+      if (!(error instanceof PoolHeadChanged)) return result({ failure: 'unverified' })
     }
   }
-  return { id, failure: 'head-changed' }
+  return result({ failure: 'head-changed' })
 }
 
-const { lanes } = await json('/api/lanes')
+const registry = '/api/lanes?proofHistory=true'
+const { lanes } = await json(registry)
 assert(Array.isArray(lanes) && lanes.includes('primary') && new Set(lanes).size === lanes.length &&
   lanes.every(id => typeof id === 'string' && /^[a-z][a-z0-9-]{0,23}$/.exec(id)?.[0] === id), 'Invalid public pool registry')
 const [rows, ticket, proofAt] = await Promise.all([
@@ -72,8 +81,18 @@ const [rows, ticket, proofAt] = await Promise.all([
   values.regtest ? undefined : inspectLiveWager(original, { traceRejection: true }).catch(() => undefined),
   values.check === undefined ? undefined : withIndexer(client => assertRecentQuicknetCheck(client, values.check)).catch(() => null),
 ])
-const summary = summarizePoolReadiness(rows)
+const summary = summarizePoolReadiness(rows, Date.now(), values.regtest ? undefined : mutinynet.activations)
 const blockers = []
+let proofHistory
+if (!values.regtest) {
+  const latest = await json(registry)
+  proofHistory = latest.proofHistory
+  if (JSON.stringify(latest.lanes) !== JSON.stringify(lanes) || proofHistory?.complete !== true ||
+      !Number.isSafeInteger(proofHistory.lastRejectedAtMs) || proofHistory.lastRejectedAtMs < 0 ||
+      !Number.isSafeInteger(proofHistory.rejectedBatches) || proofHistory.rejectedBatches < 0) {
+    blockers.push('operator-history-unconfirmed')
+  } else if (proofAt && proofAt <= proofHistory.lastRejectedAtMs) blockers.push('check-predates-rejection')
+}
 const primary = summary.pools.find(row => row.id === 'primary')?.indexed
 if (!values.regtest) {
   if (!primary || !ticket || ticket.orderTxid !== original || ticket.round !== 34757129 || ticket.stakeSats !== 500 ||
@@ -86,12 +105,12 @@ if (!values.regtest) {
   }
   if (primary?.admissionPause !== 'recovery-only') blockers.push('recovery-hold-unconfirmed')
 }
-if (summary.reportingProofRejection.length) blockers.push('operator-proof-rejection')
+if (summary.reportingProofRejection.length || proofHistory?.rejectedBatches > 0) blockers.push('operator-proof-rejection')
 if (summary.checkedIdle.length < 2) blockers.push('fewer-than-two-independent-checked-vaults')
 if (summary.coverage.some(item => !item.pools.length)) blockers.push('missing-game-coverage')
 if (proofAt === null || (proofAt !== undefined && Date.now() - proofAt > 900000)) blockers.push('invalid-or-stale-check')
 else if (!values.regtest && proofAt === undefined) blockers.push('recent-check-required')
 const report = { network, operator, observedAt: new Date().toISOString(), restartReady: !blockers.length,
-  blockers, proofFundedAt: proofAt, originalTicket: ticket, ...summary }
+  blockers, proofHistory, proofFundedAt: proofAt, originalTicket: ticket, ...summary }
 console.log(JSON.stringify(report, null, 2))
 if (blockers.length) process.exitCode = 2

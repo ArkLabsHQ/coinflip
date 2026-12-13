@@ -9,7 +9,7 @@ import { registerBeaconRenewals } from 'arkade-coinflip/dist/beacon-executor.js'
 import { assertRecentQuicknetCheck } from 'arkade-coinflip/dist/quicknet-check.js'
 import { readPoolActivity } from 'arkade-coinflip/dist/pool-activity.js'
 import {
-  BEACON_SCHEMA, BeaconService, POOL_SCHEMA, PoolService, SQLiteBeaconReceipts, SQLitePoolRepository,
+  BEACON_SCHEMA, BeaconService, OperatorProofGate, POOL_SCHEMA, PoolService, SQLiteBeaconReceipts, SQLitePoolRepository,
   createBeaconAdminRoutes, createBeaconRoutes,
 } from 'arkade-coinflip-server'
 import type { PoolAdapter } from 'arkade-coinflip-server/dist/pool/adapter.js'
@@ -58,8 +58,8 @@ describe('Beacon server lifecycle', () => {
   let adapter: { read: jest.Mock; bootstrap: jest.Mock }
   const maintain = jest.fn(async (_canStart?: (head: PoolGameSnapshot) => Promise<boolean>) => {})
 
-  function serve(config?: NonNullable<ConstructorParameters<typeof BeaconService>[5]>) {
-    beacon = new BeaconService({} as Wallet, pool, adapter, receipts, maintain, config)
+  function serve(config?: NonNullable<ConstructorParameters<typeof BeaconService>[5]>, gate?: OperatorProofGate) {
+    beacon = new BeaconService({} as Wallet, pool, adapter, receipts, maintain, config, gate)
     publicApi = express().use(createBeaconRoutes(beacon))
     app = express().use(express.json()).use(createBeaconRoutes(beacon))
       .use(createBeaconAdminRoutes(service, beacon))
@@ -440,7 +440,39 @@ describe('Beacon server lifecycle', () => {
     expect(await beacon.state()).not.toHaveProperty('admissionPause', expect.anything())
   })
 
+  it('requires all local histories and a check newer than every operator rejection, even after restart', async () => {
+    const clock = jest.spyOn(Date, 'now').mockReturnValue(50_000)
+    const proofs = new OperatorProofGate(['primary', 'north'])
+    proofs.restored('north', 0)
+    expect(() => proofs.assertCurrent(49_000)).toThrow('every pool')
+    proofs.restored('primary', 0)
+    expect(proofs.accepts(49_000)).toBe(true)
+    beacon.stop()
+    serve(undefined, proofs)
+    await pool.beginBootstrap(setup)
+    await pool.finishBootstrap(descriptor)
+    jest.mocked(executeBeaconStep).mockImplementationOnce(async (_client, _descriptor, options) => {
+      options?.onAdmissionProof?.('rejected')
+      return { action: 'refunded' }
+    })
+    await beacon.tick()
+    expect(proofs.accepts(49_000)).toBe(false)
+    expect(await receipts.lastRejection()).toBe(50_000)
+    await receipts.recordRejection(40_000)
+    const restarted = new OperatorProofGate(['primary'])
+    restarted.restored('primary', await receipts.lastRejection())
+    clock.mockReturnValue(60_000)
+    expect(restarted.accepts(50_000)).toBe(false)
+    expect(restarted.accepts(51_000)).toBe(true)
+    expect(restarted.accepts(61_000)).toBe(false)
+    clock.mockReturnValue(951_001)
+    expect(restarted.accepts(51_000)).toBe(false)
+  })
+
   it('only reopens an idle guarded pool after a fresh indexed proof without admitting another wager', async () => {
+    const gate = new OperatorProofGate()
+    beacon.stop()
+    serve(undefined, gate)
     const route = '/api/admin/beacon/resume'
     const quicknetCheck = 'aa'.repeat(32) + ':0'
     const resume = () => request(app).post(route).send({ quicknetCheck })
@@ -461,7 +493,14 @@ describe('Beacon server lifecycle', () => {
     await resume().expect(409)
     adapter.read.mockResolvedValue({ ...snapshot, readyForOperations: true })
     expect(await receipts.admissionHeld(descriptor.controlAssetId)).toBe(true)
+    gate.reject('another-vault', true)
+    clock.mockReturnValue(80_000)
+    check.mockResolvedValueOnce(79_000)
+    await resume().expect(409)
+    gate.recovered('another-vault')
     check.mockResolvedValueOnce(59_000)
+    await resume().expect(409)
+    check.mockResolvedValueOnce(79_000)
     await resume().expect(200, { resumed: true })
     expect(check).toHaveBeenLastCalledWith(expect.anything(), quicknetCheck)
     expect(await receipts.admissionHeld(descriptor.controlAssetId)).toBe(false)
@@ -471,6 +510,9 @@ describe('Beacon server lifecycle', () => {
   })
 
   it.each([true, false])('replays another keeper’s exact settlement across restart (guarded=%s)', async guarded => {
+    const gate = new OperatorProofGate()
+    beacon.stop()
+    serve(undefined, gate)
     const vault = guarded ? descriptor : { ...descriptor, beacon: setup.beacon }
     const failed = { txid: '23'.repeat(32), round: receipt.round }
     const funded = { ...snapshot, phase: 'funded', outpoint: { txid: failed.txid, vout: 0 },
@@ -486,6 +528,7 @@ describe('Beacon server lifecycle', () => {
       })
       await beacon.tick()
     }
+    expect(() => gate.assertCurrent(Date.now())).toThrow('rejected Quicknet batch')
     const pause = guarded ? 'unsupported-proof' : 'recovery-only'
     expect(await beacon.state(true)).toMatchObject({ admissionPause: pause, rejectedBatch: failed })
     beacon.stop()
@@ -508,11 +551,15 @@ describe('Beacon server lifecycle', () => {
     expect(recover).toHaveBeenLastCalledWith(expect.anything(), vault, snapshot, failed)
     expect(await beacon.state(true)).toMatchObject({ admissionPause: pause, rejectedBatch: failed, recent: [] })
     beacon.stop()
-    serve()
+    const restarted = new OperatorProofGate(['primary'])
+    restarted.restored('primary', await receipts.lastRejection(), vault.controlAssetId)
+    serve(undefined, restarted)
+    expect(() => restarted.assertCurrent(Date.now())).toThrow('rejected Quicknet batch')
     idle()
     recover.mockResolvedValueOnce([receipt])
     await beacon.tick()
     expect(await receipts.admissionHeld(vault.controlAssetId)).toBe(!guarded)
+    expect(() => restarted.assertCurrent(0)).toThrow('after the last operator rejection')
     beacon.stop()
     serve()
     const state = await beacon.state()

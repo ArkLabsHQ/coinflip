@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import { createHash } from 'node:crypto'
 import { arkade, Extension, networks, RestIndexerProvider, RestOperatorProvider, Transaction } from '@arkade-os/sdk'
 import { fetchRound, QUICKNET } from '@arkade-os/spellbook/quicknet'
@@ -7,8 +8,9 @@ import { buildBeaconSettlement, recoverBeaconReceipt, verifyFlipReceipt } from '
 import { poolRenewalSchedule } from 'arkade-coinflip'
 import { createPoolGameVault, verifyPoolBootstrap, readPoolGamePosition, poolGameSnapshot } from 'arkade-coinflip/dist/pool-game-vault.js'
 
-const app = 'https://coinflip.mutinynet.arkade.sh'
-const operator = 'https://mutinynet.arkade.sh'
+const policy = JSON.parse(readFileSync(new URL('../src/services/mutinynet.json', import.meta.url), 'utf8'))
+const app = 'https://' + policy.site
+const operator = policy.operator
 const validId = id => typeof id === 'string' && /^[a-f0-9]{64}$/.test(id)
 
 async function publicData(path) {
@@ -82,6 +84,7 @@ export async function inspectLiveWager(requested, { traceRejection = false } = {
   const state = await publicData('')
   const { descriptor } = state
   assert.equal(descriptor?.network, 'mutinynet')
+  assert.equal(descriptor.bootstrapTxid, policy.activations.primary)
   assert.equal(descriptor.operatorUrl.replace(/\/$/, ''), operator)
   const indexer = new RestIndexerProvider(operator)
   const orderTxid = requested?.trim().toLowerCase() || await chooseOrder(state, indexer)

@@ -1,5 +1,6 @@
 import { validateBeaconVaultPolicy, type PoolBootstrapRequest } from 'arkade-coinflip'
 import type { PoolBootstrapJournal } from 'arkade-coinflip/dist/pool-game-vault.js'
+import type { OperatorProofGate } from '../beacon/operator-proof.js'
 import type { PoolAdapter } from './adapter.js'
 import type { SQLitePoolRepository } from './repository.js'
 import { PoolRenewalSupervisor, type PoolRenewalGate } from './renewal.js'
@@ -35,7 +36,7 @@ export class PoolService {
   private setup?: Promise<void>
   private readonly renewal: PoolRenewalSupervisor
 
-  constructor(private readonly repo: SQLitePoolRepository, private readonly adapter: PoolAdapter) {
+  constructor(private readonly repo: SQLitePoolRepository, private readonly adapter: PoolAdapter, private readonly proofGate?: OperatorProofGate) {
     this.renewal = new PoolRenewalSupervisor(repo, adapter)
   }
 
@@ -44,6 +45,13 @@ export class PoolService {
     const saved = (await this.repo.bootstrap())?.journal_json
     if (saved) this.adapter.restoreBootstrapHolds(JSON.parse(saved) as PoolBootstrapJournal)
     else await this.repo.cancelUnpreparedBootstrap()
+  }
+
+  async awaitingGenesisCheck() {
+    const saved = (await this.repo.bootstrap())?.journal_json
+    if (!saved) return false
+    const { genesis, activation } = JSON.parse(saved) as PoolBootstrapJournal
+    return genesis?.submitted === false && !genesis.confirmed && !genesis.finalizeCheckpointTxs && !activation
   }
 
   async bootstrapStatus() {
@@ -86,6 +94,7 @@ export class PoolService {
           return saved ? JSON.parse(saved) as PoolBootstrapJournal : undefined
         },
         save: journal => this.repo.saveBootstrapJournal(journal),
+        assertProofCurrent: fundedAt => this.proofGate?.assertCurrent(fundedAt),
       })
       if (JSON.stringify(descriptor.beacon) !== JSON.stringify(request.beacon)) throw new Error('Vault fee policy changed')
       const verified = await this.adapter.read(descriptor)

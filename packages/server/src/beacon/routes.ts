@@ -39,7 +39,7 @@ export function createBeaconRoutes(beacon: Pick<BeaconService, 'state' | 'receip
   return router
 }
 
-export function createBeaconAdminRoutes(pool: Pick<PoolService, 'bootstrap' | 'bootstrapStatus'>, beacon: Pick<BeaconService, 'state' | 'executorStatus' | 'proofRecovery' | 'settlementAttempts' | 'resumeAdmissions'>): Router {
+export function createBeaconAdminRoutes(pool: Pick<PoolService, 'bootstrap' | 'bootstrapStatus'> & Partial<Pick<PoolService, 'awaitingGenesisCheck'>>, beacon: Pick<BeaconService, 'state' | 'executorStatus' | 'proofRecovery' | 'settlementAttempts' | 'resumeAdmissions'>): Router {
   const router = Router()
   router.get('/api/admin/beacon', async (_req, res) => {
     res.set('Cache-Control', 'no-store')
@@ -50,7 +50,8 @@ export function createBeaconAdminRoutes(pool: Pick<PoolService, 'bootstrap' | 'b
       const [proofRecovery, settlementAttempts] = await Promise.all([
         beacon.proofRecovery(state.snapshot), beacon.settlementAttempts(state.snapshot),
       ])
-      res.json({ ...state, status, bootstrapStatus, executor: beacon.executorStatus(), proofRecovery, settlementAttempts })
+      const awaitingGenesisCheck = status === 'initializing' && await pool.awaitingGenesisCheck?.()
+      res.json({ ...state, status, bootstrapStatus, ...(awaitingGenesisCheck && { awaitingGenesisCheck }), executor: beacon.executorStatus(), proofRecovery, settlementAttempts })
     } catch {
       res.status(503).json({ error: 'Beacon setup status is unavailable' })
     }

@@ -62,6 +62,43 @@ async function readWhenReady(api: Runtime['api'], path: string) {
   }
 }
 
+it('restores a rejected batch before wallet connection and preserves its proof cutoff after settlement', async () => {
+  process.env.REQUIRE_EXISTING_WALLET = '0'
+  await seedGreen()
+  const primary = await storage.openPrimaryDb()
+  const controlAssetId = 'ab'.repeat(32) + '0000'
+  try {
+    await primary.executor.run('INSERT INTO house_wallet(id,private_key_hex,public_key_hex) VALUES(1,?,?)', ['key', 'offline'])
+    await primary.executor.run("INSERT INTO arcade_bootstrap(id,status,request_json,descriptor_json,created_at) VALUES(1,'ready','{}',?,1)",
+      [JSON.stringify({ controlAssetId, beacon: { games: 2 } })])
+    const receipts = new server.SQLiteBeaconReceipts(primary.executor)
+    await receipts.setAdmissionHeld(controlAssetId, true, { txid: '23'.repeat(32), round: 34757129 })
+  } finally { primary.close() }
+  jest.spyOn(wallets, 'openWallet').mockImplementation(async db => {
+    const saved = await db.get<{ public_key_hex: string }>('SELECT public_key_hex FROM house_wallet')
+    if (saved?.public_key_hex === 'offline') throw new Error('Main wallet offline')
+    return fakeWallet().wallet
+  })
+  let cutoff = 0
+  for (const rejectedBatches of [1, 0]) {
+    const runtime = await server.bootstrap()
+    try {
+      expect(await readWhenReady(runtime.api, green + '/api/network')).toMatchObject({ status: 200, body: network })
+      const { body } = await request(runtime.api).get('/api/lanes?proofHistory=true').expect(200)
+      expect(body.proofHistory).toMatchObject({ complete: true, rejectedBatches })
+      if (rejectedBatches) {
+        cutoff = body.proofHistory.lastRejectedAtMs
+        expect(cutoff).toBeGreaterThan(0)
+      } else expect(body.proofHistory.lastRejectedAtMs).toBe(cutoff)
+    } finally { await runtime.stop() }
+    if (rejectedBatches) {
+      const storageAgain = await storage.openPrimaryDb()
+      try { await new server.SQLiteBeaconReceipts(storageAgain.executor).setAdmissionHeld(controlAssetId, true) }
+      finally { storageAgain.close() }
+    }
+  }
+})
+
 it('serves a discovered pool when the required Main database is missing and reopens its saved wallet on restart', async () => {
   await seedGreen()
   const opened = jest.spyOn(wallets, 'openWallet').mockImplementation(async db => {
@@ -82,6 +119,8 @@ it('serves a discovered pool when the required Main database is missing and reop
       expect(await readWhenReady(runtime.api, green + '/api/network')).toMatchObject({ status: 200, body: network })
       await request(runtime.api).get('/health').expect(200, { status: 'ok', offline })
       await request(runtime.api).get('/api/lanes').expect(200, { lanes })
+      await request(runtime.api).get('/api/lanes?proofHistory=true').expect(200).expect(({ body }) =>
+        expect(body.proofHistory.complete).toBe(false))
       await request(runtime.api).get('/api/network').expect(200, network)
       await request(runtime.api).get('/api/beacon').expect('Cache-Control', 'no-store').expect(503)
       await request(runtime.api).get(green + '/api/beacon').expect(200, {

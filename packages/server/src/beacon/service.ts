@@ -3,6 +3,7 @@ import { QUICKNET, verifyStoredQuicknetProof, type QuicknetProofRecord } from '@
 import { assertRecentQuicknetCheck } from 'arkade-coinflip/dist/quicknet-check.js'
 import { readPoolActivity } from 'arkade-coinflip/dist/pool-activity.js'
 import { poolRenewalSchedule, WATCH_REFRESH_MS, type PoolRenewalWatch, type PoolGameDescriptor, type PoolGameSnapshot } from 'arkade-coinflip'
+import type { OperatorProofGate } from './operator-proof.js'
 import { BeaconOrderRetries, executeBeaconStep, refundNextBeaconOrder, recoverIndexedBeaconBatch, recoverBeaconReceipt, settlementDelayed, type BeaconAdmission, type BeaconReceiptEvidence, type BeaconSettlementAttempt, type FlipReceipt } from 'arkade-coinflip/dist/beacon-vault.js'
 import { registerBeaconRenewals, type BeaconExecutorConfig } from 'arkade-coinflip/dist/beacon-executor.js'
 import { TABLE_RESPONSE_TIMEOUT_MS, INDEX_RESPONSE_TIMEOUT_MS, PoolReads } from '../pool/reads.js'
@@ -71,9 +72,10 @@ export class BeaconService {
     private readonly wallet: Wallet,
     private readonly pool: Pick<SQLitePoolRepository, 'bootstrap' | 'activeRenewal'>,
     private readonly reader: Pick<PoolAdapter, 'read'>,
-    private readonly receipts: Pick<SQLiteBeaconReceipts, 'receipt' | 'recent' | 'save'> & Partial<Pick<SQLiteBeaconReceipts, 'proofStore' | 'recordSettlementAttempt' | 'settlementAttempts' | 'admissionHeld' | 'setAdmissionHeld' | 'rejectedBatch'>>,
+    private readonly receipts: Pick<SQLiteBeaconReceipts, 'receipt' | 'recent' | 'save'> & Partial<Pick<SQLiteBeaconReceipts, 'proofStore' | 'recordSettlementAttempt' | 'settlementAttempts' | 'admissionHeld' | 'setAdmissionHeld' | 'rejectedBatch' | 'recordRejection'>>,
     private readonly maintain: (canStart?: PoolRenewalGate) => Promise<void>,
     private readonly executor?: BeaconExecutorConfig & { fetch?: typeof globalThis.fetch },
+    private readonly proofGate?: OperatorProofGate,
   ) {}
 
   private async descriptor(): Promise<PoolGameDescriptor | undefined> {
@@ -135,6 +137,11 @@ export class BeaconService {
     if (!this.stopped && Date.now() - this.lastProgressAt >= 8000) return 'keeper-delayed'
   }
 
+  private rejectProof(asset: string, batch: boolean) {
+    const at = this.proofGate?.reject(asset, batch)
+    if (at) void this.receipts.recordRejection?.(at).catch(error => this.logError(error))
+  }
+
   private holdAdmissions(descriptor: PoolGameDescriptor, held: boolean, failed?: RejectedBatch) {
     const id = descriptor.controlAssetId
     const current = this.admissionHold
@@ -157,13 +164,18 @@ export class BeaconService {
     const current = await this.state(true)
     if (current.status !== 'paused' || !current.snapshot?.readyForOperations ||
         current.descriptor?.controlAssetId !== hold.id || await this.pool.activeRenewal() ||
-        this.admissionHold !== hold || !Number.isSafeInteger(fundedAt) || fundedAt <= hold.since) return false
+        this.admissionHold !== hold || !Number.isSafeInteger(fundedAt) || fundedAt <= hold.since ||
+        (this.proofGate && !this.proofGate.accepts(fundedAt))) return false
 
     // Keep funding paused during the write. A concurrent rejection must record its own hold.
     hold.dirty = true
     try {
       await this.receipts.setAdmissionHeld(hold.id, false)
       if (this.admissionHold !== hold) return false
+      if (this.proofGate && !this.proofGate.accepts(fundedAt)) {
+        this.holdAdmissions(descriptor, true)
+        return false
+      }
       hold.held = false
       this.view = undefined
       return true
@@ -289,7 +301,10 @@ export class BeaconService {
       recoverIndexedBeaconBatch(await this.connect(), descriptor, snapshot, failed))
     if (!recovered?.length || this.admissionHold !== hold) return
     await this.receipts.save(recovered)
-    if (this.admissionHold === hold) this.holdAdmissions(descriptor, descriptor.beacon.admissionProof !== 1)
+    if (this.admissionHold === hold) {
+      this.proofGate?.recovered(hold.id)
+      this.holdAdmissions(descriptor, descriptor.beacon.admissionProof !== 1)
+    }
   }
 
   async tick(): Promise<boolean> {
@@ -319,6 +334,7 @@ export class BeaconService {
         onIdle: failed ? snapshot => { idle = snapshot } : undefined,
         retries: this.retries,
         onAdmissionProof: outcome => {
+          if (outcome === 'rejected') this.rejectProof(descriptor.controlAssetId, false)
           if (descriptor.beacon.admissionProof === 1) this.holdAdmissions(descriptor, outcome === 'rejected')
         },
         proofStore: this.receipts.proofStore,
@@ -331,6 +347,7 @@ export class BeaconService {
           const observedAt = Math.floor(Date.now() / 1000)
           this.lastAttempt = { ...attempt, observedAt }
           if (attempt.outcome === 'unsupported-proof') {
+            this.rejectProof(descriptor.controlAssetId, true)
             this.holdAdmissions(descriptor, true, { txid: attempt.txid, round: attempt.round })
           }
           this.view = undefined

@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { MUTINYNET_OPERATOR, MUTINYNET_SITE } from '@/services/mutinynet'
 import { getWalletNetwork, rememberWalletNetwork } from './walletNetwork'
 
 const connection = {
@@ -65,5 +66,44 @@ describe('wallet network configuration', () => {
   it('does not turn a failed optional cache write into a failed wallet connection', () => {
     vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => { throw new Error('Storage disabled') })
     expect(rememberWalletNetwork('wallet-a', connection)).toBe(false)
+  })
+})
+
+describe('deployed MutinyNet wallet network', () => {
+  const pinned = { network: 'mutinynet', operatorUrl: MUTINYNET_OPERATOR, esploraUrl: null }
+  const unrelated = { ...pinned, operatorUrl: 'https://other.example' }
+  const cacheKey = (operator: string) => 'coinflip.verified-network.v1:' + encodeURIComponent(JSON.stringify(['wallet-a', operator]))
+  beforeEach(() => vi.stubGlobal('location', { hostname: MUTINYNET_SITE }))
+
+  it('uses the pinned operator for a new wallet', async () => {
+    fetcher.mockResolvedValueOnce(Response.json({ ...pinned, operatorUrl: pinned.operatorUrl + '/' }))
+    expect(await getWalletNetwork('wallet-a', unrelated.operatorUrl)).toEqual(pinned)
+    expect(fetcher).toHaveBeenCalledOnce()
+  })
+
+  it.each([unrelated, { ...pinned, network: 'regtest' }, { ...pinned, operatorUrl: pinned.operatorUrl + '/alternate' }])(
+    'rejects a response outside the deployment pin', async configuration => {
+      fetcher.mockResolvedValueOnce(Response.json(configuration))
+      await expect(getWalletNetwork('wallet-a', unrelated.operatorUrl)).rejects.toThrow('does not match the MutinyNet deployment')
+      expect(fetcher).toHaveBeenCalledOnce()
+    },
+  )
+
+  it('recovers the verified connection when the latest response and last operator differ from the pin', async () => {
+    expect(rememberWalletNetwork('wallet-a', pinned)).toBe(true)
+    fetcher.mockResolvedValueOnce(Response.json(unrelated)).mockResolvedValueOnce(Response.json({ network: 'mutinynet' }))
+    await expect(getWalletNetwork('wallet-a', unrelated.operatorUrl)).resolves.toEqual(pinned)
+    expect(fetcher).toHaveBeenNthCalledWith(2, pinned.operatorUrl + '/v1/info', expect.objectContaining({ signal: expect.any(AbortSignal) }))
+  })
+
+  it('does not read or write an unrelated operator cache or follow a replaced pinned record', async () => {
+    expect(rememberWalletNetwork('wallet-a', unrelated)).toBe(false)
+    localStorage.setItem(cacheKey(unrelated.operatorUrl), JSON.stringify(unrelated))
+    fetcher.mockRejectedValueOnce(new Error('Arcade offline'))
+    await expect(getWalletNetwork('wallet-a', unrelated.operatorUrl)).rejects.toThrow('Arcade offline')
+    localStorage.setItem(cacheKey(pinned.operatorUrl), JSON.stringify(unrelated))
+    fetcher.mockRejectedValueOnce(new Error('Arcade offline'))
+    await expect(getWalletNetwork('wallet-a', unrelated.operatorUrl)).rejects.toThrow('does not match the MutinyNet deployment')
+    expect(fetcher.mock.calls.map(([url]) => url)).toEqual(['/api/network', '/api/network'])
   })
 })

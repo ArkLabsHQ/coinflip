@@ -2,6 +2,7 @@ import { arkade, ArkAddress, getAllNormalizedVtxos, SingleKey } from '@arkade-os
 import { hex } from '@scure/base'
 import { bootstrapPool, type PoolBootstrapJournal } from 'arkade-coinflip/dist/pool-game-vault'
 import { assertRecentQuicknetCheck, quicknetCheck } from 'arkade-coinflip/dist/quicknet-check'
+import { OperatorProofGate } from 'arkade-coinflip-server'
 import { createTestWallet, fundWallet, regtest } from './helpers'
 import { waitForIndexedResult } from './test-helpers/await-beacon-index'
 
@@ -18,11 +19,20 @@ it('checks Quicknet with a fixed return address and distinguishes a proof-free r
     const check = quicknetCheck(client, recipient)
     const script = hex.encode(ArkAddress.decode(check.address).pkScript)
     let journal: PoolBootstrapJournal | undefined
+    let gate = new OperatorProofGate()
+    let rejectOnSave = false
     const setup = (quicknetCheck: string) => bootstrapPool(wallet, {
       name: 'Proof gate', network: 'regtest', operatorUrl: regtest.ark, initialNavSats: '5000',
       minHouseEdgeBps: 100, maxStakeBps: 2000, quicknetCheck,
       beacon: { games: 2, depositFeeBps: 50, withdrawalFeeBps: 75, admissionProof: 1 },
-    }, { load: async () => journal, save: async next => { journal = structuredClone(next) } })
+    }, {
+      load: async () => journal,
+      assertProofCurrent: at => gate.assertCurrent(at),
+      save: async next => {
+        journal = structuredClone(next)
+        if (rejectOnSave && next.genesis?.submitted === false) gate.reject('other', true)
+      },
+    })
     await expect(assertRecentQuicknetCheck(client)).rejects.toThrow('funding outpoint')
     for (const path of ['refund', 'check'] as const) {
       await wallet.send({ recipients: [{ address: check.address, amount: check.amount }] })
@@ -56,9 +66,23 @@ it('checks Quicknet with a fixed return address and distinguishes a proof-free r
           clock.mockReturnValue(result.fundedAt! - 1)
           await expect(assertRecentQuicknetCheck(client, key)).rejects.toThrow('last 15 minutes')
         } finally { clock.mockRestore() }
+        const sent = jest.spyOn(wallet.arkProvider, 'submitTx')
+        try {
+          rejectOnSave = true
+          await expect(setup(key)).rejects.toThrow('rejected Quicknet batch')
+          expect(journal?.genesis?.submitted).toBe(false)
+          rejectOnSave = false
+          await expect(setup(key)).rejects.toThrow('rejected Quicknet batch')
+          gate.recovered('other')
+          await expect(setup(key)).rejects.toThrow('after the last operator rejection')
+          expect(sent).not.toHaveBeenCalled()
+        } finally { sent.mockRestore() }
+        // A separate run with no contradictory evidence can commit this exact plan.
+        gate = new OperatorProofGate()
         const { descriptor, snapshot } = await setup(key)
         expect(descriptor.beacon.admissionProof).toBe(1)
         expect(snapshot.navSats).toBe('5000')
+        gate.reject('other', true)
         expect((await setup('invalid-after-funding')).descriptor).toEqual(descriptor)
       }
     }

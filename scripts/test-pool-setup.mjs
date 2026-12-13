@@ -84,6 +84,12 @@ try {
   await refresh()
   assert.equal(await faucet.isVisible(), false)
   assert.equal(await review.isEnabled(), true, 'An interrupted setup may already have spent its initial input')
+  assert.equal(await page.locator('#quicknet-check').isVisible(), false)
+  state.awaitingGenesisCheck = true
+  await refresh()
+  assert.equal(await page.locator('#quicknet-check').isVisible(), true)
+  assert.equal(await page.locator('#quicknet-check').isEnabled(), true)
+  delete state.awaitingGenesisCheck
   const refreshStatus = async () => {
     const received = page.waitForResponse(origin + '/api/admin/beacon')
     await page.locator('#refresh').click()

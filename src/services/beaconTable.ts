@@ -17,6 +17,7 @@ import { nextReceiptCheckMs, scanBeaconQueue, scanBeaconRefund, shouldAssistQueu
 import { readWagerHistory, rememberWager, wagerHistoryKey } from './wagerHistory'
 import { releaseFundedPoolInput, reserveFundedPoolInputs, type FundedPoolContext } from './fundedPoolJournal'
 import { poolId, validPool } from './arcadeLane'
+import { acceptsDeployment } from './mutinynet'
 import { publicState, projectTable, readGuestTable, unavailable, type PublicState, type TableStatus } from './beaconMarket'
 
 export type { BeaconAdmission, FlipReceipt }
@@ -92,12 +93,17 @@ export async function readTable(wallet?: Wallet): Promise<TableStatus> {
     }
     state = { descriptor: null, snapshot: null, recent: [] }
   }
+  const offered = state.descriptor
+  const unapproved = offered && !acceptsDeployment(offered, poolId)
   if (known && known.network === wallet.network.name &&
-      (state.descriptor?.beacon?.games !== 2 || (state.descriptor.controlAssetId !== known.controlAssetId &&
+      (unapproved || offered?.beacon?.games !== 2 || (offered.controlAssetId !== known.controlAssetId &&
         (await pendingVaultLiquidity(wallet, known) || (await wallet.getVtxos()).some(coin =>
           coin.assets?.some(asset => asset.assetId === known.shareAssetId)))))) {
     state = { descriptor: known, snapshot: null, recent: [] }
     direct = true
+  } else if (unapproved) {
+    table.delete(wallet)
+    return projectTable(state, state.snapshot, { pending })
   }
   const { descriptor } = state
   if (descriptor?.beacon?.games !== 2) return projectTable(state, state.snapshot, { pending })
@@ -155,18 +161,23 @@ function selected(wallet: Wallet) {
   return descriptor
 }
 async function fundingClient(wallet: Wallet, descriptor: PoolGameDescriptor) {
+  if (!acceptsDeployment(descriptor, poolId)) throw new Error('This vault does not match the approved pool.')
+  if (descriptor.network === 'mutinynet' && descriptor.beacon.admissionProof !== 1) {
+    throw new Error('New wagers and deposits are paused for this pool.')
+  }
   const [connected, market] = await Promise.allSettled([connect(wallet), publicState()])
   if (connected.status === 'rejected') throw connected.reason
   const client = connected.value
   try {
     if (market.status === 'rejected') throw market.reason
     const state = market.value
-    if (!state.snapshot || state.descriptor?.controlAssetId !== descriptor.controlAssetId ||
+    if (!state.snapshot || !state.descriptor || !acceptsDeployment(state.descriptor, poolId) ||
+        state.descriptor.controlAssetId !== descriptor.controlAssetId ||
         state.descriptor.bootstrapTxid !== descriptor.bootstrapTxid || state.descriptor.operatorUrl !== descriptor.operatorUrl ||
         state.descriptor.network !== descriptor.network || state.descriptor.beacon.admissionProof !== descriptor.beacon.admissionProof) {
       throw new Error('Pool changed. Refresh before funding.')
     }
-    if (state.admissionPause || state.status === 'paused' || state.status === 'delayed' || state.status === 'unavailable') {
+    if (state.rejectedBatch || state.admissionPause || state.status === 'paused' || state.status === 'delayed' || state.status === 'unavailable') {
       throw new Error('New wagers and deposits are paused for this pool.')
     }
     return client
@@ -232,9 +243,11 @@ async function assistUnadmitted(wallet: Wallet, descriptor: PoolGameDescriptor, 
     if (signal.aborted) return
     const state = await publicState().catch(() => undefined)
     if (signal.aborted) return
-    const recoveryOnly = state?.descriptor?.controlAssetId === descriptor.controlAssetId
-      ? !!state.admissionPause || state.status === 'paused' || state.status === 'delayed' || state.status === 'unavailable'
-      : descriptor.beacon.admissionProof !== 1
+    const recoveryOnly = !acceptsDeployment(descriptor, poolId) ||
+      (descriptor.network === 'mutinynet' && descriptor.beacon.admissionProof !== 1) || (state?.descriptor?.controlAssetId === descriptor.controlAssetId
+      ? !acceptsDeployment(state.descriptor, poolId) || !!state.rejectedBatch || !!state.admissionPause ||
+        state.status === 'paused' || state.status === 'delayed' || state.status === 'unavailable'
+      : descriptor.beacon.admissionProof !== 1)
     const helper = await connect(wallet)
     try { await executeBeaconStep(helper, descriptor, { recoveryOnly, signal, refundOrders: false }) }
     finally { await helper.dispose() }

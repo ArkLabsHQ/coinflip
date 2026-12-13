@@ -13,7 +13,7 @@ afterEach(() => {
 
 function readyPool(admissionProof?: 1, id = 'pool') {
   return Response.json({
-    descriptor: { operatorUrl: 'https://operator.test', network: 'mutinynet', controlAssetId: id + '-control',
+    descriptor: { operatorUrl: 'https://operator.test', network: 'regtest', controlAssetId: id + '-control',
       shareAssetId: id + '-shares', beacon: { games: 2, admissionProof }, maxStakeBps: 2000, minHouseEdgeBps: 100 },
     snapshot: { navSats: '500000', supply: '1000000', readyForOperations: true, phase: 'idle' },
     recent: [],

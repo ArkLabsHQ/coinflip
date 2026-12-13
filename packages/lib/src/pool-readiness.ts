@@ -16,6 +16,20 @@ export interface PoolReadinessClaim {
   renewalWatch?: PoolRenewalWatch
 }
 
+type RejectionClaim = Pick<PoolReadinessClaim, 'rejectedBatch' | 'settlementIssue' | 'admissionPause'>
+
+export function reportedProofRejection({ rejectedBatch, settlementIssue, admissionPause }: RejectionClaim) {
+  const { txid, round } = rejectedBatch ?? {}
+  const batch = typeof txid === 'string' && txid.length === 64 && /^[a-f0-9]{64}$/.test(txid) &&
+    typeof round === 'number' && Number.isSafeInteger(round) && round > 0 && round <= 0xffffffff ? { txid, round } : undefined
+  if (!batch && settlementIssue !== 'unsupported-proof' && admissionPause !== 'unsupported-proof') return
+  return {
+    ...(batch && { rejectedBatch: batch }),
+    ...(settlementIssue === 'unsupported-proof' && { settlementIssue }),
+    ...(admissionPause === 'unsupported-proof' && { admissionPause }),
+  }
+}
+
 const picks = [2, 0, 88, 10, 208, 134] as const
 
 export function defaultStakeLimits(equity: number, policy: Pick<PoolGameDescriptor, 'maxStakeBps' | 'minHouseEdgeBps'>) {
@@ -74,12 +88,12 @@ export async function inspectPoolReadiness(client: arkade.Arkade, state: PoolRea
 }
 
 export type IndexedPool = Awaited<ReturnType<typeof inspectPoolReadiness>>
-export type PoolInspection = { id: string; indexed: IndexedPool } | { id: string; failure: string }
+export type PoolInspection = { id: string; reportedProofRejection?: RejectionClaim } &
+  ({ indexed: IndexedPool } | { failure: string })
 
-export function summarizePoolReadiness(inspections: PoolInspection[], now = Date.now()) {
+export function summarizePoolReadiness(inspections: PoolInspection[], now = Date.now(), activations?: Readonly<Record<string, string>>) {
   const ids = new Set<string>()
   const owners = new Map<string, Set<string>>()
-  const indexed = inspections.filter((row): row is { id: string; indexed: IndexedPool } => 'indexed' in row)
   for (const row of inspections) {
     if (ids.has(row.id)) throw new Error('Duplicate pool ID')
     ids.add(row.id)
@@ -97,12 +111,16 @@ export function summarizePoolReadiness(inspections: PoolInspection[], now = Date
     if (!('indexed' in row)) return row
     const pool = row.indexed
     const blockers = new Set(pool.blockers)
+    if (activations && (!Object.hasOwn(activations, row.id) || activations[row.id] !== pool.bootstrapTxid)) {
+      blockers.add('unapproved-activation')
+    }
+    if (row.reportedProofRejection) blockers.add('keeper-not-ready')
     if (repeated.has(row.id)) blockers.add('shared-vault')
     if (!pool.admissionClosesAt || pool.admissionClosesAt <= now) blockers.add('short-lifetime')
     if (pool.reportedWatch?.status !== 'registered' || !pool.reportedWatch.checkedAt ||
         now - pool.reportedWatch.checkedAt >= WATCH_REFRESH_MS) blockers.add('renewal-unconfirmed')
     if (!pool.limitsIfIdle.some(limit => limit.maxStakeSats >= MIN_STAKE)) blockers.add('insufficient-equity')
-    return { id: row.id, indexed: { ...pool, blockers: [...blockers] } }
+    return { ...row, indexed: { ...pool, blockers: [...blockers] } }
   })
   const available = pools.flatMap(row => 'indexed' in row && !row.indexed.blockers.length ? [row] : [])
   const coverage = picks.map(code => ({
@@ -111,7 +129,7 @@ export function summarizePoolReadiness(inspections: PoolInspection[], now = Date
   }))
   return {
     pools, coverage, checkedIdle: available.map(row => row.id),
-    reportingProofRejection: indexed.filter(({ indexed: p }) =>
-      p.rejectedBatch || p.settlementIssue === 'unsupported-proof' || p.admissionPause === 'unsupported-proof').map(row => row.id),
+    reportingProofRejection: inspections.filter(row => row.reportedProofRejection ||
+      ('indexed' in row && reportedProofRejection(row.indexed))).map(row => row.id),
   }
 }

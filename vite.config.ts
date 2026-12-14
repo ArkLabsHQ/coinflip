@@ -65,23 +65,6 @@ export default defineConfig(({ mode }) => {
     },
     build: {
       target: 'es2022',
-      // Avoid separate HTTP requests for small modules used together at startup.
-      // Keep wallet dependencies out of the public bundle.
-      rolldownOptions: {
-        output: {
-          codeSplitting: {
-            includeDependenciesRecursively: false,
-            groups: [
-              {
-                name: 'arcade',
-                test: /\/(?:src\/services\/(?:arcadeLane|mutinynet|walletPools)\.(?:ts|json)|packages\/lib\/dist\/(?:beacon-ticket|beacon-market|pool-protocol)\.js)$/,
-                includeDependenciesRecursively: true,
-              },
-              { name: 'wallet-table', test: /\/src\/services\/(?:displayOperator|walletExplorer|fundedPoolJournal|beaconTable|poolInputClaims)\.ts$/ },
-            ],
-          },
-        },
-      },
       commonjsOptions: { include: [/node_modules/, /packages[\/]lib[\/]dist/] },
     },
   }

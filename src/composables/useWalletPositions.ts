@@ -1,0 +1,149 @@
+import { onScopeDispose, ref, shallowRef, watch, type Ref } from 'vue'
+import { arkade, type Wallet } from '@arkade-os/sdk'
+import { quoteVaultPosition } from '@arkade-os/spellbook/token-vault'
+import { poolLink } from '@/services/arcadeLane'
+import { discoverWalletPools, readWalletPool } from '@/services/walletPools'
+import { requestPositionCosts, type PoolEvidence, type PositionCosts } from '@/services/poolCheck'
+import type { TableStatus } from '@/services/beaconMarket'
+import { withTimeout } from '@/utils/withTimeout'
+
+export interface WalletPoolPosition {
+  id: string
+  name: string
+  href: string
+  state: 'held' | 'empty' | 'unavailable'
+  shareUnits?: bigint
+  netSats?: bigint
+  costSats?: bigint
+  pnlSats?: bigint
+  returnStatus?: 'checking' | 'known' | 'unknown'
+}
+
+type WalletPositionsStatus = 'idle' | 'loading' | 'ready' | 'error'
+const POSITION_READ_TIMEOUT_MS = 8_000
+const formatPoolName = (id: string) => id === 'primary' ? 'Main' : id[0].toUpperCase() + id.slice(1)
+
+function rowFor(id: string): WalletPoolPosition {
+  return { id, name: formatPoolName(id), href: poolLink(id, '/pool'), state: 'unavailable' }
+}
+
+function operatorEndpoint(value: unknown) {
+  if (typeof value !== 'string') return
+  const url = new URL(value)
+  if (['http:', 'https:'].includes(url.protocol) && !url.username && !url.password && !url.search && !url.hash) {
+    return url.href.replace(/\/$/, '')
+  }
+}
+
+function loadPositionModules() {
+  return Promise.all([import('arkade-coinflip/dist/pool-game-vault.js'), import('@/services/beaconLiquidity')])
+}
+
+async function loadPoolPosition(wallet: Wallet, id: string, modules: () => ReturnType<typeof loadPositionModules>, signal: AbortSignal) {
+  const state = await readWalletPool(id, wallet.network.name, signal)
+  signal.throwIfAborted()
+  const descriptor = state?.descriptor
+  const endpoint = operatorEndpoint(descriptor?.operatorUrl)
+  if (!descriptor || !endpoint || !('serverUrl' in wallet.arkProvider) ||
+      endpoint !== operatorEndpoint(wallet.arkProvider.serverUrl)) {
+    throw new Error('Pool does not match the connected wallet')
+  }
+  const [vault, liquidity] = await modules()
+  signal.throwIfAborted()
+  const client = await arkade.Arkade.connect({ arkade: wallet.arkProvider, indexer: wallet.indexerProvider, network: wallet.network })
+  try {
+    signal.throwIfAborted()
+    const contract = vault.createPoolGameVault(client, descriptor)
+    const [coins] = await Promise.all([
+      liquidity.vaultLiquidityCoins(wallet, client, descriptor),
+      vault.verifyPoolBootstrap(contract, descriptor, wallet.indexerProvider),
+    ])
+    // Use the same redemption order as the LP page, with renewable lots last.
+    const lots: TableStatus['shareLots'] = []
+    for (const [group, ready] of [[coins.shareCoins, true], [coins.agingShareCoins, false]] as const) {
+      for (const { txid, vout, assets } of group) lots.push({ txid, vout, shares: assets![0].amount, ready })
+    }
+    let evidence: PoolEvidence | undefined
+    if (lots.length) {
+      signal.throwIfAborted()
+      const snapshot = await vault.readPoolSnapshot(contract, descriptor, wallet.indexerProvider).catch(() => undefined)
+      if (snapshot) evidence = { descriptor, snapshot }
+    }
+    return { lots, evidence }
+  } finally { client.dispose() }
+}
+
+function quote(evidence: PoolEvidence | undefined, lots: TableStatus['shareLots'], costs?: PositionCosts) {
+  if (!evidence) return
+  const { descriptor, snapshot } = evidence
+  try {
+    return quoteVaultPosition(BigInt(snapshot.navSats), BigInt(snapshot.supply), lots.map(({ shares }, index) => ({
+      shares, costSats: Array.isArray(costs) ? costs[index] : undefined,
+    })), descriptor.beacon.withdrawalFeeBps)
+  } catch { /* Indexed share lots can catch up before the head. Wait for a matching read. */ }
+}
+
+export function useWalletPositions(wallet: Readonly<Ref<Wallet | null>>, enabled: Readonly<Ref<boolean>>) {
+  const positions = shallowRef<WalletPoolPosition[]>([])
+  const status = ref<WalletPositionsStatus>('idle')
+  let reading: AbortController | undefined
+
+  function stop() {
+    reading?.abort()
+    reading = undefined
+    positions.value = []
+    status.value = 'idle'
+  }
+
+  async function refresh() {
+    stop()
+    const account = wallet.value
+    if (!account || !enabled.value) return
+    const controller = new AbortController()
+    const { signal } = controller
+    reading = controller
+    const current = () => reading === controller && !signal.aborted && wallet.value === account && enabled.value
+    const publish = (row: WalletPoolPosition) => {
+      if (current()) positions.value = positions.value.map(prior => prior.id === row.id ? row : prior)
+    }
+    status.value = 'loading'
+    try {
+      const { ids, complete } = await discoverWalletPools(signal)
+      if (!current()) return
+      positions.value = ids.map(rowFor)
+      let modules: ReturnType<typeof loadPositionModules> | undefined
+      const loadModules = () => modules ??= loadPositionModules()
+      await Promise.all(ids.map(async id => {
+        const row = rowFor(id)
+        try {
+          const { lots, evidence } = await withTimeout(loadPoolPosition(account, id, loadModules, signal), POSITION_READ_TIMEOUT_MS,
+            'Read wallet pool position')
+          if (!current()) return
+          if (!lots.length) return publish({ ...row, state: 'empty', shareUnits: 0n })
+          const estimate = quote(evidence, lots)
+          const held: WalletPoolPosition = {
+            ...row, state: 'held', shareUnits: lots.reduce((total, lot) => total + lot.shares, 0n),
+            netSats: estimate?.payoutSats, returnStatus: evidence ? 'checking' : 'unknown',
+          }
+          publish(held)
+          if (!evidence) return
+          // Public snapshots and wallet-local metadata do not establish acquisition costs.
+          const cancel = requestPositionCosts(evidence, lots, costs => {
+            const checked = quote(evidence, lots, costs)
+            publish({
+              ...held, netSats: costs === 'changed' ? undefined : held.netSats,
+              costSats: checked?.costSats, pnlSats: checked?.pnlSats,
+              returnStatus: checked?.pnlSats === undefined ? 'unknown' : 'known',
+            })
+          })
+          signal.addEventListener('abort', cancel, { once: true })
+        } catch { publish(row) }
+      }))
+      if (current()) status.value = complete ? 'ready' : 'error'
+    } catch { if (current()) status.value = 'error' }
+  }
+
+  watch([wallet, enabled], () => { void refresh() }, { immediate: true, flush: 'sync' })
+  onScopeDispose(stop)
+  return { positions, status, refresh }
+}

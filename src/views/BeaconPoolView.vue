@@ -181,6 +181,7 @@ import PoolPosition from '@/components/arcade/PoolPosition.vue'
 import PoolActivity from '@/components/arcade/PoolActivity.vue'
 import LiveDrawStatus from '@/components/arcade/LiveDrawStatus.vue'
 import { formatAmount, needsCoinRenewal, parseSats, percentage, useBeaconTable, type TableAction } from '@/composables/useBeaconTable'
+import { formatShares, shareDecimal } from '@/utils/formatShares'
 import type { QueuedLiquidity, ShareLotOutpoint } from '@/services/beaconLiquidity'
 import { requestRetiredPoolCheck, type RetiredPoolActivity } from '@/services/poolCheck'
 import { poolLink } from '@/services/arcadeLane'
@@ -372,9 +373,8 @@ const selectedLotKey = computed({
 const depositAmount = computed(() => parseSats(amount.value))
 const renewShares = computed(() => withdrawing.value ? agingLots.value[0]?.shares : undefined)
 const needsRenewal = computed(() => !withdrawing.value && needsCoinRenewal(status.value?.funding, depositAmount.value))
-const decimal = new Intl.NumberFormat().formatToParts(0.5).find(part => part.type === 'decimal')?.value ?? '.'
 const withdrawalAmount = computed(() => {
-  const parsed = /^(\d{0,7})(?:\.(\d{0,6}))?$/.exec(amount.value.trim().replace(decimal, '.'))
+  const parsed = /^(\d{0,7})(?:\.(\d{0,6}))?$/.exec(amount.value.trim().replace(shareDecimal, '.'))
   if (!parsed) return 0n
   const [, whole, fraction = ''] = parsed
   return BigInt(whole || '0') * POOL_SHARE_UNITS_PER_SAT + BigInt(fraction.padEnd(6, '0'))
@@ -457,13 +457,6 @@ function setAction(value: boolean) {
   review.value = undefined
   quoteChanged.value = false
   actionError.value = ''
-}
-
-function formatShares(units: bigint, grouped = true) {
-  const whole = units / POOL_SHARE_UNITS_PER_SAT
-  const fraction = String(units % POOL_SHARE_UNITS_PER_SAT).padStart(6, '0').replace(/0+$/, '')
-  const wholeText = grouped ? formatAmount(whole) : String(whole)
-  return fraction ? `${wholeText}${grouped ? decimal : '.'}${fraction}` : wholeText
 }
 
 function transferAmount(value: string, shares: boolean) {

@@ -306,7 +306,7 @@ async function play(page) {
   }
   return [...orders][0]
 }
-async function liquidity(page) {
+async function liquidity(page, playedOrder) {
   await page.getByRole('link', { name: 'Liquidity pool', exact: true }).click()
   const amount = async locator => Number((await locator.innerText()).replace(/[^0-9]/g, ''))
   const shareUnits = text => {
@@ -397,6 +397,21 @@ async function liquidity(page) {
     assert.equal(await amount(page.locator('.position-cost')), deposits)
     assert.equal(BigInt((await page.locator('.position-pnl').innerText()).replace(/[^0-9-]/g, '')), net - BigInt(deposits))
     assert.equal(await amount(page.locator('.position-net dd')), Number(net))
+    await button(page, 'Open wallet').click()
+    const drawer = page.getByRole('dialog', { name: 'Wallet' })
+    try {
+      await button(drawer, 'Pools').click()
+      const position = drawer.locator('[data-position="primary"]')
+      await position.locator('.pnl').filter({ hasText: /[0-9]/ }).waitFor({ timeout: 35_000 })
+      assert.equal(await amount(position.locator('.net strong')), Number(net))
+      assert.equal(BigInt((await position.locator('.pnl').innerText()).replace(/[^0-9-]/g, '')), net - BigInt(deposits))
+      assert.equal(await position.locator('a').getAttribute('href'), '/pool')
+      assert(await drawer.evaluate(el => el.scrollWidth <= el.clientWidth), 'Wallet positions overflow')
+      if (process.env.ARCADE_CAPTURE) await drawer.screenshot({ path: process.env.ARCADE_CAPTURE + '-wallet-' + page.viewportSize().width + '.png' })
+    } finally {
+      await button(drawer, 'Close').click()
+      await drawer.waitFor({ state: 'hidden' })
+    }
   }
   await checkPosition([larger, smaller], 30_000)
   if (process.env.ARCADE_CAPTURE) await page.locator('.casino-pool-position').screenshot({ path: process.env.ARCADE_CAPTURE + '-position.png' })
@@ -439,6 +454,51 @@ async function liquidity(page) {
   await withdraw(larger)
   assert.equal(await held(), 0n)
   assert.equal(await page.locator('.position-pnl').count(), 0, 'Closed position still shows estimated returns')
+  const activityViewport = page.viewportSize()
+  await page.setViewportSize({ width: 390, height: 844 })
+  const drawer = page.getByRole('dialog', { name: 'Wallet', exact: true })
+  try {
+    await button(page, 'Open wallet').click()
+    await button(drawer, 'Activity').click()
+    const history = drawer.getByRole('region', { name: 'Wallet activity', exact: true })
+    const deposits = history.locator('[data-activity="pool-deposit"]').filter({ has: page.getByText('Pool deposit', { exact: true }) })
+    const withdrawals = history.locator('[data-activity="pool-withdrawal"]').filter({ has: page.getByText('Pool withdrawal', { exact: true }) })
+    const ready = async timeout => {
+      await Promise.all([deposits.nth(1).waitFor({ timeout }), withdrawals.nth(1).waitFor({ timeout })])
+    }
+    try { await ready(15_000) } catch {
+      await button(history, 'Refresh').click({ timeout: 15_000 })
+      await ready(30_000)
+    }
+    const lastPayout = Number(latest.activity.events.find(event => event.txid === latest.activity.head).amountSats)
+    assert.match(await withdrawals.first().locator('.amount strong').innerText(), new RegExp('^\\+' + lastPayout.toLocaleString('en-US')))
+    assert.equal(await deposits.count(), 2)
+    assert.equal(await withdrawals.count(), 2)
+    const netAmounts = rows => rows.locator('.amount strong').evaluateAll(nodes =>
+      nodes.map(node => Number(node.textContent.replace(/[^0-9-]/g, ''))).sort((a, b) => a - b))
+    assert.deepEqual(await netAmounts(deposits), [-20_000, -10_000])
+    await deposits.first().locator('summary').click()
+    assert.equal(await deposits.first().locator('.tx button').count(), 2)
+    await deposits.first().locator('summary').click()
+    if (playedOrder) {
+      for (const [game] of games) {
+        await history.locator('[data-activity="wager"]').getByText(game + ' wager', { exact: true }).waitFor()
+      }
+      const { receipt } = await api('beacon/receipts/' + playedOrder)
+      const wager = history.locator('[data-activity="wager"]').filter({ has: page.getByText('Slots wager', { exact: true }) })
+      const outcome = receipt.payoutSats > receipt.stakeSats ? 'Won' : receipt.payoutSats === 0 ? 'Lost' : 'Settled'
+      assert.equal(await wager.locator('.amount span').innerText(), outcome)
+      if (receipt.payoutSats > 0) await history.getByText('Slots payout', { exact: true }).waitFor()
+    }
+    assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), 'Wallet activity overflows')
+    assert(await drawer.evaluate(el => el.scrollWidth <= el.clientWidth), 'Wallet activity drawer overflows')
+    if (process.env.ARCADE_CAPTURE) await drawer.screenshot({ path: process.env.ARCADE_CAPTURE + '-activity.png' })
+    console.log('Wallet activity matches indexed pool deposits and withdrawal credits at 390 px' + (playedOrder ? ', with all six wagers labeled' : ''))
+  } finally {
+    if (await drawer.isVisible()) await button(drawer, 'Close').click()
+    await drawer.waitFor({ state: 'hidden' })
+    if (activityViewport) await page.setViewportSize(activityViewport)
+  }
   const guest = await browser.newPage({ viewport: { width: 390, height: 844 }, locale: 'en-US' })
   try {
     await guest.route('**/plausible.io/**', route => route.abort())
@@ -826,7 +886,7 @@ async function fullArcade() {
   const page = await openTable(1440)
   await fund(page)
   const order = await play(page)
-  await liquidity(page)
+  await liquidity(page, order)
   await guestSettlement(order)
   await recoverAfterReload(page, order)
   await watchWagerAfterReload(page)

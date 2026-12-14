@@ -19,8 +19,14 @@ const verified = new WeakMap<NonNullable<arkade.Arkade['indexer']>, {
 export class PoolHeadChanged extends Error {}
 export class PoolReportMismatch extends Error {}
 
+interface ActivityOptions {
+  requireCurrent?: boolean
+  /** Select wallet transactions from the entire verified history instead of the latest 60 public events. */
+  eventTxids?: ReadonlySet<string>
+}
+
 export async function readPoolActivity(client: arkade.Arkade, descriptor: PoolGameDescriptor, snapshot: PoolGameSnapshot,
-  options: { requireCurrent?: boolean } = {}) {
+  options: ActivityOptions = {}) {
   return (await poolHistory(client, descriptor, snapshot, options)).report
 }
 
@@ -89,7 +95,7 @@ export async function readRetiredPoolActivity(client: arkade.Arkade, descriptor:
 }
 
 async function poolHistory(client: arkade.Arkade, descriptor: PoolGameDescriptor, snapshot: PoolGameSnapshot | 'retired',
-  options: { requireCurrent?: boolean }, shared?: SourceReader) {
+  options: ActivityOptions, shared?: SourceReader) {
   const indexer = client.indexer
   if (!indexer || snapshot !== 'retired' && snapshot.outpoint.vout !== 0) throw new Error('Missing pool index')
   const vault = createPoolGameVault(client, descriptor)
@@ -187,12 +193,14 @@ async function poolHistory(client: arkade.Arkade, descriptor: PoolGameDescriptor
   })
   verified.set(indexer, { policy, pin: pinVaultLineage(chain), points })
   const { events, ...totals } = summary
+  const { eventTxids } = options
+  const selected = eventTxids ? events.filter(({ index }) => eventTxids.has(chain[index].txid)) : events.slice(-60)
   const report = {
     head, initialSupply: bootstrap.supply.toString(), supply: tip.supply.toString(),
     ...Object.fromEntries(Object.entries(totals).map(([field, amount]) => [field, amount.toString()])) as {
       [K in keyof typeof totals]: string
     },
-    events: events.slice(-60).reverse().map(({ index, kind, amountSats, feeSats, stakeSats, payoutSats }) => ({
+    events: selected.reverse().map(({ index, kind, amountSats, feeSats, stakeSats, payoutSats }) => ({
       txid: chain[index].txid, kind, amountSats: amountSats.toString(), feeSats: feeSats.toString(),
       stakeSats: stakeSats.toString(), payoutSats: payoutSats.toString(),
       round: (points[index].batch ?? points[index - 1]?.batch)?.round,

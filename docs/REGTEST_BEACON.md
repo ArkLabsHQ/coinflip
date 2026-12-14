@@ -61,7 +61,9 @@ The [walkthrough](../scripts/test-arcade.mjs) exercises all six practice games a
 
 To exercise the confirmation delay, set `COINFLIP_TEST_UNCONFIRMED=1` before running `npm run test:arcade`. The faucet sends the deposit without mining. Chrome must see the pending deposit and keep settlement unavailable. The test then mines one block and checks that the wallet notices confirmation within 25 seconds. While the drawer is visible and a deposit is unconfirmed, it rechecks the balance after three seconds and backs off to 15 seconds between reads.
 
-To run just the funded liquidity walkthrough, set `COINFLIP_BEACON_LIQUIDITY_ONLY=1` before running `npm run test:arcade`.
+To run just the funded liquidity walkthrough, set `COINFLIP_BEACON_LIQUIDITY_ONLY=1` before running `npm run test:arcade`. It compares the wallet’s withdrawal estimate and profit or loss with the pool page before and after the first redemption. It checks both deposit amounts and withdrawal credits in Activity. The full run also checks the game labels and Slots outcome.
+
+Regtest never registers a public Lightning address. The receive tests in `src/services/walletReceive.spec.ts` run the installed LNURL client with an isolated wallet and simulated HTTP responses, including an interrupted registration and recovery. The browser continues to offer the combined Arkade and on-chain payment request on regtest.
 
 To check parallel play, start the preview with `BEACON_LANES=north` and run `npm run test:arcade -- --independent-pool` against that preview. The test first plays in North with Main's public endpoints blocked in the browser. With a fresh wallet, it then holds a confirmed Main wager's index read and opens North in a second tab. The test explicitly places a separate wager, checks that both orders are saved at the same time and verifies the two receipts and their separate histories. This delays the browser's observation of Main. The keeper remains free to settle it.
 

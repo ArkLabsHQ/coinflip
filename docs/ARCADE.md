@@ -2,7 +2,7 @@
 
 Arcade vaults accept six games through one drand batch. The ticket fixes the game, selection, stake and payout destination before acceptance. A player can fund an order while the previous batch settles. The vault admits up to six orders, binds them to a future drand round and settles all six with the same verified signature.
 
-Once Arkade confirms a ticket’s admission, the browser can show the result before the payout arrives. On evmnet it verifies the signature for the exact round and derives the roll from the committed ticket and its position in the batch. **Settling wager…** means the draw is verified and the wallet is still checking the payment. Only an indexed settlement can confirm a win. If proof retrieval fails, the browser waits for the receipt.
+Once Arkade confirms a ticket’s admission, the browser can show the result before the payout arrives. On evmnet it verifies the signature for the exact round and derives the roll from the committed ticket and its position in the batch. A pending payout means the draw is verified and the wallet is still checking the payment. Only an indexed settlement can confirm a win. If proof retrieval fails, the browser waits for the receipt.
 
 If the batch is still funded 12 seconds after the draw, the table pauses new wagers and reports **Settlement delayed**. When the index has already recorded a spend, the browser keeps checking for its payout details without submitting another settlement. Your browser keeps checking for the verified payment even while it helps settle the draw. You can leave the game with the ticket saved. The Games page checks confirmed tickets automatically while it is visible. You can play in Practice meanwhile. Only unaccepted orders can be refunded after 45 seconds. An accepted ticket keeps its original round through retries and renewal.
 
@@ -11,6 +11,20 @@ If the operator rejects the draw signature scheme, the table pauses new wagers a
 After reopening the game, use **Copy wager ID** on the saved wager to keep a reference for receipt lookup. Keep this browser’s wallet and site data until settlement. The ID alone cannot resume an interrupted funding transaction.
 
 Before funding a ticket, the table checks the pool’s exposure limit and remaining vault capacity. At 1% edge and 20% exposure, a 500-sat Lottery ticket pays 31,680 sats on a win. The pool must cover 31,180 sats of net exposure, so it needs at least 155,900 sats of equity. For Dice and Rocket the player can choose to adjust the win chance to fit the stake. The table never changes the odds automatically.
+
+## Wallet
+
+Open the balance in the top right. **Available balance** excludes the estimated value of your pool shares.
+
+**Receive** opens with a reusable Lightning address on MutinyNet. The wallet looks up the name it owns at `lnurl.mutinynet.arkade.sh` and requests a random username when it has none. The server receives the public payment destinations and the signed registration. The wallet derives its registration credentials from the same identity when you restore it. Anyone you share the address with can recognize it again.
+
+**Copy address** copies the readable name. The QR code and **Open in wallet** use the LNURL. **Change method** offers direct Arkade and on-chain addresses and a combined payment request. Those options remain available if the address service cannot confirm Lightning payments. Use **Request a fixed amount** for a one-time invoice.
+
+**Activity** shows wallet movements immediately and checks the Arkade index for game stakes, payouts, refunds, pool deposits and withdrawals. A matched deposit or withdrawal shows the net change. Expand it to see the funding and return transactions. An entry that cannot be matched keeps its wallet label. Older entries load in groups of 24. A game can have a verified result while the underlying Arkade transaction still awaits settlement.
+
+**Pools** checks each configured pool for shares you hold. The estimated profit or loss is the withdrawal value after fees minus the original cost of those shares. It excludes previously redeemed shares. When the wallet cannot verify the cost or current value, it leaves the estimate blank. **Manage** opens the corresponding pool in a new tab.
+
+Use the settings button next to the balance for backup, resync and diagnostics.
 
 ## Playing during a live draw
 

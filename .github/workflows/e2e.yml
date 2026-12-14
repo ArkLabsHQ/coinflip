@@ -47,6 +47,8 @@ jobs:
       - run: npm run lint
       - run: npm run test:unit
       - run: npm run build
+      - name: Check wallet startup in the production bundle
+        run: node scripts/test-wallet-start.mjs
 
   unit-tests:
     name: Unit & Script Tests

@@ -45,7 +45,7 @@ const wallet = {
   getVtxoManager: vi.fn(async () => ({ migrateDeprecatedSignerVtxos: async () => {} })),
   getAddress: vi.fn(async () => 'ark'),
   getBoardingAddress: vi.fn(async () => 'onchain'),
-  notifyIncomingFunds: vi.fn(async (_notify: () => void) => vi.fn()),
+  notifyIncomingFunds: vi.fn<(notify: () => void) => Promise<() => void>>(async () => () => undefined),
   settle: vi.fn(async () => 'settled'),
   dispose: vi.fn(async () => {}),
 }

@@ -487,6 +487,11 @@ async function observeOrder(wallet: Wallet, client: arkade.Arkade, key: string, 
         retryAt = limited.retryAt
         return undefined
       }
+      // The local read deadline leaves its promise running. Release observation
+      // before the SDK classifies this as a retryable transport timeout.
+      if (error instanceof TimeoutError) {
+        throw new Error('The Arkade index is taking too long. Your wager is saved. Check again without paying twice.')
+      }
       // A dropped indexer request must not discard an already verified draw
       // or trigger another spend. Keep the same reader and observation deadline.
       if (isRetryableProviderError(error)) {
@@ -494,9 +499,6 @@ async function observeOrder(wallet: Wallet, client: arkade.Arkade, key: string, 
         retryAt = Date.now() + (throttled ? 10_000 : readBackoff)
         readBackoff = Math.min(8_000, readBackoff * 2)
         return undefined
-      }
-      if (error instanceof TimeoutError) {
-        throw new Error('The Arkade index is taking too long. Your wager is saved. Check again without paying twice.')
       }
       throw error
     })

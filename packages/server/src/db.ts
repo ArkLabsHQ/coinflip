@@ -127,10 +127,10 @@ export function openLaneDb(id: string, allowNew = true): PoolStorage {
 
 // A peer has its own finalization, receipt and renewal journals, but never
 // creates a second signing identity. Only the paired wallet can open it.
-export function openPeerJournals(): PoolStorage {
+export function openPeerJournals(name: 'peer' | 'replacement' | 'replacement-peer' = 'peer'): PoolStorage {
   const directory = path.join(LANES_DIR, LANE_PREFIX + 'paired')
   assertDirectory(directory)
-  const file = path.join(directory, 'peer.db')
+  const file = path.join(directory, name + '.db')
   const info = fs.lstatSync(file, { throwIfNoEntry: false })
   if (info && !info.isFile()) throw new Error('Invalid paired journal file')
   return openDatabase(file, !!info, undefined)

@@ -929,8 +929,10 @@ async function submitLiquidity(client: Client, fill: arkade.ArkadeTransactionBui
   }
 }
 
+export type PairedFillGate = (order: FundedLiquidityOrder, heads: [PoolGameSnapshot, PoolGameSnapshot]) => boolean
+
 async function pairedLiquidityStep(client: Client, descriptor: PoolGameDescriptor, head: PoolGamePosition,
-  retries?: BeaconOrderRetries, signal?: AbortSignal, refundOrders?: boolean): Promise<Step> {
+  retries?: BeaconOrderRetries, signal?: AbortSignal, refundOrders?: boolean, allowFill?: PairedFillGate): Promise<Step> {
   const [primary, peer] = pairedDescriptors(descriptor)
   if (descriptor.controlAssetId !== primary.controlAssetId) return { action: 'waiting' }
   const requests = await liquidityCandidates(client, descriptor)
@@ -943,6 +945,7 @@ async function pairedLiquidityStep(client: Client, descriptor: PoolGameDescripto
     if (second && !retries?.spends.draining) {
       for (const lp of usable) {
         if (!mayFillLiquidity(client, lp, retries)) continue
+        if (allowFill && !allowFill(lp, [poolGameSnapshot(head), poolGameSnapshot(second)])) continue
         let fill: arkade.ArkadeTransactionBuilder
         try { fill = buildPairedLiquidityFill(client, primary, [head, second], lp) }
         catch { continue }
@@ -1022,6 +1025,7 @@ export interface BeaconSettlementAttempt {
 export async function executeBeaconStep(client: Client, descriptor: PoolGameDescriptor,
   relayOptions?: BeaconReadOptions & {
     settlementWallet?: Wallet
+    allowPairedFill?: PairedFillGate
     onFastSettlement?: (txid: string, elapsedMs: number) => void
     expectedRound?: number
     recoveryOnly?: boolean
@@ -1104,7 +1108,8 @@ export async function executeBeaconStep(client: Client, descriptor: PoolGameDesc
   else if (!batch) relayOptions?.onIdle?.(poolGameSnapshot(head))
   if (descriptor.beacon.pairedDirect === 1) {
     if (head && !batch && !relayOptions?.recoveryOnly && poolGameSnapshot(head).readyForOperations) {
-      return pairedLiquidityStep(client, descriptor, head, retries, relayOptions?.signal, relayOptions?.refundOrders)
+      return pairedLiquidityStep(client, descriptor, head, retries, relayOptions?.signal, relayOptions?.refundOrders,
+        relayOptions?.allowPairedFill)
     }
     if (relayOptions?.refundOrders !== false) {
       const refund = await refundNextBeaconOrder(client, descriptor, retries, relayOptions?.signal)

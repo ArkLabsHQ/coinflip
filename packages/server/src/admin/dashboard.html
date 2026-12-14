@@ -137,6 +137,18 @@
     </section>
   </div>
 
+  <section id="retirement" aria-labelledby="retirement-title" hidden>
+    <h2 id="retirement-title">Retire the original Direct pool</h2>
+    <p class="muted">Both vaults must be idle and the operator wallet must hold all shares. The withdrawal returns the combined equity to this wallet without an exit fee.</p>
+    <p id="retirement-status" role="status"></p>
+    <code id="retirement-tx" hidden></code>
+    <div class="actions">
+      <button id="review-retirement" type="button">Review retirement</button>
+      <button id="resume-retirement" type="button" hidden>Check saved withdrawal</button>
+      <button id="refund-retirement" type="button" hidden>Return shares</button>
+      <button id="discard-retirement" type="button" hidden>Clear unsent withdrawal</button>
+    </div>
+  </section>
   <section id="setup" aria-labelledby="setup-title" hidden>
     <h2 id="setup-title">Create Arcade vault</h2>
     <p class="muted" id="setup-detail">The vault supports six games. Its 1% house edge, 20% exposure limit and zero operator fee are fixed. Set the liquidity fees before funding the vault.</p>
@@ -191,6 +203,15 @@
     </form>
   </section>
 </main>
+<dialog id="retirement-confirm" aria-labelledby="retirement-confirm-title">
+  <h2 id="retirement-confirm-title">Confirm full withdrawal</h2>
+  <p id="retirement-review"></p>
+  <p>The existing LP token and both vaults close after the withdrawal is confirmed.</p>
+  <form method="dialog" class="actions">
+    <button value="cancel" autofocus>Go back</button>
+    <button value="approve" class="primary">Withdraw and retire</button>
+  </form>
+</dialog>
 <dialog id="confirm" aria-labelledby="confirm-title">
   <h2 id="confirm-title">Confirm immutable terms</h2>
   <p id="review-summary"></p>
@@ -273,6 +294,9 @@
   let busy = false
   let refreshing = false
   let reviewedPlan
+  let retirement
+  let reviewedRetirement
+  const retirementPath = '/api/admin/beacon/retirement'
   let quicknet
   let quicknetIdentity
   let quicknetOperation
@@ -505,8 +529,42 @@
     byId('notice').dataset.error = error
   }
 
+  function renderRetirement() {
+    const panel = byId('retirement')
+    panel.hidden = !paired || wallet?.network !== 'mutinynet' || !state?.descriptor || state.descriptor.beacon?.fastSettlement === 1
+    if (panel.hidden) return
+    const status = retirement?.status
+    const expiry = retirement?.expiresAt && new Date(retirement.expiresAt).toLocaleTimeString()
+    const messages = {
+      ready: 'Available to withdraw · ' + sats(retirement?.equity) + ' of combined equity',
+      funding: 'Withdrawal funding is saved. Check the same transaction before trying again.',
+      pending: 'Awaiting the indexed withdrawal. The order can be refunded if it remains unfilled after ' + expiry + '.',
+      refundable: 'The order deadline passed. Return the shares to the operator wallet.',
+      refunded: 'The shares returned to the operator wallet. Check the saved withdrawal to reopen the pool.',
+      retired: retirement?.recorded ? 'Both vaults closed. Both withdrawal outputs are confirmed. Restart CoinFlip to open the replacement.' :
+        'Both vaults closed. Check the withdrawal to confirm both outputs in your wallet.',
+      expired: 'The unsent order expired. Clear it to review a new withdrawal.',
+      unavailable: retirement?.reason || 'The retirement status is unavailable. Refresh before continuing.',
+    }
+    set('retirement-status', messages[status] || 'Review the current vault equity and share ownership.')
+    const id = retirement?.txid || retirement?.orderTxid
+    byId('retirement-tx').hidden = !id
+    set('retirement-tx', id)
+    for (const [control, visible] of [
+      ['review-retirement', !status || status === 'ready' || status === 'unavailable'],
+      ['resume-retirement', ['funding', 'pending', 'refunded'].includes(status) || (status === 'retired' && !retirement.recorded)],
+      ['refund-retirement', status === 'refundable'],
+      ['discard-retirement', status === 'expired'],
+    ]) {
+      const button = byId(control)
+      button.hidden = !visible
+      button.disabled = busy || refreshing
+    }
+  }
+
   function updateButtons() {
     renderQuicknet()
+    renderRetirement()
     byId('resume-button').disabled = refreshing || busy || !selectedCheck()
     byId('refresh').disabled = refreshing
     set('refresh', refreshing ? 'Refreshing…' : 'Refresh status')
@@ -732,6 +790,9 @@
       ])
       state = nextState.status === 'fulfilled' ? nextState.value : undefined
       wallet = nextWallet.status === 'fulfilled' ? nextWallet.value : undefined
+      if (retirement && lane === 'paired' && wallet?.network === 'mutinynet') {
+        retirement = await request(retirementPath).catch(error => ({ status: 'unavailable', reason: error.message }))
+      }
       for (const result of [nextState, nextWallet]) {
         if (result.status === 'rejected') throw result.reason
       }
@@ -858,6 +919,41 @@
         notice('Copy is unavailable. Select the address to copy it.', true)
       }
     })
+  }
+  byId('review-retirement').addEventListener('click', async () => {
+    if (busy || refreshing) return
+    busy = true
+    updateButtons()
+    try {
+      retirement = await request(retirementPath)
+      if (retirement.status !== 'ready') return
+      reviewedRetirement = retirement.revision
+      set('retirement-review', sats(retirement.equity) + ' of combined equity will return to ' + retirement.address +
+        '. The wallet owns all ' + BigInt(retirement.supply).toLocaleString() + ' share units. Both vaults are idle. This closes both vaults and returns the output reserves.')
+      byId('retirement-confirm').returnValue = 'cancel'
+      byId('retirement-confirm').showModal()
+    } catch (error) {
+      notice(error.message, true)
+    } finally {
+      busy = false
+      renderRetirement()
+    }
+  })
+  function runRetirement(operation, revision) {
+    if (!revision) return
+    void action(async () => {
+      retirement = await request(retirementPath, { action: operation, revision })
+      return ''
+    })
+  }
+  byId('retirement-confirm').addEventListener('close', event => {
+    const revision = reviewedRetirement
+    reviewedRetirement = undefined
+    if (event.currentTarget.returnValue === 'approve') runRetirement('retire', revision)
+    event.currentTarget.returnValue = ''
+  })
+  for (const operation of ['resume', 'refund', 'discard']) {
+    byId(operation + '-retirement').addEventListener('click', () => runRetirement(operation, retirement?.revision))
   }
   byId('plan').addEventListener('submit', event => {
     event.preventDefault()

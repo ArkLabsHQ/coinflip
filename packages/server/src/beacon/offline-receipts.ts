@@ -1,4 +1,5 @@
 import { arkade, asset, RestOperatorProvider } from '@arkade-os/sdk'
+import { pairedDescriptors } from 'arkade-coinflip/dist/pool-protocol.js'
 import { beaconChainHash, verifyBeaconProofRecord } from './proof.js'
 import { validateBeaconVaultPolicy, type PoolGameDescriptor } from 'arkade-coinflip'
 import { verifyTableReceipt, type FlipReceipt } from 'arkade-coinflip/beacon-receipt'
@@ -66,6 +67,15 @@ export class OfflineReceipts {
       FROM beacon_receipts r JOIN arcade_bootstrap b ON b.id = 1 AND b.status = 'ready' WHERE r.order_txid = ?`, [orderTxid])
     if (!row) return
     const receiptVault = publicVault(row.descriptor)
+    return { status: 'settled', receipt: savedReceipt(row, orderTxid, receiptVault), receiptVault }
+  }
+
+  async savedPair(primary: SQLExecutor, peer: SQLExecutor, orderTxid: string) {
+    const main = await this.saved(primary, orderTxid)
+    if (main) return main
+    const row = await peer.get<RecordRow>('SELECT receipt_json AS receipt, txid, round, slot FROM beacon_receipts WHERE order_txid = ?', [orderTxid])
+    if (!row) return
+    const receiptVault = pairedDescriptors(await this.descriptor(primary))[1]
     return { status: 'settled', receipt: savedReceipt(row, orderTxid, receiptVault), receiptVault }
   }
 

@@ -6,6 +6,7 @@ import { randomUUID } from 'node:crypto'
 import { archivedPool, openPeerJournals, openPrimaryDb, PrimaryDatabaseMissing, type PoolStorage, isLaneId, listLaneIds, openLaneDb, type SQLExecutor } from './db.js'
 import { openWallet, operatorUrl } from './wallet.js'
 import { createQuicknetRoutes, restoreCheckHold } from './admin/quicknet.js'
+import { confirmedRetirement, createRetirementRoutes, restoreRetirementHold, retirementGate } from './admin/retire.js'
 import { adminAccess } from './admin/access.js'
 import { createAdminRoutes, dashboard } from './admin/routes.js'
 import { SQLitePoolRepository } from './pool/repository.js'
@@ -57,7 +58,7 @@ async function restoreProofHistory(repo: SQLitePoolRepository, receipts: SQLiteB
 }
 
 async function openPool(db: SQLExecutor, close: () => void, id: string, proofs: OperatorProofGate, lifetime: AbortSignal,
-  directOnly: boolean) {
+  directOnly: boolean, walletDb: SQLExecutor = db) {
   const repo = new SQLitePoolRepository(db)
   const receipts = new SQLiteBeaconReceipts(db)
   const stopHistory = await restoreProofHistory(repo, receipts, id, proofs, lifetime)
@@ -65,7 +66,7 @@ async function openPool(db: SQLExecutor, close: () => void, id: string, proofs: 
   let stopPeerHistory: (() => void) | undefined
   let wallet: Awaited<ReturnType<typeof openWallet>> | undefined
   try {
-    wallet = await openWallet(db, lifetime)
+    wallet = await openWallet(walletDb, lifetime)
     lifetime.throwIfAborted()
     const adapter = makePoolAdapter(wallet)
     const pool = new PoolService(repo, adapter, proofs)
@@ -78,7 +79,7 @@ async function openPool(db: SQLExecutor, close: () => void, id: string, proofs: 
     const beacon = new BeaconService(wallet, repo, adapter, receipts, canStart => pool.maintain(canStart), executor, proofs, directOnly)
     let peer: { pool: PoolService; beacon: BeaconService } | undefined
     if (id === 'paired') {
-      journals = openPeerJournals()
+      journals = openPeerJournals(walletDb === db ? 'peer' : 'replacement-peer')
       const peerRepo = new SQLitePoolRepository(journals.executor, repo)
       const history = new SQLiteBeaconReceipts(journals.executor)
       stopPeerHistory = await restoreProofHistory(peerRepo, history, 'paired:2', proofs, lifetime)
@@ -87,7 +88,12 @@ async function openPool(db: SQLExecutor, close: () => void, id: string, proofs: 
       peer = { pool: secondary, beacon: new BeaconService(wallet, peerRepo, adapter, history,
         canStart => secondary.maintain(canStart), executor, proofs, true) }
     }
-    return { wallet, pool, beacon, peer, adminWork: new AdminWork(),
+    const fence = async (freeze: boolean) => {
+      const gate = freeze ? () => retirementGate(db) : undefined
+      await Promise.all([beacon.setRetirement(gate), peer?.beacon.setRetirement(gate)])
+    }
+    if (id === 'paired' && walletDb === db && directOnly && await restoreRetirementHold(wallet, db)) await fence(true)
+    return { wallet, pool, beacon, peer, fence, adminWork: new AdminWork(),
       start() { beacon.start(); peer?.beacon.start() },
       close() { stopPeerHistory?.(); journals?.close(); stopHistory(); close() } }
   } catch (error) {
@@ -247,16 +253,49 @@ export async function bootstrap() {
         startupError = undefined
         opening.set(id, storage)
         allowNew = false
-        const lane = await openPool(storage.executor, storage.close, id, proofs, lifetime.signal, directOnly)
+        // A verified full redemption ends the original pair. Keep the wallet
+        // and both receipt journals intact. Never start the old keepers again.
+        const paired = directOnly && id === 'paired'
+        const replace = paired && await confirmedRetirement(storage.executor)
+        const extra: PoolStorage[] = []
+        const close = () => { for (const handle of extra) handle.close(); storage.close() }
+        let lane: Lane
+        let db = storage.executor
+        let oldPeer: SQLExecutor | undefined
+        try {
+          if (replace) {
+            const archive = openPeerJournals()
+            extra.push(archive)
+            oldPeer = archive.executor
+            const replacement = openPeerJournals('replacement')
+            extra.push(replacement)
+            db = replacement.executor
+          }
+          lane = await openPool(db, close, id, proofs, lifetime.signal, directOnly, storage.executor)
+        } catch (error) {
+          for (const handle of extra) handle.close()
+          throw error
+        }
         opening.delete(id)
         if (lifetime.signal.aborted) {
           await dispose(lane)
           return
         }
         if (!primary) web.get('/api/network', (_req, res) => { res.json(network(lane)) })
+        if (oldPeer) {
+          const peer = oldPeer
+          web.get('/api/beacon/receipts/:orderTxid', async (req, res, next) => {
+            const txid = req.params.orderTxid.toLowerCase()
+            if (!/^[a-f0-9]{64}$/.test(txid)) return next()
+            const saved = await history.savedPair(storage.executor, peer, txid).catch(() => undefined)
+            if (!saved) return next()
+            res.set('Cache-Control', 'no-store').json(saved)
+          })
+        }
         web.use(createBeaconRoutes(lane.beacon, lane.peer?.beacon))
         ops.use(createAdminRoutes(lane.wallet, lane.adminWork))
-        ops.use(createQuicknetRoutes(lane.wallet, storage.executor, lane.adminWork, lane.beacon))
+        ops.use(createQuicknetRoutes(lane.wallet, db, lane.adminWork, lane.beacon))
+        if (paired && !replace) ops.use(createRetirementRoutes(lane.wallet, db, lane.beacon, lane.adminWork, lane.fence))
         ops.use(createBeaconAdminRoutes(lane.pool, lane.beacon, lane.adminWork, directOnly, lane.peer?.beacon))
         running.set(id, lane)
         if (started) lane.start()

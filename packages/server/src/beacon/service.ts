@@ -1,4 +1,5 @@
 import { traceKeeperSubmit } from './submit-trace.js'
+import type { PairedFillGate } from 'arkade-coinflip/dist/beacon-vault.js'
 import { operatorUrl } from '../wallet.js'
 import { relayDirectWager } from 'arkade-coinflip/dist/direct-relay.js'
 import { createPoolGameVault } from 'arkade-coinflip/dist/pool-game-vault.js'
@@ -264,7 +265,7 @@ export class BeaconService {
         snapshot = await this.reader.read(descriptor)
       }
       if (snapshot) {
-        const admissionPause = await this.admissionPause(descriptor)
+        const admissionPause = this.retirementGate ? 'recovery-only' : await this.admissionPause(descriptor)
         // A new observation, including an unclassified error, supersedes any saved issue.
         const saved = this.lastAttempt ? undefined : await this.settlementAttempts(snapshot)
         // A stored refusal never replaces the live attempt, changes a hold
@@ -292,7 +293,7 @@ export class BeaconService {
     } catch (error) {
       this.logError(error)
     }
-    const admissionPause = await this.admissionPause(descriptor)
+    const admissionPause = this.retirementGate ? 'recovery-only' : await this.admissionPause(descriptor)
     return { status: 'unavailable', descriptor, snapshot: null, recent, admissionPause, ...this.admissionEvidence(descriptor),
       keeperTimings: this.keeperTimings.length ? this.keeperTimings : undefined,
       error: 'The current vault state is unavailable' }
@@ -483,25 +484,34 @@ export class BeaconService {
 
   private readonly directWork = new Set<Promise<string>>()
   private directHead?: { txid: string; until: number }
+  private retirementGate?: () => Promise<PairedFillGate>
+
+  async setRetirement(gate?: () => Promise<PairedFillGate>) {
+    this.retirementGate = gate
+    this.view = undefined
+    if (gate) await Promise.allSettled([this.pendingTick, ...this.directWork])
+    this.view = undefined
+    this.wakeKeeper?.()
+  }
 
   async canRouteDirect(head: string): Promise<boolean> {
-    return !this.stopped && !this.closed && this.directWork.size < 8 &&
+    return !this.retirementGate && !this.stopped && !this.closed && this.directWork.size < 8 &&
       !(this.directHead?.txid === head && this.directHead.until > Date.now()) &&
       !await this.pool.activeRenewal()
   }
 
   async directAdmission(request: unknown, sending: () => void): Promise<string> {
     const descriptor = await this.descriptor()
-    if (!descriptor?.beacon.directAdmission || this.stopped || this.closed || this.directWork.size >= 8 ||
+    if (!descriptor?.beacon.directAdmission || this.retirementGate || this.stopped || this.closed || this.directWork.size >= 8 ||
         await this.admissionPause(descriptor) || await this.pool.activeRenewal()) throw new Error('Pool unavailable')
     const client = await this.connect('guest')
-    if (this.directWork.size >= 8 || this.stopped) throw new Error('Pool busy')
+    if (this.retirementGate || this.directWork.size >= 8 || this.stopped) throw new Error('Pool busy')
     let head: BeaconService['directHead']
     const work = relayDirectWager(this.wallet, client, descriptor, request, () => {
       // Only a fully validated, signed spend competes for the head. No wait
       // for a player, and no global lock on settlement, renewals or LP exits.
       const { headTxid } = request as { headTxid: string }
-      if (this.stopped || this.admissionHold?.held ||
+      if (this.retirementGate || this.stopped || this.admissionHold?.held ||
           (this.directHead?.txid === headTxid && Date.now() < this.directHead.until)) {
         throw new Error('Pool already advancing')
       }
@@ -598,6 +608,7 @@ export class BeaconService {
       const client = await this.connect()
       if (this.retries.spends.draining) return false
       const result = await executeBeaconStep(client, descriptor, {
+        allowPairedFill: this.retirementGate ? await this.retirementGate() : undefined,
         ...(descriptor.beacon.fastSettlement === 1 && {
           settlementWallet: this.wallet,
           onFastSettlement: (txid: string, submitMs: number) => {

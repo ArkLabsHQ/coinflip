@@ -13,6 +13,9 @@ try {
   const northCalls = []
   const directCalls = []
   const pairedCalls = []
+  const retirementCalls = []
+  let pairedActive = false
+  const retirement = { status: 'ready', supply: '20000000000', equity: '20010', address: 'operator-direct-address', revision: 'ab'.repeat(32) }
   const setupCalls = []
   const resumeCalls = []
   const quicknetCalls = []
@@ -42,7 +45,20 @@ try {
     if (request.method() === 'GET' && request.url() === origin + '/lanes/paired/api/wallet') {
       return route.fulfill({ json: { ...directWallet, balance: { ...directWallet.balance, available: 200990 } } })
     }
-    if (request.method() === 'GET' && request.url() === origin + '/lanes/paired/api/admin/beacon') return route.fulfill({ json: { status: 'unconfigured' } })
+    if (request.method() === 'GET' && request.url() === origin + '/lanes/paired/api/admin/beacon') {
+      return route.fulfill({ json: pairedActive ? {
+        status: 'ready', descriptor: { name: 'Direct', beacon: { pairedDirect: 1, drand: 'evmnet' } },
+        snapshot: { phase: 'idle', navSats: '10000', supply: retirement.supply },
+        peer: { status: 'ready', snapshot: { phase: 'idle', navSats: '10010', supply: retirement.supply } },
+      } : { status: 'unconfigured' } })
+    }
+    if (request.url() === origin + '/lanes/paired/api/admin/beacon/retirement') {
+      if (request.method() === 'POST') {
+        retirementCalls.push(request.postDataJSON())
+        Object.assign(retirement, { status: 'retired', recorded: retirementCalls.length > 1, txid: 'bc'.repeat(32) })
+      }
+      return route.fulfill({ json: retirement })
+    }
     if (request.method() === 'GET' && request.url() === origin + '/lanes/paired/api/admin/quicknet?drand=evmnet') return route.fulfill({ json: directCheck })
     if (request.method() === 'POST' && request.url() === origin + '/lanes/paired/api/admin/beacon/bootstrap') {
       pairedCalls.push(request.postDataJSON())
@@ -558,6 +574,16 @@ try {
     beacon: { depositFeeBps: 50, withdrawalFeeBps: 75, games: 2, admissionProof: 1, atomicLiquidity: 1,
       drand: 'evmnet', directAdmission: 1, pairedDirect: 1, fastSettlement: 1 },
   }])
+  pairedActive = true
+  await page.reload()
+  await page.getByRole('button', { name: 'Review retirement' }).click()
+  await page.getByRole('dialog', { name: 'Confirm full withdrawal' }).waitFor()
+  assert.match(await page.locator('#retirement-review').innerText(), /20,010 sats.*operator-direct-address.*20,000,000,000/)
+  assert.deepEqual(retirementCalls, [])
+  await page.getByRole('button', { name: 'Withdraw and retire' }).click()
+  await page.getByRole('button', { name: 'Check saved withdrawal' }).click()
+  await page.getByText('Both withdrawal outputs are confirmed.', { exact: false }).waitFor()
+  assert.deepEqual(retirementCalls, ['retire', 'resume'].map(action => ({ action, revision: retirement.revision })))
   await primaryLink.click()
   await page.waitForURL(origin + '/')
   await page.getByText(wallet.address, { exact: true }).waitFor()

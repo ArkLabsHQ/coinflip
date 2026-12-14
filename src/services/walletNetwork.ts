@@ -1,5 +1,6 @@
 import { apiRoot, arcadeApi, archivedPool } from './arcadeLane'
 import { MUTINYNET_OPERATOR, MUTINYNET_SITE } from '@/services/mutinynet'
+import { guestRequest, PublicReadRateLimit } from './guestRequest'
 
 export interface WalletNetwork {
   network: string
@@ -40,12 +41,17 @@ function storageKey(publicKey: string, operatorUrl: string): string {
   return 'coinflip.verified-network.v1:' + encodeURIComponent(JSON.stringify([publicKey, endpoint(operatorUrl)]))
 }
 
+function checkStatus(response: Response, message: string) {
+  if (response.ok) return
+  const retry = response.headers.get('Retry-After')
+  if (response.status === 429 || (response.status === 503 && retry)) throw new PublicReadRateLimit(retry)
+  throw new Error(message)
+}
+
 export async function getWalletNetwork(publicKey: string, operatorUrl: string): Promise<WalletNetwork> {
   try {
-    const response = await fetch((archivedPool ? apiRoot : arcadeApi) + '/api/network', {
-      signal: AbortSignal.timeout(8000), cache: 'no-store',
-    })
-    if (!response.ok) throw new Error('Arcade network configuration is unavailable')
+    const response = await guestRequest((archivedPool ? apiRoot : arcadeApi) + '/api/network')
+    checkStatus(response, 'Arcade network configuration is unavailable')
     return parseNetwork(await response.json(), true)
   } catch (failure) {
     if (!publicKey) throw failure
@@ -55,9 +61,15 @@ export async function getWalletNetwork(publicKey: string, operatorUrl: string): 
     if (cached.length > 10_000) throw new Error('Saved wallet connection exceeds its size limit')
     const saved = parseNetwork(JSON.parse(cached))
     if (saved.operatorUrl !== expected) throw new Error('Saved connection does not match the wallet operator')
-    const response = await fetch(saved.operatorUrl + '/v1/info', { signal: AbortSignal.timeout(12000) })
-    if (!response.ok) throw new Error('The saved wallet operator is unavailable')
-    if ((await response.json()).network !== saved.network) throw new Error('The saved wallet operator reports a different network')
+    try {
+      const response = await fetch(saved.operatorUrl + '/v1/info', { signal: AbortSignal.timeout(12000) })
+      checkStatus(response, 'The saved wallet operator is unavailable')
+      if ((await response.json()).network !== saved.network) throw new Error('The saved wallet operator reports a different network')
+    } catch (error) {
+      if (failure instanceof PublicReadRateLimit &&
+          (!(error instanceof PublicReadRateLimit) || error.retryAt < failure.retryAt)) throw failure
+      throw error
+    }
     return saved
   }
 }

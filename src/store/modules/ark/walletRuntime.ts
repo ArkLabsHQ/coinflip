@@ -9,6 +9,7 @@ import { isSyncConfirmed, type SyncSnapshot } from './balanceReady'
 import { withTimeout, TIMEOUTS } from '@/utils/withTimeout'
 import type { ArkServerInfo, ArkState } from './arkTypes'
 import { getWalletNetwork, rememberWalletNetwork } from '@/services/walletNetwork'
+import { readRateLimit } from '@/services/guestRequest'
 
 type ArkCtx = ActionContext<ArkState, RootState>
 
@@ -239,7 +240,9 @@ async function connectWallet(ctx: ArkCtx) {
     commit('SET_ARK_ADDRESS', null)
     commit('SET_BOARDING_ADDRESS', null)
     reconnectAttempts = Math.min(reconnectAttempts + 1, 6)
-    const delay = Math.min(2000 * 2 ** (reconnectAttempts - 1), 30000)
+    const backoff = Math.min(2000 * 2 ** (reconnectAttempts - 1), 30000)
+    const retryAt = readRateLimit(error)?.retryAt ?? 0
+    const delay = Math.min(2_147_483_647, Math.max(backoff, retryAt - Date.now()))
     reconnectTimer = setTimeout(() => { void dispatch('checkConnection') }, delay)
     return null
   } finally {

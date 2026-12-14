@@ -42,7 +42,7 @@ export function guestRequest(url: string, signal?: AbortSignal): Promise<Respons
   return initial.result.then(response => {
     signal?.throwIfAborted()
     // Let the caller honor Retry-After instead of immediately repeating a rate-limited prefetch.
-    if (response?.ok || response?.status === 429) return response
+    if (response?.ok || response?.status === 429 || (response?.status === 503 && response.headers.has('Retry-After'))) return response
     if (performance.now() < initial.expires) return fresh()
     throw new Error('Public data is unavailable. Try again shortly.')
   })

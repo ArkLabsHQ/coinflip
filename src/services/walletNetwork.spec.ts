@@ -7,9 +7,33 @@ const connection = {
 }
 const fetcher = vi.fn()
 beforeEach(() => { vi.resetAllMocks(); localStorage.clear(); vi.stubGlobal('fetch', fetcher) })
-afterEach(() => { vi.unstubAllGlobals(); vi.restoreAllMocks() })
+afterEach(() => { delete window.coinflipInitial; vi.unstubAllGlobals(); vi.restoreAllMocks() })
 
 describe('wallet network configuration', () => {
+  it('uses the early configuration once, then checks the server on reconnect', async () => {
+    window.coinflipInitial = new Map([['/api/network', {
+      expires: performance.now() + 3000, result: Promise.resolve(Response.json(connection)),
+    }]])
+    expect(await getWalletNetwork('wallet-a', connection.operatorUrl)).toEqual(connection)
+    expect(fetcher).not.toHaveBeenCalled()
+    fetcher.mockResolvedValueOnce(Response.json(connection))
+    expect(await getWalletNetwork('wallet-a', connection.operatorUrl)).toEqual(connection)
+    expect(fetcher).toHaveBeenCalledOnce()
+  })
+
+  it.each([429, 503])('honors the longer retry delay when both endpoints fail (%i)', async status => {
+    const now = Date.now()
+    vi.spyOn(Date, 'now').mockReturnValue(now)
+    expect(rememberWalletNetwork('wallet-a', connection)).toBe(true)
+    window.coinflipInitial = new Map([['/api/network', {
+      expires: performance.now() + 3000,
+      result: Promise.resolve(new Response(null, { status, headers: { 'Retry-After': '12' } })),
+    }]])
+    fetcher.mockResolvedValueOnce(new Response(null, { status: 429, headers: { 'Retry-After': '3' } }))
+    await expect(getWalletNetwork('wallet-a', connection.operatorUrl)).rejects.toMatchObject({ retryAt: now + 12_000 })
+    expect(fetcher).toHaveBeenCalledExactlyOnceWith(connection.operatorUrl + '/v1/info', expect.anything())
+  })
+
   it('uses the published operator, even if a different one was used previously', async () => {
     fetcher.mockResolvedValueOnce(Response.json(connection))
     expect(await getWalletNetwork('wallet-a', 'http://old.test')).toEqual(connection)

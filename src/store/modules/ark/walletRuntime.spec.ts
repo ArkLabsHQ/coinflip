@@ -68,6 +68,16 @@ function startupContext() {
 }
 
 describe('Arcade wallet connection', () => {
+  it('waits for the server retry delay before reconnecting', async () => {
+    const ctx = startupContext()
+    mocks.create.mockRejectedValueOnce(Object.assign(new Error('Busy'), { status: 429, retryAfterMs: 9000 }))
+    expect(await checkConnection(ctx)).toBeNull()
+    await vi.advanceTimersByTimeAsync(8999)
+    expect(ctx.dispatch).not.toHaveBeenCalled()
+    await vi.advanceTimersByTimeAsync(1)
+    expect(ctx.dispatch).toHaveBeenCalledExactlyOnceWith('checkConnection')
+  })
+
   it('distinguishes unchanged reads, same-total balance moves and actual events', async () => {
     const ctx = startupContext()
     const first = { boarding: { confirmed: 0 }, settled: 0, preconfirmed: 500, assets: [{ amount: 1n }] }

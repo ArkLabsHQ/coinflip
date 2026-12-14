@@ -8,20 +8,23 @@
 
   const requests = new Map()
   const expires = performance.now() + 3000
-  const start = suffix => {
-    const url = decodeURIComponent(api) + lane + '/api/beacon' + suffix
+  const apiRoot = decodeURIComponent(api).replace(/\/$/, '')
+  const current = location.hostname !== site || !lane || lane === '/lanes/' + defaultPool
+  const start = url => {
     const signal = AbortSignal.timeout(8000)
     const result = fetch(url, { cache: 'no-store', signal }).catch(() => undefined)
     requests.set(url, { expires, result })
   }
   window.coinflipInitial = requests
-  start('')
-  if (pool && (location.hostname !== site || !lane || lane === '/lanes/' + defaultPool)) start('/activity')
+  const beacon = apiRoot + lane + '/api/beacon'
+  start(beacon)
+  if (pool && current) start(beacon + '/activity')
   const receipt = /^#receipt\/([a-f0-9]{64})$/i.exec(location.hash)
   setTimeout(() => { delete window.coinflipInitial }, 3000)
-  if (!pool && receipt) {
-    try {
-      if (!localStorage.getItem('wallet_pubkey')) start('/receipts/' + receipt[1].toLowerCase())
-    } catch { /* Leave the lookup to the app when storage is disabled. */ }
-  }
+  try {
+    // Start the returning wallet's public config before its module downloads.
+    // Archived lanes always use the active deployment's network.
+    if (localStorage.getItem('wallet_pubkey')) start(apiRoot + (current ? lane : '') + '/api/network')
+    else if (!pool && receipt) start(beacon + '/receipts/' + receipt[1].toLowerCase())
+  } catch { /* Leave the lookup to the app when storage is disabled. */ }
 })()

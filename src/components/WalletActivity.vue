@@ -48,7 +48,7 @@
 <script setup lang="ts">
 import { computed, ref, shallowRef, watch } from 'vue'
 import type { Activity, Wallet } from '@arkade-os/sdk'
-import type { WalletActivityDetails } from '@/services/walletActivity'
+import type { activityPages, WalletActivityDetails } from '@/services/walletActivity'
 import { walletActivityRows } from '@/services/walletActivityRows'
 import { withTimeout } from '@/utils/withTimeout'
 import { explorerTxUrl } from '@/utils/explorerUrl'
@@ -88,6 +88,8 @@ watch([() => props.wallet, () => props.status, () => props.history.length], ([wa
   cleanup(cancelHistoryRetry)
 }, { immediate: true })
 
+let readPage: ReturnType<typeof activityPages> | undefined
+watch([() => props.wallet, () => props.history], () => { readPage = undefined }, { flush: 'sync' })
 watch(() => props.wallet, () => { limit.value = pageSize; details.value = new Map() }, { flush: 'sync' })
 watch([() => props.wallet, visible], async ([wallet, history], _, cleanup) => {
   const request = new AbortController()
@@ -96,9 +98,10 @@ watch([() => props.wallet, visible], async ([wallet, history], _, cleanup) => {
   failed.value = false
   if (!wallet || !history.length) return
   try {
-    const { readWalletActivity } = await import('@/services/walletActivity')
+    const { activityPages } = await import('@/services/walletActivity')
     request.signal.throwIfAborted()
-    const result = await withTimeout(readWalletActivity(wallet, history, request.signal), 30_000, 'Check wallet activity')
+    readPage ??= activityPages(wallet, props.history)
+    const result = await withTimeout(readPage(history.length, request.signal), 30_000, 'Check wallet activity')
     if (!request.signal.aborted) details.value = result
   } catch {
     if (!request.signal.aborted) failed.value = true

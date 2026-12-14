@@ -3,7 +3,7 @@ import { createApp, h, nextTick, ref, shallowRef } from 'vue'
 import type { Activity, Wallet } from '@arkade-os/sdk'
 import WalletActivity from './WalletActivity.vue'
 
-vi.mock('@/services/walletActivity', () => ({ readWalletActivity: async () => new Map() }))
+vi.mock('@/services/walletActivity', () => ({ activityPages: () => async () => new Map() }))
 
 let dispose: (() => void) | undefined
 beforeEach(() => vi.useFakeTimers())

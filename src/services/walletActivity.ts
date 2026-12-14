@@ -34,6 +34,7 @@ type IndexedPool = {
 type WalletTx = { direction: TxType; amount: number }
 type Match = WalletTx & { details: WalletActivityDetails }
 type Matches = Map<string, Match[]>
+type VerifiedGame = { stake: number; detail: WalletActivityDetails; txid: string; payout: number }
 const BEACON_ORDER_PACKET = 44
 const txid = /^[a-f0-9]{64}$/
 
@@ -101,17 +102,39 @@ function addMatch(matches: Matches, id: string, direction: TxType, amount: numbe
   matches.set(id, found)
 }
 
-export async function readWalletActivity(wallet: Wallet, history: readonly Activity[], signal?: AbortSignal):
+// A page can end between a wager and its payout. Reuse the verified receipt,
+// then match both sides against the expanded list, including direction and amount.
+// Refreshes and wallet switches create a new reader. Pending games, refunds and
+// LP transfers always go back through verification.
+export function activityPages(wallet: Wallet, history: readonly Activity[]) {
+  const games = new Map<string, VerifiedGame>()
+  return (limit: number, signal?: AbortSignal) => readWalletActivity(wallet, history.slice(0, limit), signal, games)
+}
+
+export async function readWalletActivity(wallet: Wallet, history: readonly Activity[], signal?: AbortSignal,
+  verified = new Map<string, VerifiedGame>()):
   Promise<ReadonlyMap<string, WalletActivityDetails>> {
   const members = walletTransactions(history)
   const matches: Matches = new Map()
   if (!members.size) return new Map()
   signal?.throwIfAborted()
+  function addPayout({ txid, payout, detail }: VerifiedGame) {
+    if (payout > 0 && detail.game) addMatch(matches, txid, TxType.TxReceived, payout,
+      { ...detail, kind: 'payout', label: games[detail.game].label + ' payout' })
+  }
+  const entries = [...members].filter(([id, txs]) => {
+    const game = verified.get(id)
+    if (!game || !txs.some(tx => tx.direction === TxType.TxSent && tx.amount === game.stake)) return true
+    addMatch(matches, id, TxType.TxSent, game.stake, game.detail)
+    addPayout(game)
+    return false
+  })
+  if (!entries.length) return rowDetails(history, matches)
   const client = await arkade.Arkade.connect({ arkade: wallet.arkProvider, indexer: wallet.indexerProvider, network: wallet.network })
   try {
     const [pools, scripts] = await Promise.all([indexedPools(client, signal), ownedPayoutScripts(wallet)])
     signal?.throwIfAborted()
-    if (!pools.length) return new Map()
+    if (!pools.length) return rowDetails(history, matches)
     const read = createPoolTransactionReader(wallet.indexerProvider)
     const receipt = createBeaconReceiptReader(client, scripts)
     const bootstraps = new Map<IndexedPool, Promise<unknown>>()
@@ -156,8 +179,9 @@ export async function readWalletActivity(wallet: Wallet, history: readonly Activ
           { ...detail, kind: 'refund', label: games[game].label + ' refund' })
         return
       }
-      if (result.payoutSats > 0) addMatch(matches, result.txid, TxType.TxReceived, result.payoutSats,
-        { ...detail, kind: 'payout', label: games[game].label + ' payout' })
+      const settled = { stake: stakeSats, detail, txid: result.txid, payout: result.payoutSats }
+      if (!signal?.aborted) verified.set(source.id, settled)
+      addPayout(settled)
     }
 
     const liquidity = async (pool: IndexedPool, source: Transaction, sent: WalletTx) => {
@@ -244,7 +268,6 @@ export async function readWalletActivity(wallet: Wallet, history: readonly Activ
     const byWager = new Map(uniquePools.map(pool => [pool.wager, pool]))
     const byLiquidity = new Map(uniquePools.flatMap(pool => pool.liquidity ? [[pool.liquidity, pool] as const] : []))
     const byVault = new Map(uniquePools.map(pool => [hex.encode(pool.vault.pkScript), pool]))
-    const entries = [...members]
     for (let i = 0; i < entries.length; i += 24) {
       signal?.throwIfAborted()
       await Promise.allSettled(entries.slice(i, i + 24).map(async ([id, txs]) => {

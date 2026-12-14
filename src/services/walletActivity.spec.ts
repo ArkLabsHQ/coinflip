@@ -4,7 +4,7 @@ import { hex } from '@scure/base'
 import { encodeTicket } from 'arkade-coinflip/beacon-receipt'
 import { variantCode, variantTicketId } from 'arkade-coinflip/beacon-market'
 import { encodeLiquidityOrder, LIQUIDITY_ORDER_PACKET } from 'arkade-coinflip/liquidity-order'
-import { readWalletActivity } from './walletActivity'
+import { activityPages, readWalletActivity } from './walletActivity'
 import { walletActivityRows } from './walletActivityRows'
 
 const mocks = vi.hoisted(() => ({
@@ -83,6 +83,27 @@ afterEach(() => {
 })
 
 describe('wallet activity', () => {
+  it('reuses settled receipts across pages, checks fresh credits and retries pending wagers', async () => {
+    const known = [wager('1', main.wager, owner), wager('2', main.wager, owner)]
+    mocks.source.mockImplementation(async id => known.find(tx => tx.id === id))
+    mocks.receipt.mockImplementation(async (_, id) => id.startsWith('1')
+      ? { txid: '4'.repeat(64), payoutSats: 15840 } : undefined)
+    const rows = [activity('won', '1', -1000), activity('pending', '2', -1000),
+      activity('win', '4', 15840), activity('wrong', '4', 999)]
+    const page = activityPages(wallet, rows)
+    expect((await page(2)).get('won')?.outcome).toBe('won')
+    mocks.source.mockClear()
+    mocks.receipt.mockResolvedValue({ txid: '5'.repeat(64), payoutSats: 0 })
+    const labels = await page(4)
+    expect(mocks.source).not.toHaveBeenCalledWith('1'.repeat(64))
+    expect(mocks.receipt).toHaveBeenCalledTimes(3)
+    expect(labels.get('won')?.outcome).toBe('won')
+    expect(labels.get('pending')?.outcome).toBe('lost')
+    expect(labels.get('win')?.kind).toBe('payout')
+    expect(labels.has('wrong')).toBe(false)
+    expect((await activityPages(wallet, rows)(2)).get('won')?.outcome).toBe('lost')
+  })
+
   it('finds historical wagers across pools, and labels only the corresponding owned payout', async () => {
     const known = [wager('1', main.wager, owner), wager('2', north.wager, owner, 0), wager('3', north.wager, stranger)]
     mocks.source.mockImplementation(async id => known.find(tx => tx.id === id))

@@ -65,6 +65,15 @@ export default defineConfig(({ mode }) => {
     },
     build: {
       target: 'es2022',
+      // Combine only the entry's static dependencies. Dynamically imported
+      // wallet modules must keep their own initialization order.
+      rolldownOptions: {
+        output: {
+          codeSplitting: {
+            groups: [{ name: 'arcade', test: /\/src\/main\.ts$/, includeDependenciesRecursively: true }],
+          },
+        },
+      },
       commonjsOptions: { include: [/node_modules/, /packages[\/]lib[\/]dist/] },
     },
   }

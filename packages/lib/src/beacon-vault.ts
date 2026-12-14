@@ -29,6 +29,7 @@ import { assertVaultFundingAllowed, isRecoveryOnlyVault, POOL_RESERVE_SATS } fro
 import { createOrderSourceReader, PoolSpendConflict } from './pool-transactions'
 import { compareFunding, planMixedBatch, type QueuePoint } from './beacon-scheduling'
 import { betCode, maxBeaconStake, quoteBeaconBet, type Side } from './beacon-games'
+import { ticketVariant, variantCode, variantTicketId, type ArcadeVariant } from './beacon-variant'
 import {
   MAX_BATCH, MIN_STAKE, decodeArcadeTicket, drawFlip, encodeTicket,
   arcadeRandomness, readArcadeRound, verifyArcadeRound, type BeaconReadOptions, type FlipReceipt,
@@ -121,11 +122,13 @@ async function chooseOrders(client: Client, descriptor: PoolGameDescriptor, navS
   return { candidates: [...new Set([...window, ...chosen])], expired }
 }
 
-export async function stageBeaconOrder(wallet: Wallet, client: Client, descriptor: PoolGameDescriptor, stake: number, side: Side | number,
+export async function stageBeaconOrder(wallet: Wallet, client: Client, descriptor: PoolGameDescriptor, stake: number, side: Side | number | ArcadeVariant,
   save: (stage: PoolBootstrapStage) => Promise<void>, validFor = 45, beforeSend?: () => void,
   available?: (point: { txid: string; vout: number }) => boolean): Promise<string> {
   assertVaultFundingAllowed(descriptor, client.network?.name, wallet.network?.name)
-  const code = betCode(side)
+  const code = typeof side === 'object' ? variantCode(side) : betCode(side)
+  const id = crypto.getRandomValues(new Uint8Array(16))
+  const ticketId = typeof side === 'object' ? variantTicketId(id, side) : id
   const contract = createPoolGameVault(client, descriptor)
   const [, position, coins] = await Promise.all([
     verifyPoolBootstrap(contract, descriptor, index(client)),
@@ -145,7 +148,7 @@ export async function stageBeaconOrder(wallet: Wallet, client: Client, descripto
   if (!funding.length) throw new Error('Choose a stake your fresh wallet funds can cover with spendable change')
   const lock = wallet.reserveVtxos(funding.map(({ txid, vout }) => ({ txid, vout })))
   try {
-    const script = hex.decode(funding[0].script), ticket = encodeTicket(script, stake, side, expires, crypto.getRandomValues(new Uint8Array(16)))
+    const script = hex.decode(funding[0].script), ticket = encodeTicket(script, stake, code, expires, ticketId)
     const change = funding.reduce((sum, coin) => sum + coin.value, 0) - stake
     const order = beaconOrderContract(client, descriptor)
     const outputs = [{ script: order.pkScript, amount: BigInt(stake) },
@@ -446,7 +449,7 @@ async function replaySettledBatch(client: Client, descriptor: PoolGameDescriptor
   return verified
 }
 
-export type BeaconAdmission = Pick<FlipReceipt, 'orderTxid' | 'round' | 'slot' | 'stakeSats' | 'code' | 'drand'>
+export type BeaconAdmission = Pick<FlipReceipt, 'orderTxid' | 'round' | 'slot' | 'stakeSats' | 'code' | 'drand'> & { variant?: ArcadeVariant }
 /** Admission identifies the funded order. Only a settled receipt proves an outcome. */
 export type BeaconReceiptProgress = { phase: 'accepted' | 'admitted' | 'verifying'; round: number; drand?: BeaconDrand; admission?: BeaconAdmission; headTxid?: string; ticketHex?: string }
 
@@ -627,7 +630,8 @@ async function indexedReceipt(client: Client, resolve: ReceiptVault, orderTxid: 
     if (decodeArcadeTicket(ticket).stakeSats !== first.value || order.value !== first.value ||
         output.amount !== BigInt(first.value) || !output.script || hex.encode(output.script) !== first.script ||
         first.assets?.length || order.assets?.length) throw new Error('Admission differs from the original order')
-    return { orderTxid, round: batch.round, ...fields, ...chain }
+    const variant = ticketVariant(fields.code, ticket)
+    return { orderTxid, round: batch.round, ...fields, ...chain, ...(variant && { variant }) }
   }
   if (!indexed) {
     // A private or partially projected index may omit signatures. Keep polling

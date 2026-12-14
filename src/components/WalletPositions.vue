@@ -17,11 +17,12 @@
         </div>
         <template v-if="row.state === 'held'">
           <div class="net">
-            <span>Estimated withdrawal</span>
+            <span>Estimated proceeds from pool</span>
             <strong>{{ sats(row.netSats) }}</strong>
           </div>
           <dl>
             <div><dt>Shares held</dt><dd>{{ row.shareUnits === undefined ? '—' : formatShares(row.shareUnits) }}</dd></div>
+            <div v-if="row.heldSats !== undefined"><dt>Sats held with shares</dt><dd>{{ sats(row.heldSats) }}</dd></div>
             <div><dt>Cost of shares held</dt><dd>{{ sats(row.costSats) }}</dd></div>
             <div><dt>Estimated profit / loss</dt>
               <dd class="pnl" :class="{ up: (row.pnlSats ?? 0n) > 0n, down: (row.pnlSats ?? 0n) < 0n }">{{ sats(row.pnlSats, true) }}</dd>
@@ -31,6 +32,7 @@
           <p v-else-if="row.netSats === undefined">Withdrawal value is unavailable until the pool can be priced.</p>
           <p v-else-if="row.pnlSats === undefined">We couldn’t verify the cost of all your shares.</p>
           <p v-else>Profit or loss uses the withdrawal value after pool fees, less what you paid for these shares.</p>
+          <p v-if="row.heldSats" class="held-sats">Redeem each lot in full to release its held sats. These are separate from share value and profit or loss.</p>
         </template>
         <p v-else-if="row.state === 'unavailable' && status !== 'loading'" role="status">Couldn’t check your shares in this pool.</p>
         <p v-else-if="row.state === 'empty' && !positions.every(p => p.state === 'empty')">No shares held</p>
@@ -62,6 +64,7 @@ button, a { color: var(--gold); background: transparent; padding: 0; border: 0; 
 button:disabled { opacity: .6; }
 article { margin-top: 16px; padding: 8px 16px 14px; border-radius: 14px; background: var(--bg-elevated); border: 1px solid var(--border); }
 article p { font-size: .82rem; }
+.held-sats { margin-top: 6px; }
 .net { margin: 10px 0 14px; font-size: .86rem; color: var(--text-muted); }
 .net strong { color: var(--text); font-size: 1.55rem; display: block; overflow-wrap: anywhere; }
 dl { border-top: 1px solid var(--border); margin: 0 0 10px; padding-top: 12px; font-size: .9rem; }

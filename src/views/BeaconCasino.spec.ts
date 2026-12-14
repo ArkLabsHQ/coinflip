@@ -1,7 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createApp, nextTick, shallowReactive } from 'vue'
 import { EVMNET, timeOfRound } from '@arkade-os/spellbook/evmnet-clock'
-import { verifyTableReceipt } from 'arkade-coinflip/beacon-receipt'
+import { encodeTicket, verifyTableReceipt } from 'arkade-coinflip/beacon-receipt'
+import { variantTicketId, type ArcadeVariant } from 'arkade-coinflip/beacon-market'
+import { hex } from '@scure/base'
 import type { CheckedPlays, ReceiptCheck } from '@/services/recentPlays.worker'
 import { createMemoryHistory, createRouter } from 'vue-router'
 import { createStore } from 'vuex'
@@ -492,6 +494,62 @@ describe('Beacon casino', () => {
     await pick?.(table)
     await table.submit(action + ' · 500 sats')
     expect(api.playTable).toHaveBeenCalledExactlyOnceWith(wallet, 500, code, expect.any(Function))
+  })
+
+  it.each([
+    ['Slots', 'Spin reels', 1, 16, 0, '25%', '3.96×', '1,980 sats'],
+    ['Slots', 'Spin reels', 2, 40, 0, '62.5%', '1.584×', '792 sats'],
+    ['Wheel', 'Spin wheel', 1, 16, 2, '25%', '3.96×', '1,980 sats'],
+    ['Wheel', 'Spin wheel', 2, 32, 2, '50%', '1.98×', '990 sats'],
+    ['Lottery', 'Draw a ball', 1, 4, 6, '6.25%', '15.84×', '7,920 sats'],
+    ['Lottery', 'Draw a ball', 2, 8, 6, '12.5%', '7.92×', '3,960 sats'],
+    ['Lottery', 'Draw a ball', 3, 16, 6, '25%', '3.96×', '1,980 sats'],
+    ['Lottery', 'Draw a ball', 4, 32, 6, '50%', '1.98×', '990 sats'],
+  ] as const)('quotes and signs the selected %s variant for %s preset %i', async (game, action, index, wins, start, chance, rate, payout) => {
+    api.readTable.mockResolvedValue(arcade)
+    const table = await mount(BeaconTableView)
+    await table.submit('Live')
+    await table.submit(game)
+    const preset = table.view.querySelectorAll<HTMLButtonElement>('.coverage-options button')[index]
+    preset.click()
+    await nextTick()
+    expect(preset.getAttribute('aria-pressed')).toBe('true')
+    expect(Array.from(table.view.querySelectorAll('.wager-summary dd'), el => el.textContent?.trim())).toEqual([chance, rate, payout])
+    await table.submit(action + ' · 500 sats')
+    expect(api.playTable).toHaveBeenCalledExactlyOnceWith(wallet, 500, { game: game.toLowerCase(), wins, start }, expect.any(Function))
+  })
+
+  it('restores a wrapped Wheel selection from the signed receipt after playing identical odds in Practice', async () => {
+    api.readTable.mockResolvedValue(arcade)
+    const draw = Promise.withResolvers<unknown>()
+    const layout: ArcadeVariant = { game: 'wheel', wins: 16, start: 7 }
+    const script = hex.decode('5120' + verifiedDraw.ticketHex.slice(0, 64))
+    const ticketHex = hex.encode(encodeTicket(script, 500, 80, 1797074751, variantTicketId(new Uint8Array(16), layout)))
+    api.playTable.mockImplementation((_wallet, _stake, _code, report) => {
+      report('Confirming ticket…')
+      return draw.promise
+    })
+    const table = await mount(BeaconTableView)
+    await table.submit('Live')
+    await table.submit('Wheel')
+    await table.submit('8')
+    table.view.querySelectorAll<HTMLButtonElement>('.coverage-options button')[1].click()
+    await table.submit('Spin wheel · 500 sats')
+    await table.submit('Practice')
+    await table.submit('Slots')
+    table.view.querySelectorAll<HTMLButtonElement>('.coverage-options button')[1].click()
+    await table.submit('Spin reels')
+    expect(table.view.querySelector('.casino-result')?.textContent).toContain('No match on the first two reels')
+    draw.resolve({ ...verifiedDraw, code: 80, roll: 9, stakeSats: 500, payoutSats: 1980, ticketHex })
+    await vi.waitFor(() => expect(table.view.querySelector('.live-ticket')?.textContent).toContain('Pocket 1'))
+    await table.submit('View result')
+    expect(table.view.querySelector('h1')?.textContent).toBe('Lucky Wheel')
+    expect(table.view.querySelector('.casino-result')?.textContent).toContain('Pocket 1')
+    expect(table.view.querySelector('.pockets button[aria-pressed=true]')?.textContent).toBe('8')
+    expect(table.view.querySelectorAll('.pockets .covered')).toHaveLength(2)
+    await table.submit('1')
+    expect(table.view.querySelector('.casino-result')?.textContent).not.toContain('Won')
+    expect(api.playTable).toHaveBeenCalledOnce()
   })
 
   it('updates the displayed odds, payout and stake cap with the Dice slider', async () => {

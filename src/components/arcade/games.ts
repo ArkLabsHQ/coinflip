@@ -1,4 +1,4 @@
-import { gameForBet, type ArcadeGame, type FlipReceipt } from 'arkade-coinflip/beacon-market'
+import { gameForBet, ticketVariant, variantRoll, type ArcadeGame, type ArcadeVariant, type FlipReceipt } from 'arkade-coinflip/beacon-market'
 
 export const games = {
   slots: { label: 'Slots', title: 'Triple Spin', action: 'Spin reels', drawing: 'Spinning…', color: '#ff8eaf' },
@@ -12,9 +12,20 @@ export const games = {
 export const menu = Object.keys(games) as ArcadeGame[]
 export const formatRate = (rate: number) => rate.toLocaleString(undefined, { maximumFractionDigits: 4 }) + '×'
 export const formatChance = (count: number) => (count * 100 / 64).toLocaleString(undefined, { maximumFractionDigits: 4 }) + '%'
-export const iconOf = (item: FlipReceipt) => gameForBet(item.code)
+export const iconOf = (item: Pick<FlipReceipt, 'code' | 'ticketHex'>) =>
+  ticketVariant(item.code, item.ticketHex)?.game ?? gameForBet(item.code)
 
-export function wagerLabel(code: number) {
+/** Human-readable numbered ranges for selections whose winning outcomes wrap. */
+function selectionRange(start: number, count: number, total: number) {
+  const range = (first: number, last: number) => first === last ? String(first) : first + '–' + last
+  const end = start + count
+  return end <= total ? range(start + 1, end) : range(start + 1, total) + ' and ' + range(1, end - total)
+}
+
+export function wagerLabel(code: number, variant?: ArcadeVariant) {
+  if (variant?.game === 'slots') return variant.wins === 16 ? 'First two reels match' : 'Any pair or three of a kind'
+  if (variant?.game === 'wheel') return 'Pockets ' + selectionRange(variant.start, variant.wins / 8, 8)
+  if (variant?.game === 'lottery') return 'Balls ' + selectionRange(variant.start, variant.wins, 64)
   switch (gameForBet(code)) {
     case 'coin': return code ? 'Tails' : 'Heads'
     case 'slots': return 'Three matching symbols'
@@ -25,7 +36,14 @@ export function wagerLabel(code: number) {
   }
 }
 
-export function outcomeLabel(code: number, roll: number) {
+export function outcomeLabel(code: number, roll: number, variant?: ArcadeVariant) {
+  if (variant?.game === 'slots') {
+    if (variant.wins === 16) return roll < variant.wins ? 'First two reels matched' : 'No match on the first two reels'
+    if (roll >= variant.wins) return 'No match'
+    return variantRoll(variant, roll) % 21 === 0 ? 'Three of a kind' : 'Pair matched'
+  }
+  if (variant?.game === 'wheel') return 'Pocket ' + (variantRoll(variant, roll) % 8 + 1)
+  if (variant?.game === 'lottery') return 'Ball ' + (variantRoll(variant, roll) + 1)
   switch (gameForBet(code)) {
     case 'coin': return roll % 2 ? 'Tails' : 'Heads'
     case 'slots': return roll % 21 === 0 ? 'Three of a kind' : 'No match'

@@ -2,7 +2,7 @@ import { arkade, Extension, TxType, type Activity, type ArkTransaction, type Tra
 import { hex } from '@scure/base'
 import { createBeaconReceiptReader, beaconOrderContract, followBeaconRenewals } from 'arkade-coinflip/beacon-vault'
 import { decodeArcadeTicket } from 'arkade-coinflip/beacon-receipt'
-import { gameForBet, type ArcadeGame } from 'arkade-coinflip/beacon-market'
+import { gameForBet, ticketVariant, type ArcadeGame } from 'arkade-coinflip/beacon-market'
 import { liquidityOrderContract, recoverLiquidityOutcome } from 'arkade-coinflip/liquidity-input'
 import { decodeLiquidityOrder, LIQUIDITY_ORDER_PACKET } from 'arkade-coinflip/liquidity-order'
 import { readPoolActivity } from 'arkade-coinflip/dist/pool-activity.js'
@@ -130,7 +130,7 @@ export async function readWalletActivity(wallet: Wallet, history: readonly Activ
       const { script, code, stakeSats } = decodeArcadeTicket(bytes)
       if (sent.amount !== stakeSats || source.getOutput(0).amount !== BigInt(stakeSats) || !scripts.has(hex.encode(script))) return
       await verify(pool)
-      const game = gameForBet(code)
+      const game = ticketVariant(code, bytes)?.game ?? gameForBet(code)
       const detail: WalletActivityDetails = { kind: 'wager', label: games[game].label + ' wager', poolId: pool.id, game, outcome: 'pending' }
       addMatch(matches, source.id, TxType.TxSent, stakeSats, detail)
       const result = await receipt(pool.descriptor, source.id)
@@ -181,6 +181,13 @@ export async function readWalletActivity(wallet: Wallet, history: readonly Activ
       if (!snapshot || !member.script || !scripts.has(hex.encode(member.script))) return
       const asset = Extension.fromTx(source).getAssetPacket()
       if (!asset?.groups.some(group => group.assetId?.toString() === descriptor.shareAssetId)) return
+      // An LP-only batch can look exactly like a direct staged transfer. Its
+      // funding order is already verified by liquidity() above. Counting that
+      // proof twice would make both wallet rows ambiguous.
+      const input = source.inputsLength >= 2 ? source.getInput(source.inputsLength - 1) : undefined
+      const checkpoint = input?.txid && input.index === 0 ? await read(hex.encode(input.txid)) : undefined
+      const staged = checkpoint?.inputsLength === 1 ? checkpoint.getInput(0) : undefined
+      if (pool.liquidity && staged?.witnessUtxo?.script && hex.encode(staged.witnessUtxo.script) === pool.liquidity) return
       let report = poolReports.get(pool)
       if (!report) {
         report = readPoolActivity(client, descriptor, snapshot, { eventTxids: new Set(members.keys()) })
@@ -192,9 +199,6 @@ export async function readWalletActivity(wallet: Wallet, history: readonly Activ
       // by the vault as separate transfers. Trace the second input through its
       // checkpoint. Only join both sides when the wallet delta matches the pool.
       if (source.inputsLength === 2 && member.amount !== undefined) {
-        const input = source.getInput(1)
-        const checkpoint = input.txid && input.index === 0 ? await read(hex.encode(input.txid)) : undefined
-        const staged = checkpoint?.inputsLength === 1 ? checkpoint.getInput(0) : undefined
         if (staged?.txid && staged.index === 0 && staged.witnessUtxo) {
           const fundingTxid = hex.encode(staged.txid)
           const spent = staged.witnessUtxo.amount

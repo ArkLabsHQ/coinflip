@@ -3,7 +3,7 @@ import { ownedPayoutScripts } from './payoutScripts'
 import { hex } from '@scure/base'
 import { EvmnetProofUnavailableError, waitForEvmnetRound } from '@arkade-os/spellbook/evmnet'
 import { isRecoveryOnlyVault } from 'arkade-coinflip'
-import { timeOfBeaconRound } from 'arkade-coinflip/beacon-market'
+import { ticketVariant, timeOfBeaconRound, type ArcadeVariant } from 'arkade-coinflip/beacon-market'
 import type { DrandChain } from './drandChain'
 import { TimeoutError, withTimeout } from '@/utils/withTimeout'
 import {
@@ -27,7 +27,7 @@ import { acceptsDeployment } from './mutinynet'
 import { publicState, projectTable, readGuestTable, unavailable, type PublicState, type TableStatus } from './beaconMarket'
 
 export type { BeaconAdmission, FlipReceipt }
-export type VerifiedDraw = Pick<FlipReceipt, 'code' | 'roll' | 'round' | 'stakeSats' | 'orderTxid' | 'payoutSats'>
+export type VerifiedDraw = Pick<FlipReceipt, 'code' | 'roll' | 'round' | 'stakeSats' | 'orderTxid' | 'payoutSats'> & { variant?: ArcadeVariant }
 export type FundedWager = { orderTxid: string; controlAssetId: string }
 type WagerProgress = (text: string, draw?: VerifiedDraw, funded?: FundedWager) => void
 export type { TableStatus } from './beaconMarket'
@@ -176,7 +176,7 @@ async function readWalletTable(wallet: Wallet, key: string, current: () => boole
     ])
     snapshot = indexed ?? null
     for (const [lots, ready] of [[coins.shareCoins, true], [coins.agingShareCoins, false]] as const) {
-      for (const { txid, vout, assets } of lots) shareLots.push({ txid, vout, shares: assets![0].amount, ready })
+      for (const { txid, vout, assets, value } of lots) shareLots.push({ txid, vout, shares: assets![0].amount, ready, value })
     }
     funding = { fresh: coins.plainCoins.map(c => c.value), renewable: coins.renewable.map(c => c.value) }
     const request = await readLiquidityRequest(wallet, descriptor)
@@ -330,7 +330,8 @@ async function previewDraw(admission: BeaconAdmission, ticketHex: string, edgeBp
   })
   const { code, roll, stakeSats, payoutSats } = drawFlip(hex.decode(proof.signature), hex.decode(ticketHex), slot, edgeBps, 'evmnet')
   if (proof.round !== round || code !== admission.code || stakeSats !== admission.stakeSats) return
-  return { code, roll, round, stakeSats, orderTxid, payoutSats }
+  const variant = ticketVariant(code, ticketHex)
+  return { code, roll, round, stakeSats, orderTxid, payoutSats, ...(variant && { variant }) }
 }
 
 async function observeOrder(wallet: Wallet, client: arkade.Arkade, key: string, order: SavedOrder, raw: string,
@@ -434,7 +435,7 @@ async function observeOrder(wallet: Wallet, client: arkade.Arkade, key: string, 
     ? 'Your order is saved. Resume to check the indexed outcome or return the unfilled stake.'
     : 'Your ticket is in the draw. Settlement is delayed. Resume this wager to check again without paying twice.')
 }
-export async function playTable(wallet: Wallet, stake: number, side: Side | number, progress: WagerProgress): Promise<FlipReceipt> {
+export async function playTable(wallet: Wallet, stake: number, side: Side | number | ArcadeVariant, progress: WagerProgress): Promise<FlipReceipt> {
   const key = await orderKey(wallet)
   return exclusive(journalLock(key), async () => {
     if (saved(key)) throw new Error('Resume your previous wager first.')

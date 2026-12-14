@@ -1,9 +1,10 @@
 import { computed, ref, shallowRef, watch } from 'vue'
+import { sameVariant, type ArcadeVariant } from 'arkade-coinflip/beacon-market'
 import type { BeaconAdmission, FlipReceipt, FundedWager, VerifiedDraw } from '@/services/beaconTable'
 import { walletTable } from '@/store/modules/ark/walletRuntime'
 import type { useBeaconTable } from './useBeaconTable'
 
-type Selection = { code: number; stake: number }
+type Selection = { code: number; stake: number; variant?: ArcadeVariant }
 type Ticket = {
   owner: string | null
   started: number
@@ -103,7 +104,7 @@ export function useArcadeTicket(table: ReturnType<typeof useBeaconTable>) {
         current.value = active
       }
       const matches = draw && (!active.funded || active.funded.orderTxid === draw.orderTxid) && (selection
-        ? draw.code === selection.code && draw.stakeSats === selection.stake
+        ? draw.code === selection.code && draw.stakeSats === selection.stake && sameVariant(draw.variant, selection.variant)
         : draw.orderTxid === savedOrder)
       if (matches && !active.draw) {
         active = { ...active, draw }
@@ -113,7 +114,8 @@ export function useArcadeTicket(table: ReturnType<typeof useBeaconTable>) {
     const receipt = await perform((connected, { playTable, resumeTable }) => {
       if (!selection) return resumeTable(connected, report, savedOrder!)
       const { code, stake } = selection
-      return playTable(connected, stake, code === 0 ? 'heads' : code === 1 ? 'tails' : code, report)
+      const pick = selection.variant ?? (code === 0 ? 'heads' : code === 1 ? 'tails' : code)
+      return playTable(connected, stake, pick, report)
     }, selection ? 'Preparing wager…' : 'Recovering wager…')
     if (receipt) storeReceipt(receipt, active.owner)
     if (current.value === active) current.value = { ...active, draw: undefined, result: { receipt, error: actionError.value } }

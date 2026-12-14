@@ -5,6 +5,7 @@ import { poolLink } from '@/services/arcadeLane'
 import { discoverWalletPools, readWalletPool } from '@/services/walletPools'
 import { requestPositionCosts, type PoolEvidence, type PositionCosts } from '@/services/poolCheck'
 import type { TableStatus } from '@/services/beaconMarket'
+import { totalShareLotSats } from '@/utils/shareLotSats'
 import { withTimeout } from '@/utils/withTimeout'
 
 export interface WalletPoolPosition {
@@ -13,6 +14,7 @@ export interface WalletPoolPosition {
   href: string
   state: 'held' | 'empty' | 'unavailable'
   shareUnits?: bigint
+  heldSats?: bigint
   netSats?: bigint
   costSats?: bigint
   pnlSats?: bigint
@@ -61,7 +63,7 @@ async function loadPoolPosition(wallet: Wallet, id: string, modules: () => Retur
     // Use the same redemption order as the LP page, with renewable lots last.
     const lots: TableStatus['shareLots'] = []
     for (const [group, ready] of [[coins.shareCoins, true], [coins.agingShareCoins, false]] as const) {
-      for (const { txid, vout, assets } of group) lots.push({ txid, vout, shares: assets![0].amount, ready })
+      for (const { txid, vout, assets, value } of group) lots.push({ txid, vout, shares: assets![0].amount, ready, value })
     }
     let evidence: PoolEvidence | undefined
     if (lots.length) {
@@ -123,6 +125,7 @@ export function useWalletPositions(wallet: Readonly<Ref<Wallet | null>>, enabled
           const estimate = quote(evidence, lots)
           const held: WalletPoolPosition = {
             ...row, state: 'held', shareUnits: lots.reduce((total, lot) => total + lot.shares, 0n),
+            heldSats: totalShareLotSats(lots),
             netSats: estimate?.payoutSats, returnStatus: evidence ? 'checking' : 'unknown',
           }
           publish(held)

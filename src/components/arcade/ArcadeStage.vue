@@ -1,6 +1,6 @@
 <template>
   <div class="arcade-stage" :class="{
-    'is-drawing': spinning, 'is-spinning': animating, 'is-waiting': spinning && waiting,
+    'is-drawing': spinning, 'is-waiting': spinning && waiting,
     'is-settled': settled, 'is-won': settled && won,
   }" :data-game="game" aria-hidden="true">
     <svg class="arcade-scene" viewBox="0 0 620 356" xmlns="http://www.w3.org/2000/svg">
@@ -161,8 +161,8 @@
           <g :clip-path="paint('viewport')">
             <rect x="-45" y="-49" width="90" height="98" rx="8" :fill="paint('ivory')" />
             <path d="M-45 0H45" stroke="#806d73" stroke-opacity=".23" stroke-dasharray="3 5" />
-            <g v-if="animating" class="arcade-reel-strip" :style="{ animationDuration: `${300 + i * 44}ms` }">
-              <use v-for="symbolIndex in 5" :key="symbolIndex" :href="`#${uid('symbol-' + ((symbolIndex + i - 1) % 4))}`" :y="(symbolIndex - 1) * 55" />
+            <g v-if="spinning" class="arcade-reel-strip" :style="{ animationDuration: `${440 + i * 44}ms` }">
+              <use v-for="symbolIndex in 7" :key="symbolIndex" :href="`#${uid('symbol-' + ((symbolIndex + i + 2) % 4))}`" :y="(symbolIndex - 2) * 55" />
             </g>
             <g v-if="spinning" class="arcade-reel-pending">
               <rect x="-45" y="-49" width="90" height="98" :fill="paint('steel')" />
@@ -178,6 +178,7 @@
         <path d="m125 165 8 6-8 6Zm370 0-8 6 8 6Z" fill="#ffe1a3" />
         <path d="M296 100 310 90 324 100M296 244 310 253 324 244" :fill="paint('rail')" />
         <path d="M310 92V84" stroke="#e6af70" stroke-width="1.5" />
+        <text v-if="variantLabel" x="310" y="284" class="arcade-rule">{{ variantLabel }}</text>
       </g>
 
       <g v-else-if="game === 'dice'">
@@ -227,12 +228,11 @@
         <g transform="translate(310 174)">
           <g ref="wheel" class="arcade-wheel" :style="{
             '--wheel-turn': `${wheelTurn}deg`,
-            '--wheel-pending-turn': `${wheelPendingTurn}deg`,
             '--wheel-land-from': `${wheelLandFrom}deg`,
           }">
-            <g v-for="(sector, i) in wheelSectors" :key="i">
+            <g v-for="(sector, i) in wheelSectors" :key="i" class="arcade-wheel-sector" :class="{ 'is-covered': wheelCovered[i] }">
               <path :d="sector.path" :fill="sector.color" stroke="#dca15f" stroke-width="1.4" />
-              <path :d="sector.light" fill="none" stroke="#fbd5a5" stroke-opacity=".34" />
+              <path :d="sector.light" class="arcade-wheel-glint" fill="none" />
               <text :transform="`rotate(${i * 45}) translate(0 -77)`" class="arcade-wheel-value" dy=".34em" fill="#fff0d3">{{ i + 1 }}</text>
               <circle :cx="sector.pin.x" :cy="sector.pin.y" r="2.5" fill="#ffdb9c" />
             </g>
@@ -311,10 +311,11 @@
         </g>
         <path d="M382 243H468L459 259H391Z" :fill="paint('rail')" />
         <ellipse cx="425" cy="242" rx="43" ry="10" fill="#28243c" stroke="#c89d6d" />
+        <text v-if="variantLabel" x="310" y="305" class="arcade-rule">{{ variantLabel }}</text>
         <g v-if="settled" class="arcade-drawn-ball">
           <circle cx="425" cy="211" r="31" :fill="paint('ball')" stroke="#c579a9" stroke-width="1.5" />
           <circle cx="425" cy="209" r="20" fill="#fff1db" stroke="#c68fae" />
-          <text x="425" y="209" dy=".34em" class="arcade-lottery-value" fill="#583850">{{ (roll ?? 0) + 1 }}</text>
+          <text x="425" y="209" dy=".34em" class="arcade-lottery-value" fill="#583850">{{ (displayedRoll ?? 0) + 1 }}</text>
         </g>
       </g>
     </svg>
@@ -323,6 +324,8 @@
 
 <script setup lang="ts">
 import { computed, ref, useId, watch } from 'vue'
+import { variantCovers, variantRoll, type ArcadeVariant } from 'arkade-coinflip/beacon-market'
+import { wagerLabel } from './games'
 
 const props = defineProps<{
   game: 'coin' | 'slots' | 'dice' | 'wheel' | 'rocket' | 'lottery'
@@ -331,36 +334,39 @@ const props = defineProps<{
   spinning: boolean
   waiting?: boolean
   won?: boolean
+  variant?: ArcadeVariant
 }>()
 
 const base = useId()
 const uid = (name: string) => `${base}-${name}`
 const paint = (name: string) => `url(#${uid(name)})`
 const settled = computed(() => !props.spinning && props.roll !== undefined && Number.isInteger(props.roll) && props.roll >= 0 && props.roll < 64)
-const animating = computed(() => props.spinning && !props.waiting)
+const activeVariant = computed(() => props.variant?.game === props.game ? props.variant : undefined)
+const displayedRoll = computed(() => settled.value && props.roll !== undefined ? variantRoll(activeVariant.value, props.roll) : undefined)
+const variantLabel = computed(() => activeVariant.value ? wagerLabel(props.code, activeVariant.value) : undefined)
 const coinFace = computed(() => settled.value ? (props.roll ?? 0) % 2 : props.code % 2)
 const threshold = computed(() => (props.code % 64 + 64) % 64)
 const reelSymbols = computed(() => {
-  const roll = settled.value ? props.roll ?? 0 : 11
+  const roll = displayedRoll.value ?? 11
   return [Math.floor(roll / 16), Math.floor(roll / 4) % 4, roll % 4]
 })
 const dieValues = computed(() => {
   const roll = settled.value ? props.roll ?? 0 : 34
   return [Math.floor(roll / 8) + 1, roll % 8 + 1]
 })
-const wheelTurn = computed(() => -45 * (settled.value ? (props.roll ?? 0) % 8 : Math.max(0, Math.min(7, props.code - 8))))
+const wheelStart = computed(() => activeVariant.value?.start ?? Math.max(0, Math.min(7, props.code - 8)))
+const wheelTurn = computed(() => -45 * (displayedRoll.value === undefined ? wheelStart.value : displayedRoll.value % 8))
+const wheelCovered = computed(() => {
+  const variant = activeVariant.value
+  return variant?.game === 'wheel' ? wheelSectors.map((_, i) => variantCovers(variant, i)) : []
+})
 const wheel = ref<SVGGElement | null>(null)
-const wheelPendingTurn = ref(0)
 const wheelLandFrom = ref(0)
 
 function displayedWheelTurn() {
   const turn = wheel.value && Number.parseFloat(getComputedStyle(wheel.value).rotate)
   return turn !== null && Number.isFinite(turn) ? turn : wheelTurn.value
 }
-
-watch(() => props.waiting, waiting => {
-  if (waiting && props.spinning && wheel.value) wheelPendingTurn.value = displayedWheelTurn()
-})
 
 watch(settled, isSettled => {
   if (!isSettled || !wheel.value) return
@@ -461,32 +467,33 @@ const rocketTrail = computed(() => {
 .arcade-lottery-value { font-size: 22px; }
 .arcade-drum-value { font-size: 10px; }
 .arcade-scale-label { font-size: 11px; fill: #b7aec4; }
+.arcade-rule { text-anchor: middle; font-size: 17px; font-weight: 650; fill: #e6d9ee; }
 .arcade-wheel-value { font-size: 16px; }
 .arcade-wheel { rotate: var(--wheel-turn); }
+.arcade-wheel-glint { stroke: #fbd5a5; stroke-opacity: .34; }
+.arcade-wheel-sector.is-covered .arcade-wheel-glint { stroke: #ffe294; stroke-opacity: 1; stroke-width: 4; }
+.arcade-wheel-sector.is-covered .arcade-wheel-value { fill: #ffeaab; }
 .arcade-rocket { translate: var(--rocket-x) var(--rocket-y); }
 .arcade-reel-pending { display: none; }
 .arcade-rocket-flame { transform-box: fill-box; transform-origin: center top; }
 .arcade-stage.is-won .arcade-slot-light { filter: drop-shadow(0 0 4px #ffcb71); }
 
-.is-spinning .arcade-coin { animation: arcade-coin-flip .46s linear infinite; }
-.is-spinning .arcade-coin-heads { animation: arcade-coin-faces .46s step-end infinite; }
-.is-spinning .arcade-coin-tails { animation: arcade-coin-faces .46s -.23s step-end infinite; }
-.is-spinning .arcade-slot-light { animation: arcade-slot-chase .7s ease-in-out infinite; }
-.is-spinning .arcade-reel-strip { animation: arcade-reel-spin .38s linear infinite; }
-.is-spinning .arcade-die { animation: arcade-dice-tumble .44s ease-out infinite; }
-.is-spinning .arcade-die-second { animation-delay: -.07s; }
-.is-spinning .arcade-wheel { animation: arcade-wheel-spin .53s linear infinite; }
-.is-spinning .arcade-rocket { animation: arcade-rocket-ignition .22s ease-out 3 alternate; }
-.is-spinning .arcade-rocket-flame { animation: arcade-rocket-flame .14s ease-in-out infinite alternate; }
-.arcade-lottery-drum { transform-origin: 280px 150px; will-change: transform; }
-.is-spinning .arcade-lottery-drum { animation: arcade-lottery-spin .58s cubic-bezier(.27, .61, .45, 1) infinite; }
+/* The same loops cover signing, submission and confirmation. A slower response
+   changes the status text without resetting these animations. */
+.is-drawing .arcade-coin { animation: arcade-coin-flip .64s ease-in-out infinite; }
+.is-drawing .arcade-coin-heads { animation: arcade-coin-faces .64s step-end infinite; }
+.is-drawing .arcade-coin-tails { animation: arcade-coin-faces .64s -.32s step-end infinite; }
+.is-drawing .arcade-slot-light { animation: arcade-slot-chase .7s ease-in-out infinite; }
+.is-drawing .arcade-reel-strip { animation: arcade-reel-spin .44s linear infinite; }
+.is-drawing .arcade-die { animation: arcade-dice-tumble .72s ease-in-out infinite; }
+.is-drawing .arcade-die-second { animation-delay: -.13s; }
+.is-drawing .arcade-wheel { animation: arcade-wheel-spin .8s linear infinite; }
+.is-drawing .arcade-rocket { animation: arcade-rocket-ignition .56s ease-in-out infinite; }
+.is-drawing .arcade-rocket-flame { animation: arcade-rocket-flame .24s ease-in-out infinite alternate; }
+.arcade-lottery-drum { transform-origin: 280px 150px; }
+.is-drawing .arcade-lottery-drum { animation: arcade-lottery-spin .94s linear infinite; }
 
 .is-drawing .arcade-wheel-pointer { visibility: hidden; }
-.is-waiting .arcade-coin { transform: translateY(-12px) scaleX(.24) rotate(-5deg); }
-.is-waiting :is(.arcade-coin-heads, .arcade-coin-tails) { visibility: hidden; }
-.is-waiting .arcade-reel-pending { display: block; }
-.is-waiting .arcade-wheel { rotate: var(--wheel-pending-turn); }
-.is-waiting .arcade-rocket-flame { scale: .58; opacity: .56; }
 
 .is-settled .arcade-coin { animation: arcade-coin-land .22s cubic-bezier(.18, .8, .36, 1) both; }
 .is-settled .arcade-reel-face { animation: arcade-reel-stop .16s var(--reel-delay) both; }
@@ -593,6 +600,7 @@ const rocketTrail = computed(() => {
 }
 
 @media (max-width: 550px) {
+  .arcade-rule { font-size: 24px; }
   .arcade-stage { height: clamp(246px, 66vw, 328px); }
 
   .arcade-scene {

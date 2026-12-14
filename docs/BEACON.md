@@ -178,7 +178,7 @@ The operator's transaction timestamps measure when processing started. To measur
 
 ## Reproducing a draw
 
-The order extension’s packet 44 has 58 bytes. The SDK places the payout witness program in bytes 0–31, stake in 32–35, selection in 36 (0 heads, 1 tails, or an [Arcade code](ARCADE.md)), and the Unix order deadline in 37–41. Bytes 42–57 distinguish tickets. Integer fields are little-endian. The ID is committed before the draw and needs no reveal.
+The order extension’s packet 44 has 58 bytes. The SDK places the payout witness program in bytes 0–31, stake in 32–35, selection in 36 and the Unix order deadline in 37–41. Bytes 42–57 distinguish tickets. Integer fields are little-endian. The ID is committed before the draw and needs no reveal.
 
 Admission records the ordered tickets in packet 36 and the four-byte round in 37. Packet 32 is outstanding supply, 33 and 34 remain zero, and 35 is the idle or funded flag. The operator’s clock must be inside the twelve seconds preceding the round and more than one second before its scheduled time. The keeper selects the first scheduled round strictly after the current whole Unix second plus two seconds. On both chains this is three to five whole seconds ahead. A late submission still has to pass the operator’s time check. The SDK places an order for 45 seconds. Unaccepted orders can be refunded after that time. A funded order cannot be cancelled.
 
@@ -192,6 +192,25 @@ nextVault = priorVault + sum(stakes) - sum(payouts)
 ```
 
 Batch positions start at zero. Other Arcade games use the low six bits of the same byte and the [payout table](ARCADE.md). The first hash byte yields an unbiased bit under the hash assumption. The gross payout includes the stake. At a 1% edge a 1,000-sat winner receives 1,980 sats. Rounding down can reduce the return on small wagers. Each stake counts against the batch exposure cap. Arcade charges the higher of the stake and the potential net win against this cap. The sum of stakes must also fit the space left below 1,000,000 sats of NAV. A single control output serializes batches. Wallet funding and submission of orders can run in parallel while the previous batch settles. Routine reads request spendable outputs for the control script. Historical lookup is reserved for missing heads, renewals and receipt reconstruction.
+
+### Arcade variants
+
+The deployed covenant uses the same codes and thresholds for each vault.
+
+| Code | Covenant win rule | Winning rolls |
+| --- | --- | --- |
+| 0, 1 | Roll parity matches heads or tails | 32 |
+| 2 | Roll modulo 21 is zero | 4 |
+| 8–15 | Roll modulo 8 equals code minus 8 | 8 |
+| 65–127 | Roll is below code minus 64 | Code minus 64 |
+| 128–191 | Roll equals code minus 128 | 1 |
+| 193–255 | Roll is below code minus 192 | Code minus 192 |
+
+The extra Slots, Wheel and Lottery selections use threshold code `64 + wins` and encode the game and starting number in the ticket ID. Tagged IDs start with bytes `43 46 31`. The next byte uses its high two bits for the game (1 Slots, 2 Wheel, 3 Lottery) and its low six bits for the zero-based start. Slots uses start 0. The remaining 12 bytes are random. All 58 ticket bytes are signed and go into the draw hash. A keeper cannot swap the presentation after funding.
+
+Clients decode supported selections with `ticketVariant(code, ticketHex)` from `arkade-coinflip/beacon-market`. The raw roll stays in the receipt. For the display, `variantRoll` maps each roll to a unique result so that `roll < wins` still decides the payout. Slots puts the winning reel combinations first in the mapping. Wheel groups eight rolls per pocket and rotates them by the starting pocket. Lottery rotates the 64 ball numbers by the starting number. `variantCovers` checks whether a displayed pocket or ball belongs to the group.
+
+Indexed verification still checks the exact ticket, admission and payment. Earlier clients can display a tagged wager as Dice and verify the same payout. The deployed vaults need no contract change for these variants.
 
 ## SDK and verification
 

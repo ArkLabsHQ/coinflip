@@ -45,6 +45,10 @@
           <h2>Your position</h2>
           <p v-if="!wallet">Open your wallet to see the shares available to redeem.</p>
           <PoolPosition v-else :market="status" :format-shares="formatShares" />
+          <p v-if="wallet && heldLotSats" class="casino-muted">
+            {{ formatAmount(heldLotSats) }} sats are held with your shares, separate from the share value and profit or loss.
+            Redeem each lot in full to return all its held sats to your spendable balance.
+          </p>
           <VaultRenewal v-if="status.renewal" :renewal="status.renewal" :saved="viewingSaved" />
           <details class="casino-asset">
             <summary>Share token</summary>
@@ -124,13 +128,24 @@
             <div><dt>Fee kept by the pool</dt><dd>{{ feePreview }}</dd></div>
             <div><dt>{{ withdrawing ? 'Estimated payout' : 'Estimated shares' }}</dt><dd>{{ outcomePreview }}</dd></div>
           </dl>
+          <p v-if="!withdrawing" class="casino-muted">
+            <strong v-if="depositAmount">Minimum balance {{ formatAmount(BigInt(depositAmount) + POOL_RESERVE_SATS) }} sats.</strong>
+            At least {{ formatAmount(POOL_RESERVE_SATS) }} extra sats go into the new share lot. Redeem the lot in full to release its held sats.
+          </p>
+          <p v-else-if="releasedLotSats !== undefined && quote" class="casino-muted">
+            Full redemption releases {{ formatAmount(releasedLotSats) }} sats held with this lot, plus the pool payout.
+            <strong>Estimated total to wallet {{ formatAmount(releasedLotSats + quote.outcome) }} sats.</strong>
+          </p>
+          <p v-else-if="selectedLotSats" class="casino-muted">
+            {{ formatAmount(selectedLotSats) }} sats are held with this lot. Redeem it in full to release them all.
+          </p>
           <p v-if="withdrawing && quote?.outcome === 0n" class="casino-muted">Increase the share amount to reach a whole-sat payout.</p>
           <p v-if="quoteChanged" class="casino-message" role="status">The pool quote changed. Review it before signing.</p>
           <button type="submit" class="casino-primary" :disabled="button.disabled">{{ button.label }}</button>
           <button v-if="review" type="button" class="casino-secondary" :disabled="pending" @click="review = undefined">Cancel review</button>
         </form>
 
-        <WalletRenewal v-if="wallet" :wallet="wallet" :minimum-sats="withdrawing ? 330 : (depositAmount ?? 0) + 330"
+        <WalletRenewal v-if="wallet" :wallet="wallet" :minimum-sats="(withdrawing ? 0 : depositAmount ?? 0) + Number(POOL_RESERVE_SATS)"
           :share-asset-id="status?.shareAssetId || undefined" :renew-shares="renewShares" :needed="!poolNotice && (needsRenewal || !!renewShares)"
           :disabled="pending || !!status?.pending || transferPending" @busy="renewing = $event" @renewed="afterRenewal" />
         <p v-if="actionError" class="casino-message is-error" role="alert">{{ actionError }}</p>
@@ -182,12 +197,14 @@ import PoolActivity from '@/components/arcade/PoolActivity.vue'
 import LiveDrawStatus from '@/components/arcade/LiveDrawStatus.vue'
 import { formatAmount, needsCoinRenewal, parseSats, percentage, useBeaconTable, type TableAction } from '@/composables/useBeaconTable'
 import { formatShares, shareDecimal } from '@/utils/formatShares'
+import { totalShareLotSats } from '@/utils/shareLotSats'
 import type { QueuedLiquidity, ShareLotOutpoint } from '@/services/beaconLiquidity'
 import { requestRetiredPoolCheck, type RetiredPoolActivity } from '@/services/poolCheck'
 import { poolLink } from '@/services/arcadeLane'
 import { canReviewRecovery, otherPoolsKey, usePoolReview } from '@/services/otherPools'
 import { quoteVaultDeposit, quoteVaultWithdrawal } from 'arkade-coinflip/token-vault'
 import { POOL_SHARE_UNITS_PER_SAT } from 'arkade-coinflip'
+import { POOL_RESERVE_SATS } from 'arkade-coinflip/dist/pool-protocol.js'
 
 const WalletRenewal = defineAsyncComponent(() => import('@/components/arcade/WalletRenewal.vue'))
 
@@ -356,10 +373,12 @@ const poolLabel = computed(() => {
 })
 const showActions = computed(() => !poolNotice.value || transferPending.value || !!txid.value || !!actionError.value)
 const lotKey = (lot: ShareLotOutpoint) => `${lot.txid}:${lot.vout}`
+const heldLotSats = computed(() => status.value && totalShareLotSats(status.value.shareLots))
 const readyLots = computed(() => status.value?.shareLots.filter(lot => lot.ready) ?? [])
 const agingLots = computed(() => status.value?.shareLots.filter(lot => !lot.ready) ?? [])
 const chosenLotKey = ref('')
 const selectedLot = computed(() => readyLots.value.find(lot => lotKey(lot) === chosenLotKey.value) ?? readyLots.value[0])
+const selectedLotSats = computed(() => selectedLot.value && totalShareLotSats([selectedLot.value]))
 const selectedLotKey = computed({
   get: () => selectedLot.value ? lotKey(selectedLot.value) : '',
   set: (key: string) => {
@@ -371,6 +390,8 @@ const selectedLotKey = computed({
   },
 })
 const depositAmount = computed(() => parseSats(amount.value))
+const depositNeedsFunding = computed(() => !withdrawing.value && balance.value !== null &&
+  (balance.value === 0 || (depositAmount.value !== undefined && depositAmount.value + Number(POOL_RESERVE_SATS) > balance.value)))
 const renewShares = computed(() => withdrawing.value ? agingLots.value[0]?.shares : undefined)
 const needsRenewal = computed(() => !withdrawing.value && needsCoinRenewal(status.value?.funding, depositAmount.value))
 const withdrawalAmount = computed(() => {
@@ -395,6 +416,8 @@ const quote = computed(() => {
   const { feeSats, mintedShares } = quoteVaultDeposit(BigInt(market.navSats), market.supply, BigInt(depositAmount.value), market.depositFeeBps)
   return { fee: feeSats, outcome: mintedShares }
 })
+const releasedLotSats = computed(() => withdrawing.value && quote.value && quote.value.outcome > 0n &&
+  withdrawalAmount.value === selectedLot.value?.shares ? selectedLotSats.value : undefined)
 const feePreview = computed(() => {
   if (quote.value) return `${formatAmount(quote.value.fee)} sats`
   if (!status.value) return '—'
@@ -411,6 +434,7 @@ const quoteKey = computed(() => quote.value && JSON.stringify({
   outcome: String(quote.value.outcome),
   asset: status.value?.shareAssetId,
   lot: withdrawing.value ? selectedLotKey.value : undefined,
+  lotValue: withdrawing.value ? selectedLot.value?.value : undefined,
 }))
 watch(quoteKey, (key) => {
   if (review.value && review.value !== key) {
@@ -439,7 +463,7 @@ const button = computed(() => {
   if (!initialized.value) return { disabled: false, label: 'Set up wallet' }
   if (!wallet.value) return { disabled: false, label: 'Connect wallet' }
   if (!withdrawing.value && balance.value === null) return { disabled: true, label: 'Syncing balance…' }
-  if (!withdrawing.value && balance.value !== null && (balance.value === 0 || (depositAmount.value ?? 0) > balance.value)) {
+  if (depositNeedsFunding.value) {
     return { disabled: false, label: 'Fund wallet' }
   }
   if (renewShares.value && !selectedLot.value) {
@@ -535,7 +559,7 @@ async function submit() {
     if (!wallet.value) emit('open-wallet')
     return
   }
-  if (!withdrawing.value && balance.value !== null && (balance.value === 0 || (depositAmount.value ?? 0) > balance.value)) {
+  if (depositNeedsFunding.value) {
     emit('open-wallet')
     return
   }

@@ -10,7 +10,7 @@ If the operator rejects the draw signature scheme, the table pauses new wagers a
 
 After reopening the game, use **Copy wager ID** on the saved wager to keep a reference for receipt lookup. Keep this browser’s wallet and site data until settlement. The ID alone cannot resume an interrupted funding transaction.
 
-Before funding a ticket, the table checks the pool’s exposure limit and remaining vault capacity. At 1% edge and 20% exposure, a 500-sat Lottery ticket pays 31,680 sats on a win. The pool must cover 31,180 sats of net exposure, so it needs at least 155,900 sats of equity. For Dice and Rocket the player can choose to adjust the win chance to fit the stake. The table never changes the odds automatically.
+Before funding a ticket, the table checks the pool’s exposure limit and remaining vault capacity. At 1% edge and 20% exposure, a 500-sat single-ball Lottery ticket pays 31,680 sats on a win. The pool must cover 31,180 sats of net exposure, so it needs at least 155,900 sats of equity. Choosing more winning outcomes lowers the potential payout and can make a stake fit. The table never changes the odds automatically.
 
 ## Wallet
 
@@ -44,7 +44,7 @@ All six games can start before the pool responds. On each tap the browser fixes 
 
 If verification fails, **Retry same draw** checks the original round. Dismiss the draw or change games to cancel it. A missing proof never produces an outcome. Practice uses no wallet, creates no funded receipt and contributes nothing to pool earnings or losses. Funded games apply the ticket and slot derivation below.
 
-Once you place a live wager, the timer shows elapsed time from your tap. The table shows the draw number when the indexed admission contains your ticket. You can select **Practice** or another game while you wait. A separate live ticket follows the original stake. **View live** returns to the wager and **View result** restores its game, selection and stake after verification. A practice round can finish independently. You can only have one active live wager per wallet. After a reload, reconnect the same wallet in the original browser profile. The automatic check reads the Arkade index directly, even if the table API is offline. It cannot sign or submit a transaction. Choose **Resume pending wager** if funding was interrupted, or to help settle a batch or reclaim an expired unfilled order.
+Once you place a live wager, the timer shows elapsed time from your tap. The table shows the draw number when the indexed admission contains your ticket. You can select **Practice** or another game while you wait. A separate live ticket follows the original stake. **View live** returns to the wager and **View result** restores its game, selection and stake after verification. A practice round can finish independently. You can only have one active live wager per wallet in each pool. After a reload, reconnect the same wallet in the original browser profile. The automatic check reads the Arkade index directly, even if the table API is offline. It cannot sign or submit a transaction. Choose **Resume pending wager** if funding was interrupted, or to help settle a batch or reclaim an expired unfilled order.
 
 ## Two-player Coinflip
 
@@ -66,18 +66,18 @@ Each identifier encodes 16 bytes. The last byte of the input is the host side. H
 
 Every ticket produces a roll from 0 to 63. The number of winning rolls determines the offered payout.
 
-| Game | Ticket code | Win rule | Winning rolls |
+| Game | Selection | Winning outcomes | Win chance |
 | --- | --- | --- | --- |
-| Coin | 0 or 1 | Roll parity matches heads or tails | 32 |
-| Slots | 2 | All three reels show the same symbol | 4 |
-| Wheel | 8–15 | Roll modulo 8 equals the code minus 8 | 8 |
-| Dice | 65–127 | Roll is below the selected threshold | Code minus 64 |
-| Lottery | 128–191 | Roll equals the code minus 128 | 1 |
-| Rocket | 193–255 | Roll is below the threshold for the chosen multiplier | Code minus 192 |
+| Coinflip | Call heads or tails | 32 | 50% |
+| Slots | Three of a kind, first two reels match, or any pair including three of a kind | 4, 16 or 40 | 6.25%, 25% or 62.5% |
+| Wheel | Cover one, two or four adjacent pockets | 8, 16 or 32 | 12.5%, 25% or 50% |
+| Dice | Roll below your target | Depends on target | Shown before play |
+| Lottery | Pick one ball or 4, 8, 16 or 32 consecutive numbers | 1, 4, 8, 16 or 32 | 1.5625%, 6.25%, 12.5%, 25% or 50% |
+| Rocket | Reach your chosen multiplier | Depends on multiplier | Shown before play |
 
-Slots derive three independent and uniformly distributed symbols from the base-four digits of the roll. Lottery labels numbers 1 through 64 and pays each correct ticket at fixed odds. Dice lets the player choose a winning threshold from 1 to 63. Rocket lets the player choose a target multiplier before launch. The ticket fixes the corresponding threshold. There is no mid-flight cash-out. Wheel labels its eight segments from 1 through 8.
+Slots, Wheel and Lottery offer these choices in Live and Practice. The original three-of-a-kind, single-pocket and single-ball odds stay the same. Groups can wrap from pocket 8 back to 1 or from ball 64 back to 1. Winning tickets pay their own prize. Rocket has no mid-flight cash-out.
 
-For each winning ticket, the gross payment includes the stake. At a 1% edge, 1,000 sats returns 1,980 sats for a winning coin ticket or 15,840 sats for a winning slots ticket. A lost ticket pays zero. Integer rounding can reduce the effective return for small stakes.
+For each winning ticket, the gross payment includes the stake. At a 1% edge, 1,000 sats returns 1,980 sats for a winning Coinflip or 15,840 sats for three matching Slots reels. A lost ticket pays zero. Integer rounding can reduce the effective return for small stakes.
 
 A wager uses one fresh, asset-free Arkade output when it can cover the stake. If the wallet balance is split, funding starts with the largest eligible output and adds up to seven more. Funding must match the stake exactly or leave at least 330 sats of change for the wallet. **Max** uses the same funding rules and the vault limit. If signing is interrupted, **Resume pending wager** reuses the saved transaction with its original inputs and vault.
 
@@ -89,7 +89,7 @@ exposure = max(stake, gross - stake)
 nextNAV = previousNAV + sum(stakes) - sum(winnerPayments)
 ```
 
-The signer sums exposure across all selected tickets before accepting a batch. Exposure must fit `floor(previousNAV * maxStakeBps / 10000)`. The sum of stakes plus previous NAV must also fit the 1,000,000-sat vault ceiling. For a 600,000-sat vault with a 20% aggregate exposure limit and 1% edge, a 500-sat lottery slip uses 31,180 sats of that budget. An order outside the remaining batch budget can stay queued for the next eligible round until its deadline. After that deadline anyone can return its stake to the committed wallet address.
+The signer sums exposure across all selected tickets before accepting a batch. Exposure must fit `floor(previousNAV * maxStakeBps / 10000)`. The sum of stakes plus previous NAV must also fit the 1,000,000-sat vault ceiling. For a 600,000-sat vault with a 20% aggregate exposure limit and 1% edge, a 500-sat single-ball Lottery ticket uses 31,180 sats of that budget. An order outside the remaining batch budget can stay queued for the next eligible round until its deadline. After that deadline anyone can return its stake to the committed wallet address.
 
 ## Which orders enter the next batch?
 
@@ -108,6 +108,8 @@ The Arcade descriptor sets `beacon.games` to `2`. Each vault has its own control
 The 58-byte order packet retains its layout. Byte 36 is the game code in Arcade. Bytes 0–31 are the payout witness program, bytes 32–35 are the little-endian stake, bytes 37–41 are the little-endian Unix refund deadline and bytes 42–57 distinguish the ticket. Admission copies the exact ordered tickets into packet 36 and writes the little-endian round to packet 37. Settlement publishes the 64-byte evmnet proof (48 bytes for Quicknet) in packet 45. See [Beacon transactions and trust assumptions](BEACON.md).
 
 Arcade receipts include the committed code and six-bit roll. The SDK's `verifyFlipReceipt` checks the selected chain’s signature, ticket code, roll, stake and computed payment. `recoverBeaconReceipt` also follows the admission checkpoints and renewal lineage and checks the actual indexed settlement outputs. A client can quote a ticket with `quoteBeaconBet(stakeSats, code, edgeBps)` and derive the largest single stake with `maxBeaconStake(navSats, maxStakeBps, code, edgeBps)`.
+
+The [variant mapping](BEACON.md#arcade-variants) lets current clients display the selection encoded in the signed ticket. Earlier clients may label those threshold wagers as Dice. They still verify the same payout and settlement.
 
 `beaconStakeCapacity(navSats, maxStakeBps, code, edgeBps, stakeSats)` uses `fixedOddsEquityRange` and `minFixedOddsWins` from `@arkade-os/spellbook/odds` to explain those limits. Its equity range applies to a single ticket. Batch admission still checks the combined exposure and vault balance.
 

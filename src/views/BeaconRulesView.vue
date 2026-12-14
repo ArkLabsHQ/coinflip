@@ -35,14 +35,14 @@
 
     <section class="casino-docs-section">
       <h2>What wins?</h2>
-      <p>Each Arcade ticket draws one of 64 equally likely results. The table shows your chance of winning and the payout after the house edge and rounding down to whole sats. Larger potential payouts reduce the maximum stake.</p>
+      <p>Each Arcade ticket draws one of 64 equally likely results. The same game options are available in Live and Practice. The table shows your chance of winning and the payout after the house edge and rounding down to whole sats. Larger potential payouts reduce the maximum stake.</p>
       <dl class="arcade-rules">
-        <div><dt>Slots</dt><dd>Match all three symbols. There are four winning combinations out of 64.</dd></div>
+        <div><dt>Slots</dt><dd>Choose three of a kind, a match on the first two reels, or any pair including three of a kind. These options win on 4, 16 or 40 of the 64 possible combinations.</dd></div>
         <div><dt>Coinflip</dt><dd>Call heads or tails. Each side wins half the draws.</dd></div>
         <div><dt>Dice</dt><dd>Roll below your target. Read the dice as a row and column in an eight-by-eight grid. The first pair, 1 and 1, gives 1. The last, 8 and 8, gives 64.</dd></div>
-        <div><dt>Wheel</dt><dd>Pick the pocket that stops under the arrow. Each pocket wins one in eight draws.</dd></div>
+        <div><dt>Wheel</dt><dd>Cover one, two or four adjacent pockets on the eight-pocket wheel. You win if the arrow stops on any pocket you covered.</dd></div>
         <div><dt>Rocket</dt><dd>Pick your multiplier before launch. The rocket must reach the target. There is no mid-flight cash-out.</dd></div>
-        <div><dt>Lottery</dt><dd>Match the ball from 1 to 64. Each winning ticket pays its own fixed prize, even if other players picked the same number.</dd></div>
+        <div><dt>Lottery</dt><dd>Pick one ball or a group of 4, 8, 16 or 32 consecutive numbers. You win if the drawn ball is in your selection. Each winning ticket pays its own prize.</dd></div>
       </dl>
     </section>
 

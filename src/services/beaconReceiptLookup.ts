@@ -7,7 +7,7 @@ import { poolIndexTarget } from './poolIndexTarget'
 import type { Wallet } from '@arkade-os/sdk'
 import type { BeaconAdmission, BeaconReceiptEvidence } from 'arkade-coinflip/beacon-vault'
 import type { PoolGameDescriptor } from 'arkade-coinflip/dist/pool-game-vault.js'
-import { gameForBet, MAX_BATCH, MIN_STAKE, timeOfBeaconRound, type FlipReceipt } from 'arkade-coinflip/beacon-market'
+import { gameForBet, MAX_BATCH, MIN_STAKE, timeOfBeaconRound, variantCode, type FlipReceipt } from 'arkade-coinflip/beacon-market'
 
 type Observations = Pick<BeaconReceiptEvidence, 'headTxid' | 'orderedAt' | 'admittedAt'> & {
   drawProof?: unknown
@@ -43,7 +43,10 @@ function pending(orderTxid: string, details?: BeaconAdmission, observations?: Ob
   gameForBet(code)
   // Never pass outcome fields from an unverified pending response to the table.
   const chain = drand ? { drand } : {}
-  const admission = { orderTxid, round, slot, stakeSats, code, ...chain }
+  const variant = details.variant
+  if (variant && variantCode(variant) !== code) throw new Error('Invalid wager variant.')
+  const admission = { orderTxid, round, slot, stakeSats, code, ...chain,
+    ...(variant && { variant: { game: variant.game, wins: variant.wins, start: variant.start } }) }
   if (!observations) return { status: 'pending', admission }
   const { headTxid, orderedAt, admittedAt } = observations
   if (observations.drand !== drand || typeof headTxid !== 'string' || !/^[a-f0-9]{64}$/.test(headTxid) ||

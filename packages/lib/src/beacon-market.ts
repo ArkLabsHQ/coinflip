@@ -7,10 +7,12 @@ import { BEACON_TICKET_SIZE, decodeBeaconBatch } from '@arkade-os/spellbook/beac
 import { summarizeWagerBatch } from '@arkade-os/spellbook/odds'
 import { MAX_BATCH, decodeArcadeTicket } from './beacon-ticket'
 import { quoteBeaconBet, type ArcadeGame } from './beacon-games'
+import { ticketVariant } from './beacon-variant'
 import { POOL_RESERVE_SATS } from './pool-protocol'
 import type { PoolGameDescriptor, PoolGameSnapshot } from './pool-game-vault'
 
 export * from './beacon-games'
+export * from './beacon-variant'
 export { MAX_BATCH, MIN_STAKE, sameFlipReceipt } from './beacon-ticket'
 export type { FlipReceipt } from './beacon-receipt'
 
@@ -38,9 +40,10 @@ export function quoteBeaconBatch(policy: BatchPolicy, navSats: number, tickets: 
   const games: Partial<Record<ArcadeGame, number>> = {}
   const quotes = tickets.map(ticket => {
     const { code, stakeSats } = decodeArcadeTicket(ticket)
-    const { game, payoutSats } = quoteBeaconBet(stakeSats, code, policy.minHouseEdgeBps)
+    const quote = quoteBeaconBet(stakeSats, code, policy.minHouseEdgeBps)
+    const game = ticketVariant(code, ticket)?.game ?? quote.game
     games[game] = (games[game] ?? 0) + 1
-    return { stakeSats, payoutSats }
+    return { stakeSats, payoutSats: quote.payoutSats }
   })
   return { ...summarizeWagerBatch(quotes, limits), limitSats: limits.exposureSats, games }
 }

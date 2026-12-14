@@ -28,10 +28,10 @@
       <div>
         <strong>Live {{ ticketGame ? games[ticketGame].label : 'wager' }}<template v-if="ticketStake"> · {{ formatAmount(ticketStake) }} sats</template></strong>
         <div class="ticket-status" role="status">
-          <template v-if="ticket.draw">{{ outcomeLabel(ticket.draw.code, ticket.draw.roll) }} · Settling wager</template>
+          <template v-if="ticket.draw">{{ outcomeLabel(ticket.draw.code, ticket.draw.roll, ticket.draw.variant) }} · Settling wager</template>
           <template v-else-if="!ticket.result">{{ progress }} <RoundClock :started="ticket.started" /></template>
           <template v-else-if="ticket.result.receipt">
-            {{ outcomeLabel(ticket.result.receipt.code, ticket.result.receipt.roll) }} ·
+            {{ receiptOutcome(ticket.result.receipt) }} ·
             {{ ticket.result.receipt.payoutSats ? 'Won ' + formatAmount(ticket.result.receipt.payoutSats) + ' sats' : 'No payout' }}
           </template>
           <template v-else>{{ ticket.result.error ? 'Check live wager' : 'Stake returned' }}</template>
@@ -40,7 +40,7 @@
       <button type="button" class="casino-text-button" @click="viewTicket">{{ ticket.result?.receipt ? 'View result' : 'View live' }}</button>
     </aside>
 
-    <div class="game-desk" :style="{ '--accent': current.color }">
+    <div class="game-desk" :data-table="game" :style="{ '--accent': current.color }">
       <section class="game-theatre" aria-labelledby="game-title">
         <header class="theatre-top">
           <h1 id="game-title">{{ current.title }}</h1>
@@ -50,10 +50,11 @@
               :aria-expanded="showDuel" @click="duelOpen = true">Challenge a friend</button>
           </div>
         </header>
-        <ArcadeStage :key="game" :game="game" :spinning="flipping && !pendingDraw" :waiting="!practice && waiting" :code="code" :roll="pendingDraw?.roll ?? outcome?.roll" :won="outcome && outcome.payout > 0" />
+        <ArcadeStage :key="game" :game="game" :spinning="flipping && !pendingDraw" :waiting="!practice && waiting"
+          :code="code" :variant="variant" :roll="pendingDraw?.roll ?? outcome?.roll" :won="outcome && outcome.payout > 0" />
         <div class="casino-result" role="status" aria-live="polite" :data-practice-round="practice && drawingPractice ? practiceDraw?.round : undefined">
           <template v-if="pendingDraw">
-            <strong>{{ outcomeLabel(pendingDraw.code, pendingDraw.roll) }}</strong>
+            <strong>{{ outcomeLabel(pendingDraw.code, pendingDraw.roll, pendingDraw.variant) }}</strong>
             <span>{{ pendingDraw.payoutSats ? formatAmount(pendingDraw.payoutSats) + ' sats pending' : 'No payout expected' }}</span>
           </template>
           <template v-else-if="flipping">
@@ -68,7 +69,7 @@
           </template>
           <span v-else-if="!practice && recovered">{{ recovered }}</span>
           <template v-else-if="outcome">
-            <strong>{{ outcomeLabel(outcome.code, outcome.roll) }}</strong>
+            <strong>{{ outcomeLabel(outcome.code, outcome.roll, variant) }}</strong>
             <span :class="{ winner: outcome.payout > 0 }">{{ outcome.payout ? 'Won ' + formatAmount(outcome.payout) + (practice ? ' practice sats' : ' sats') : 'No payout' }}</span>
             <a v-if="practice && practiceResult" class="draw-proof-link" :data-practice-verified="practiceResult.round"
               :href="practiceResult.proofUrl" target="_blank" rel="noopener noreferrer"
@@ -113,6 +114,8 @@
           </div>
         </div>
         <form class="casino-form" @submit.prevent="submit">
+          <CoveragePicker v-if="game === 'slots' || game === 'wheel' || game === 'lottery'"
+            v-model="coverage[game]" :game="game" :edge="edge" :disabled="locked" />
           <fieldset v-if="game === 'coin'" class="casino-fieldset" :disabled="locked">
             <legend>Choose a side</legend>
             <div class="casino-side-buttons">
@@ -134,23 +137,21 @@
                 @click="chances = n">{{ formatRate(multiplier(n)) }}</button>
             </div>
           </fieldset>
-          <fieldset v-else-if="game === 'wheel'" class="casino-fieldset" :disabled="locked">
-            <legend>Choose a pocket</legend>
+          <fieldset v-else-if="game === 'wheel'" class="casino-fieldset pocket-picker" :disabled="locked">
+            <legend>{{ variant ? 'Starting pocket' : 'Choose a pocket' }}</legend>
             <div class="pockets">
-              <button v-for="n in 8" :key="n" type="button" :aria-pressed="wheel === n" @click="wheel = n">{{ n }}</button>
+              <button v-for="n in 8" :key="n" type="button" :aria-pressed="wheel === n"
+                :class="{ covered: variant && variantCovers(variant, n - 1) }" @click="wheel = n">{{ n }}</button>
             </div>
           </fieldset>
           <div v-else-if="game === 'lottery'" class="lotto-choice">
-            <label for="lucky-ball">Your number</label>
+            <label for="lucky-ball">{{ variant ? 'Starting ball' : 'Your number' }}</label>
             <div><select id="lucky-ball" v-model.number="ball" :disabled="locked">
               <option v-for="n in 64" :key="n" :value="n">{{ n }}</option>
             </select>
             <button type="button" class="casino-secondary" :disabled="locked" @click="quickPick">Quick pick</button></div>
           </div>
-          <div v-else class="slot-paytable">
-            <strong>Three of a kind</strong>
-            <span>Four symbols per reel. Four winning combinations out of 64.</span>
-          </div>
+          <p v-else class="slot-paytable">{{ wagerLabel(code, variant) }} · {{ quote.wins }} of 64 lines win</p>
 
           <div class="stake-stack">
             <div><label for="beacon-wager">Stake</label>
@@ -241,7 +242,7 @@
           :open="(personal ? position === 0 : item === lastReceipt || item === lookedUp) || undefined">
           <summary>
             <GameIcon :game="iconOf(item)" />
-            <span><strong>{{ games[iconOf(item)].label }} <span class="receipt-outcome">{{ outcomeLabel(item.code, item.roll) }}</span></strong><small>Round {{ formatAmount(item.round) }}</small></span>
+            <span><strong>{{ games[iconOf(item)].label }} <span class="receipt-outcome">{{ receiptOutcome(item) }}</span></strong><small>Round {{ formatAmount(item.round) }}</small></span>
             <span class="casino-receipt-stake"><small>Stake</small>{{ formatAmount(item.stakeSats) }} sats</span>
             <span class="casino-receipt-payout">
               <small>{{ item === lookedUp && !wallet && (proofResult?.receipt !== item || !proofResult.evidence) ? 'Draw payout' : 'Payout' }}</small>
@@ -249,7 +250,8 @@
             </span>
           </summary>
           <dl class="casino-proof">
-            <div><dt>Selection</dt><dd>{{ wagerLabel(item.code) }}</dd></div>
+            <div><dt>Selection</dt><dd>{{ wagerLabel(item.code, receiptVariant(item)) }}</dd></div>
+            <div v-if="receiptVariant(item)"><dt>Winning draws</dt><dd>1–{{ item.code - 64 }} of 64</dd></div>
             <div><dt>Draw</dt><dd>{{ item.roll + 1 }} of 64</dd></div>
             <div><dt>Beacon</dt><dd><a class="casino-link" :href="drandProofUrl(item.round, item.drand)"
               target="_blank" rel="noopener noreferrer">drand {{ drandLabel(item.drand) }} ↗</a></dd></div>
@@ -331,8 +333,12 @@ import { useWagerProof } from '@/composables/useWagerProof'
 import PendingIndexCheck from '@/components/arcade/PendingIndexCheck.vue'
 import VaultRenewal from '@/components/arcade/VaultRenewal.vue'
 import WagerTimeline from '@/components/arcade/WagerTimeline.vue'
-import { beaconStakeCapacity, gameForBet, maxBeaconFundingStake, maxBeaconStake, quoteBeaconBet, sameFlipReceipt, selectBeaconFunding, type ArcadeGame } from 'arkade-coinflip/beacon-market'
+import {
+  beaconStakeCapacity, gameForBet, maxBeaconFundingStake, maxBeaconStake, quoteBeaconBet, sameFlipReceipt, selectBeaconFunding,
+  sameVariant, ticketVariant, variantCode, variantCovers, type ArcadeGame, type ArcadeVariant,
+} from 'arkade-coinflip/beacon-market'
 import ArcadeStage from '@/components/arcade/ArcadeStage.vue'
+import CoveragePicker from '@/components/arcade/CoveragePicker.vue'
 import GameIcon from '@/components/arcade/GameIcon.vue'
 import { games, menu, formatChance, formatRate, iconOf, wagerLabel, outcomeLabel } from '@/components/arcade/games'
 
@@ -361,15 +367,15 @@ const {
 const { ticket, running, waiting, observing, admission, run, dismiss } = useArcadeTicket(table)
 const savedAdmission = computed(() => admission.value?.orderTxid === status.value?.pending ? admission.value : undefined)
 function admissionLabel(details: BeaconAdmission) {
-  const game = gameForBet(details.code)
-  const pick = game === 'coin' ? ' · Pick ' + wagerLabel(details.code) : ''
+  const game = details.variant?.game ?? gameForBet(details.code)
+  const pick = game === 'coin' || details.variant ? ' · Pick ' + wagerLabel(details.code, details.variant) : ''
   return games[game].label + pick + ' · ' + formatAmount(details.stakeSats) + ' sats · Round ' + formatAmount(details.round)
 }
 const ticketGame = computed(() => {
   const active = ticket.value
   if (active?.result?.receipt) return iconOf(active.result.receipt)
-  if (active?.draw) return gameForBet(active.draw.code)
-  if (active?.selection) return gameForBet(active.selection.code)
+  if (active?.draw) return active.draw.variant?.game ?? gameForBet(active.draw.code)
+  if (active?.selection) return active.selection.variant?.game ?? gameForBet(active.selection.code)
   return undefined
 })
 const ticketStake = computed(() => ticket.value?.result?.receipt?.stakeSats ?? ticket.value?.draw?.stakeSats ?? ticket.value?.selection?.stake)
@@ -412,6 +418,18 @@ const side = ref<Side>('heads')
 const stake = ref('500')
 const wheel = ref(3)
 const ball = ref(7)
+const defaultWins = { slots: 4, wheel: 8, lottery: 1 }
+const coverage = ref({ ...defaultWins })
+const variant = computed<ArcadeVariant | undefined>(() => {
+  const kind = game.value
+  if (kind !== 'slots' && kind !== 'wheel' && kind !== 'lottery') return
+  const wins = coverage.value[kind]
+  if (wins === defaultWins[kind]) return
+  const start = kind === 'wheel' ? wheel.value - 1 : kind === 'lottery' ? ball.value - 1 : 0
+  return { game: kind, wins, start }
+})
+const receiptVariant = (receipt: FlipReceipt) => ticketVariant(receipt.code, receipt.ticketHex)
+const receiptOutcome = (receipt: FlipReceipt) => outcomeLabel(receipt.code, receipt.roll, receiptVariant(receipt))
 const dice = ref(24)
 const rocket = ref(16)
 const edge = computed(() => status.value?.shareAssetId ? status.value.edgeBps : 100)
@@ -421,6 +439,7 @@ const chances = computed({
   set: (value: number) => { if (game.value === 'dice') dice.value = value; else rocket.value = value },
 })
 const code = computed(() => {
+  if (variant.value) return variantCode(variant.value)
   switch (game.value) {
     case 'coin': return side.value === 'heads' ? 0 : 1
     case 'slots': return 2
@@ -523,7 +542,7 @@ const capacityNotice = computed<{ message: string; wins?: number; poolLink?: boo
 })
 const pendingDraw = computed(() => {
   const draw = ticket.value?.draw
-  return !practice.value && running.value && draw?.code === code.value ? draw : undefined
+  return !practice.value && running.value && draw?.code === code.value && sameVariant(draw.variant, variant.value) ? draw : undefined
 })
 const fundedTicket = computed(() => !practice.value && running.value ? ticket.value?.funded : undefined)
 watch(() => ticket.value?.funded?.orderTxid ?? status.value?.pending, () => { copied.value = '' })
@@ -534,7 +553,7 @@ const nextPool = computed(() => {
   const funded = fundedTicket.value
   if (funded) {
     const pick = ticket.value?.selection
-    if (!wallet.value || !pick || pick.code !== code.value || funded.controlAssetId !== market.receiptVault.controlAssetId ||
+    if (!wallet.value || !pick || pick.code !== code.value || !sameVariant(pick.variant, variant.value) || funded.controlAssetId !== market.receiptVault.controlAssetId ||
         (market.pending && market.pending !== funded.orderTxid)) return
     return reviewPool(pick)
   }
@@ -545,10 +564,13 @@ const outcome = computed(() => {
   if (flipping.value) return undefined
   if (practice.value) return practiceResult.value
   const receipt = lastReceipt.value
-  if (actionError.value || recovered.value || !receipt || receipt.code !== code.value) return undefined
+  if (actionError.value || recovered.value || !receipt || receipt.code !== code.value || !sameVariant(receiptVariant(receipt), variant.value)) return undefined
   return { code: code.value, roll: receipt.roll, payout: receipt.payoutSats }
 })
 const instructions = computed(() => {
+  if (variant.value?.game === 'slots') return variant.value.wins + ' of 64 combinations win'
+  if (variant.value?.game === 'lottery') return 'Win on ' + wagerLabel(code.value, variant.value).toLowerCase()
+  if (variant.value?.game === 'wheel') return wagerLabel(code.value, variant.value) + ' win'
   switch (game.value) {
     case 'slots': return 'Match three symbols on the center line'
     case 'dice': return 'Win on rolls 1 through ' + chances.value + ' out of 64'
@@ -566,8 +588,8 @@ watch(() => router.currentRoute.value.query.game, value => {
     game.value = next
   }
 })
-watch([code, stake, practice], cancelPracticeDraw, { flush: 'sync' })
-watch(code, () => {
+watch([code, variant, stake, practice], cancelPracticeDraw, { flush: 'sync' })
+watch([code, variant], () => {
   if (!practice.value && !ticket.value) {
     actionError.value = ''
     recovered.value = ''
@@ -589,7 +611,8 @@ function viewTicket() {
   practice.value = false
   const receipt = active.result?.receipt
   const pick = receipt?.code ?? active.draw?.code ?? active.selection?.code
-  if (pick !== undefined && ticketStake.value !== undefined) restoreWager(pick, ticketStake.value)
+  const layout = receipt ? receiptVariant(receipt) : active.draw ? active.draw.variant : active.selection?.variant
+  if (pick !== undefined && ticketStake.value !== undefined) restoreWager(pick, ticketStake.value, layout)
   if (active.result) {
     actionError.value = active.result.error
     recovered.value = !receipt && !active.result.error ? 'Stake returned to your wallet.' : ''
@@ -600,12 +623,15 @@ watch(ticket, active => {
   if (active && !practice.value) viewTicket()
 }, { immediate: true })
 
-function restoreWager(pick: number, sats: number) {
+function restoreWager(pick: number, sats: number, layout?: ArcadeVariant) {
   stake.value = String(sats)
-  game.value = gameForBet(pick)
+  game.value = layout?.game ?? gameForBet(pick)
+  if (game.value === 'slots' || game.value === 'wheel' || game.value === 'lottery') {
+    coverage.value[game.value] = layout?.wins ?? defaultWins[game.value]
+  }
   if (game.value === 'coin') side.value = pick ? 'tails' : 'heads'
-  else if (game.value === 'wheel') wheel.value = pick - 7
-  else if (game.value === 'lottery') ball.value = pick - 127
+  else if (game.value === 'wheel') wheel.value = layout ? layout.start + 1 : pick - 7
+  else if (game.value === 'lottery') ball.value = layout ? layout.start + 1 : pick - 127
   else if (game.value !== 'slots') chances.value = pick % 64
   if (router.currentRoute.value.query.game && router.currentRoute.value.query.game !== game.value) {
     void router.replace({ query: { ...router.currentRoute.value.query, game: game.value } })
@@ -947,7 +973,7 @@ async function submit() {
     const payout = practiceDraw.value?.state === 'unavailable' ? practiceDraw.value.gross : gross.value
     if (payout === undefined) return
     practice.value = true
-    drawPractice(code.value, payout)
+    drawPractice(code.value, payout, variant.value)
     return
   }
   if (!initialized.value) {
@@ -966,7 +992,7 @@ async function submit() {
   }
   if (sats === undefined || gross.value === undefined) return
   recovered.value = ''
-  await run({ code: code.value, stake: sats })
+  await run({ code: code.value, stake: sats, variant: variant.value })
 }
 </script>
 

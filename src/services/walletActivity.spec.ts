@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { asset, Extension, TxType, UnknownPacket, type Activity, type Transaction, type Wallet } from '@arkade-os/sdk'
 import { hex } from '@scure/base'
 import { encodeTicket } from 'arkade-coinflip/beacon-receipt'
+import { variantCode, variantTicketId } from 'arkade-coinflip/beacon-market'
 import { encodeLiquidityOrder, LIQUIDITY_ORDER_PACKET } from 'arkade-coinflip/liquidity-order'
 import { readWalletActivity } from './walletActivity'
 import { walletActivityRows } from './walletActivityRows'
@@ -55,8 +56,8 @@ function funding(marker: string, script: string, amount: number, tag: number, by
   return { id: marker.repeat(64), outputsLength: outputs.length, getOutput: (i: number) => outputs[i] } as Transaction
 }
 
-function wager(marker: string, script: string, payout: string, code = 2) {
-  return funding(marker, script, 1000, 44, encodeTicket(hex.decode(payout), 1000, code, 1_798_000_000, new Uint8Array(16)))
+function wager(marker: string, script: string, payout: string, code = 2, id: Uint8Array = new Uint8Array(16)) {
+  return funding(marker, script, 1000, 44, encodeTicket(hex.decode(payout), 1000, code, 1_798_000_000, id))
 }
 
 const getVtxos = vi.fn()
@@ -98,6 +99,24 @@ describe('wallet activity', () => {
     expect(dispose).toHaveBeenCalledOnce()
   })
 
+  it('labels a signed threshold ticket and its payout with the committed game', async () => {
+    const group = { game: 'wheel', wins: 16, start: 7 } as const
+    const code = variantCode(group)
+    const known = [
+      wager('a', north.wager, owner, code, variantTicketId(new Uint8Array(16), group)),
+      wager('b', north.wager, owner, code),
+    ]
+    mocks.source.mockImplementation(async id => known.find(tx => tx.id === id))
+    mocks.receipt.mockImplementation(async (_, id) => id.startsWith('a')
+      ? { txid: 'c'.repeat(64), payoutSats: 3960 } : { txid: 'd'.repeat(64), payoutSats: 0 })
+    const rows = [activity('group', 'a', -1000), activity('dice', 'b', -1000), activity('credit', 'c', 3960)]
+    expect([...(await readWalletActivity(wallet, rows))]).toEqual([
+      ['group', { kind: 'wager', label: 'Wheel wager', poolId: 'north', game: 'wheel', outcome: 'won' }],
+      ['dice', { kind: 'wager', label: 'Dice wager', poolId: 'north', game: 'dice', outcome: 'lost' }],
+      ['credit', { kind: 'payout', label: 'Wheel payout', poolId: 'north', game: 'wheel', outcome: 'won' }],
+    ])
+  })
+
   it('uses the verified redemption credit even when the SDK encodes negative member change as SENT', async () => {
     const tx = '1'.repeat(64), row = activity('redemption', '1', -4500)
     row.txs[0].amount = -4500
@@ -120,8 +139,11 @@ describe('wallet activity', () => {
     expect(mocks.history).toHaveBeenCalledOnce()
   })
 
-  it.each([['deposit', 100_000, 80_000], ['withdrawal', 330, 20_080]] as const)(
-    'matches a staged %s to its own checkpoint and displays only the net change', async (kind, spent, returned) => {
+  it.each([
+    ['deposit', 100_000, 80_000, false], ['withdrawal', 330, 20_080, false],
+    ['deposit', 5_330, 330, true], ['withdrawal', 330, 5_267, true],
+  ] as const)(
+    'matches a %s from %i to %i only once (queued %s)', async (kind, spent, returned, queued) => {
       const txid = '1'.repeat(64), stage = '2'.repeat(64), checkpoint = '3'.repeat(64)
       const group = asset.AssetGroup.create(share, null, [asset.AssetInput.create(1, 1000n)], [], [])
       const outputs = [
@@ -131,8 +153,14 @@ describe('wallet activity', () => {
       ]
       const settlement = { id: txid, outputsLength: outputs.length, inputsLength: 2, getOutput: (i: number) => outputs[i],
         getInput: (index: number) => index === 1 ? { txid: hex.decode(checkpoint), index: 0 } : {} }
-      const link = { inputsLength: 1, getInput: () => ({ txid: hex.decode(stage), index: 0, witnessUtxo: { amount: BigInt(spent) } }) }
-      mocks.source.mockImplementation(async id => id === txid ? settlement : id === checkpoint ? link : undefined)
+      const witnessUtxo = { amount: BigInt(spent), script: hex.decode(queued ? main.liquidity : owner) }
+      const link = { inputsLength: 1, getInput: () => ({ txid: hex.decode(stage), index: 0, witnessUtxo }) }
+      const request = queued ? funding('2', main.liquidity, spent, LIQUIDITY_ORDER_PACKET, encodeLiquidityOrder({
+        kind: kind === 'deposit' ? 'deposit' : 'withdraw', payout: hex.decode(owner.slice(4)), amount: 5_000n,
+        minimum: 100n, expires: 1_798_000_000, nonce: new Uint8Array(16),
+      })) : undefined
+      mocks.source.mockImplementation(async id => id === txid ? settlement : id === checkpoint ? link : id === stage ? request : undefined)
+      mocks.liquidity.mockResolvedValue({ txid, memberSats: BigInt(returned), refunded: false })
       const event = { txid, kind, amountSats: String(Math.abs(spent - returned)) }
       mocks.history.mockResolvedValue({ events: [event] })
       vi.mocked(fetch).mockImplementation(async path => path === '/api/lanes' ? Response.json({ lanes: ['primary'] }) :
@@ -140,13 +168,16 @@ describe('wallet activity', () => {
       const history = [activity('payment', '1', returned), activity('other', '4', -spent), activity('stage', '2', -spent)]
       const labels = await readWalletActivity(wallet, history)
       const rows = walletActivityRows(history, labels)
+      expect(mocks.liquidity).toHaveBeenCalledTimes(queued ? 1 : 0)
+      expect(mocks.history).toHaveBeenCalledTimes(queued ? 0 : 1)
       expect(rows).toHaveLength(2)
       expect(rows[0].detail?.label).toBe('Pool ' + kind)
       expect(rows[0].act.amount).toBe(returned - spent)
       expect(rows[0].act.txs.map(tx => tx.key.arkTxid)).toEqual([stage, txid])
       expect(rows[1].detail).toBeUndefined()
       expect(walletActivityRows(history.slice(0, 2), labels)[0].act.amount).toBe(returned)
-      event.amountSats = String(Number(event.amountSats) + 1)
+      if (queued) mocks.liquidity.mockResolvedValue(undefined)
+      else event.amountSats = String(Number(event.amountSats) + 1)
       expect(walletActivityRows(history, await readWalletActivity(wallet, history))).toHaveLength(3)
     })
 

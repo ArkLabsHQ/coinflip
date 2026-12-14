@@ -24,7 +24,7 @@ const operator = 'http://127.0.0.1:46820'
 const main = { network: 'regtest', operatorUrl: operator, beacon: { games: 2, withdrawalFeeBps: 75 }, shareAssetId: 'main' }
 const north = { ...main, shareAssetId: 'north' }
 const snapshot = { outpoint: { txid: 'cc'.repeat(32), vout: 0 }, navSats: '1000', supply: '100' }
-const coin = (size: bigint, prefix = 'aa') => ({ txid: prefix.repeat(32), vout: 1, assets: [{ amount: size }] })
+const coin = (size: bigint, prefix = 'aa', value = 330) => ({ txid: prefix.repeat(32), vout: 1, assets: [{ amount: size }], value })
 const indexer = {}
 let scope = effectScope()
 const fetchPool = vi.fn<(url: string, options: RequestInit) => Promise<Response>>()
@@ -74,20 +74,20 @@ describe('Wallet pool positions', () => {
     expect(fetchPool.mock.calls.map(([url]) => url)).toEqual(['/api/lanes', '/api/beacon', '/lanes/north/api/beacon'])
     expect(mocks.verifyPoolBootstrap).toHaveBeenCalledTimes(2)
     expect(view.positions.value).toEqual([
-      { id: 'primary', name: 'Main', href: '/pool', state: 'held', shareUnits: 50n, netSats: 496n, returnStatus: 'checking' },
+      { id: 'primary', name: 'Main', href: '/pool', state: 'held', shareUnits: 50n, heldSats: 330n, netSats: 496n, returnStatus: 'checking' },
       { id: 'north', name: 'North', href: '/lanes/north/pool', state: 'empty', shareUnits: 0n },
     ])
     expect(mocks.requestPositionCosts).toHaveBeenCalledExactlyOnceWith({ descriptor: main, snapshot }, [
-      { txid: 'aa'.repeat(32), vout: 1, shares: 50n, ready: true },
+      { txid: 'aa'.repeat(32), vout: 1, shares: 50n, ready: true, value: 330 },
     ], expect.any(Function))
     mocks.requestPositionCosts.mock.calls[0][2]([501n])
-    expect(view.positions.value[0]).toMatchObject({ netSats: 496n, costSats: 501n, pnlSats: -5n, returnStatus: 'known' })
+    expect(view.positions.value[0]).toMatchObject({ heldSats: 330n, netSats: 496n, costSats: 501n, pnlSats: -5n, returnStatus: 'known' })
   })
 
   it('checks both holdings and withholds total cost and P&L when one acquisition is untraceable', async () => {
     mocks.vaultLiquidityCoins.mockImplementation(async (_wallet, _client, descriptor) => ({
       shareCoins: descriptor.shareAssetId === 'main' ? [coin(50n)] : [coin(25n, 'dd')],
-      agingShareCoins: descriptor.shareAssetId === 'main' ? [coin(25n, 'bb')] : [],
+      agingShareCoins: descriptor.shareAssetId === 'main' ? [coin(25n, 'bb', 572)] : [],
     }))
     const view = mount()
     await vi.waitFor(() => expect(view.status.value).toBe('ready'))
@@ -98,10 +98,22 @@ describe('Wallet pool positions', () => {
         callback([401n, undefined])
       } else callback([200n])
     }
-    expect(view.positions.value[0]).toMatchObject({ shareUnits: 75n, state: 'held', returnStatus: 'unknown' })
+    expect(view.positions.value[0]).toMatchObject({ shareUnits: 75n, state: 'held', heldSats: 902n, returnStatus: 'unknown' })
     expect(view.positions.value[0].costSats).toBeUndefined()
     expect(view.positions.value[0].pnlSats).toBeUndefined()
     expect(view.positions.value[1]).toMatchObject({ shareUnits: 25n, netSats: 248n, pnlSats: 48n, returnStatus: 'known' })
+  })
+
+  it('withholds the held sats total if a lot has no value and still reports its share value', async () => {
+    mocks.vaultLiquidityCoins.mockImplementation(async (_wallet, _client, descriptor) => ({
+      shareCoins: descriptor.shareAssetId === 'main' ? [coin(25n), { ...coin(25n, 'bb'), value: undefined }] : [],
+      agingShareCoins: [],
+    }))
+    const view = mount()
+    await vi.waitFor(() => expect(view.status.value).toBe('ready'))
+    expect(view.positions.value[0]).toMatchObject({ state: 'held', shareUnits: 50n })
+    expect(view.positions.value[0].heldSats).toBeUndefined()
+    expect(view.positions.value[0].netSats).toBeGreaterThan(0n)
   })
 
   it('keeps unsynced or mismatched lanes unavailable and shows held shares when the head is unavailable', async () => {

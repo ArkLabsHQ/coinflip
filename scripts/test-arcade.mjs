@@ -5,6 +5,7 @@ import { stack, checkProject } from './beacon-regtest.mjs'
 import { fileURLToPath } from 'node:url'
 import { chromium } from 'playwright-core'
 import { encodeTicket } from 'arkade-coinflip/beacon-receipt'
+import { ticketVariant, variantCode, winsBeaconBet, quoteBeaconBet } from 'arkade-coinflip/beacon-market'
 import { playVerifiedPractice } from './test-arcade-draws.mjs'
 
 const port = Number(process.env.COINFLIP_BEACON_PORT || 49113)
@@ -249,14 +250,44 @@ async function holdMainWagerLookup(page) {
 
 async function practiceDuringLiveWager(page, place) {
   const lookup = await holdMainWagerLookup(page)
-  await page.emulateMedia({ reducedMotion: 'no-preference' })
+  const stage = page.locator('.arcade-stage[data-game="slots"]')
+  let firstSpin
   try {
+    assert(await page.evaluate(() => matchMedia('(prefers-reduced-motion: reduce)').matches))
+    await page.emulateMedia({ reducedMotion: 'no-preference' })
+    firstSpin = await stage.evaluateHandle(el => {
+      const sample = { animation: undefined, observer: undefined }
+      sample.observer = new MutationObserver(() => {
+        if (!el.classList.contains('is-drawing') || el.classList.contains('is-waiting')) return
+        sample.animation = el.querySelector('.arcade-reel-strip')?.getAnimations()[0]
+        sample.observer.disconnect()
+      })
+      sample.observer.observe(el, { attributes: true, attributeFilter: ['class'] })
+      return sample
+    })
     await place.click()
-    await page.locator('.arcade-stage.is-waiting').waitFor({ timeout: 15_000 })
+    await page.locator('.arcade-stage[data-game="slots"].is-waiting').waitFor({ timeout: 15_000 })
     await page.locator('.casino-result').filter({ hasText: 'Confirming ticket' }).waitFor()
+    const motion = await firstSpin.evaluate(({ animation }) => {
+      const reel = document.querySelector('.arcade-stage.is-waiting .arcade-reel-strip')
+      return {
+        continuous: !!animation && (reel?.getAnimations().includes(animation) ?? false),
+        running: animation?.playState === 'running',
+        transform: reel && getComputedStyle(reel).transform,
+      }
+    })
+    assert(motion.continuous && motion.running, 'Slot reels restarted or stopped during confirmation')
+    await page.waitForFunction(previous => {
+      const reel = document.querySelector('.arcade-stage.is-waiting .arcade-reel-strip')
+      return reel && getComputedStyle(reel).transform !== previous
+    }, motion.transform, { timeout: 1000 })
     assert.equal(await page.locator('.casino-result strong + span').count(), 0)
     assert(await page.locator('.game-wager .casino-primary').isDisabled())
     if (process.env.ARCADE_CAPTURE) await page.screenshot({ path: process.env.ARCADE_CAPTURE + '-waiting.png' })
+    await page.emulateMedia({ reducedMotion: 'reduce' })
+    assert.equal(await stage.evaluate(el => el.getAnimations({ subtree: true }).length), 0)
+    assert(await stage.locator('.arcade-reel-pending').first().isVisible(), 'Missing static reels for reduced motion')
+    await page.emulateMedia({ reducedMotion: 'no-preference' })
     await button(page, 'Practice').click()
     await button(page, 'Dice').click()
     await page.setViewportSize({ width: 390, height: 844 })
@@ -270,9 +301,12 @@ async function practiceDuringLiveWager(page, place) {
     const bottom = await button(page, 'Roll dice').evaluate(el => el.getBoundingClientRect().bottom)
     assert(bottom <= 844, 'Practice action below mobile viewport at ' + bottom)
     if (process.env.ARCADE_CAPTURE) await page.screenshot({ path: process.env.ARCADE_CAPTURE + '-practice.png' })
-    console.log('Verified mobile Practice Dice with the Slots receipt read held.')
+    console.log('Verified continuous Slots motion during confirmation, reduced-motion fallback and mobile Practice Dice.')
   } finally {
     await lookup.release()
+    await firstSpin?.evaluate(({ observer }) => observer.disconnect())
+    await firstSpin?.dispose()
+    await page.emulateMedia({ reducedMotion: 'reduce' })
   }
   const demo = await page.locator('.casino-result').innerText()
   await button(page, 'View result').waitFor({ timeout: 90_000 })
@@ -281,8 +315,8 @@ async function practiceDuringLiveWager(page, place) {
   if (process.env.ARCADE_CAPTURE) await page.screenshot({ path: process.env.ARCADE_CAPTURE + '-result.png' })
   await button(page, 'View result').click()
   assert.equal(await page.getByLabel('Stake', { exact: true }).inputValue(), '1000')
+  assert.equal(await stage.evaluate(el => el.getAnimations({ subtree: true }).length), 0)
   await page.setViewportSize({ width: 1440, height: 900 })
-  await page.emulateMedia({ reducedMotion: 'reduce' })
   return lookup.order
 }
 async function play(page) {
@@ -879,6 +913,40 @@ async function continueInAnotherPool(id, read) {
   }
 }
 
+async function playVariants() {
+  const page = await openTable(390)
+  try {
+    await fund(page)
+    for (const [label, action, preset, wins, start] of [
+      ['Slots', 'Spin reels', 2, 40, 0],
+      ['Wheel', 'Spin wheel', 1, 16, 7],
+      ['Lottery', 'Draw a ball', 3, 16, 62],
+    ]) {
+      await button(page, label).click()
+      await page.locator('.coverage-options button').nth(preset).click()
+      if (label === 'Wheel') await button(page.locator('.pockets'), '8').click()
+      if (label === 'Lottery') await page.getByLabel('Starting ball').selectOption({ label: '63' })
+      assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth))
+      await wagerButton(page, action + ' · 1,000 sats').click()
+      const id = await settledWager(page)
+      const { receipt } = await api('beacon/receipts/' + id)
+      const pick = { game: label.toLowerCase(), wins, start }
+      assert.equal(receipt.code, variantCode(pick))
+      assert.deepEqual(ticketVariant(receipt.code, receipt.ticketHex), pick)
+      const gross = quoteBeaconBet(1000, receipt.code, receipt.edgeBps).payoutSats
+      assert.equal(receipt.payoutSats, winsBeaconBet(receipt.code, receipt.roll) ? gross : 0)
+      assert((await receiptDetails(page, id).locator('summary').innerText()).includes(label))
+      console.log('Verified', label, 'variant', wins, 'of 64, order', id)
+    }
+    await button(page, 'Open wallet').click()
+    const drawer = page.getByRole('dialog', { name: 'Wallet' })
+    await button(drawer, 'Activity').click()
+    for (const name of ['Slots', 'Wheel', 'Lottery']) {
+      await drawer.getByText(name + ' wager', { exact: true }).waitFor()
+    }
+  } finally { await page.close() }
+}
+
 async function fullArcade() {
   await independentPool()
   for (const width of [320, 390, 1440]) await practice(width)
@@ -890,10 +958,12 @@ async function fullArcade() {
   await guestSettlement(order)
   await recoverAfterReload(page, order)
   await watchWagerAfterReload(page)
+  await playVariants()
 }
 
 try {
-  if (independentOnly) {
+  if (process.argv.includes('--variants')) await playVariants()
+  else if (independentOnly) {
     await independentPool()
     await settlementNotice()
   }

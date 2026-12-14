@@ -73,9 +73,7 @@
 .game-wager .casino-toggle button[aria-pressed=true] { background: #354160; box-shadow: 0 1px 5px #090e2280; }
 .game-wager .casino-form { gap: 18px; }
 .game-wager .casino-form :is(legend,label[for]), .game-wager .casino-payout dt { color: #dee4f7; font-weight: 550; font-size: .94rem; }
-.slot-paytable { display: grid; gap: 5px; }
-.slot-paytable strong { font-size: 1.05rem; font-weight: 650; }
-.slot-paytable span { font-size: .91rem; color: var(--muted); line-height: 1.42; }
+.slot-paytable { font-size: .88rem; color: var(--muted); line-height: 1.42; margin: 0; }
 .stake-stack { display: grid; gap: 8px; }
 .stake-stack > div:first-child, .range-ticks { display: flex; align-items: baseline; justify-content: space-between; }
 .stake-stack small, .range-ticks { color: var(--muted); font-size: .78rem; }
@@ -108,6 +106,7 @@
 .pockets { display: grid; grid-template-columns: repeat(8, minmax(0,1fr)); gap: 4px; }
 .pockets button, .lotto-choice select { border: 1px solid #414a67; color: var(--ink); background: #12172d; border-radius: 6px; font: 600 .95rem var(--ui); min-height: 42px; cursor: pointer; }
 .pockets button[aria-pressed=true] { background: var(--accent); color: #161932; border-color: var(--accent); }
+.pockets .covered[aria-pressed=false] { color: var(--accent); border-color: var(--accent); background: #302d49; }
 .lotto-choice > div { display: flex; gap: 10px; margin-top: 8px; }
 .lotto-choice select { padding: 0 12px; flex: 1; }
 .casino-receipts .game-icon { width: 38px; }
@@ -171,4 +170,19 @@
   .casino-nav-links { justify-content: space-between; gap: 0; min-height: 40px; }
   .casino-nav-links a { font-size: .88rem; }
   .casino-wallet-button { min-height: 35px; }
+}
+@media (max-width: 550px) {
+  .game-desk:is([data-table=slots], [data-table=wheel], [data-table=lottery]) .game-wager {
+    padding-block-start: 10px;
+  }
+  .game-desk:is([data-table=slots], [data-table=wheel], [data-table=lottery]) .casino-form { gap: 8px; }
+  .game-desk:is([data-table=slots], [data-table=wheel], [data-table=lottery]) .casino-toggle { margin-bottom: 8px; }
+  .arcade-content .game-theatre .arcade-stage:is([data-game=slots], [data-game=wheel], [data-game=lottery]) {
+    height: clamp(148px, 19svh, 210px);
+  }
+  .lotto-choice { display: flex; align-items: center; gap: 8px; }
+  .lotto-choice > div { flex: 1; margin: 0; gap: 6px; }
+  .lotto-choice select { min-width: 55px; padding-inline: 5px; }
+  .lotto-choice button { padding-inline: 10px; }
+  .pocket-picker legend { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
 }

@@ -1,10 +1,11 @@
 import { computed, onScopeDispose, shallowRef } from 'vue'
 import { futureRound } from '@arkade-os/spellbook/evmnet-clock'
-import { winsBeaconBet } from 'arkade-coinflip/beacon-market'
+import { sameVariant, winsBeaconBet, type ArcadeVariant } from 'arkade-coinflip/beacon-market'
 import { requestRoundProof } from '@/services/roundProof'
 import { drandProofUrl } from '@/services/drandChain'
 
 interface Selection {
+  variant?: ArcadeVariant
   round: number
   code: number
   gross: number
@@ -27,13 +28,13 @@ export function usePracticeDraw() {
   }
   onScopeDispose(reset)
 
-  function play(code: number, gross: number) {
+  function play(code: number, gross: number, variant?: ArcadeVariant) {
     if (pending.value) return
     const previous = draw.value
     // A retry only rechecks the existing proof, even after more rounds were published.
-    const selection = previous?.state === 'unavailable' && previous.code === code
-      ? { round: previous.round, code, gross: previous.gross }
-      : { round: futureRound(Math.floor(Date.now() / 1000), 0), code, gross }
+    const selection = previous?.state === 'unavailable' && previous.code === code && sameVariant(previous.variant, variant)
+      ? { round: previous.round, code, gross: previous.gross, variant }
+      : { round: futureRound(Math.floor(Date.now() / 1000), 0), code, gross, variant }
     reset()
     const active = { ...selection, state: 'pending' } as const
     draw.value = active

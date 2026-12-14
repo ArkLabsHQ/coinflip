@@ -99,6 +99,25 @@ it('keeps the healthy vault available when its peer state read fails', async () 
     .expect(200, { controlAssetId: secondary.controlAssetId })
 })
 
+it('reports disjoint server-side durations for a successful direct admission', async () => {
+  const main = service(primary), peer = service(secondary)
+  const app = express().use(createBeaconRoutes(main, {
+    ...peer,
+    directAdmission: async (_body, sent, finished) => {
+      finished?.('prepare')
+      finished?.('inputs')
+      finished?.('verify')
+      sent()
+      finished?.('sign')
+      finished?.('arkd')
+      return orderTxid
+    },
+  }))
+  const result = await request(app).post('/api/beacon/direct').send({ controlAssetId: secondary.controlAssetId }).expect(200)
+  expect(result.headers['server-timing'].split(', ').map((field: string) => field.replace(/;dur=\d+\.\d$/, '')))
+    .toEqual(['prepare', 'inputs', 'verify', 'sign', 'arkd'])
+})
+
 it('sends a signed request only to its selected vault and preserves uncertain submit semantics', async () => {
   const main = service(primary), peer = service(secondary)
   const app = express().use(createBeaconRoutes(main, peer))

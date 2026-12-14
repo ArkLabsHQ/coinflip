@@ -52,8 +52,9 @@ function attach(tx: Transaction, vin: number, owner: string, value: string) {
 
 // Bound to the direct leaf of this lane only. No pending slot is allocated to
 // a player. A stale head loses the race without creating a funded order.
+export type DirectPhase = 'inputs' | 'verify' | 'sign' | 'arkd'
 export async function relayDirectWager(wallet: Wallet, client: arkade.Arkade, descriptor: PoolGameDescriptor,
-  body: unknown, beforeSubmit?: () => void): Promise<string> {
+  body: unknown, beforeSubmit?: () => void, finishPhase?: (phase: DirectPhase) => void): Promise<string> {
   if (descriptor.beacon.directAdmission !== 1 || !valid(body)) throw new Error('Invalid direct wager')
   const scheduled = timeOfBeaconRound(body.round, 'evmnet')
   function checkTime() {
@@ -70,6 +71,7 @@ export async function relayDirectWager(wallet: Wallet, client: arkade.Arkade, de
     wallet.indexerProvider.getVtxos({ outpoints, spendableOnly: true }),
     wallet.getArkadeInfo(), wallet.identity.xOnlyPublicKey(),
   ]), Math.min(6000, scheduled * 1000 - Date.now() - 1100))
+  finishPhase?.('inputs')
   if (!position || position.coin.txid !== body.headTxid ||
       (descriptor.beacon.pairedDirect === 1 && body.controlAssetId !== descriptor.controlAssetId) ||
       !poolGameSnapshot(position).readyForOperations || position.state.phase !== 'idle' ||
@@ -91,6 +93,7 @@ export async function relayDirectWager(wallet: Wallet, client: arkade.Arkade, de
     attach(arkTx, i + 1, body.ownerPubkey, input.signature)
     attach(checkpoints[i + 1], 0, body.ownerPubkey, input.checkpointSignature)
   })
+  finishPhase?.('verify')
   const [signed, checkpoint] = await Promise.all([wallet.identity.sign(arkTx.clone(), [0]),
     wallet.identity.sign(checkpoints[0].clone(), [0])])
   if (signed.id !== arkTx.id || checkpoint.id !== checkpoints[0].id) throw new Error('Intake signature changed transaction')
@@ -101,7 +104,9 @@ export async function relayDirectWager(wallet: Wallet, client: arkade.Arkade, de
   // checkpoint signatures and submit a two-step spend. arkd commits in one shot.
   const wire = base64.encode(signed.toPSBT()), proofs = checkpoints.map(tx => base64.encode(tx.toPSBT()))
   beforeSubmit?.()
+  finishPhase?.('sign')
   const reply = await wallet.arkProvider.submitTx(wire, proofs)
+  finishPhase?.('arkd')
   assertSubmittedArkTxid(reply, arkTx, 'direct wager')
   return arkTx.id
 }

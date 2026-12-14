@@ -1,7 +1,7 @@
 import { traceKeeperSubmit } from './submit-trace.js'
 import type { PairedFillGate } from 'arkade-coinflip/dist/beacon-vault.js'
 import { operatorUrl } from '../wallet.js'
-import { relayDirectWager } from 'arkade-coinflip/dist/direct-relay.js'
+import { relayDirectWager, type DirectPhase } from 'arkade-coinflip/dist/direct-relay.js'
 import { createPoolGameVault } from 'arkade-coinflip/dist/pool-game-vault.js'
 import { KeeperFinalizer, type KeeperTiming } from './finalizer.js'
 import { readIndexedReceipt, type BeaconReceiptState } from './receipt.js'
@@ -500,13 +500,14 @@ export class BeaconService {
       !await this.pool.activeRenewal()
   }
 
-  async directAdmission(request: unknown, sending: () => void): Promise<string> {
+  async directAdmission(request: unknown, sending: () => void, finishPhase?: (phase: DirectPhase | 'prepare') => void): Promise<string> {
     const descriptor = await this.descriptor()
     if (!descriptor?.beacon.directAdmission || this.retirementGate || this.stopped || this.closed || this.directWork.size >= 8 ||
         await this.admissionPause(descriptor) || await this.pool.activeRenewal()) throw new Error('Pool unavailable')
     const client = await this.connect('guest')
     if (this.retirementGate || this.directWork.size >= 8 || this.stopped) throw new Error('Pool busy')
     let head: BeaconService['directHead']
+    finishPhase?.('prepare')
     const work = relayDirectWager(this.wallet, client, descriptor, request, () => {
       // Only a fully validated, signed spend competes for the head. No wait
       // for a player, and no global lock on settlement, renewals or LP exits.
@@ -517,7 +518,7 @@ export class BeaconService {
       }
       this.directHead = head = { txid: headTxid, until: Date.now() + 12_000 }
       sending()
-    })
+    }, finishPhase)
     this.directWork.add(work)
     try { return await work }
     finally {

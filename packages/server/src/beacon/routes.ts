@@ -32,8 +32,15 @@ export function createBeaconRoutes(beacon: BeaconRoutePool, peer?: BeaconRoutePo
     try {
       const pool = await direct.admissionPool(req.body?.controlAssetId)
       if (!pool?.directAdmission) throw new Error('Unavailable')
-      const txid = await pool.directAdmission(req.body, () => { sent = true })
+      const durations: string[] = []
+      let prior = started
+      const txid = await pool.directAdmission(req.body, () => { sent = true }, phase => {
+        const time = now()
+        durations.push(phase + ';dur=' + (time - prior).toFixed(1))
+        prior = time
+      })
       const end = now()
+      if (durations.length) res.set('Server-Timing', durations.join(', '))
       if (sent && end - started <= 1500) {
         fastAdmissions.push(end)
         if (fastAdmissions.length > 3) fastAdmissions.shift()

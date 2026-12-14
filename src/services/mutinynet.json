@@ -2,7 +2,8 @@
   "site": "coinflip.mutinynet.arkade.sh",
   "operator": "https://mutinynet.arkade.sh",
   "activations": {
-    "primary": "2ad66747ced2519587b945c4eb3c2c2dc715883d313452226c7f5516de43f68a"
+    "primary": "2ad66747ced2519587b945c4eb3c2c2dc715883d313452226c7f5516de43f68a",
+    "north": "5dd24e11fa7da75f4cbc1307cc872102e65df76b6e94722df392c178c2aadd89"
   },
   "historical": [
     "b9ee504c7b6dfe5771ed8e83ebcb19e7c63e2c545be10041fad0be7a30206c78"

@@ -1,6 +1,16 @@
 import { apiRoot, poolId, poolPrefix, validPool } from './arcadeLane'
 import type { PublicState } from './beaconMarket'
 import { acceptsDeployment } from './mutinynet'
+import policy from './mutinynet.json'
+
+// Activity can reuse the immutable deployment identity already seen on the
+// table. Never reuse a balance, a head or admission status for a new action.
+const historyVaults = new Map<string, NonNullable<PublicState['descriptor']>>()
+export function rememberHistoryVault(id: string, descriptor: NonNullable<PublicState['descriptor']>) {
+  if (descriptor.network === 'mutinynet' && descriptor.beacon.games === 2 && acceptsDeployment(descriptor, id)) {
+    historyVaults.set(id, descriptor)
+  }
+}
 
 const READ_TIMEOUT_MS = 6_000
 const RATE_LIMIT_RETRY_MS = 1_000
@@ -69,8 +79,17 @@ export async function readWalletPool(id: string, networkName: string | undefined
 
 export async function readWalletPools(networkName: string | undefined, signal?: AbortSignal) {
   if (!networkName) return []
-  const { ids } = await discoverWalletPools(signal)
-  const states = await Promise.all(ids.map(id => readWalletPool(id, networkName, signal).catch(() => undefined)))
+  signal?.throwIfAborted()
+  // Only pinned MutinyNet pools can ever be used here. Reading the registry
+  // again on every history page can lose an entire lane on a partial response.
+  const ids = networkName === 'mutinynet' ? Object.keys(policy.activations) : (await discoverWalletPools(signal)).ids
+  const states = await Promise.all(ids.map(async id => {
+    const descriptor = networkName === 'mutinynet' && historyVaults.get(id)
+    if (descriptor) return { id, descriptor, snapshot: null }
+    const state = await readWalletPool(id, networkName, signal).catch(() => undefined)
+    if (state) rememberHistoryVault(id, state.descriptor)
+    return state
+  }))
   signal?.throwIfAborted()
   return states.filter(state => state !== undefined)
 }

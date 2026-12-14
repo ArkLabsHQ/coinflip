@@ -14,7 +14,7 @@ const mocks = vi.hoisted(() => ({
   receipt: vi.fn(),
   liquidity: vi.fn(),
   history: vi.fn(),
-  created: vi.fn(),
+  created: vi.fn(), snapshot: vi.fn(),
 }))
 vi.mock('@arkade-os/sdk', async importOriginal => {
   const sdk = await importOriginal<typeof import('@arkade-os/sdk')>()
@@ -30,6 +30,7 @@ vi.mock('arkade-coinflip/liquidity-input', () => ({
 }))
 vi.mock('arkade-coinflip/dist/pool-game-vault.js', () => ({
   createPoolGameVault: mocks.created,
+  readPoolSnapshot: mocks.snapshot,
   createPoolTransactionReader: () => mocks.source,
   verifyPoolBootstrap: mocks.verify,
 }))
@@ -147,7 +148,7 @@ describe('wallet activity', () => {
     expect(mocks.receipt).toHaveBeenCalledTimes(3)
   })
 
-  it('uses the verified redemption credit even when the SDK encodes negative member change as SENT', async () => {
+  it.each([true, false])('uses the verified redemption credit when member change is SENT (snapshot available %s)', async present => {
     const tx = '1'.repeat(64), row = activity('redemption', '1', -4500)
     row.txs[0].amount = -4500
     row.txs.push({ ...row.txs[0], type: TxType.TxReceived, amount: 4830 })
@@ -159,14 +160,17 @@ describe('wallet activity', () => {
     ]
     mocks.source.mockResolvedValue({ id: tx, outputsLength: outputs.length, getOutput: (i: number) => outputs[i] })
     mocks.history.mockResolvedValue({ events: [{ txid: tx, kind: 'withdrawal', amountSats: '4500' }] })
+    const snapshot = { outpoint: { txid: tx, vout: 0 } }
+    mocks.snapshot.mockResolvedValue(snapshot)
     vi.mocked(fetch).mockImplementation(async path => {
       if (path === '/api/lanes') return Response.json({ lanes: ['primary'] })
-      return Response.json({ descriptor: main, snapshot: { outpoint: { txid: tx, vout: 0 } } })
+      return Response.json({ descriptor: main, snapshot: present ? snapshot : null })
     })
     expect(await readWalletActivity(wallet, [row])).toEqual(new Map([
       ['redemption', { kind: 'pool-withdrawal', label: 'Pool withdrawal', poolId: 'primary', amountSats: 4500 }],
     ]))
     expect(mocks.history).toHaveBeenCalledOnce()
+    expect(mocks.snapshot).toHaveBeenCalledTimes(present ? 0 : 1)
   })
 
   it.each([

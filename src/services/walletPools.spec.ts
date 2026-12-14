@@ -1,5 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { discoverWalletPools, readWalletPool } from './walletPools'
+import { discoverWalletPools, readWalletPool, readWalletPools, rememberHistoryVault } from './walletPools'
+import type { PoolGameDescriptor } from 'arkade-coinflip/dist/pool-game-vault.js'
+import policy from './mutinynet.json'
 
 const request = vi.fn<typeof fetch>()
 const registry = () => Response.json({ lanes: ['primary', 'north'] })
@@ -20,6 +22,29 @@ afterEach(() => {
 })
 
 describe('wallet pool rate limits', () => {
+  it('reuses pinned vault identities for older Activity pages without reusing balances or live status', async () => {
+    const vault = (txid: string) => ({ network: 'mutinynet', operatorUrl: policy.operator,
+      bootstrapTxid: txid, beacon: { games: 2 } } as PoolGameDescriptor)
+    rememberHistoryVault('direct', vault(policy.activations.north))
+    rememberHistoryVault('primary', vault(policy.activations.primary))
+    request.mockImplementation(async path => {
+      if (path === '/lanes/direct/api/beacon') return Response.json({
+        descriptor: vault(policy.activations.direct), snapshot: { phase: 'idle' },
+      })
+      return new Response(null, { status: 503 })
+    })
+    const first = await readWalletPools('mutinynet')
+    expect(first.map(row => row.id)).toEqual(['primary', 'direct'])
+    expect(request).toHaveBeenCalledTimes(2)
+    request.mockReset().mockImplementation(async () => rateLimited('60'))
+    const next = await readWalletPools('mutinynet')
+    expect(next).toEqual(first.map(row => ({ ...row, snapshot: null })))
+    expect(request).toHaveBeenCalledTimes(1)
+    expect(request.mock.calls[0][0]).toBe('/lanes/north/api/beacon')
+    expect(await readWalletPool('direct', 'mutinynet').catch(() => undefined)).toBeUndefined()
+    expect(request.mock.calls[1][0]).toBe('/lanes/direct/api/beacon')
+  })
+
   it('retries a rate-limited pool read after the advertised delay within the original timeout', async () => {
     const descriptor = { network: 'regtest', beacon: { games: 2 } }
     request.mockResolvedValueOnce(rateLimited('2')).mockResolvedValueOnce(Response.json({ descriptor }))

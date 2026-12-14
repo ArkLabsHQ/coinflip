@@ -6,7 +6,7 @@ import { gameForBet, ticketVariant, type ArcadeGame } from 'arkade-coinflip/beac
 import { liquidityOrderContract, recoverLiquidityOutcome } from 'arkade-coinflip/liquidity-input'
 import { decodeLiquidityOrder, LIQUIDITY_ORDER_PACKET } from 'arkade-coinflip/liquidity-order'
 import { readPoolActivity } from 'arkade-coinflip/dist/pool-activity.js'
-import { createPoolGameVault, createPoolTransactionReader, verifyPoolBootstrap, type PoolGameDescriptor,
+import { createPoolGameVault, createPoolTransactionReader, readPoolSnapshot, verifyPoolBootstrap, type PoolGameDescriptor,
   type PoolGameSnapshot } from 'arkade-coinflip/dist/pool-game-vault.js'
 import { games } from '@/components/arcade/games'
 import { ownedPayoutScripts } from './payoutScripts'
@@ -187,7 +187,7 @@ export async function readWalletActivity(wallet: Wallet, history: readonly Activ
     const direct = async (pool: IndexedPool, source: Transaction) => {
       const { id, descriptor, snapshot } = pool
       const member = source.getOutput(1)
-      if (!snapshot || !member.script || !scripts.has(hex.encode(member.script))) return
+      if (!member.script || !scripts.has(hex.encode(member.script))) return
       const asset = Extension.fromTx(source).getAssetPacket()
       if (!asset?.groups.some(group => group.assetId?.toString() === descriptor.shareAssetId)) return
       // An LP-only batch can look exactly like a direct staged transfer. Its
@@ -199,7 +199,12 @@ export async function readWalletActivity(wallet: Wallet, history: readonly Activ
       if (pool.liquidity && staged?.witnessUtxo?.script && hex.encode(staged.witnessUtxo.script) === pool.liquidity) return
       let report = poolReports.get(pool)
       if (!report) {
-        report = readPoolActivity(client, descriptor, snapshot, { eventTxids: new Set(members.keys()) })
+        report = (async () => {
+          await verify(pool)
+          const current = snapshot ?? await readPoolSnapshot(pool.vault, descriptor, wallet.indexerProvider)
+          if (!current) throw new Error('Pool history is not yet indexed')
+          return readPoolActivity(client, descriptor, current, { eventTxids: new Set(members.keys()) })
+        })()
         poolReports.set(pool, report)
       }
       const event = (await report).events.find(value => value.txid === source.id)

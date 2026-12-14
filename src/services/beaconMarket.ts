@@ -1,5 +1,6 @@
 import { arcadeApi, poolId } from './arcadeLane'
 import { acceptsDeployment } from './mutinynet'
+import { rememberHistoryVault } from './walletPools'
 import { drawProofFor } from './drawProof'
 import { drandLabel, type DrandChain } from './drandChain'
 import { guestRequest } from './guestRequest'
@@ -157,6 +158,7 @@ export function projectTable(state: PublicState, snapshot = state.snapshot, acco
   if (drand !== undefined && drand !== 'evmnet') return { ...unavailable, pending, reason: 'Unsupported drand chain.' }
   const rejectedBatch = reportedRejection(state.rejectedBatch)
   if (!approved && !direct) return { ...unavailable, pending, reason: 'This vault does not match the approved pool.' }
+  if (approved && !direct) rememberHistoryVault(lane, descriptor)
   const recoveryOnly = direct || isRecoveryOnlyVault(descriptor)
   const admissionPause = recoveryOnly || state.admissionPause === 'recovery-only' ? 'recovery-only'
     : rejectedBatch || state.admissionPause === 'unsupported-proof' ? 'unsupported-proof'

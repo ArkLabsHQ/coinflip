@@ -474,7 +474,13 @@ it.each([
     const lastReturn = await recoverNext()
     expect(lastReturn.action).toBe('refunded')
     expect(new Set([firstReturn.txid, returned.txid, secondReturn.txid, lastReturn.txid]).size).toBe(4)
-    for (const ticket of backlog) expect(await recoverBeaconReceipt(playerClient, descriptor, ticket)).toBe('refunded')
+    for (const ticket of backlog) {
+      // The final refund can return before its successor reaches the index.
+      // Only retry a missing receipt. A different outcome must fail immediately.
+      const receipt = await waitForIndexedResult('wager refund ' + ticket,
+        () => recoverBeaconReceipt(playerClient, descriptor, ticket))
+      expect(receipt).toBe('refunded')
+    }
     expect((await head(lastIdle.coin)).state).toEqual(lastIdle.state)
     expect(await recoverLiquidityOutcome(keeper, descriptor, queued)).toMatchObject({
       txid: returned.txid, refunded: true, memberSats: BigInt(paid.value), memberShares: quote.mintedShares - burn,

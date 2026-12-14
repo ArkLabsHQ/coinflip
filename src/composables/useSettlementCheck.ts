@@ -20,13 +20,25 @@ const unavailable = 'The draw matches. Settlement verification is unavailable. T
 export function useSettlementCheck(wallet: Ref<Wallet | null>, status: Ref<TableStatus | undefined>, lookup?: Ref<SettledReceiptLookup | undefined>) {
   const proofResult = shallowRef<Check>()
   let cancel: (() => void) | undefined
+  let awaitingVault: FlipReceipt | undefined
   function resetProof() {
     proofResult.value = undefined
+    awaitingVault = undefined
     cancel?.()
     cancel = undefined
   }
   onScopeDispose(resetProof)
-  watch(() => wallet.value ? null : JSON.stringify(status.value?.receiptVault), resetProof)
+  watch(() => wallet.value ? null : JSON.stringify(status.value?.receiptVault), (next, previous) => {
+    // The receipt link can load before the table. Continue only the check
+    // the visitor requested. Never switch an active replay to another vault.
+    if (previous === undefined && next && awaitingVault) {
+      void verifyProof(awaitingVault)
+      return
+    }
+    if (previous === undefined && next && proofResult.value?.receipt === lookup?.value?.receipt &&
+        lookup?.value?.receiptVault) return
+    resetProof()
+  })
 
   function showSettlement(receipt: FlipReceipt, evidence?: BeaconReceiptEvidence) {
     resetProof()
@@ -44,7 +56,10 @@ export function useSettlementCheck(wallet: Ref<Wallet | null>, status: Ref<Table
     if (!connected) {
       const saved = lookup?.value
       const descriptor = (saved?.receipt === receipt ? saved.receiptVault : undefined) ?? status.value?.receiptVault
-      if (!descriptor) return finish(unavailable)
+      if (!descriptor) {
+        awaitingVault = receipt
+        return finish('Settlement verification is unavailable. It will resume when the pool details load.')
+      }
       if (descriptor.beacon.drand !== receipt.drand) return finish(mismatch)
       cancel = requestSettlementCheck(descriptor, receipt, result => {
         if (result === 'unavailable') finish(unavailable)

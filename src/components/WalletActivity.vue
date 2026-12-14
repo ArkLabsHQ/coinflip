@@ -2,7 +2,7 @@
   <section class="activity-section" aria-label="Wallet activity">
     <div class="activity-heading">
       <h2>Activity</h2>
-      <button type="button" class="refresh" :disabled="status === 'loading' || checking" @click="$emit('retry')">Refresh</button>
+      <button type="button" class="refresh" :disabled="status === 'loading' || checking" @click="retryHistory">Refresh</button>
     </div>
     <p v-if="status === 'error'" role="status">Couldn’t refresh your history. Check your connection and try again.</p>
     <p v-else-if="!rows.length" role="status">{{ status === 'loading' ? 'Loading activity…' : 'No activity yet' }}</p>
@@ -55,13 +55,39 @@ import { explorerTxUrl } from '@/utils/explorerUrl'
 import GameIcon from './arcade/GameIcon.vue'
 
 const props = defineProps<{ wallet: Wallet | null; history: Activity[]; network: string | null; status: string }>()
-defineEmits<{ retry: []; copy: [id: string] }>()
+const emit = defineEmits<{ retry: []; copy: [id: string] }>()
+const HISTORY_RETRY_DELAY_MS = 600
 const pageSize = 24
 const limit = ref(pageSize)
 const visible = computed(() => props.history.slice(0, limit.value))
 const checking = ref(false)
 const failed = ref(false)
 const details = shallowRef<ReadonlyMap<string, WalletActivityDetails>>(new Map())
+
+let retriedHistory = false
+let retryTimer: ReturnType<typeof setTimeout> | undefined
+function cancelHistoryRetry() {
+  clearTimeout(retryTimer)
+  retryTimer = undefined
+}
+function retryHistory() {
+  cancelHistoryRetry()
+  retriedHistory = true
+  emit('retry')
+}
+
+watch([() => props.wallet, () => props.status, () => props.history.length], ([wallet, status, count], previous, cleanup) => {
+  const switched = wallet !== previous?.[0]
+  if (switched || status === 'ready' || count) retriedHistory = false
+  if (!wallet || status !== 'error' || count || retriedHistory) return
+  // An error still visible during a wallet switch belongs to the old wallet.
+  if (switched && previous?.[1] === 'error') return
+  retryTimer = setTimeout(() => {
+    if (props.wallet === wallet && props.status === 'error' && !props.history.length && !retriedHistory) retryHistory()
+  }, HISTORY_RETRY_DELAY_MS)
+  cleanup(cancelHistoryRetry)
+}, { immediate: true })
+
 watch(() => props.wallet, () => { limit.value = pageSize; details.value = new Map() }, { flush: 'sync' })
 watch([() => props.wallet, visible], async ([wallet, history], _, cleanup) => {
   const request = new AbortController()

@@ -21,6 +21,28 @@ const start = () => {
 afterEach(() => vi.resetAllMocks())
 
 describe('Guest settlement replay', () => {
+  it('continues the requested check when the receipt arrives before the pool', async () => {
+    const scope = effectScope()
+    const vault = { controlAssetId: 'c'.repeat(68), beacon: { games: 2 } } as NonNullable<TableStatus['receiptVault']>
+    const status = shallowRef<TableStatus>()
+    const { verifyProof, proofResult, resetProof } = scope.run(() => useSettlementCheck(shallowRef(null), status))!
+    await verifyProof(receipt)
+    resetProof()
+    status.value = { receiptVault: vault } as TableStatus
+    await nextTick()
+    expect(run).not.toHaveBeenCalled()
+    status.value = undefined
+    await nextTick()
+    await verifyProof(receipt)
+    expect(proofResult.value?.label).toContain('unavailable')
+    status.value = { receiptVault: vault } as TableStatus
+    await nextTick()
+    expect(run).toHaveBeenCalledExactlyOnceWith(vault, receipt, expect.any(Function))
+    run.mock.calls[0][2](evidence)
+    expect(proofResult.value?.evidence).toBe(evidence)
+    scope.stop()
+  })
+
   it('uses the saved vault for a looked-up historical receipt across a change of active pool', async () => {
     const scope = effectScope()
     const vault = { controlAssetId: 'c'.repeat(68), beacon: { games: 2 } } as NonNullable<TableStatus['receiptVault']>
@@ -35,6 +57,8 @@ describe('Guest settlement replay', () => {
     const active = { ...vault, controlAssetId: 'e'.repeat(68), beacon: { ...vault.beacon, drand: 'evmnet' as const } }
     status.value = { receiptVault: active } as TableStatus
     await nextTick()
+    run.mock.calls[0][2](evidence)
+    expect(proofResult.value?.evidence).toBe(evidence)
     await verifyProof(receipt)
     expect(run).toHaveBeenLastCalledWith(vault, receipt, expect.any(Function))
     await verifyProof({ ...receipt })

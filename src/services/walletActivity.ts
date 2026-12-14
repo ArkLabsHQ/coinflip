@@ -136,7 +136,7 @@ export async function readWalletActivity(wallet: Wallet, history: readonly Activ
     signal?.throwIfAborted()
     if (!pools.length) return rowDetails(history, matches)
     const read = createPoolTransactionReader(wallet.indexerProvider)
-    const receipt = createBeaconReceiptReader(client, scripts)
+    const receipt = createBeaconReceiptReader(client, scripts, { batchInputs: true })
     const bootstraps = new Map<IndexedPool, Promise<unknown>>()
     const poolReports = new Map<IndexedPool, ReturnType<typeof readPoolActivity>>()
     const verify = (pool: IndexedPool) => {

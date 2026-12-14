@@ -2,6 +2,27 @@ import { createServer, type ServerResponse } from 'node:http'
 import { once } from 'node:events'
 import type { AddressInfo } from 'node:net'
 import { PoolIndexer } from 'arkade-coinflip/dist/pool-indexer.js'
+import { createPoolInputReader } from 'arkade-coinflip/dist/pool-transactions.js'
+
+it('batches exact input outpoints across receipts and reads fresh spends on the next pass', async () => {
+  const indexer = new PoolIndexer('http://127.0.0.1:1')
+  const ids = Array.from({ length: 20 }, (_, i) => i.toString(16).padStart(64, '0'))
+  const points = ids.flatMap(txid => [{ txid, vout: 0 }, { txid, vout: 1 }])
+  const lookup = jest.spyOn(indexer, 'getVtxos')
+  const response = (vtxos: typeof points) => ({ vtxos } as Awaited<ReturnType<typeof indexer.getVtxos>>)
+  lookup.mockResolvedValueOnce(response(points.filter(p => p.vout === 0).reverse()))
+    .mockResolvedValueOnce(response(points.filter(p => p.vout === 1).reverse()))
+  const read = createPoolInputReader(indexer)
+  expect(await Promise.all(points.map(read))).toEqual(points)
+  expect(lookup).toHaveBeenCalledTimes(2)
+  for (const [vout, [query]] of lookup.mock.calls.entries()) {
+    expect(query).toEqual({ outpoints: ids.map(txid => ({ txid, vout })), spendableOnly: false })
+  }
+  lookup.mockResolvedValueOnce(response([points[1]]))
+  expect(await read(points[0])).toBeUndefined()
+  lookup.mockResolvedValueOnce(response([points[0], points[0]]))
+  await expect(read(points[0])).rejects.toThrow()
+})
 
 it.each(['headers', 'body'])('rechecks the same outpoint after a stall reading HTTP %s', async stage => {
   const requests: string[] = []

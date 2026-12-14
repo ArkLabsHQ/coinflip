@@ -9,6 +9,25 @@ export function createPoolTransactionReader(indexer: Pick<IndexerProvider, 'getV
   }, tx => tx.id, 24)
 }
 
+// Activity verifies many independent admissions at once. Group their inputs by
+// output index so the txid reader can still reject duplicates and match exact
+// outpoints. No spent state survives a completed request.
+export function createPoolInputReader(indexer: Pick<IndexerProvider, 'getVtxos'>) {
+  const readers = new Map<number, TxidBatchReader<VirtualCoin>>()
+  return ({ txid, vout }: { txid: string; vout: number }) => {
+    let read = readers.get(vout)
+    if (!read) {
+      read = createTxidBatchReader<VirtualCoin>(async ids => {
+        const outpoints = ids.map(txid => ({ txid, vout }))
+        const { vtxos } = await indexer.getVtxos({ outpoints, spendableOnly: false })
+        return vtxos.filter(coin => coin.vout === vout)
+      }, coin => coin.txid, 24)
+      readers.set(vout, read)
+    }
+    return read(txid)
+  }
+}
+
 const orderPageSize = 32
 const recoveryWindowSize = 4
 type OrderIndexer = Pick<IndexerProvider, 'getVirtualTxs'>

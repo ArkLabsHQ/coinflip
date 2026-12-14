@@ -26,7 +26,7 @@ import { BeaconOrderRetries, matchesRejectedAdmission, rejectedAdmission, reject
 import { liquidityOrderContract, discoverLiquidityOrders, buildLiquidityRefund, type FundedLiquidityOrder } from './liquidity-input'
 import { encodeLiquidityOrder, quoteLiquidityOrder, LIQUIDITY_ORDER_PACKET } from './liquidity-order'
 import { assertVaultFundingAllowed, isRecoveryOnlyVault, POOL_RESERVE_SATS } from './pool-protocol'
-import { createOrderSourceReader, PoolSpendConflict } from './pool-transactions'
+import { createOrderSourceReader, createPoolInputReader, PoolSpendConflict } from './pool-transactions'
 import { compareFunding, planMixedBatch, type QueuePoint } from './beacon-scheduling'
 import { betCode, maxBeaconStake, quoteBeaconBet, type Side } from './beacon-games'
 import { ticketVariant, variantCode, variantTicketId, type ArcadeVariant } from './beacon-variant'
@@ -376,9 +376,11 @@ function isDirectLeaf(vault: ReturnType<typeof createPoolGameVault>, admission: 
   return !!expected && entries?.length === 1 && hex.encode(entries[0].script) === hex.encode(expected)
 }
 
+type ReadInput = ReturnType<typeof createPoolInputReader>
+
 /** Resolve the actual checkpoint spends. A stale or merely proposed transaction is not an admission. */
 async function directAdmission(client: Client, descriptor: PoolGameDescriptor, admission: Transaction,
-  position: PoolGamePosition, ticket: Uint8Array, readTx: ReadTransaction): Promise<BeaconAdmission | undefined> {
+  position: PoolGamePosition, ticket: Uint8Array, readTx: ReadTransaction, readInput?: ReadInput): Promise<BeaconAdmission | undefined> {
   const vault = createPoolGameVault(client, descriptor), batch = position.state.batch
   const { drand } = descriptor.beacon
   if (drand !== 'evmnet' || !batch || batch.ticketsHex !== hex.encode(ticket) ||
@@ -405,7 +407,9 @@ async function directAdmission(client: Client, descriptor: PoolGameDescriptor, a
   })
   const key = (point: { txid: string; vout: number }) => point.txid + ':' + point.vout
   if (new Set(outpoints.map(key)).size !== inputs.length) throw new Error('Duplicate direct wager inputs')
-  const { vtxos } = await index(client).getVtxos({ outpoints, spendableOnly: false })
+  const vtxos = readInput
+    ? (await Promise.all(outpoints.map(readInput))).filter((coin): coin is VirtualCoin => !!coin)
+    : (await index(client).getVtxos({ outpoints, spendableOnly: false })).vtxos
   const byOutpoint = new Map(vtxos.map(coin => [key(coin), coin]))
   let playerValue = 0n
   for (const [vin, checkpoint] of checkpoints.entries()) {
@@ -592,9 +596,10 @@ export async function readIndexedPendingTicket(client: Client, descriptor: PoolG
 }
 
 /** Share one reader across concurrent lookups. Each ticket still needs an independent indexed proof. */
-export function createBeaconReceiptReader(client: Client, payoutScripts?: ReadonlySet<string>, { watch = false } = {}) {
+export function createBeaconReceiptReader(client: Client, payoutScripts?: ReadonlySet<string>, { watch = false, batchInputs = false } = {}) {
   const readIndexedTx = transactionReader(client)
   const load = orderOutputReader(client)
+  const readInput = batchInputs ? createPoolInputReader(index(client)) : undefined
   // A watch can poll the same order and admission repeatedly. Retain the indexed
   // sources for that session and always read VTXO state from the index.
   const sources = new Map<string, Transaction>()
@@ -611,7 +616,7 @@ export function createBeaconReceiptReader(client: Client, payoutScripts?: Readon
   return async (vault: ReceiptVault, orderTxid: string, report?: (progress: BeaconReceiptProgress) => void, observe?: ObserveReceipt) => {
     if (!/^[0-9a-f]{64}$/.test(orderTxid)) throw new Error('Invalid order ID')
     try {
-      return await indexedReceipt(client, vault, orderTxid, load, readTx, payoutScripts, report, observe, watch)
+      return await indexedReceipt(client, vault, orderTxid, load, readTx, payoutScripts, report, observe, watch, readInput)
     } catch (error) {
       // A renewal can be marked spent before its replacement is visible.
       if (error instanceof PendingRenewal) return undefined
@@ -668,7 +673,7 @@ async function signedAdmission(client: Client, descriptor: PoolGameDescriptor, a
 
 async function indexedDirectReceipt(client: Client, descriptor: PoolGameDescriptor, first: VirtualCoin,
   load: (txid: string) => Promise<VirtualCoin | undefined>, readTx: ReadTransaction, payoutScripts?: ReadonlySet<string>,
-  report?: (progress: BeaconReceiptProgress) => void, observe?: ObserveReceipt): Promise<FlipReceipt | undefined> {
+  report?: (progress: BeaconReceiptProgress) => void, observe?: ObserveReceipt, readInput?: ReadInput): Promise<FlipReceipt | undefined> {
   if (first.vout !== 0 || first.assets?.length !== 1 || first.assets[0].assetId !== descriptor.controlAssetId ||
       first.assets[0].amount !== 1n) throw new Error('Not a canonical direct vault admission')
   const admission = await readTx(first.txid)
@@ -682,7 +687,7 @@ async function indexedDirectReceipt(client: Client, descriptor: PoolGameDescript
   if (admission.getOutput(0).amount !== BigInt(first.value)) throw new Error('Admission differs from its indexed output')
   const initial = poolGamePositionFromSource(vault, descriptor, first, admission, first)
   const [details, head] = await Promise.all([
-    directAdmission(client, descriptor, admission, initial, ticket, readTx),
+    directAdmission(client, descriptor, admission, initial, ticket, readTx, readInput),
     traverseRenewals(client, descriptor, initial, true),
   ])
   if (!details) return
@@ -718,12 +723,12 @@ async function indexedDirectReceipt(client: Client, descriptor: PoolGameDescript
 async function indexedReceipt(client: Client, resolve: ReceiptVault, orderTxid: string,
   load: (txid: string) => Promise<VirtualCoin | undefined>, readTx: ReadTransaction,
   payoutScripts?: ReadonlySet<string>, report?: (progress: BeaconReceiptProgress) => void,
-  observe?: ObserveReceipt, watch = false): Promise<FlipReceipt | 'refunded' | undefined> {
+  observe?: ObserveReceipt, watch = false, readInput?: ReadInput): Promise<FlipReceipt | 'refunded' | undefined> {
   const first = await load(orderTxid)
   if (!first) return undefined
   const descriptor = typeof resolve === 'function' ? await resolve(first.script) : resolve
   if (descriptor.beacon.directAdmission === 1 && first.script === hex.encode(createPoolGameVault(client, descriptor).pkScript)) {
-    return indexedDirectReceipt(client, descriptor, first, load, readTx, payoutScripts, report, observe)
+    return indexedDirectReceipt(client, descriptor, first, load, readTx, payoutScripts, report, observe, readInput)
   }
   const { drand } = descriptor.beacon
   const chain = drand ? { drand } : {}

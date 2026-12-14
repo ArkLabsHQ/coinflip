@@ -202,6 +202,7 @@
           <code v-if="fundedTicket && copied.startsWith('Copy unavailable')">{{ fundedTicket.orderTxid }}</code>
           <p id="pool-tab-note" role="status">
             <template v-if="fundedTicket">{{ pendingDraw ? 'Settling wager.' : 'Wager saved.' }} {{ nextPool ? 'The other pool opens in a new tab.' : 'Your receipt will appear here.' }}</template>
+            <template v-else-if="directAdmission">Opens a new tab. Your stake stays in your wallet until admission.</template>
             <template v-else>Opens a new tab. Unfilled wagers here are refundable after 45 seconds.</template>
           </p>
         </div>
@@ -214,7 +215,8 @@
 
         <p v-else-if="!practice && button.label === 'Adjust stake'" class="casino-message" role="status">Your wallet can’t fund this amount. Use Max or choose a different stake.</p>
         <p v-else-if="!practice && !livePaused && status?.reason" class="casino-message" role="status">{{ status.reason }}</p>
-        <p v-else-if="!practice && !livePaused && status?.busy" class="casino-message" role="status">This pool is settling. Unfilled wagers are refundable after 45 seconds.</p>
+        <p v-else-if="!practice && !livePaused && status?.busy" class="casino-message" role="status">This pool is settling. {{ directAdmission ? 'Your stake stays in your wallet until admission.' : 'Unfilled wagers are refundable after 45 seconds.' }}</p>
+        <p v-else-if="!practice && !capacityNotice && directAdmission" class="casino-muted casino-form-note">One transaction funds and admits your wager.</p>
         <p v-else-if="!capacityNotice" class="casino-muted casino-form-note">{{ practice ? 'Live evmnet draws. Practice spends no sats.' : 'Gross payout includes your stake.' }}</p>
         <p v-if="practice && statusError && !recoveryReview" class="casino-message" role="status">
           Live table unavailable.
@@ -388,6 +390,7 @@ const current = computed(() => games[game.value])
 const preferredPractice = ref<boolean>()
 const livePaused = computed(() => !!(status.value?.settlementDelayed || status.value?.admissionPause))
 const liveReady = computed(() => !!status.value?.available && !livePaused.value && !statusError.value)
+const directAdmission = computed(() => status.value?.receiptVault?.beacon?.directAdmission === 1)
 const liveChain = computed(() => drandLabel(status.value?.receiptVault?.beacon?.drand))
 const canViewLive = computed(() => liveReady.value || !!((status.value?.settlementDelayed && !status.value.savedVault) || status.value?.pending || ticket.value || lastReceipt.value || recovered.value || actionError.value))
 const practice = computed({
@@ -459,11 +462,11 @@ const maximum = computed(() => {
 })
 const freshFunding = computed(() => status.value?.funding?.fresh.map(value => ({ value })))
 const canFund = computed(() => !freshFunding.value || (validStake.value !== undefined &&
-  selectBeaconFunding(freshFunding.value, validStake.value).length > 0))
+  selectBeaconFunding(freshFunding.value, validStake.value, directAdmission.value).length > 0))
 const maxNow = computed(() => {
   const cap = maximum.value
   const fresh = status.value?.funding?.fresh
-  return practice.value || cap === undefined || !fresh ? cap : maxBeaconFundingStake(fresh, cap)
+  return practice.value || cap === undefined || !fresh ? cap : maxBeaconFundingStake(fresh, cap, directAdmission.value)
 })
 const quote = computed(() => quoteBeaconBet(1, code.value, edge.value))
 const multiplier = (wins: number) => 64 * (10000 - edge.value) / (10000 * wins)
@@ -660,6 +663,7 @@ const button = computed(() => {
   if (status.value?.pending) return { disabled: true, label: 'Wager in progress' }
   if (livePaused.value) return { disabled: true, label: 'Wagers unavailable' }
   if (!liveReady.value) return { disabled: true, label: status.value || statusError.value ? 'Table unavailable' : 'Checking table…' }
+  if (directAdmission.value && status.value?.busy) return { disabled: true, label: 'Pool settling…' }
   if (maximum.value !== undefined && (maximum.value < minimum.value || (validStake.value ?? 0) > maximum.value)) {
     return { disabled: true, label: 'Above pool limit' }
   }

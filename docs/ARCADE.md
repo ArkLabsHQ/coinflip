@@ -1,6 +1,8 @@
 # Beacon Arcade
 
-Arcade vaults accept six games through one drand batch. The ticket fixes the game, selection, stake and payout destination before acceptance. A player can fund an order while the previous batch settles. The vault admits up to six orders, binds them to a future drand round and settles all six with the same verified signature.
+Arcade vaults offer six games. The ticket fixes the game, selection, stake and payout destination before acceptance. Main and North accept funded orders while the previous draw settles. Each vault can admit up to six orders to a future drand round and settle them with the same verified signature.
+
+Direct funds and admits one wager in a single Arkade transaction. It accepts a wager when its vault is idle. Two players who sign for the same vault output can compete for it, and only the player whose transaction is accepted pays a stake. Once admitted, the ticket settles from that round’s evmnet proof without another player signature. See the [Direct admission flow](BEACON.md#direct-wager-admission).
 
 Once Arkade confirms a ticket’s admission, the browser can show the result before the payout arrives. On evmnet it verifies the signature for the exact round and derives the roll from the committed ticket and its position in the batch. A pending payout means the draw is verified and the wallet is still checking the payment. Only an indexed settlement can confirm a win. If proof retrieval fails, the browser waits for the receipt.
 
@@ -79,7 +81,7 @@ Slots, Wheel and Lottery offer these choices in Live and Practice. The original 
 
 For each winning ticket, the gross payment includes the stake. At a 1% edge, 1,000 sats returns 1,980 sats for a winning Coinflip or 15,840 sats for three matching Slots reels. A lost ticket pays zero. Integer rounding can reduce the effective return for small stakes.
 
-A wager uses one fresh, asset-free Arkade output when it can cover the stake. If the wallet balance is split, funding starts with the largest eligible output and adds up to seven more. Funding must match the stake exactly or leave at least 330 sats of change for the wallet. **Max** uses the same funding rules and the vault limit. If signing is interrupted, **Resume pending wager** reuses the saved transaction with its original inputs and vault.
+A wager uses one fresh, asset-free Arkade output when it can cover the stake. If the wallet balance is split, funding starts with the largest eligible output. Staged orders can use up to eight inputs and Direct can use up to four. Funding must match the stake exactly or leave at least 330 sats of change for the wallet. **Max** checks the wallet balance and the vault limit. After a Direct submission with an unknown outcome, **Resume pending wager** checks the original transaction through Arkade without sending it again.
 
 ```text
 digest = SHA256(UTF8("coinflip/evmnet/v1") || proof || ticket || uint8(slot))

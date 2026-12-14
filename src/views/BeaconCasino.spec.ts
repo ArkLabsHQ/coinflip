@@ -854,6 +854,29 @@ describe('Beacon casino', () => {
     expect(api.playTable).toHaveBeenCalledExactlyOnceWith(wallet, 1000, 'heads', expect.any(Function))
   })
 
+  it('limits Direct wagers and their Max button to four wallet outputs', async () => {
+    const direct = guestPool('direct')
+    api.readTable.mockResolvedValue({
+      ...direct,
+      receiptVault: { ...direct.receiptVault, beacon: {
+        ...direct.receiptVault.beacon, directAdmission: 1, atomicLiquidity: 1, drand: 'evmnet',
+      } },
+      funding: { fresh: [700, 700, 700, 700, 700], renewable: [] },
+    })
+    const table = await mount(BeaconTableView)
+    await table.submit('Live')
+    await table.submit('Coinflip')
+
+    table.amount('beacon-wager', '3500')
+    await nextTick()
+    expect(table.button('Adjust stake')?.disabled).toBe(true)
+    expect(api.playTable).not.toHaveBeenCalled()
+
+    await table.submit('Max')
+    expect(table.view.querySelector<HTMLInputElement>('#beacon-wager')?.value).toBe('2800')
+    expect(table.button('Place wager')?.disabled).toBe(false)
+  })
+
   it('checks only requested wallet pages, keeps verified rows on partial failure and retries missing orders', async () => {
     const ids = ['a', 'b', 'c', 'd'].map(char => char.repeat(64))
     const row = (orderTxid: string, round: number) => ({ orderTxid, result: {

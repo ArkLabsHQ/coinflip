@@ -89,7 +89,10 @@ export async function bootstrap() {
     discoveryFailed = true
     console.error('Cannot list independent pools', error)
   }
-  const ids = ['primary', ...new Set([...discovered, ...requested].sort())]
+  const lanes = new Set([...discovered, ...requested])
+  // Give the direct-admission pilot a separate wallet and keeper on MutinyNet.
+  if (operatorUrl.replace(/\/$/, '') === 'https://mutinynet.arkade.sh' && lanes.has('north')) lanes.add('direct')
+  const ids = ['primary', ...[...lanes].sort()]
   const proofs = new OperatorProofGate(ids, discoveryFailed)
   const running = new Map<string, Lane>()
   const opening = new Map<string, PoolStorage>()

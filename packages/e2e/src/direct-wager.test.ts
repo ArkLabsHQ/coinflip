@@ -1,0 +1,146 @@
+import { ArkAddress, arkade, isVtxoSpent, SingleKey, type Wallet } from '@arkade-os/sdk'
+import { hex } from '@scure/base'
+import {
+  discoverBeaconOrders, executeBeaconStep, recoverBeaconReceipt, timeOfBeaconRound,
+  verifyFlipReceipt, verifyIndexedBeaconReceipt,
+} from 'arkade-coinflip/dist/beacon-vault.js'
+import { directRequest, relayDirectWager } from 'arkade-coinflip/dist/direct-relay.js'
+import { stageDirectWager, type DirectStage } from 'arkade-coinflip/dist/direct-wager.js'
+import { readPoolActivity } from 'arkade-coinflip/dist/pool-activity.js'
+import {
+  bootstrapPool, createPoolGameVault, poolGameSnapshot, readPoolGamePosition, type PoolBootstrapJournal,
+} from 'arkade-coinflip/dist/pool-game-vault.js'
+import { createTestWallet, fundWallet, regtest, sleep } from './helpers'
+import { waitForIndexedResult, waitForVaultHead } from './test-helpers/await-beacon-index'
+
+it('admits and settles a direct wager when another player leaves before submission', async () => {
+  const wallets: Wallet[] = []
+  const clients: arkade.Arkade[] = []
+  try {
+    for (let i = 0; i < 3; i++) {
+      const wallet = await createTestWallet(SingleKey.fromRandomBytes())
+      wallets.push(wallet)
+      expect((await wallet.getArkadeInfo({ requireLive: true })).network).toBe('regtest')
+      clients.push(await arkade.Arkade.connect({
+        arkade: wallet.arkProvider, indexer: wallet.indexerProvider, network: wallet.network,
+      }))
+    }
+
+    const [founder, disconnected, player] = wallets
+    const [keeper, disconnectedClient, playerClient] = clients
+    const indexer = founder.indexerProvider
+    await fundWallet(founder, 175_000)
+    const [disconnectedAddress, playerAddress] = await Promise.all([disconnected.getAddress(), player.getAddress()])
+    await founder.send({ recipients: [
+      { address: disconnectedAddress, amount: 30_000 }, { address: playerAddress, amount: 30_000 },
+    ] })
+    await Promise.all([disconnected, player].map(wallet => waitForIndexedResult('funded test player', async () => {
+      const { available } = await wallet.getBalance()
+      return available === 30_000 ? true : undefined
+    })))
+    let journal: PoolBootstrapJournal | undefined
+    const { descriptor, snapshot } = await bootstrapPool(founder, {
+      name: 'Direct wager regtest', network: 'regtest', operatorUrl: regtest.ark, initialNavSats: '50000',
+      minHouseEdgeBps: 100, maxStakeBps: 2000,
+      beacon: {
+        games: 2, admissionProof: 1, atomicLiquidity: 1, directAdmission: 1, drand: 'evmnet',
+        depositFeeBps: 50, withdrawalFeeBps: 75,
+      },
+    }, { load: async () => journal, save: async saved => { journal = structuredClone(saved) } })
+    const vault = createPoolGameVault(keeper, descriptor)
+    const readHead = () => readPoolGamePosition(vault, descriptor, indexer)
+    const idle = await waitForVaultHead(readHead, snapshot.outpoint)
+    expect(idle.state).toMatchObject({ phase: 'idle', navSats: 50_000n })
+
+    const balance = async (wallet: Wallet) => {
+      const address = ArkAddress.decode(await wallet.getAddress())
+      const result = await indexer.getVtxos({ scripts: [hex.encode(address.pkScript)], spendableOnly: true })
+      return result.vtxos.reduce((sum, coin) => sum + coin.value, 0)
+    }
+    const disconnectedBalance = await balance(disconnected)
+    const playerBalance = await balance(player)
+    const stake = 1_000
+    const abandoned = await stageDirectWager(disconnected, disconnectedClient, descriptor, stake, 'heads', async () => {})
+    const missingCheckpoint = directRequest(abandoned)
+    Reflect.deleteProperty(missingCheckpoint.inputs[0], 'checkpointSignature')
+    const invalidCheckpoint = directRequest(abandoned)
+    const original = invalidCheckpoint.inputs[0].checkpointSignature
+    invalidCheckpoint.inputs[0].checkpointSignature = (original[0] === '0' ? '1' : '0') + original.slice(1)
+    const submitted = jest.fn()
+    await expect(relayDirectWager(founder, keeper, descriptor, missingCheckpoint, submitted)).rejects.toThrow()
+    await expect(relayDirectWager(founder, keeper, descriptor, invalidCheckpoint, submitted)).rejects.toThrow()
+    expect(submitted).not.toHaveBeenCalled()
+
+    const storedOutputs = await indexer.getVtxos({
+      outpoints: [{ txid: abandoned.arkTxid, vout: 0 }, ...abandoned.inputOutpoints], spendableOnly: false,
+    })
+    expect(storedOutputs.vtxos).toHaveLength(abandoned.inputOutpoints.length)
+    expect(storedOutputs.vtxos.every(coin => !isVtxoSpent(coin))).toBe(true)
+    expect((await waitForVaultHead(readHead, idle.coin)).state).toEqual(idle.state)
+    expect(await balance(disconnected)).toBe(disconnectedBalance)
+
+    const play = async (stage: DirectStage, preWagerBalance: number) => {
+      expect(await relayDirectWager(founder, keeper, descriptor, directRequest(stage))).toBe(stage.arkTxid)
+      const funded = await waitForVaultHead(readHead, { txid: stage.arkTxid, vout: 0 })
+      expect(funded.state).toMatchObject({
+        phase: 'funded', supply: idle.state.supply, batch: { round: stage.direct.round },
+      })
+      expect(BigInt(funded.coin.value)).toBe(funded.state.navSats + 330n + BigInt(stake))
+      const spent = await indexer.getVtxos({ outpoints: stage.inputOutpoints, spendableOnly: false })
+      expect(spent.vtxos).toHaveLength(stage.inputOutpoints.length)
+      expect(spent.vtxos.every(coin => coin.arkTxId === stage.arkTxid && isVtxoSpent(coin))).toBe(true)
+      expect(await discoverBeaconOrders(keeper, descriptor)).toEqual([])
+      expect(await balance(player)).toBe(preWagerBalance - stake)
+      const pending = await readPoolActivity(keeper, descriptor, poolGameSnapshot(funded), { requireCurrent: true })
+      expect(pending.lockedStakeSats).toBe(String(stake))
+
+      const drawAt = timeOfBeaconRound(stage.direct.round, 'evmnet') * 1_000
+      await sleep(Math.max(0, drawAt - Date.now()))
+      const settled = await waitForIndexedResult('direct wager settlement', async () => {
+        const step = await executeBeaconStep(keeper, descriptor, { expectedRound: stage.direct.round, refundOrders: false })
+        return step.action === 'settled' ? step : undefined
+      })
+      const [receipt] = settled.receipts ?? []
+      expect(receipt).toMatchObject({ orderTxid: stage.arkTxid, txid: settled.txid, stakeSats: stake, drand: 'evmnet' })
+      expect(verifyFlipReceipt(receipt!)).toBe(true)
+      const replay = await waitForIndexedResult('direct wager receipt', async () => {
+        const found = await recoverBeaconReceipt(playerClient, descriptor, stage.arkTxid)
+        return found && found !== 'refunded' ? found : undefined
+      })
+      expect(replay).toEqual(receipt)
+      expect(await verifyIndexedBeaconReceipt(playerClient, descriptor, replay)).toMatchObject({
+        orderTxid: stage.arkTxid, admissionTxid: stage.arkTxid, settlementTxid: settled.txid,
+      })
+      const final = await waitForVaultHead(readHead, { txid: replay.txid, vout: 0 })
+      expect(final.state).toMatchObject({
+        phase: 'idle', supply: idle.state.supply, navSats: funded.state.navSats + BigInt(stake - replay.payoutSats),
+      })
+      const expectedBalance = preWagerBalance - stake + replay.payoutSats
+      await waitForIndexedResult('player change and payout', async () => (await balance(player)) === expectedBalance ? true : undefined)
+      return { final, expectedBalance, payoutSats: replay.payoutSats }
+    }
+
+    const first = await play(
+      await stageDirectWager(player, playerClient, descriptor, stake, 'tails', async () => {}),
+      playerBalance,
+    )
+    await expect(relayDirectWager(founder, keeper, descriptor, directRequest(abandoned))).rejects.toThrow()
+    expect((await waitForVaultHead(readHead, first.final.coin)).state).toEqual(first.final.state)
+    expect(await balance(disconnected)).toBe(disconnectedBalance)
+
+    const second = await play(
+      await stageDirectWager(player, playerClient, descriptor, stake, 'heads', async () => {}),
+      first.expectedBalance,
+    )
+    const history = await readPoolActivity(keeper, descriptor, poolGameSnapshot(second.final), { requireCurrent: true })
+    expect(history).toMatchObject({
+      lockedStakeSats: '0',
+      stakedSats: String(2 * stake),
+      paidSats: String(first.payoutSats + second.payoutSats),
+      gamePnlSats: String(2 * stake - first.payoutSats - second.payoutSats),
+    })
+  } finally {
+    await Promise.allSettled(clients.map(client => client.dispose()))
+    await Promise.allSettled(wallets.map(wallet => wallet.dispose()))
+  }
+}, 180_000)

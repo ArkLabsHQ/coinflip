@@ -13,6 +13,7 @@ import { assertRecentQuicknetCheck } from './quicknet-check'
 import { sha256 } from '@scure/btc-signer/utils.js'
 import arcadeArtifact from './artifact/beacon_arcade.json'
 import evmnetArtifact from './artifact/beacon_arcade_evmnet.json'
+import directArtifact from './artifact/beacon_arcade_direct.json'
 import atomicArtifact from './artifact/beacon_arcade_atomic.json'
 import wagerArtifact from './artifact/beacon_wager.json'
 import liquidityArtifact from './artifact/beacon_liquidity.json'
@@ -124,9 +125,11 @@ const checkedProgram = arkade.programFromArtifact(checkedArtifact, programOption
 const atomicOptions = { singleOperatorKey: true, contracts: [memberArtifact, wagerArtifact, liquidityArtifact] }
 const atomicProgram = arkade.programFromArtifact(atomicArtifact, atomicOptions)
 const evmnetProgram = arkade.programFromArtifact(evmnetArtifact, atomicOptions)
+const directProgram = arkade.programFromArtifact(directArtifact, atomicOptions)
 
 export function beaconVaultArtifact(policy: BeaconVaultPolicy) {
   validateBeaconVaultPolicy(policy)
+  if (policy.directAdmission === 1) return directArtifact
   if (policy.drand === 'evmnet') return evmnetArtifact
   if (policy.atomicLiquidity === 1) return atomicArtifact
   return policy.admissionProof === 1 ? checkedArtifact : arcadeArtifact
@@ -139,9 +142,11 @@ export function createPoolGameVault(client: arkade.Arkade, descriptor: PoolGameD
   if (descriptor.beacon.drand && !['mutinynet', 'regtest'].includes(descriptor.network)) {
     throw new Error('The BN254 vault is only available for MutinyNet and regtest')
   }
-  const program = descriptor.beacon.drand === 'evmnet' ? evmnetProgram
+  const program = descriptor.beacon.directAdmission === 1 ? directProgram
+    : descriptor.beacon.drand === 'evmnet' ? evmnetProgram
     : descriptor.beacon.atomicLiquidity === 1 ? atomicProgram : descriptor.beacon.admissionProof === 1 ? checkedProgram : arcadeProgram
   return new arkade.ArkadeContract(client, program, {
+    ...(descriptor.beacon.directAdmission === 1 ? { intake: toXOnly(hex.decode(descriptor.operatorPubkey)) } : {}),
     operatorKey: client.operatorKey,
     controlId: assetFields(descriptor.controlAssetId), shareId: assetFields(descriptor.shareAssetId),
     reservePayout: { version: 1n, program: payout.slice(2) }, depositFeeBps, withdrawalFeeBps,

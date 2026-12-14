@@ -11,7 +11,7 @@ import {
   type BeaconAdmission, type BeaconReceiptProgress, type BeaconReceiptEvidence, type BeaconSettlementAttempt, type FlipReceipt, type Side,
 } from 'arkade-coinflip/beacon-vault'
 import {
-  createPoolGameVault, readPoolSnapshot, submitPoolWalletStage, verifyPoolBootstrap,
+  createPoolGameVault, poolInputPolicy, readPoolSnapshot, submitPoolWalletStage, verifyPoolBootstrap,
   type PoolBootstrapStage, type PoolGameDescriptor,
 } from 'arkade-coinflip/dist/pool-game-vault.js'
 import {
@@ -20,6 +20,9 @@ import {
 import { availablePoolInputs, stageWriter, walletInputOwner } from './poolInputClaims'
 import { guardJournal } from './guardJournal'
 import { nextReceiptCheckMs, scanBeaconQueue, scanBeaconRefund, shouldAssistQueue } from './beaconQueue'
+import { createBeaconWake } from './beaconWake'
+import { confirmDirectAdmission, isDirectStage } from './directAdmission'
+import { directFundingWindow, directWalletScript, stageDirectWager, type DirectStage } from 'arkade-coinflip/dist/direct-wager.js'
 import { readWagerHistory, rememberWager, wagerHistoryKey } from './wagerHistory'
 import { holdSavedStage, refreshPoolHolds, releaseFundedPoolInput, stageId, stageWithWalletHold, type FundedPoolContext, type SavedStage } from './fundedPoolJournal'
 import { poolId, validPool } from './arcadeLane'
@@ -53,6 +56,7 @@ function saved(key: string, raw = localStorage.getItem(key)): SavedOrder | undef
   if (order?.descriptor?.beacon && order.descriptor.beacon.games !== 2) return
   const inputs = order?.stage?.inputOutpoints
   if (order?.descriptor?.beacon?.games !== 2 || !/^[0-9a-f]{64}$/.test(order.stage?.arkTxid) || !Array.isArray(inputs) ||
+      (order.descriptor.beacon.directAdmission === 1) !== isDirectStage(order.stage) ||
       inputs.length < 1 || inputs.length > MAX_BEACON_FUNDING_INPUTS ||
       inputs.some(point => !point || !/^[0-9a-f]{64}$/.test(point.txid) || !Number.isSafeInteger(point.vout) || point.vout < 0) ||
       new Set(inputs.map(point => `${point.txid}:${point.vout}`)).size !== inputs.length) {
@@ -169,16 +173,29 @@ async function readWalletTable(wallet: Wallet, key: string, current: () => boole
     const contract = createPoolGameVault(client, descriptor)
     const prior = table.get(wallet)
     const knownPolicy = prior && JSON.stringify(prior) === JSON.stringify(descriptor)
-    const [indexed, coins] = await Promise.all([
+    const [indexed, coins, , directFunding] = await Promise.all([
       readPoolSnapshot(contract, descriptor, wallet.indexerProvider),
       vaultLiquidityCoins(wallet, client, descriptor),
       knownPolicy ? undefined : verifyPoolBootstrap(contract, descriptor, wallet.indexerProvider),
+      descriptor.beacon.directAdmission === 1 ? Promise.all([wallet.identity.xOnlyPublicKey(), wallet.getArkadeInfo()]) : undefined,
     ])
     snapshot = indexed ?? null
     for (const [lots, ready] of [[coins.shareCoins, true], [coins.agingShareCoins, false]] as const) {
       for (const { txid, vout, assets, value } of lots) shareLots.push({ txid, vout, shares: assets![0].amount, ready, value })
     }
-    funding = { fresh: coins.plainCoins.map(c => c.value), renewable: coins.renewable.map(c => c.value) }
+    if (directFunding) {
+      const [owner, info] = directFunding
+      const script = hex.encode(directWalletScript(owner, client.operatorKey, info.unilateralExitDelay).pkScript)
+      const { minExpiryMs } = directFundingWindow(Date.now(), poolInputPolicy(client).minTTL)
+      funding = { fresh: [], renewable: [] }
+      for (const coin of [...coins.plainCoins, ...coins.renewable]) {
+        if (coin.script !== script) continue
+        const bucket = coin.expiresAt!.getTime() > minExpiryMs ? funding.fresh : funding.renewable
+        bucket.push(coin.value)
+      }
+    } else {
+      funding = { fresh: coins.plainCoins.map(c => c.value), renewable: coins.renewable.map(c => c.value) }
+    }
     const request = await readLiquidityRequest(wallet, descriptor)
     const status = projectTable(state, snapshot, { pending: saved(key)?.stage.arkTxid, shareLots, liquidityPending: !!request, direct: !!savedVault, funding })
     if (savedVault) status.savedVault = savedVault
@@ -234,6 +251,8 @@ async function fundingClient(wallet: Wallet, descriptor: PoolGameDescriptor) {
         state.descriptor.controlAssetId !== descriptor.controlAssetId ||
         state.descriptor.bootstrapTxid !== descriptor.bootstrapTxid || state.descriptor.operatorUrl !== descriptor.operatorUrl ||
         state.descriptor.network !== descriptor.network || state.descriptor.beacon.admissionProof !== descriptor.beacon.admissionProof ||
+        state.descriptor.beacon.directAdmission !== descriptor.beacon.directAdmission ||
+        state.descriptor.beacon.drand !== descriptor.beacon.drand ||
         state.descriptor.beacon.atomicLiquidity !== descriptor.beacon.atomicLiquidity) {
       throw new Error('Pool changed. Refresh before funding.')
     }
@@ -343,14 +362,23 @@ async function observeOrder(wallet: Wallet, client: arkade.Arkade, key: string, 
   const admitted = new AbortController()
   const unadmitted = AbortSignal.any([signal, admitted.signal])
   const read = createBeaconReceiptReader(client, undefined, { watch: true })
+  const canWatch = typeof wallet.indexerProvider?.subscribeForScripts === 'function'
+  const vaultScript = canWatch ? hex.encode(createPoolGameVault(client, descriptor).pkScript) : ''
+  const scripts = vaultScript ? [vaultScript] : []
+  if (canWatch && !isDirectStage(stage)) scripts.push(hex.encode(beaconOrderContract(client, descriptor).pkScript))
+  const wake = createBeaconWake(wallet.indexerProvider, scripts, signal, event => {
+    if (!admitted.signal.aborted && !isDirectStage(stage)) return event.spentVtxos.some(coin => coin.txid === stage.arkTxid && coin.vout === 0)
+    return [...event.newVtxos, ...event.spentVtxos].some(coin => coin.script === vaultScript)
+  })
   let fundedAt: number | undefined
   let lastAttempt = start
   let verifyingUntil = 0
   let previewing = false
   let round: number | undefined, assistedRound: number | undefined
   let rejected: BeaconSettlementAttempt | undefined
-  progress('Confirming ticket…', undefined, { orderTxid: stage.arkTxid, controlAssetId: descriptor.controlAssetId })
-  while (Date.now() < deadline) {
+  progress(isDirectStage(stage) ? 'Verifying draw…' : 'Confirming ticket…', undefined,
+    { orderTxid: stage.arkTxid, controlAssetId: descriptor.controlAssetId })
+  while (!signal.aborted && Date.now() < deadline) {
     // A racing keeper could still settle. Check the index *after* our own rejection.
     const failure = rejected
     let headTxid: string | undefined
@@ -398,7 +426,7 @@ async function observeOrder(wallet: Wallet, client: arkade.Arkade, key: string, 
     if (verifyingUntil) {
       const remaining = Math.min(deadline, verifyingUntil) - Date.now()
       if (remaining <= 0) break
-      await new Promise(resolve => setTimeout(resolve, Math.min(350, remaining)))
+      await wake.wait(Math.min(wake.subscribed ? 750 : 350, remaining))
       continue
     }
     if (failure && failure.round === round && failure.txid === headTxid && failure.vout === 0) {
@@ -415,7 +443,7 @@ async function observeOrder(wallet: Wallet, client: arkade.Arkade, key: string, 
     // An accepted but unprojected admission can't be settled yet. Don't race
     // the normal MutinyNet signer path with a duplicate browser submission.
     const canAssist = !evmnet || ((round === undefined || fundedAt !== undefined) && now - keeperStart >= 6_500)
-    if (canAssist && shouldAssistQueue(lastAttempt, roundAt, now)) {
+    if (canAssist && (!isDirectStage(stage) || round !== undefined) && shouldAssistQueue(lastAttempt, roundAt, now)) {
       lastAttempt = Date.now()
       assistedRound = round
       if (round !== undefined) {
@@ -428,13 +456,34 @@ async function observeOrder(wallet: Wallet, client: arkade.Arkade, key: string, 
         void assistUnadmitted(wallet, descriptor, stage.arkTxid, unadmitted).catch(() => {})
       }
     }
-    const delay = Math.min(nextReceiptCheckMs(start, roundAt, now), deadline - now)
-    if (delay > 0) await new Promise(resolve => setTimeout(resolve, delay))
+    const fallback = nextReceiptCheckMs(start, roundAt, now)
+    // Arkd broadcasts finalized offchain transactions. The Evmnet reader can
+    // reveal from a signed acceptance before that notification exists.
+    const delay = wake.subscribed && !evmnet && roundAt === undefined ? 1_250 : fallback
+    await wake.wait(Math.min(delay, deadline - now))
   }
   throw new Error(round === undefined
     ? 'Your order is saved. Resume to check the indexed outcome or return the unfilled stake.'
     : 'Your ticket is in the draw. Settlement is delayed. Resume this wager to check again without paying twice.')
 }
+async function submitDirect(wallet: Wallet, key: string, descriptor: PoolGameDescriptor, stage: DirectStage,
+  record: ReturnType<typeof guardJournal>, progress: WagerProgress, fresh: boolean) {
+  holdSavedStage(wallet, key, stage)
+  if (fresh) {
+    record.save({ descriptor, stage: { ...stage, submitted: true } })
+    progress('Submitting wager…')
+  }
+  const result = !fresh && !stage.submitted ? 'declined'
+    : await confirmDirectAdmission(wallet, stage, fresh, record.assertCurrent, progress)
+  if (result === 'declined') {
+    record.remove()
+    releaseFundedPoolInput(wallet, stageId(key, stage))
+    throw new Error('This wager was not admitted. Refresh the pool and try again.')
+  }
+  record.save({ descriptor, stage: { ...stage, submitted: true, confirmed: true } })
+  return stage.arkTxid
+}
+
 export async function playTable(wallet: Wallet, stake: number, side: Side | number | ArcadeVariant, progress: WagerProgress): Promise<FlipReceipt> {
   const key = await orderKey(wallet)
   return exclusive(journalLock(key), async () => {
@@ -452,16 +501,20 @@ export async function playTable(wallet: Wallet, stake: number, side: Side | numb
         localStorage.setItem(key + ':retired:' + crypto.randomUUID(), retired)
         localStorage.removeItem(key)
       }
-      progress('Funding order…')
+      const direct = descriptor.beacon.directAdmission === 1
+      progress(direct ? 'Signing wager…' : 'Funding order…')
       const record = guardJournal(key, null, changedWager)
       const persist = stageWriter(owner, stage => {
         record.save({ descriptor, stage })
-        if (!stage.confirmed) progress('Submitting wager…')
+        if (!stage.confirmed && !direct) progress('Submitting wager…')
       })
       let orderTxid: string
       try {
-        orderTxid = await stageWithWalletHold(wallet, key, () =>
-          stageBeaconOrder(wallet, client, descriptor, stake, side, persist, undefined, record.assertCurrent, available))
+        orderTxid = await stageWithWalletHold(wallet, key, async () => {
+          if (!direct) return stageBeaconOrder(wallet, client, descriptor, stake, side, persist, undefined, record.assertCurrent, available)
+          const stage = await stageDirectWager(wallet, client, descriptor, stake, side, persist, available)
+          return submitDirect(wallet, key, descriptor, stage, record, progress, true)
+        })
       } catch (error) {
         const order = saved(key)
         if (order && order.stage.confirmed !== true) holdSavedStage(wallet, key, order.stage)
@@ -500,7 +553,8 @@ export async function resumeTable(wallet: Wallet, progress: WagerProgress, expec
       if (stage.confirmed !== true) {
         const record = guardJournal(key, raw, changedWager)
         record.assertCurrent()
-        await submitPoolWalletStage(wallet, stage, async next => {
+        if (isDirectStage(stage)) await submitDirect(wallet, key, descriptor, stage, record, progress, false)
+        else await submitPoolWalletStage(wallet, stage, async next => {
           record.save({ descriptor, stage: next })
         }, record.assertCurrent)
       }
@@ -558,7 +612,10 @@ function receiptVaultResolver(wallet: Wallet, client: arkade.Arkade, key: string
   async function resolve(script: string) {
     const matchesOrder = (descriptor: PoolGameDescriptor | undefined): descriptor is PoolGameDescriptor => {
       if (descriptor?.beacon?.games !== 2 || descriptor.network !== wallet.network.name) return false
-      try { return hex.encode(beaconOrderContract(client, descriptor).pkScript) === script }
+      try {
+        return hex.encode(beaconOrderContract(client, descriptor).pkScript) === script ||
+          (descriptor.beacon.directAdmission === 1 && hex.encode(createPoolGameVault(client, descriptor).pkScript) === script)
+      }
       catch { return false }
     }
     let descriptor = candidates.find(matchesOrder)

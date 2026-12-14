@@ -69,6 +69,17 @@ To check parallel play, start the preview with `BEACON_LANES=north` and run `npm
 
 On an idle regtest chain the test may mine six blocks before sending faucet funds. This advances the median block time before the deposit's confirmation so the confirmation itself does not consume the boarding delay.
 
+### Direct admission and a lost relay response
+
+Start the preview with the Direct pool enabled, then run `npm run test:arcade -- --direct` in a second terminal. For the default port this test opens `http://127.0.0.1:49113/lanes/direct/`. The pool uses local regtest coins and verifies draws against the public evmnet beacon.
+
+```powershell
+$env:BEACON_LANES = 'direct'
+node scripts/beacon-local.mjs
+```
+
+The browser test forwards one signed wager to the relay, drops the response and verifies the original settled receipt and the Slots entry in Activity using the index. It checks that the browser sends only one admission request. Set `COINFLIP_BEACON_PORT` when using a nondefault preview port.
+
 ## Funded checks
 
 With the standard Quicknet preview running, use PowerShell in a separate terminal. These tests fund independent wallets and vaults on the same local operator.
@@ -81,8 +92,11 @@ $env:REGTEST_PROJECT = 'coinflip-beacon-regtest'
 $env:REGTEST_CONTAINER_PREFIX = 'cfbeacon-'
 $env:REGTEST_BTC_CONTAINER = 'cfbeacon-bitcoin'
 npm run test -w arkade-coinflip-e2e -- --runTestsByPath src/beacon-vault.test.ts src/beacon-arcade.test.ts
+npm run test -w arkade-coinflip-e2e -- --runTestsByPath src/direct-wager.test.ts
 npm run test:live -- --run src/services/beaconLiquidity.live.spec.ts
 ```
+
+The Direct test rejects missing and invalid wallet checkpoint signatures before submission. It verifies that the disconnected player’s stake and the idle vault remain untouched. A second wallet admits and settles twice on the same vault. Between draws the original request fails against the newer output. The test replays the receipts and checks the wallet balances and pool ledger.
 
 The regular LP test exercises the Arcade vault, including a real renewal of the test wallet’s share asset under an early renewal threshold.
 

@@ -10,7 +10,8 @@ import { playVerifiedPractice } from './test-arcade-draws.mjs'
 
 const port = Number(process.env.COINFLIP_BEACON_PORT || 49113)
 assert(Number.isInteger(port) && port > 0 && port < 65536)
-const app = 'http://127.0.0.1:' + port
+const directOnly = process.argv.includes('--direct')
+const app = 'http://127.0.0.1:' + port + (directOnly ? '/lanes/direct' : '')
 const operator = stack.ark
 const independentOnly = process.argv.includes('--independent-pool')
 const liquidityOnly = process.env.COINFLIP_BEACON_LIQUIDITY_ONLY === '1'
@@ -41,7 +42,7 @@ async function openTable(width) {
   const page = await browser.newPage({ viewport: { width, height: 900 }, locale: 'en-US', reducedMotion: 'reduce' })
   page.on('pageerror', error => errors.push(error.message))
   await page.route('**/plausible.io/**', route => route.abort())
-  await page.goto(app)
+  await page.goto(app + '/')
   await page.getByRole('heading', { name: 'Triple Spin', exact: true }).waitFor()
   return page
 }
@@ -181,7 +182,7 @@ function wagerButton(page, action) {
   return button(page, action).or(button(page, 'Queue for next batch'))
 }
 async function prepareWager(page, action) {
-  await page.locator('.draw-source').filter({ hasText: 'drand Quicknet' }).waitFor().catch(async error => {
+  await page.locator('.draw-source').filter({ hasText: directOnly ? 'drand evmnet' : 'drand Quicknet' }).waitFor().catch(async error => {
     const source = await page.locator('.draw-source').textContent()
     const livePressed = await button(page, 'Live').getAttribute('aria-pressed')
     const alerts = await page.locator('.game-wager [role=alert], .game-wager [role=status]').allTextContents()
@@ -947,6 +948,36 @@ async function playVariants() {
   } finally { await page.close() }
 }
 
+async function directGame() {
+  assert.equal(vault.descriptor.beacon.directAdmission, 1)
+  const page = await openTable(390)
+  await fund(page)
+  let submissions = 0, id
+  await page.route('**/api/beacon/direct', async route => {
+    submissions++
+    id = route.request().postDataJSON().txid
+    // Drop the reply after the relay forwards the signed spend. Recovery
+    // must use the indexed result and must never fund a second ticket.
+    const response = await route.fetch()
+    console.log('Direct relay returned', response.status(), id)
+    await route.abort().catch(() => {})
+  })
+  await button(page, 'Spin reels · 1,000 sats').click()
+  const verified = await settledWager(page)
+  assert.equal(submissions, 1)
+  assert.equal(id, verified)
+  const { receipt } = await api('beacon/receipts/' + id)
+  assert.equal(receipt.orderTxid, id)
+  assert.equal(receipt.stakeSats, 1000)
+  assert.equal(receipt.drand, 'evmnet')
+  assert.equal(await receiptDetails(page, id).locator('.settlement-timeline').getAttribute('data-settlement-txid'), receipt.txid)
+  await button(page, 'Open wallet').click()
+  const drawer = page.getByRole('dialog', { name: 'Wallet' })
+  await button(drawer, 'Activity').click()
+  await drawer.getByText('Slots wager', { exact: true }).waitFor()
+  console.log('Direct wager verified after a lost response. One charge and one wallet entry.', id)
+}
+
 async function fullArcade() {
   await independentPool()
   for (const width of [320, 390, 1440]) await practice(width)
@@ -962,7 +993,8 @@ async function fullArcade() {
 }
 
 try {
-  if (process.argv.includes('--variants')) await playVariants()
+  if (directOnly) await directGame()
+  else if (process.argv.includes('--variants')) await playVariants()
   else if (independentOnly) {
     await independentPool()
     await settlementNotice()

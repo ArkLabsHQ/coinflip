@@ -68,6 +68,7 @@ export interface BeaconVaultPolicy extends TokenVaultFees {
   games: 2
   admissionProof?: 1
   atomicLiquidity?: 1
+  directAdmission?: 1
   drand?: 'evmnet'
 }
 
@@ -90,7 +91,11 @@ export function validateBeaconVaultPolicy(policy: BeaconVaultPolicy): BeaconVaul
   if (policy.drand !== undefined && (policy.drand !== 'evmnet' || policy.atomicLiquidity !== 1)) {
     throw new Error('Unsupported drand chain or vault program')
   }
+  if (policy.directAdmission !== undefined && (policy.directAdmission !== 1 || policy.drand !== 'evmnet')) {
+    throw new Error('Direct admission requires the evmnet vault')
+  }
   return { ...validateTokenVaultFees(policy), games: 2,
+    ...(policy.directAdmission === 1 ? { directAdmission: 1 as const } : {}),
     ...(policy.drand === 'evmnet' ? { drand: 'evmnet' as const } : {}),
     ...(policy.admissionProof === 1 ? { admissionProof: 1 as const } : {}),
     ...(policy.atomicLiquidity === 1 ? { atomicLiquidity: 1 as const } : {}) }

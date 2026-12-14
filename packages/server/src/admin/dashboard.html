@@ -220,7 +220,7 @@
   const lanePath = /^\/lanes\/([a-z][a-z0-9-]{0,23})\/?$/.exec(location.pathname)
   const lane = location.pathname === '/' ? 'primary' :
     lanePath?.[0] === location.pathname && lanePath[1] !== 'primary' ? lanePath[1] : undefined
-  const poolName = id => id === 'primary' ? 'Main pool' : 'Pool ' + id
+  const poolName = id => id === 'primary' ? 'Main pool' : id === 'direct' ? 'Direct pool' : 'Pool ' + id
   const sats = value => value == null ? '—' : BigInt(value).toLocaleString() + ' sats'
   const percent = value => Number(value) / 100 + '%'
   const statusNames = {
@@ -288,6 +288,8 @@
     if (state?.status === 'initializing') return state.bootstrapDrand
     if (['mutinynet', 'regtest'].includes(wallet?.network)) return 'evmnet'
   }
+
+  function directAdmission() { return lane === 'direct' && setupDrand() === 'evmnet' }
 
   function requestedDrand() {
     return quicknetContext() === 'resume' ? state?.descriptor?.beacon?.drand : setupDrand()
@@ -675,7 +677,8 @@
       set('setup-detail', 'A setup attempt is pending. To resume an interrupted attempt, submit the original vault name, equity, fees and liquidity setting.')
     } else {
       set('setup-detail', 'The vault supports six games. Its 1% house edge, 20% exposure limit and zero operator fee are fixed. Set the liquidity fees before funding the vault.' +
-        (setupDrand() === 'evmnet' ? ' Draws use drand evmnet mainnet (BN254). Use only test sats.' : ''))
+        (setupDrand() === 'evmnet' ? ' Draws use drand evmnet mainnet (BN254). Use only test sats.' : '') +
+        (directAdmission() ? ' This vault funds and admits wagers in a single transaction.' : ''))
     }
     set('network', wallet?.network ?? 'Unavailable')
     set('available', sats(wallet?.balance.available))
@@ -837,13 +840,16 @@
     if (needsQuicknetCheck() && !quicknetCheck) return notice('Verify a recent beacon check before reviewing the vault terms.', true)
     const atomic = byId('atomic-liquidity').checked
     const drand = setupDrand()
+    const direct = directAdmission()
     reviewedPlan = { name, initialNavSats, beacon: { depositFeeBps, withdrawalFeeBps, games: 2,
-      ...(atomic && { admissionProof: 1, atomicLiquidity: 1 }), ...(drand && { drand }) },
+      ...(atomic && { admissionProof: 1, atomicLiquidity: 1 }), ...(drand && { drand }),
+      ...(direct && { directAdmission: 1 }) },
       ...(quicknetCheck && { quicknetCheck }) }
     byId('review-quicknet').hidden = !quicknetCheck
     set('review-summary', name + ' · ' + sats(initialNavSats) + ' in equity · ' +
       percent(depositFeeBps) + ' deposit fee · ' + percent(withdrawalFeeBps) + ' withdrawal fee. ' +
       (atomic ? 'Liquidity transfers can join wager batches.' : 'Liquidity transfers require an idle vault.') +
+      (direct ? ' Each wager is funded and admitted in a single transaction.' : '') +
       (drand ? ' Draws use ' + beaconLabel(drand) + ' on drand mainnet. Use only test sats.' : ''))
     byId('confirm').returnValue = 'cancel'
     byId('confirm').showModal()

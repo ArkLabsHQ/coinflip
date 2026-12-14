@@ -124,16 +124,25 @@ export async function readWalletActivity(wallet: Wallet, history: readonly Activ
       return next
     }
 
-    const wager = async (pool: IndexedPool, source: Transaction, sent: WalletTx) => {
+    const wager = async (pool: IndexedPool, source: Transaction, sent: WalletTx, direct = false) => {
       const bytes = packet(source, BEACON_ORDER_PACKET)
       if (!bytes) return
       const { script, code, stakeSats } = decodeArcadeTicket(bytes)
-      if (sent.amount !== stakeSats || source.getOutput(0).amount !== BigInt(stakeSats) || !scripts.has(hex.encode(script))) return
+      if (sent.amount !== stakeSats || (!direct && source.getOutput(0).amount !== BigInt(stakeSats)) ||
+          !scripts.has(hex.encode(script))) return
       await verify(pool)
       const game = ticketVariant(code, bytes)?.game ?? gameForBet(code)
       const detail: WalletActivityDetails = { kind: 'wager', label: games[game].label + ' wager', poolId: pool.id, game, outcome: 'pending' }
-      addMatch(matches, source.id, TxType.TxSent, stakeSats, detail)
-      const result = await receipt(pool.descriptor, source.id)
+      if (!direct) addMatch(matches, source.id, TxType.TxSent, stakeSats, detail)
+      let verifiedAdmission = false
+      const result = await receipt(pool.descriptor, source.id, undefined, direct ? evidence => {
+        verifiedAdmission = evidence.admissionTxid === source.id && evidence.orderTxid === source.id &&
+          evidence.slot === 0 && evidence.stakeSats === stakeSats && evidence.code === code
+      } : undefined)
+      if (direct) {
+        if (!verifiedAdmission || result === 'refunded') return
+        addMatch(matches, source.id, TxType.TxSent, stakeSats, detail)
+      }
       if (!result) return
       detail.outcome = result === 'refunded' ? 'refunded'
         : result.payoutSats > stakeSats ? 'won' : result.payoutSats === 0 ? 'lost' : undefined
@@ -238,12 +247,15 @@ export async function readWalletActivity(wallet: Wallet, history: readonly Activ
         if (!source || !output || signal?.aborted) return
         const script = hex.encode(output)
         const sent = txs.find(tx => tx.direction === TxType.TxSent)
+        const vault = byVault.get(script)
         if (sent) {
           const wagerPool = byWager.get(script), liquidityPool = byLiquidity.get(script)
           if (wagerPool) return wager(wagerPool, source, sent)
           if (liquidityPool) return liquidity(liquidityPool, source, sent)
+          if (vault?.descriptor.beacon.directAdmission === 1 && packet(source, BEACON_ORDER_PACKET)) {
+            return wager(vault, source, sent, true)
+          }
         }
-        const vault = byVault.get(script)
         if (vault) await direct(vault, source)
       }))
     }

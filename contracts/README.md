@@ -14,7 +14,7 @@ New MutinyNet pools pin `beacon.drand = "evmnet"` with checked admission and ato
 
 `quicknet_check.ark` tests a published Quicknet signature on a separate, fixed-return output. Both paths pay the entire value to the same script. Only the checked path may publish packet 45. See the [MutinyNet compatibility check](../docs/BEACON.md#mutinynet-compatibility-check).
 
-All spendable programs use a single tweaked operator key. See the [packet layout and trust assumptions](../docs/BEACON.md).
+The same Arkade operator key authorizes script execution and cosigns spends. The optional [Direct program](beacon_arcade_direct.ark) adds the pool wallet’s intake signature to its `direct` leaf. That leaf spends an idle vault together with fully signed player inputs, commits one ticket and preserves the staged, liquidity, renewal and settlement paths. See the [Direct transaction layout and signing rules](../docs/BEACON.md#direct-wager-admission).
 
 ```mermaid
 flowchart LR

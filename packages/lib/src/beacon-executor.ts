@@ -22,7 +22,20 @@ export async function registerBeaconRenewals(client: arkade.Arkade, descriptor: 
   const executor = new RestExecutorProvider(publicUrl)
   const registry = adminUrl === publicUrl ? executor : new RestExecutorProvider(adminUrl)
   const beforeExpirySeconds = poolRenewalLead(poolInputPolicy(client).recoveryMarginSeconds)
-  const vault = { artifact: beaconVaultArtifact(descriptor.beacon), contract: createPoolGameVault(client, descriptor), beforeExpirySeconds }
+  const contract = createPoolGameVault(client, descriptor)
+  let args = contract.args
+  if (descriptor.beacon.directAdmission === 1) {
+    const intake = args.intake
+    if (!(intake instanceof Uint8Array) || intake.length !== 32) throw new Error('Invalid direct vault intake key')
+    // Executor's artifact binder takes a compressed public key. The even
+    // encoding carries the same x-only key used by the vault's Taproot leaf.
+    args = { ...args, intake: Uint8Array.of(0x02, ...intake) }
+  }
+  const vault = {
+    artifact: beaconVaultArtifact(descriptor.beacon),
+    contract: { address: contract.address, pkScript: contract.pkScript, args },
+    beforeExpirySeconds,
+  }
   const atomic = descriptor.beacon.atomicLiquidity === 1
   const watches = await registerExecutorRenewals<string>({
     network: descriptor.network, operatorKey: client.operatorKey, executor, registry, signal: AbortSignal.timeout(45_000),

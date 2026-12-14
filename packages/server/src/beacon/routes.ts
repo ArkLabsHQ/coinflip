@@ -1,12 +1,26 @@
-import { Router, type RequestHandler } from 'express'
+import { json, Router, type RequestHandler } from 'express'
 import { AdminWork } from '../shutdown.js'
 import { createDuelRoutes } from './duels.js'
 import { PoolError, type PoolService } from '../pool/service.js'
 import type { BeaconService } from './service.js'
 import { TABLE_RESPONSE_TIMEOUT_MS, INDEX_RESPONSE_TIMEOUT_MS, waitForRead } from '../pool/reads.js'
 
-export function createBeaconRoutes(beacon: Pick<BeaconService, 'state' | 'receipt' | 'activity' | 'retirement'>): Router {
+export function createBeaconRoutes(beacon: Pick<BeaconService, 'state' | 'receipt' | 'activity' | 'retirement'> & Partial<Pick<BeaconService, 'directAdmission'>>): Router {
   const router = Router()
+  router.post('/api/beacon/direct', json({ limit: '4kb', inflate: false }), async (req, res) => {
+    res.set('Cache-Control', 'no-store')
+    let sent = false
+    try {
+      if (!beacon.directAdmission) throw new Error('Unavailable')
+      const txid = await beacon.directAdmission(req.body, () => { sent = true })
+      res.json({ status: 'accepted', txid })
+    } catch {
+      // A transport failure after submit is ambiguous. Never leak signed
+      // transactions, relay signatures or the provider's raw error metadata.
+      if (sent) res.status(202).json({ status: 'checking' })
+      else res.status(409).json({ status: 'not-submitted' })
+    }
+  })
   router.use(createDuelRoutes())
   router.get('/api/beacon', async (_req, res) => {
     res.set('Cache-Control', 'no-store')

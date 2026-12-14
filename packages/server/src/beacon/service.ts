@@ -1,5 +1,7 @@
 import { traceKeeperSubmit } from './submit-trace.js'
 import { operatorUrl } from '../wallet.js'
+import { relayDirectWager } from 'arkade-coinflip/dist/direct-relay.js'
+import { createPoolGameVault } from 'arkade-coinflip/dist/pool-game-vault.js'
 import { KeeperFinalizer, type KeeperTiming } from './finalizer.js'
 import { readIndexedReceipt, type BeaconReceiptState } from './receipt.js'
 import { arkade, type Wallet } from '@arkade-os/sdk'
@@ -473,6 +475,39 @@ export class BeaconService {
     return this.pendingTick = this.runTick()
   }
 
+  private readonly directWork = new Set<Promise<string>>()
+  private directHead?: { txid: string; until: number }
+
+  async directAdmission(request: unknown, sending: () => void): Promise<string> {
+    const descriptor = await this.descriptor()
+    if (!descriptor?.beacon.directAdmission || this.stopped || this.closed || this.directWork.size >= 8 ||
+        await this.admissionPause(descriptor) || await this.pool.activeRenewal()) throw new Error('Pool unavailable')
+    const client = await this.connect('guest')
+    if (this.directWork.size >= 8 || this.stopped) throw new Error('Pool busy')
+    let head: BeaconService['directHead']
+    const work = relayDirectWager(this.wallet, client, descriptor, request, () => {
+      // Only a fully validated, signed spend competes for the head. No wait
+      // for a player, and no global lock on settlement, renewals or LP exits.
+      const { headTxid } = request as { headTxid: string }
+      if (this.stopped || this.admissionHold?.held ||
+          (this.directHead?.txid === headTxid && Date.now() < this.directHead.until)) {
+        throw new Error('Pool already advancing')
+      }
+      this.directHead = head = { txid: headTxid, until: Date.now() + 12_000 }
+      sending()
+    })
+    this.directWork.add(work)
+    try { return await work }
+    finally {
+      this.directWork.delete(work)
+      if (head) {
+        if (head === this.directHead) this.directHead = undefined
+        this.view = undefined
+        this.wakeKeeper?.()
+      }
+    }
+  }
+
   private watchOrders(descriptor?: PoolGameDescriptor) {
     const indexer = this.wallet.indexerProvider
     const wake = this.wakeKeeper
@@ -492,6 +527,7 @@ export class BeaconService {
         const client = await this.connect()
         if (signal.aborted) return
         const scripts = [hex.encode(beaconOrderContract(client, descriptor).pkScript)]
+        if (descriptor.beacon.directAdmission === 1) scripts.push(hex.encode(createPoolGameVault(client, descriptor).pkScript))
         if (descriptor.beacon.atomicLiquidity === 1) scripts.push(hex.encode(liquidityOrderContract(client, descriptor).pkScript))
         subscriptionId = await indexer.subscribeForScripts(scripts, undefined, AbortSignal.any([signal, AbortSignal.timeout(INDEX_RESPONSE_TIMEOUT_MS)]))
         if (signal.aborted) return
@@ -797,7 +833,7 @@ export class BeaconService {
   private async finishShutdown() {
     const submitted = this.retries.spends.drain()
     const finish = async () => {
-      await Promise.allSettled([submitted, this.finalizer?.drain(), this.pendingTick, this.maintenance, ...this.recovering.values()])
+      await Promise.allSettled([submitted, this.finalizer?.drain(), this.pendingTick, this.maintenance, ...this.recovering.values(), ...this.directWork])
       await Promise.allSettled(this.journalWrites)
       if (!this.closed && this.admissionHold?.retryWrite) {
         this.persistHold(this.admissionHold)

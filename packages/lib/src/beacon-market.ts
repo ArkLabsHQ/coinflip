@@ -17,7 +17,8 @@ export { MAX_BATCH, MIN_STAKE, sameFlipReceipt } from './beacon-ticket'
 export type { FlipReceipt } from './beacon-receipt'
 
 export const MAX_BEACON_FUNDING_INPUTS = 8
-const MIN_CHANGE = 330
+export const MAX_DIRECT_WAGER_INPUTS = 4
+const MIN_CHANGE = Number(POOL_RESERVE_SATS)
 
 type BatchPolicy = Pick<PoolGameDescriptor, 'minHouseEdgeBps' | 'maxStakeBps'>
 
@@ -86,12 +87,13 @@ export function settlementDelayed(round: number, now = Date.now(), drand?: Beaco
   return now >= timeOfBeaconRound(round, drand) * 1000 + 12_000
 }
 
-const fundingPolicy = { maxInputs: MAX_BEACON_FUNDING_INPUTS, minChange: MIN_CHANGE }
+const stagedFundingPolicy = { maxInputs: MAX_BEACON_FUNDING_INPUTS, minChange: MIN_CHANGE }
+const directFundingPolicy = { maxInputs: MAX_DIRECT_WAGER_INPUTS, minChange: MIN_CHANGE }
 
-export function selectBeaconFunding<T extends { value: number }>(coins: readonly T[], stake: number): T[] {
-  return selectFunding(coins, stake, fundingPolicy)
+export function selectBeaconFunding<T extends { value: number }>(coins: readonly T[], stake: number, direct = false): T[] {
+  return selectFunding(coins, stake, direct ? directFundingPolicy : stagedFundingPolicy)
 }
 
-export function maxBeaconFundingStake(values: readonly number[], cap: number): number {
-  return maxFundingAmount(values, cap, fundingPolicy)
+export function maxBeaconFundingStake(values: readonly number[], cap: number, direct = false): number {
+  return maxFundingAmount(values, cap, direct ? directFundingPolicy : stagedFundingPolicy)
 }

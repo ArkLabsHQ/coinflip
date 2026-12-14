@@ -184,7 +184,9 @@ async function configureVault(api, admin, name) {
     await json(`${admin}/api/admin/beacon/bootstrap`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ ...seed, name }),
+      body: JSON.stringify({ ...seed, name, ...(api.endsWith('/lanes/direct') && {
+        beacon: { ...seed.beacon, admissionProof: 1, atomicLiquidity: 1, drand: 'evmnet', directAdmission: 1 },
+      }) }),
     }, 120_000)
   }
   return waitFor('the indexed beacon vault', async () => {

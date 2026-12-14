@@ -15,7 +15,7 @@ import { traceRenewalChain, traceRenewalOrigin } from '@arkade-os/spellbook/rene
 import { selectWagerBatch, selectWagerBatchFromPages, type WagerCandidate } from '@arkade-os/spellbook/odds'
 import {
   beaconBatchLimits, fundedBeaconExposure, futureBeaconRound, quoteBeaconBatch, selectBeaconFunding,
-  settlementDelayed, sameFlipReceipt, timeOfBeaconRound, type BeaconDrand,
+  MAX_DIRECT_WAGER_INPUTS, settlementDelayed, sameFlipReceipt, timeOfBeaconRound, type BeaconDrand,
 } from './beacon-market'
 import {
   assetFields, createPoolGameVault, createPoolTransactionReader, poolGamePositionFromSource, poolGameSnapshot, poolInputPolicy, poolStatePackets, readPoolGamePosition, readPoolGamePositionAt,
@@ -365,6 +365,73 @@ function transactionReader(client: Client) {
 
 type ReadTransaction = (id: string) => Promise<Transaction | undefined>
 
+/** Packet 44 also commits the singleton ticket on a direct vault admission. */
+function directTicket(descriptor: PoolGameDescriptor, admission: Transaction) {
+  return descriptor.beacon.directAdmission === 1 ? Extension.fromTx(admission).getPacketByType(44)?.serialize() : undefined
+}
+
+function isDirectLeaf(vault: ReturnType<typeof createPoolGameVault>, admission: Transaction, round: number) {
+  const expected = vault.unlock.direct({ arkadeScript: [round] }).fn.arkadeScript
+  const entries = Extension.fromTx(admission).getEmulatorPacket()?.entries.filter(entry => entry.vin === 0)
+  return !!expected && entries?.length === 1 && hex.encode(entries[0].script) === hex.encode(expected)
+}
+
+/** Resolve the actual checkpoint spends. A stale or merely proposed transaction is not an admission. */
+async function directAdmission(client: Client, descriptor: PoolGameDescriptor, admission: Transaction,
+  position: PoolGamePosition, ticket: Uint8Array, readTx: ReadTransaction): Promise<BeaconAdmission | undefined> {
+  const vault = createPoolGameVault(client, descriptor), batch = position.state.batch
+  const { drand } = descriptor.beacon
+  if (drand !== 'evmnet' || !batch || batch.ticketsHex !== hex.encode(ticket) ||
+      admission.inputsLength < 2 || admission.inputsLength > MAX_DIRECT_WAGER_INPUTS + 1 ||
+      (admission.outputsLength !== 3 && admission.outputsLength !== 4) || !isDirectLeaf(vault, admission, batch.round)) {
+    throw new Error('Invalid direct vault admission')
+  }
+  const { stakeSats, code, script, expires } = decodeArcadeTicket(ticket)
+  if (expires !== timeOfBeaconRound(batch.round, drand)) throw new Error('Invalid direct wager expiry')
+  const change = admission.outputsLength === 4 ? admission.getOutput(1) : undefined
+  if (change && (!change.script || hex.encode(change.script) !== hex.encode(script) || !change.amount)) {
+    throw new Error('Invalid direct wager change')
+  }
+  const inputs = Array.from({ length: admission.inputsLength }, (_, vin) => admission.getInput(vin))
+  const checkpoints = await Promise.all(inputs.map(input => readTx(hex.encode(input.txid!))))
+  if (!checkpoints.every((tx): tx is Transaction => !!tx)) return
+  const outpoints = checkpoints.map((tx, vin) => {
+    const source = tx.getInput(0), parent = tx.getOutput(0), input = inputs[vin]
+    if (tx.inputsLength !== 1 || !source.txid || source.index === undefined || !source.witnessUtxo ||
+        !input.txid || input.index !== 0 || hex.encode(input.txid) !== tx.id ||
+        !input.witnessUtxo || !parent.script || input.witnessUtxo.amount !== parent.amount ||
+        hex.encode(input.witnessUtxo.script) !== hex.encode(parent.script)) throw new Error('Invalid direct wager checkpoint')
+    return { txid: hex.encode(source.txid), vout: source.index }
+  })
+  const key = (point: { txid: string; vout: number }) => point.txid + ':' + point.vout
+  if (new Set(outpoints.map(key)).size !== inputs.length) throw new Error('Duplicate direct wager inputs')
+  const { vtxos } = await index(client).getVtxos({ outpoints, spendableOnly: false })
+  const byOutpoint = new Map(vtxos.map(coin => [key(coin), coin]))
+  let playerValue = 0n
+  for (const [vin, checkpoint] of checkpoints.entries()) {
+    const coin = byOutpoint.get(key(outpoints[vin])), prev = checkpoint.getInput(0).witnessUtxo!
+    if (!coin?.arkTxId) return
+    if (!isVtxoSpent(coin) || coin.arkTxId !== admission.id || coin.spentBy !== checkpoint.id ||
+        prev.amount !== BigInt(coin.value) || hex.encode(prev.script) !== coin.script) {
+      throw new Error('Direct admission differs from indexed spends')
+    }
+    if (vin === 0) {
+      if (coin.vout !== 0 || coin.script !== hex.encode(vault.pkScript) ||
+          coin.assets?.length !== 1 || coin.assets[0].assetId !== descriptor.controlAssetId ||
+          coin.assets[0].amount !== 1n || BigInt(position.coin.value) !== prev.amount + BigInt(stakeSats)) {
+        throw new Error('Invalid direct vault continuation')
+      }
+    } else {
+      if (coin.script !== hex.encode(script) || coin.assets?.length) throw new Error('Invalid direct wager input')
+      playerValue += prev.amount
+    }
+  }
+  if (playerValue - (change?.amount ?? 0n) !== BigInt(stakeSats)) throw new Error('Invalid direct wager debit')
+  quoteBeaconBatch(descriptor, Number(position.state.navSats), [ticket])
+  const variant = ticketVariant(code, ticket)
+  return { orderTxid: admission.id, round: batch.round, slot: 0, stakeSats, code, drand, ...(variant && { variant }) }
+}
+
 async function readCheckpoints(client: Client, descriptor: PoolGameDescriptor, admission: Transaction, count: number, readTx: ReadTransaction) {
   const mixed = descriptor.beacon.atomicLiquidity === 1 && admission.inputsLength === count + 2
   if (!mixed && admission.inputsLength !== count + 1) throw new Error('Invalid admission inputs')
@@ -383,18 +450,33 @@ async function readCheckpoints(client: Client, descriptor: PoolGameDescriptor, a
 }
 
 async function receipts(client: Client, descriptor: PoolGameDescriptor, head: PoolGamePosition, settlement: Transaction,
-  indexedCheckpoints?: (Transaction | undefined)[]): Promise<FlipReceipt[]> {
+  indexedCheckpoints?: (Transaction | undefined)[], original?: Transaction, directProof?: BeaconAdmission): Promise<FlipReceipt[]> {
   const signature = hex.encode(packet(settlement, 45)), edgeBps = descriptor.minHouseEdgeBps
   const { drand } = descriptor.beacon
   const results = draws(head, signature, edgeBps, drand)
   const randomness = hex.encode(arcadeRandomness(signature, drand))
-  // Replay already walked forward from the admission. Only a keeper starting at the head needs its ancestry.
-  const checkpoints = indexedCheckpoints ?? await readCheckpoints(client, descriptor,
-    Transaction.fromRaw((await traverseRenewals(client, descriptor, head, false)).sourceTx), results.length, transactionReader(client))
-  const orderScript = hex.encode(beaconOrderContract(client, descriptor).pkScript)
   if (!head.coin.script) throw new Error('Missing funded vault script')
   assertBeaconSettlement({ script: hex.decode(head.coin.script), amount: BigInt(head.coin.value) },
     settlementSlots(results), MAX_BATCH, Array.from({ length: settlement.outputsLength - 2 }, (_, i) => settlement.getOutput(i)))
+  // Replay already walked forward from the admission. Only a keeper starting at the head needs its ancestry.
+  const read = transactionReader(client)
+  const origin = original ?? (!indexedCheckpoints || descriptor.beacon.directAdmission === 1
+    ? Transaction.fromRaw((await traverseRenewals(client, descriptor, head, false)).sourceTx) : undefined)
+  const ticket = origin && directTicket(descriptor, origin)
+  if (origin && ticket) {
+    const vault = createPoolGameVault(client, descriptor)
+    const position = poolGamePositionFromSource(vault, descriptor, { txid: origin.id, vout: 0 }, origin)
+    // The keeper's cached source is a raw transaction without PSBT prevouts.
+    // Rehydrate the same admission before comparing checkpoint witness UTXOs.
+    const indexed = directProof ? undefined : await read(origin.id)
+    const proved = directProof ?? (indexed && await directAdmission(client, descriptor, indexed, position, ticket, read))
+    if (!proved) throw new PendingRenewal('Waiting for direct admission inputs')
+    const [{ script: _script, ...draw }] = results
+    return [{ ...draw, drand: proved.drand, orderTxid: origin.id, edgeBps,
+      round: proved.round, txid: settlement.id, signature, randomness }]
+  }
+  const checkpoints = indexedCheckpoints ?? await readCheckpoints(client, descriptor, origin!, results.length, read)
+  const orderScript = hex.encode(beaconOrderContract(client, descriptor).pkScript)
   return results.map(({ script: _script, ...draw }) => {
     const checkpoint = checkpoints[draw.slot], order = checkpoint?.getInput(0)
     if (checkpoint?.inputsLength !== 1 || !order?.txid || order.index !== 0 ||
@@ -438,13 +520,14 @@ async function replaySettledBatch(client: Client, descriptor: PoolGameDescriptor
     const draw = timeOfBeaconRound(round, descriptor.beacon.drand) * 1000
     const entries = Extension.fromTx(admission).getEmulatorPacket()?.entries.filter(entry => entry.vin === 0)
     const script = vault.unlock.admit({ arkadeScript: [round] }).fn.arkadeScript
-    if (admittedAt < draw - 12_000 || admittedAt >= draw || !script || entries?.length !== 1 ||
-        hex.encode(entries[0].script) !== hex.encode(script)) return
+    const checkedLeaf = directTicket(descriptor, admission) ? isDirectLeaf(vault, admission, round)
+      : !!script && entries?.length === 1 && hex.encode(entries[0].script) === hex.encode(script)
+    if (admittedAt < draw - 12_000 || admittedAt >= draw || !checkedLeaf) return
   }
   const count = decodeBeaconBatch(hex.decode(position.state.batch.ticketsHex), MAX_BATCH).length
   if (!count || settlement.inputsLength !== 1) return
-  const checkpoints = await readCheckpoints(client, descriptor, admission, count, read)
-  const verified = await receipts(client, descriptor, position, settlement, checkpoints)
+  const checkpoints = directTicket(descriptor, admission) ? undefined : await readCheckpoints(client, descriptor, admission, count, read)
+  const verified = await receipts(client, descriptor, position, settlement, checkpoints, admission)
   if (verified.length) onVerified?.(sources.fundedTxids)
   return verified
 }
@@ -583,6 +666,55 @@ async function signedAdmission(client: Client, descriptor: PoolGameDescriptor, a
   return checkpoints.slice(1, count + 1)
 }
 
+async function indexedDirectReceipt(client: Client, descriptor: PoolGameDescriptor, first: VirtualCoin,
+  load: (txid: string) => Promise<VirtualCoin | undefined>, readTx: ReadTransaction, payoutScripts?: ReadonlySet<string>,
+  report?: (progress: BeaconReceiptProgress) => void, observe?: ObserveReceipt): Promise<FlipReceipt | undefined> {
+  if (first.vout !== 0 || first.assets?.length !== 1 || first.assets[0].assetId !== descriptor.controlAssetId ||
+      first.assets[0].amount !== 1n) throw new Error('Not a canonical direct vault admission')
+  const admission = await readTx(first.txid)
+  if (!admission) return
+  const ticket = directTicket(descriptor, admission)
+  if (!ticket) throw new Error('Not a direct vault admission')
+  if (payoutScripts && !payoutScripts.has(hex.encode(decodeArcadeTicket(ticket).script))) {
+    throw new Error('Ticket pays a different wallet')
+  }
+  const vault = createPoolGameVault(client, descriptor)
+  if (admission.getOutput(0).amount !== BigInt(first.value)) throw new Error('Admission differs from its indexed output')
+  const initial = poolGamePositionFromSource(vault, descriptor, first, admission, first)
+  const [details, head] = await Promise.all([
+    directAdmission(client, descriptor, admission, initial, ticket, readTx),
+    traverseRenewals(client, descriptor, initial, true),
+  ])
+  if (!details) return
+  const spent = head.coin as VirtualCoin, ticketHex = hex.encode(ticket)
+  const evidence = (settlement?: VirtualCoin): BeaconReceiptEvidence => ({
+    ...details, admissionTxid: admission.id, headTxid: head.coin.txid, settlementTxid: settlement?.txid ?? null,
+    ...evmnetOrderTiming(details.round, { order: first.createdAt, admission: first.createdAt, settlement: settlement?.createdAt }),
+  })
+  observe?.(evidence())
+  report?.({ phase: spent.arkTxId ? 'verifying' : 'admitted', round: details.round, drand: 'evmnet',
+    headTxid: head.coin.txid, admission: details, ticketHex })
+  if (!spent.arkTxId) return
+  const [indexedSettlement, settlement, checkpoint] = await Promise.all([
+    load(spent.arkTxId), readTx(spent.arkTxId), spent.spentBy ? readTx(spent.spentBy) : undefined,
+  ])
+  if (!indexedSettlement || !settlement || !checkpoint) return
+  const input = settlement.getInput(0), source = checkpoint.getInput(0)
+  if (settlement.inputsLength !== 1 || !input.txid || hex.encode(input.txid) !== checkpoint.id || input.index !== 0 ||
+      checkpoint.inputsLength !== 1 || !source.txid || hex.encode(source.txid) !== head.coin.txid || source.index !== 0 ||
+      !source.witnessUtxo || source.witnessUtxo.amount !== BigInt(head.coin.value) ||
+      hex.encode(source.witnessUtxo.script) !== spent.script ||
+      indexedSettlement.script !== spent.script || indexedSettlement.assets?.length !== 1 ||
+      indexedSettlement.assets[0].assetId !== descriptor.controlAssetId || indexedSettlement.assets[0].amount !== 1n ||
+      settlement.getOutput(0).amount !== BigInt(indexedSettlement.value)) throw new Error('Invalid direct wager settlement')
+  const next = poolGamePositionFromSource(vault, descriptor, indexedSettlement, settlement, indexedSettlement)
+  if (next.state.phase !== 'idle' || next.state.supply !== head.state.supply) throw new Error('Invalid direct settlement state')
+  const [result] = await receipts(client, descriptor, head, settlement, undefined, admission, details)
+  if (result.ticketHex !== ticketHex) throw new Error('Direct ticket is missing from settlement')
+  observe?.(evidence(indexedSettlement))
+  return result
+}
+
 async function indexedReceipt(client: Client, resolve: ReceiptVault, orderTxid: string,
   load: (txid: string) => Promise<VirtualCoin | undefined>, readTx: ReadTransaction,
   payoutScripts?: ReadonlySet<string>, report?: (progress: BeaconReceiptProgress) => void,
@@ -590,6 +722,9 @@ async function indexedReceipt(client: Client, resolve: ReceiptVault, orderTxid: 
   const first = await load(orderTxid)
   if (!first) return undefined
   const descriptor = typeof resolve === 'function' ? await resolve(first.script) : resolve
+  if (descriptor.beacon.directAdmission === 1 && first.script === hex.encode(createPoolGameVault(client, descriptor).pkScript)) {
+    return indexedDirectReceipt(client, descriptor, first, load, readTx, payoutScripts, report, observe)
+  }
   const { drand } = descriptor.beacon
   const chain = drand ? { drand } : {}
   const orderTiming = drand === 'evmnet' ? evmnetOrderTiming : quicknetOrderTiming
@@ -675,7 +810,7 @@ async function indexedReceipt(client: Client, resolve: ReceiptVault, orderTxid: 
     }),
   ])
   if (!indexedSettlement || !settlement || !checkpoints) return undefined
-  const record = (await receipts(client, descriptor, head, settlement, checkpoints)).find(r => r.orderTxid === order.txid)
+  const record = (await receipts(client, descriptor, head, settlement, checkpoints, admission)).find(r => r.orderTxid === order.txid)
   if (!record || record.ticketHex !== hex.encode(ticket)) throw new Error('Ticket is missing from settlement')
   if (observe) {
     const details = identify(checkpoints)

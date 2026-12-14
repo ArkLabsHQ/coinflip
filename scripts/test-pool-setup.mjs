@@ -11,6 +11,7 @@ try {
   page.setDefaultTimeout(5000)
   const calls = []
   const northCalls = []
+  const directCalls = []
   const setupCalls = []
   const resumeCalls = []
   const quicknetCalls = []
@@ -30,11 +31,13 @@ try {
     quicknet = { status, drand: quicknet.drand, address: quicknet.address, round: quicknet.round, amount: quicknet.amount, revision: revision.repeat(64), ...fields }
   }
   const northWallet = { network: 'regtest', address: 'operator-north-address', balance: { available: 200660, boarding: { confirmed: 500, total: 500 } } }
+  const directWallet = { ...northWallet, network: 'mutinynet', address: 'operator-direct-address' }
+  const directCheck = { ...quicknet, status: 'verified', outpoint: 'df'.repeat(32) + ':0', fundedAt: Date.now(), expiresAt: Date.now() + 900_000 }
   page.on('pageerror', error => errors.push(error.message))
   await page.route('**/*', route => {
     const request = route.request()
-    if ([origin + '/', origin + '/lanes/north/'].includes(request.url())) return route.fulfill({ contentType: 'text/html', body: dashboard })
-    if (request.method() === 'GET' && request.url() === origin + '/api/lanes') return route.fulfill({ json: { lanes: ['primary', 'north'] } })
+    if ([origin + '/', origin + '/lanes/north/', origin + '/lanes/direct/'].includes(request.url())) return route.fulfill({ contentType: 'text/html', body: dashboard })
+    if (request.method() === 'GET' && request.url() === origin + '/api/lanes') return route.fulfill({ json: { lanes: ['primary', 'north', 'direct'] } })
     if (request.method() === 'GET' && request.url() === origin + '/api/wallet') return route.fulfill({ json: wallet })
     if (request.method() === 'GET' && request.url() === origin + '/api/admin/beacon') return route.fulfill({ json: state })
     if (request.url().startsWith(origin + '/api/admin/quicknet?drand=')) {
@@ -79,6 +82,15 @@ try {
     }
     if (request.method() === 'POST' && request.url() === origin + '/lanes/north/api/admin/beacon/bootstrap') {
       northCalls.push({ action: 'bootstrap', body: request.postDataJSON() })
+      return route.fulfill({ json: { snapshot: {} } })
+    }
+    if (request.method() === 'GET' && request.url() === origin + '/lanes/direct/api/wallet') return route.fulfill({ json: directWallet })
+    if (request.method() === 'GET' && request.url() === origin + '/lanes/direct/api/admin/beacon') return route.fulfill({ json: { status: 'unconfigured' } })
+    if (request.method() === 'GET' && request.url() === origin + '/lanes/direct/api/admin/quicknet?drand=evmnet') {
+      return route.fulfill({ json: directCheck })
+    }
+    if (request.method() === 'POST' && request.url() === origin + '/lanes/direct/api/admin/beacon/bootstrap') {
+      directCalls.push(request.postDataJSON())
       return route.fulfill({ json: { snapshot: {} } })
     }
     if (request.method() === 'POST' && request.url() === 'https://faucet.mutinynet.arkade.sh/faucet') {
@@ -512,6 +524,18 @@ try {
       beacon: { depositFeeBps: 50, withdrawalFeeBps: 75, games: 2, admissionProof: 1, atomicLiquidity: 1, drand: 'evmnet' },
     } },
   ])
+  await page.getByRole('link', { name: 'Direct pool' }).click()
+  await page.waitForURL(origin + '/lanes/direct/')
+  await page.getByText(directWallet.address, { exact: true }).waitFor()
+  await page.locator('#equity').fill('200000')
+  await review.click()
+  assert.match(await page.locator('#review-summary').innerText(), /funded and admitted in a single transaction/)
+  await page.getByRole('button', { name: 'Fund vault' }).click()
+  await page.getByText('Vault setup confirmed.').waitFor()
+  assert.deepEqual(directCalls, [{
+    name: 'Beacon Arcade', initialNavSats: '200000', quicknetCheck: directCheck.outpoint,
+    beacon: { depositFeeBps: 50, withdrawalFeeBps: 75, games: 2, admissionProof: 1, atomicLiquidity: 1, drand: 'evmnet', directAdmission: 1 },
+  }])
   await primaryLink.click()
   await page.waitForURL(origin + '/')
   await page.getByText(wallet.address, { exact: true }).waitFor()

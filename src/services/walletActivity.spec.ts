@@ -117,6 +117,36 @@ describe('wallet activity', () => {
     ])
   })
 
+  it('labels a direct wager and payout only after checking the indexed admission', async () => {
+    const direct = { ...main, beacon: { ...main.beacon, directAdmission: 1 } }
+    vi.mocked(fetch).mockImplementation(async path => path === '/api/lanes' ? Response.json({ lanes: ['primary'] }) :
+      Response.json({ descriptor: direct, snapshot: null }))
+    const accepted = '1'.repeat(64), pending = '3'.repeat(64)
+    const ticket = (payout: string) => encodeTicket(hex.decode(payout), 1000, 0, 1_798_000_000, new Uint8Array(16))
+    const known = [
+      funding('1', main.vault, 101_330, 44, ticket(owner)),
+      funding('3', main.vault, 102_330, 44, ticket(owner)),
+      funding('4', main.vault, 102_330, 44, ticket(owner)),
+      funding('5', main.vault, 102_330, 44, ticket(stranger)),
+      funding('6', main.vault, 102_330, 44, ticket(owner)),
+    ]
+    mocks.source.mockImplementation(async id => known.find(tx => tx.id === id))
+    mocks.receipt.mockImplementation(async (_, id, __, observe) => {
+      if (id === accepted || id === pending) observe({ admissionTxid: id, orderTxid: id, slot: 0, stakeSats: 1000, code: 0 })
+      if (id === accepted) return { txid: '2'.repeat(64), payoutSats: 1980 }
+    })
+    const rows = [
+      activity('direct', '1', -1000), activity('payment', '2', 1980), activity('pending', '3', -1000),
+      activity('unverified', '4', -1000), activity('foreign', '5', -1000), activity('incorrect amount', '6', -2000),
+    ]
+    expect(await readWalletActivity(wallet, rows)).toEqual(new Map([
+      ['direct', { kind: 'wager', label: 'Coinflip wager', poolId: 'primary', game: 'coin', outcome: 'won' }],
+      ['payment', { kind: 'payout', label: 'Coinflip payout', poolId: 'primary', game: 'coin', outcome: 'won' }],
+      ['pending', { kind: 'wager', label: 'Coinflip wager', poolId: 'primary', game: 'coin', outcome: 'pending' }],
+    ]))
+    expect(mocks.receipt).toHaveBeenCalledTimes(3)
+  })
+
   it('uses the verified redemption credit even when the SDK encodes negative member change as SENT', async () => {
     const tx = '1'.repeat(64), row = activity('redemption', '1', -4500)
     row.txs[0].amount = -4500

@@ -494,7 +494,12 @@ async function observeOrder(wallet: Wallet, client: arkade.Arkade, key: string, 
       }
       // A dropped indexer request must not discard an already verified draw
       // or trigger another spend. Keep the same reader and observation deadline.
-      if (isRetryableProviderError(error)) {
+      // The vault library and the browser load CJS and ESM copies of the SDK.
+      // Their provider errors have different constructors. Some transports
+      // preserve only the exact network error text.
+      const failedRead = error instanceof Error && (error.message === 'indexer request failed' ||
+        (error.name === 'ProviderUnavailableError' && 'retryable' in error && error.retryable === true))
+      if (failedRead || isRetryableProviderError(error)) {
         const throttled = error instanceof Error && /\b429\b/.test(error.message)
         retryAt = Date.now() + (throttled ? 10_000 : readBackoff)
         readBackoff = Math.min(8_000, readBackoff * 2)

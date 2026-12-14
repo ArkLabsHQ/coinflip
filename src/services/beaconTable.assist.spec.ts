@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { createRequire } from 'node:module'
 import { ProviderUnavailableError, type Wallet } from '@arkade-os/sdk'
 import { futureRound } from '@arkade-os/spellbook/quicknet'
 import type { FlipReceipt } from 'arkade-coinflip/beacon-vault'
@@ -64,8 +65,9 @@ afterEach(() => {
 describe('Browser wager recovery during stalled assistance', () => {
   it('keeps the original observer and never spends on a failed index lookup', async () => {
     const raw = localStorage.getItem(key)
-    mocks.recover.mockRejectedValueOnce(new ProviderUnavailableError('indexer request failed'))
-      .mockRejectedValueOnce(new ProviderUnavailableError('indexer request failed'))
+    const sdk = createRequire(import.meta.url)('@arkade-os/sdk') as typeof import('@arkade-os/sdk')
+    mocks.recover.mockRejectedValueOnce(new sdk.ProviderUnavailableError('indexer request failed'))
+      .mockRejectedValueOnce(new Error('indexer request failed'))
       .mockRejectedValueOnce(new ProviderUnavailableError('indexer unavailable: 429 Too Many Requests'))
       .mockResolvedValueOnce(receipt)
     const action = resumeTable(wallet, vi.fn(), orderTxid)

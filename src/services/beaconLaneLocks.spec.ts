@@ -161,7 +161,8 @@ it('keeps the other vault open when a draw stalls and prices shares from both va
 
 it.each(['peer', 'unrelated'])('requires the routing response to belong to the selected pair (%s)', async mode => {
   const state = pairedState()
-  const wallet = Object.assign(tab(), { getArkadeInfo: async () => ({ unilateralExitDelay: 512n }) })
+  const getArkadeInfo = vi.fn(async () => ({ unilateralExitDelay: 512n }))
+  const wallet = Object.assign(tab(), { getArkadeInfo })
   vi.spyOn(Date, 'now').mockReturnValue(1797196706000)
   vi.mocked(readPairedPoolSnapshots).mockResolvedValue([state.snapshot!, state.peer.snapshot!])
   const routes = vi.fn<(options: RequestInit) => Response>()
@@ -182,6 +183,10 @@ it.each(['peer', 'unrelated'])('requires the routing response to belong to the s
     return stage
   })
   await readTable(wallet)
+  expect(getArkadeInfo).toHaveBeenCalledExactlyOnceWith({ requireLive: true })
+  expect(arkade.Arkade.connect).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+    arkade: { getInfo: expect.any(Function) },
+  }))
   const result = playTable(wallet, 500, 'heads', progress)
   if (mode === 'unrelated') {
     await expect(result).rejects.toThrow('selected vault changed')

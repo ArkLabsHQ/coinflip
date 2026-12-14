@@ -707,7 +707,8 @@
     } else {
       set('setup-detail', 'The vault supports six games. Its 1% house edge, 20% exposure limit and zero operator fee are fixed. Set the liquidity fees before funding the vault.' +
         (setupDrand() === 'evmnet' ? ' Draws use drand evmnet mainnet (BN254). Use only test sats.' : '') +
-        (directAdmission() ? ' This vault funds and admits wagers in a single transaction.' : ''))
+        (directAdmission() ? ' This vault funds and admits wagers in a single transaction.' : '') +
+        (paired && directAdmission() ? ' The keeper settles in one call. Public settlement remains available.' : ''))
     }
     set('network', wallet?.network ?? 'Unavailable')
     set('available', sats(wallet?.balance.available))
@@ -872,15 +873,18 @@
     const atomic = byId('atomic-liquidity').checked
     const drand = setupDrand()
     const direct = directAdmission()
+    // Resuming must reconstruct the original program, including older pairs.
+    const fast = paired && direct && (state?.status !== 'initializing' || state.fastSettlement === true)
     reviewedPlan = { name, initialNavSats, beacon: { depositFeeBps, withdrawalFeeBps, games: 2,
       ...(atomic && { admissionProof: 1, atomicLiquidity: 1 }), ...(drand && { drand }),
-      ...(direct && { directAdmission: 1 }), ...(paired && { pairedDirect: 1 }) },
+      ...(direct && { directAdmission: 1 }), ...(paired && { pairedDirect: 1 }), ...(fast && { fastSettlement: 1 }) },
       ...(quicknetCheck && { quicknetCheck }) }
     byId('review-quicknet').hidden = !quicknetCheck
     set('review-summary', name + ' · ' + sats(initialNavSats) + ' in equity · ' +
       percent(depositFeeBps) + ' deposit fee · ' + percent(withdrawalFeeBps) + ' withdrawal fee. ' +
       (paired ? 'Two Direct vaults share one LP token. Transfers rebalance both idle vaults.' : atomic ? 'Liquidity transfers can join wager batches.' : 'Liquidity transfers require an idle vault.') +
       (direct ? ' Each wager is funded and admitted in a single transaction.' : '') +
+      (fast ? ' The keeper can settle in one call. Anyone can still submit the proof and payouts.' : '') +
       (drand ? ' Draws use ' + beaconLabel(drand) + ' on drand mainnet. Use only test sats.' : ''))
     byId('confirm').returnValue = 'cancel'
     byId('confirm').showModal()

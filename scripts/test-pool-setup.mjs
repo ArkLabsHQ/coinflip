@@ -12,6 +12,7 @@ try {
   const calls = []
   const northCalls = []
   const directCalls = []
+  const pairedCalls = []
   const setupCalls = []
   const resumeCalls = []
   const quicknetCalls = []
@@ -36,8 +37,17 @@ try {
   page.on('pageerror', error => errors.push(error.message))
   await page.route('**/*', route => {
     const request = route.request()
-    if ([origin + '/', origin + '/lanes/north/', origin + '/lanes/direct/'].includes(request.url())) return route.fulfill({ contentType: 'text/html', body: dashboard })
-    if (request.method() === 'GET' && request.url() === origin + '/api/lanes') return route.fulfill({ json: { lanes: ['primary', 'north', 'direct'] } })
+    if ([origin + '/', origin + '/lanes/north/', origin + '/lanes/direct/', origin + '/lanes/paired/'].includes(request.url())) return route.fulfill({ contentType: 'text/html', body: dashboard })
+    if (request.method() === 'GET' && request.url() === origin + '/api/lanes') return route.fulfill({ json: { lanes: ['primary', 'north', 'direct', 'paired'] } })
+    if (request.method() === 'GET' && request.url() === origin + '/lanes/paired/api/wallet') {
+      return route.fulfill({ json: { ...directWallet, balance: { ...directWallet.balance, available: 200990 } } })
+    }
+    if (request.method() === 'GET' && request.url() === origin + '/lanes/paired/api/admin/beacon') return route.fulfill({ json: { status: 'unconfigured' } })
+    if (request.method() === 'GET' && request.url() === origin + '/lanes/paired/api/admin/quicknet?drand=evmnet') return route.fulfill({ json: directCheck })
+    if (request.method() === 'POST' && request.url() === origin + '/lanes/paired/api/admin/beacon/bootstrap') {
+      pairedCalls.push(request.postDataJSON())
+      return route.fulfill({ json: { snapshot: {} } })
+    }
     if (request.method() === 'GET' && request.url() === origin + '/api/wallet') return route.fulfill({ json: wallet })
     if (request.method() === 'GET' && request.url() === origin + '/api/admin/beacon') return route.fulfill({ json: state })
     if (request.url().startsWith(origin + '/api/admin/quicknet?drand=')) {
@@ -535,6 +545,18 @@ try {
   assert.deepEqual(directCalls, [{
     name: 'Beacon Arcade', initialNavSats: '200000', quicknetCheck: directCheck.outpoint,
     beacon: { depositFeeBps: 50, withdrawalFeeBps: 75, games: 2, admissionProof: 1, atomicLiquidity: 1, drand: 'evmnet', directAdmission: 1 },
+  }])
+  await page.getByRole('link', { name: 'Direct · 2 vaults' }).click()
+  await page.getByText(directWallet.address, { exact: true }).waitFor()
+  await page.locator('#equity').fill('200000')
+  await review.click()
+  assert.match(await page.locator('#review-summary').innerText(), /settle in one call/)
+  await page.getByRole('button', { name: 'Fund vault' }).click()
+  await page.getByText('Vault setup confirmed.').waitFor()
+  assert.deepEqual(pairedCalls, [{
+    name: 'Direct', initialNavSats: '200000', quicknetCheck: directCheck.outpoint,
+    beacon: { depositFeeBps: 50, withdrawalFeeBps: 75, games: 2, admissionProof: 1, atomicLiquidity: 1,
+      drand: 'evmnet', directAdmission: 1, pairedDirect: 1, fastSettlement: 1 },
   }])
   await primaryLink.click()
   await page.waitForURL(origin + '/')

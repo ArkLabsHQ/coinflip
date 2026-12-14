@@ -68,11 +68,11 @@ export class KeeperSpendMonitor {
   }
 
   /** One send only. Lost HTTP replies can be overtaken by an indexed spend, never by a timeout. */
-  send(builder: Builder, indexer: Index): Promise<Spend> {
+  send(builder: Builder, indexer: Index, publish?: () => Promise<Spend>): Promise<Spend> {
     if (this.draining) return Promise.reject(new Error('Keeper is shutting down'))
     let timer: ReturnType<typeof setTimeout> | undefined
     let done = false, active = 0, delay = 2000
-    const pending = builder.send()
+    const pending = publish ? publish() : builder.send()
     let schedule!: (paused: boolean) => void
     const indexed = new Promise<Spend>((resolve, reject) => {
       // The SDK cannot abort a dispatched read. Keep at most two probes per spend, and

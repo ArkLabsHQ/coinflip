@@ -16,7 +16,7 @@ import { quoteVaultDeposit, quoteVaultWithdrawal } from 'arkade-coinflip/dist/to
 import { createTestWallet, fundWallet, regtest, sleep } from './helpers'
 import { waitForIndexedResult, waitForVaultHead } from './test-helpers/await-beacon-index'
 
-it('settles concurrent Direct games and deposits, redeems and closes one shared LP position', async () => {
+it.each([true, false])('settles concurrent Direct games and deposits, redeems and closes one shared LP position (fast leaf %s)', async fast => {
   const wallets: Wallet[] = [], clients: arkade.Arkade[] = []
   try {
     for (let i = 0; i < 3; i++) {
@@ -42,6 +42,7 @@ it('settles concurrent Direct games and deposits, redeems and closes one shared 
       minHouseEdgeBps: 100, maxStakeBps: 2000,
       beacon: {
         games: 2, admissionProof: 1, atomicLiquidity: 1, directAdmission: 1, pairedDirect: 1, drand: 'evmnet',
+        ...(fast && { fastSettlement: 1 as const }),
         depositFeeBps: 50, withdrawalFeeBps: 75,
       },
     }, { load: async () => journal, save: async saved => { journal = structuredClone(saved) } })
@@ -98,6 +99,7 @@ it('settles concurrent Direct games and deposits, redeems and closes one shared 
 
     const deposit = 10_000n
     const depositId = await stageLiquidityOrder(member, memberClient, primary, 'deposit', deposit, 1n, async () => {}, 90)
+    const published = jest.fn()
     const settle = async (lane: typeof descriptor, round: number) => {
       await sleep(Math.max(0, timeOfBeaconRound(round, 'evmnet') * 1_000 - Date.now()))
       await waitForIndexedResult('committed evmnet proof', async () => {
@@ -108,15 +110,31 @@ it('settles concurrent Direct games and deposits, redeems and closes one shared 
         }
       })
       return waitForIndexedResult('settled paired Direct game', async () => {
-        const step = await executeBeaconStep(keeper, lane, { expectedRound: round, refundOrders: false })
+        const step = await executeBeaconStep(keeper, lane, { expectedRound: round, refundOrders: false,
+          ...(fast && { settlementWallet: lane === primary ? founder : player, onFastSettlement: published }) })
         return step.action === 'settled' ? step : undefined
       })
     }
+    const submit = jest.spyOn(founder.arkProvider, 'submitTx')
+    const finalize = jest.spyOn(founder.arkProvider, 'finalizeTx')
     const settled0 = await settle(primary, first.direct.round)
+    if (fast) {
+      expect(submit).toHaveBeenCalledTimes(1)
+      expect(finalize).not.toHaveBeenCalled()
+      expect(published).toHaveBeenCalledWith(settled0.txid, expect.any(Number))
+    }
+    submit.mockRestore()
+    finalize.mockRestore()
     const idle0 = await waitForVaultHead(read0, { txid: settled0.txid!, vout: 0 })
     expect((await executeBeaconStep(keeper, primary, { refundOrders: false })).action).toBe('waiting')
     expect(await recoverLiquidityOutcome(memberClient, primary, depositId)).toBeUndefined()
+    // The second vault has only a player's wallet. The missing intake key
+    // must fall back locally, before any fast-path network submission.
+    const bystander = jest.spyOn(player.arkProvider, 'submitTx')
     const settled2 = await settle(secondary, second.direct.round)
+    expect(bystander).not.toHaveBeenCalled()
+    bystander.mockRestore()
+    expect(published).toHaveBeenCalledTimes(fast ? 1 : 0)
     const idle2 = await waitForVaultHead(read2, { txid: settled2.txid!, vout: 0 })
     const [receipt0] = settled0.receipts ?? [], [receipt2] = settled2.receipts ?? []
     expect(await verifyIndexedBeaconReceipt(memberClient, primary, receipt0!)).toMatchObject({

@@ -55,6 +55,7 @@ export class PoolService {
     const unresolved = genesis && !genesis.confirmed && !genesis.finalizeCheckpointTxs && !activation
     return {
       batchedLiquidity: beacon.atomicLiquidity === 1,
+      ...(beacon.fastSettlement === 1 && { fastSettlement: true }),
       ...(beacon.drand && { bootstrapDrand: beacon.drand }),
       ...(unresolved && (genesis.submitted ? { reconcilingGenesis: true } : { awaitingGenesisCheck: true })),
     }

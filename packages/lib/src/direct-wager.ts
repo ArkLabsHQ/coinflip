@@ -29,8 +29,12 @@ export function directWalletScript(ownerPubkey: Uint8Array, operatorPubkey: Uint
   })
 }
 
-export function directFundingWindow(nowMs: number, minTtl: number) {
-  const round = futureBeaconRound(Math.floor(nowMs / 1000), 3, 'evmnet')
+export function directFundingWindow(nowMs: number, minTtl: number, fastRouteElapsedMs?: number) {
+  // A hint cannot pick the round or relax the relay's cutoff. Use the earlier
+  // draw only when the local route, wallet and indexed checks were also fast.
+  const fast = fastRouteElapsedMs !== undefined && fastRouteElapsedMs >= 0 && fastRouteElapsedMs <= 1000
+  const after = nowMs + (fast ? 2250 : 3000)
+  const round = futureBeaconRound(Math.floor(after / 1000), 0, 'evmnet')
   const expires = timeOfBeaconRound(round, 'evmnet')
   return { round, expires, minExpiryMs: (expires + minTtl + 60) * 1000 }
 }
@@ -110,7 +114,7 @@ function walletSignatures(original: Transaction, signed: Transaction, owner: str
 
 export async function stageDirectWager(wallet: Wallet, client: arkade.Arkade, descriptor: PoolGameDescriptor, stake: number,
   side: Side | number | ArcadeVariant, save: (stage: DirectStage) => Promise<void>,
-  available?: (point: { txid: string; vout: number }) => boolean): Promise<DirectStage> {
+  available?: (point: { txid: string; vout: number }) => boolean, fastRouteStart?: number): Promise<DirectStage> {
   assertDirectVault(descriptor, wallet.network?.name)
   if (!Number.isSafeInteger(stake) || stake < MIN_STAKE) throw new Error('Invalid direct wager stake')
   const indexer = client.indexer
@@ -127,7 +131,8 @@ export async function stageDirectWager(wallet: Wallet, client: arkade.Arkade, de
   if (!position || position.state.phase !== 'idle' || !poolGameSnapshot(position).readyForOperations) {
     throw new Error('Direct wager requires a ready idle vault')
   }
-  const { round, expires, minExpiryMs } = directFundingWindow(Date.now(), poolInputPolicy(client).minTTL)
+  const { round, expires, minExpiryMs } = directFundingWindow(Date.now(), poolInputPolicy(client).minTTL,
+    fastRouteStart === undefined ? undefined : performance.now() - fastRouteStart)
   const source = directWalletScript(owner, client.operatorKey, info.unilateralExitDelay)
   const ownerPubkey = hex.encode(owner)
   const ownerScript = hex.encode(source.pkScript)
@@ -154,7 +159,7 @@ export async function stageDirectWager(wallet: Wallet, client: arkade.Arkade, de
       ...built.checkpoints.slice(1).map(checkpoint => wallet.identity.sign(checkpoint.clone(), [0])
         .then(signed => walletSignatures(checkpoint, signed, ownerPubkey, [0]))),
     ])
-    if (Date.now() >= (expires - 1) * 1000) throw new Error('The direct wager draw is too close. Try again.')
+    if (Date.now() >= expires * 1000 - 1100) throw new Error('The direct wager draw is too close. Try again.')
     const stage: DirectStage = {
       arkTxid: arkTx.id, arkTx: base64.encode(arkTx.toPSBT()), checkpointTxs: checkpoints.map(tx => base64.encode(tx.toPSBT())),
       inputOutpoints, submitted: false,

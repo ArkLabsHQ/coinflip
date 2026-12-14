@@ -145,8 +145,13 @@ export async function pendingVaultLiquidity(wallet: Wallet, descriptor: PoolGame
   return localStorage.getItem(await operationKey(wallet, descriptor)) !== null
 }
 
-export async function vaultLiquidityCoins(wallet: Wallet, client: arkade.Arkade, descriptor: PoolGameDescriptor) {
-  const available = await wallet.getSpendableVtxos({ withRecoverable: false, requireSynced: true, genericallySpendableOnly: true })
+export function spendablePoolCoins(wallet: Wallet) {
+  return wallet.getSpendableVtxos({ withRecoverable: false, requireSynced: true, genericallySpendableOnly: true })
+}
+
+export async function vaultLiquidityCoins(wallet: Wallet, client: arkade.Arkade, descriptor: PoolGameDescriptor,
+  readCoins = () => spendablePoolCoins(wallet)) {
+  const available = await readCoins()
   const now = Date.now()
   const horizon = now + (poolInputPolicy(client).minTTL + 120) * 1000
   const timed = available.filter(coin => !isVtxoSpent(coin) && !coin.isSwept && !coin.isUnrolled &&

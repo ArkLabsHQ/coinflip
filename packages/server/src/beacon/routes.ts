@@ -9,11 +9,16 @@ import { directRouting, type BeaconRoutePool } from './direct-routing.js'
 export function createBeaconRoutes(beacon: BeaconRoutePool, peer?: BeaconRoutePool): Router {
   const router = Router()
   const direct = directRouting(beacon, peer)
+  // Both vaults use the same arkd. Only shorten after three recent, clean
+  // acknowledgements. A single slow or ambiguous submit clears the hint.
+  const fastAdmissions: number[] = []
+  const now = () => performance.now()
   router.post('/api/beacon/route', json({ limit: '1kb', inflate: false }), async (req, res) => {
     res.set('Cache-Control', 'no-store')
     try {
       const controlAssetId = await waitForRead(direct.choose(req.body?.stakeSats, req.body?.code), TABLE_RESPONSE_TIMEOUT_MS)
-      if (controlAssetId) res.json({ controlAssetId })
+      if (controlAssetId) res.json({ controlAssetId,
+        ...(fastAdmissions.length === 3 && now() - fastAdmissions[0] <= 300_000 && { shortDraw: true }) })
       else res.status(409).json({ error: 'No vault can currently accept this wager' })
     } catch (error) {
       if (error instanceof RangeError) res.status(400).json({ error: 'Invalid wager terms' })
@@ -23,15 +28,24 @@ export function createBeaconRoutes(beacon: BeaconRoutePool, peer?: BeaconRoutePo
   router.post('/api/beacon/direct', json({ limit: '4kb', inflate: false }), async (req, res) => {
     res.set('Cache-Control', 'no-store')
     let sent = false
+    const started = now()
     try {
       const pool = await direct.admissionPool(req.body?.controlAssetId)
       if (!pool?.directAdmission) throw new Error('Unavailable')
       const txid = await pool.directAdmission(req.body, () => { sent = true })
+      const end = now()
+      if (sent && end - started <= 1500) {
+        fastAdmissions.push(end)
+        if (fastAdmissions.length > 3) fastAdmissions.shift()
+      } else fastAdmissions.length = 0
       res.json({ status: 'accepted', txid })
     } catch {
       // A transport failure after submit is ambiguous. Never leak signed
       // transactions, relay signatures or the provider's raw error metadata.
-      if (sent) res.status(202).json({ status: 'checking' })
+      if (sent) {
+        fastAdmissions.length = 0
+        res.status(202).json({ status: 'checking' })
+      }
       else res.status(409).json({ status: 'not-submitted' })
     }
   })

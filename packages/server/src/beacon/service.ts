@@ -598,6 +598,13 @@ export class BeaconService {
       const client = await this.connect()
       if (this.retries.spends.draining) return false
       const result = await executeBeaconStep(client, descriptor, {
+        ...(descriptor.beacon.fastSettlement === 1 && {
+          settlementWallet: this.wallet,
+          onFastSettlement: (txid: string, submitMs: number) => {
+            const timing: KeeperTiming = { txid, submitMs, betweenMs: 0, finalizeMs: 0, totalMs: submitMs, oneShot: true }
+            if (!this.closed) this.keeperTimings = [timing, ...this.keeperTimings.filter(sample => sample.txid !== txid)].slice(0, 4)
+          },
+        }),
         // Manual ticks have no background refund loop.
         refundOrders: this.stopped,
         recoveryOnly: pause === 'recovery-only' || !!failed,

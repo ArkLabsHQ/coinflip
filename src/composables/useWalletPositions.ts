@@ -39,7 +39,8 @@ function loadPositionModules() {
   return Promise.all([import('arkade-coinflip/dist/pool-game-vault.js'), import('@/services/beaconLiquidity')])
 }
 
-async function loadPoolPosition(wallet: Wallet, id: string, modules: () => ReturnType<typeof loadPositionModules>, signal: AbortSignal) {
+async function loadPoolPosition(wallet: Wallet, id: string, modules: () => ReturnType<typeof loadPositionModules>,
+  connect: () => Promise<arkade.Arkade>, readCoins: () => ReturnType<Wallet['getSpendableVtxos']>, signal: AbortSignal) {
   const state = await readWalletPool(id, wallet.network.name, signal)
   signal.throwIfAborted()
   const descriptor = state?.descriptor
@@ -50,32 +51,30 @@ async function loadPoolPosition(wallet: Wallet, id: string, modules: () => Retur
   }
   const [vault, liquidity] = await modules()
   signal.throwIfAborted()
-  const client = await arkade.Arkade.connect({ arkade: wallet.arkProvider, indexer: wallet.indexerProvider, network: wallet.network })
-  try {
+  const client = await connect()
+  signal.throwIfAborted()
+  const contract = vault.createPoolGameVault(client, descriptor)
+  const [coins] = await Promise.all([
+    liquidity.vaultLiquidityCoins(wallet, client, descriptor, readCoins),
+    vault.verifyPoolBootstrap(contract, descriptor, wallet.indexerProvider),
+  ])
+  // Use the same redemption order as the LP page, with renewable lots last.
+  const lots: TableStatus['shareLots'] = []
+  for (const [group, ready] of [[coins.shareCoins, true], [coins.agingShareCoins, false]] as const) {
+    for (const { txid, vout, assets, value } of group) lots.push({ txid, vout, shares: assets![0].amount, ready, value })
+  }
+  let evidence: PoolEvidence | undefined
+  if (lots.length) {
     signal.throwIfAborted()
-    const contract = vault.createPoolGameVault(client, descriptor)
-    const [coins] = await Promise.all([
-      liquidity.vaultLiquidityCoins(wallet, client, descriptor),
-      vault.verifyPoolBootstrap(contract, descriptor, wallet.indexerProvider),
-    ])
-    // Use the same redemption order as the LP page, with renewable lots last.
-    const lots: TableStatus['shareLots'] = []
-    for (const [group, ready] of [[coins.shareCoins, true], [coins.agingShareCoins, false]] as const) {
-      for (const { txid, vout, assets, value } of group) lots.push({ txid, vout, shares: assets![0].amount, ready, value })
+    const paired = descriptor.beacon.pairedDirect === 1
+    const [snapshot, peerSnapshot] = paired
+      ? await vault.readPairedPoolSnapshots(client, descriptor, wallet.indexerProvider)
+      : [await vault.readPoolSnapshot(contract, descriptor, wallet.indexerProvider).catch(() => undefined)]
+    if (snapshot && (!paired || peerSnapshot && snapshot.supply === peerSnapshot.supply)) {
+      evidence = { descriptor, snapshot, ...(peerSnapshot && { peerSnapshot }) }
     }
-    let evidence: PoolEvidence | undefined
-    if (lots.length) {
-      signal.throwIfAborted()
-      const paired = descriptor.beacon.pairedDirect === 1
-      const [snapshot, peerSnapshot] = paired
-        ? await vault.readPairedPoolSnapshots(client, descriptor, wallet.indexerProvider)
-        : [await vault.readPoolSnapshot(contract, descriptor, wallet.indexerProvider).catch(() => undefined)]
-      if (snapshot && (!paired || peerSnapshot && snapshot.supply === peerSnapshot.supply)) {
-        evidence = { descriptor, snapshot, ...(peerSnapshot && { peerSnapshot }) }
-      }
-    }
-    return { lots, evidence }
-  } finally { client.dispose() }
+  }
+  return { lots, evidence }
 }
 
 function quote(evidence: PoolEvidence | undefined, lots: TableStatus['shareLots'], costs?: PositionCosts) {
@@ -108,6 +107,17 @@ export function useWalletPositions(wallet: Readonly<Ref<Wallet | null>>, enabled
     const controller = new AbortController()
     const { signal } = controller
     reading = controller
+    // Both are scoped to this wallet refresh. Each pool still independently
+    // verifies its contract and head. A new refresh starts its own reads.
+    let client: Promise<arkade.Arkade> | undefined
+    let readsFinished = false
+    const connect = () => {
+      if (readsFinished) throw new Error('Pool position read has ended')
+      return client ??= arkade.Arkade.connect({
+        arkade: account.arkProvider, indexer: account.indexerProvider, network: account.network,
+      })
+    }
+    let coins: ReturnType<Wallet['getSpendableVtxos']> | undefined
     const current = () => reading === controller && !signal.aborted && wallet.value === account && enabled.value
     const publish = (row: WalletPoolPosition) => {
       if (current()) positions.value = positions.value.map(prior => prior.id === row.id ? row : prior)
@@ -119,10 +129,11 @@ export function useWalletPositions(wallet: Readonly<Ref<Wallet | null>>, enabled
       positions.value = ids.map(rowFor)
       let modules: ReturnType<typeof loadPositionModules> | undefined
       const loadModules = () => modules ??= loadPositionModules()
+      const readCoins = () => coins ??= loadModules().then(([, liquidity]) => liquidity.spendablePoolCoins(account))
       await Promise.all(ids.map(async id => {
         const row = rowFor(id)
         try {
-          const { lots, evidence } = await withTimeout(loadPoolPosition(account, id, loadModules, signal), POSITION_READ_TIMEOUT_MS,
+          const { lots, evidence } = await withTimeout(loadPoolPosition(account, id, loadModules, connect, readCoins, signal), POSITION_READ_TIMEOUT_MS,
             'Read wallet pool position')
           if (!current()) return
           if (!lots.length) return publish({ ...row, state: 'empty', shareUnits: 0n })
@@ -148,6 +159,10 @@ export function useWalletPositions(wallet: Readonly<Ref<Wallet | null>>, enabled
       }))
       if (current()) status.value = complete ? 'ready' : 'error'
     } catch { if (current()) status.value = 'error' }
+    finally {
+      readsFinished = true
+      void client?.then(connected => connected.dispose()).catch(() => undefined)
+    }
   }
 
   watch([wallet, enabled], () => { void refresh() }, { immediate: true, flush: 'sync' })

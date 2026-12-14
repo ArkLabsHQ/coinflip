@@ -28,7 +28,8 @@ import { readWagerHistory, rememberWager, wagerHistoryKey } from './wagerHistory
 import { holdSavedStage, refreshPoolHolds, releaseFundedPoolInput, stageId, stageWithWalletHold, type FundedPoolContext, type SavedStage } from './fundedPoolJournal'
 import { archivedPool, directOnly, poolId, validPool } from './arcadeLane'
 import { acceptsDeployment } from './mutinynet'
-import { pairedPeer, publicState, projectTable, readGuestTable, sameVaultDescriptor, unavailable,
+import { PublicReadRateLimit, readRateLimit } from './guestRequest'
+import { pairedPeer, publicState, publicTableState, projectTable, readGuestTable, sameVaultDescriptor, unavailable,
   type PublicState, type TableStatus } from './beaconMarket'
 
 export type { BeaconAdmission, FlipReceipt }
@@ -113,8 +114,8 @@ async function savedRecovery(wallet: Wallet, key: string): Promise<TableStatus |
 // A timed-out SDK read can still finish. Charge it until it actually returns,
 // and let only the current read select a vault, update the cache or enable a quote.
 const walletReads = new WeakMap<Wallet, { active: number; latest?: symbol }>()
-export async function readTable(wallet?: Wallet, onSaved?: (status: TableStatus) => void): Promise<TableStatus> {
-  if (!wallet) return readGuestTable()
+export async function readTable(wallet?: Wallet, onSaved?: (status: TableStatus) => void, fresh = false): Promise<TableStatus> {
+  if (!wallet) return readGuestTable(fresh)
   const reads = walletReads.get(wallet) ?? { active: 0 }
   walletReads.set(wallet, reads)
   const id = Symbol()
@@ -126,13 +127,15 @@ export async function readTable(wallet?: Wallet, onSaved?: (status: TableStatus)
   try {
     if (!current() || reads.active >= 2) throw new Error('Pool checks are busy. Try again shortly.')
     reads.active++
-    const read = readWalletTable(wallet, key, current).finally(() => { reads.active-- })
+    const read = readWalletTable(wallet, key, current, fresh).finally(() => { reads.active-- })
     return await withTimeout(read, RECEIPT_READ_TIMEOUT_MS, 'Pool refresh')
   } catch (error) {
     if (current()) {
       reads.latest = undefined
       table.delete(wallet)
       liquidityPolicy.delete(wallet)
+      const limited = readRateLimit(error)
+      if (limited) throw limited
       const latest = await savedRecovery(wallet, key)
       if (latest) return latest
     }
@@ -142,14 +145,14 @@ export async function readTable(wallet?: Wallet, onSaved?: (status: TableStatus)
   }
 }
 
-async function readWalletTable(wallet: Wallet, key: string, current: () => boolean): Promise<TableStatus> {
+async function readWalletTable(wallet: Wallet, key: string, current: () => boolean, fresh: boolean): Promise<TableStatus> {
   await refreshPoolHolds(wallet)
   const pending = saved(key)?.stage.arkTxid
   const cached = localStorage.getItem(key + ':vault')
   const known = cachedVault(cached)
   let state: PublicState, savedVault: TableStatus['savedVault']
-  try { state = await publicState() } catch (error) {
-    if (!known) throw error
+  try { state = await publicTableState(fresh) } catch (error) {
+    if (!known || error instanceof PublicReadRateLimit) throw error
     state = { descriptor: null, snapshot: null, recent: [] }
   }
   const offered = state.descriptor
@@ -169,7 +172,12 @@ async function readWalletTable(wallet: Wallet, key: string, current: () => boole
   let funding: TableStatus['funding']
   const shareLots: TableStatus['shareLots'] = []
   let snapshot = state.snapshot
-  const client = await connect(wallet)
+  // Direct funding classification and Arkade contract derivation use the
+  // same live operator information. Re-read it on the next display refresh.
+  const directInfo = descriptor.beacon.directAdmission === 1 ? wallet.getArkadeInfo({ requireLive: true }) : undefined
+  const client = await (directInfo
+    ? arkade.Arkade.connect({ arkade: { getInfo: () => directInfo }, indexer: wallet.indexerProvider, network: wallet.network })
+    : connect(wallet))
   try {
     if (descriptor.network !== wallet.network.name) throw new Error('Select the vault’s network to play.')
     const contract = createPoolGameVault(client, descriptor)
@@ -181,7 +189,7 @@ async function readWalletTable(wallet: Wallet, key: string, current: () => boole
         : Promise.all([readPoolSnapshot(contract, descriptor, wallet.indexerProvider), undefined]),
       vaultLiquidityCoins(wallet, client, descriptor),
       knownPolicy ? undefined : verifyPoolBootstrap(contract, descriptor, wallet.indexerProvider),
-      descriptor.beacon.directAdmission === 1 ? Promise.all([wallet.identity.xOnlyPublicKey(), wallet.getArkadeInfo()]) : undefined,
+      directInfo ? Promise.all([wallet.identity.xOnlyPublicKey(), directInfo]) : undefined,
     ])
     snapshot = indexed ?? null
     for (const [lots, ready] of [[coins.shareCoins, true], [coins.agingShareCoins, false]] as const) {
@@ -291,16 +299,17 @@ async function connectToWager(wallet: Wallet, initial: PoolGameDescriptor, stake
   }
   assertFundingDeployment(wallet, initial)
   const lanes = pairedDescriptors(initial)
+  const started = performance.now()
   const [connected, route] = await Promise.allSettled([connect(wallet), routeDirectWager(stake, bet)])
   if (connected.status === 'rejected') throw connected.reason
   const client = connected.value
   try {
     if (route.status === 'rejected') throw route.reason
-    const descriptor = lanes.find(lane => lane.controlAssetId === route.value)
+    const descriptor = lanes.find(lane => lane.controlAssetId === route.value.controlAssetId)
     if (!descriptor || !sameVaultDescriptor(initial, selected(wallet))) {
       throw new Error('The selected vault changed. Refresh before confirming.')
     }
-    return { client, descriptor }
+    return { client, descriptor, fastRouteStart: route.value.shortDraw ? started : undefined }
   } catch (error) {
     await client.dispose()
     throw error
@@ -445,6 +454,7 @@ async function observeOrder(wallet: Wallet, client: arkade.Arkade, key: string, 
     // A racing keeper could still settle. Check the index *after* our own rejection.
     const failure = rejected
     let headTxid: string | undefined
+    let retryAt = 0
     const receipt = await readSavedReceipt(client, descriptor, stage.arkTxid, event => {
       round = event.round
       admitted.abort()
@@ -471,11 +481,24 @@ async function observeOrder(wallet: Wallet, client: arkade.Arkade, key: string, 
         }).catch(() => { /* Keep following the indexed receipt if a relay is unavailable. */ })
       }
     }, Math.min(RECEIPT_READ_TIMEOUT_MS, deadline - Date.now()), read).catch(error => {
+      const limited = readRateLimit(error)
+      if (limited) {
+        retryAt = limited.retryAt
+        return undefined
+      }
       if (error instanceof TimeoutError) {
         throw new Error('The Arkade index is taking too long. Your wager is saved. Check again without paying twice.')
       }
       throw error
     })
+    if (retryAt) {
+      // Do not start a helper spend on a failed read. Preserve the same
+      // receipt and the original deadline, even when notifications arrive.
+      while (!signal.aborted && Date.now() < Math.min(deadline, retryAt)) {
+        await wake.wait(Math.min(deadline, retryAt) - Date.now())
+      }
+      continue
+    }
     if (receipt) {
       if (receipt !== 'refunded' && (receipt.orderTxid !== stage.arkTxid || receipt.drand !== drand || !verifyFlipReceipt(receipt))) {
         throw new Error('The indexed draw could not be verified.')
@@ -551,7 +574,7 @@ export async function playTable(wallet: Wallet, stake: number, side: Side | numb
   const key = await orderKey(wallet)
   return exclusive(journalLock(key), async () => {
     if (saved(key)) throw new Error('Resume your previous wager first.')
-    const { descriptor, client } = await connectToWager(wallet, selected(wallet), stake, side)
+    const { descriptor, client, fastRouteStart } = await connectToWager(wallet, selected(wallet), stake, side)
     const previewLife = new AbortController()
     let directPreview: Promise<VerifiedDraw | undefined> | undefined
     try {
@@ -577,7 +600,7 @@ export async function playTable(wallet: Wallet, stake: number, side: Side | numb
       try {
         orderTxid = await stageWithWalletHold(wallet, key, async () => {
           if (!direct) return stageBeaconOrder(wallet, client, descriptor, stake, side, persist, undefined, record.assertCurrent, available)
-          const stage = await stageDirectWager(wallet, client, descriptor, stake, side, persist, available)
+          const stage = await stageDirectWager(wallet, client, descriptor, stake, side, persist, available, fastRouteStart)
           // Start waiting for the fixed round in parallel with the relay. The
           // promise has no UI side effects until submitDirect confirms the spend.
           directPreview = prepareDirectDraw(stage, descriptor.minHouseEdgeBps, previewLife.signal).catch(() => undefined)

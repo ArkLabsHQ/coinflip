@@ -26,6 +26,7 @@ import { BeaconOrderRetries, matchesRejectedAdmission, rejectedAdmission, reject
 import { liquidityOrderContract, discoverLiquidityOrders, buildLiquidityRefund, type FundedLiquidityOrder } from './liquidity-input'
 import { encodeLiquidityOrder, quoteLiquidityOrder, LIQUIDITY_ORDER_PACKET } from './liquidity-order'
 import { buildPairedLiquidityFill } from './paired-liquidity'
+import { prepareFastSettlement } from './fast-settlement'
 import { assertVaultFundingAllowed, isRecoveryOnlyVault, pairedDescriptors, POOL_RESERVE_SATS } from './pool-protocol'
 import { createOrderSourceReader, createPoolInputReader, PoolSpendConflict } from './pool-transactions'
 import { compareFunding, planMixedBatch, type QueuePoint } from './beacon-scheduling'
@@ -295,11 +296,12 @@ function draws(position: PoolGamePosition, signature: string, edgeBps: number, d
 function settlementSlots(results: ReturnType<typeof draws>) {
   return results.map(r => ({ ticket: hex.decode(r.ticketHex), payoutSats: BigInt(r.payoutSats) }))
 }
-export function buildBeaconSettlement(client: Client, descriptor: PoolGameDescriptor, position: PoolGamePosition, signature: string): { builder: arkade.ArkadeTransactionBuilder; results: ReturnType<typeof draws> } {
+export function buildBeaconSettlement(client: Client, descriptor: PoolGameDescriptor, position: PoolGamePosition, signature: string, fast = false): { builder: arkade.ArkadeTransactionBuilder; results: ReturnType<typeof draws> } {
   const vault = createPoolGameVault(client, descriptor), proof = hex.decode(signature)
   const results = draws(position, signature, descriptor.minHouseEdgeBps, descriptor.beacon.drand)
   const outputs = planBeaconSettlement({ script: vault.pkScript, amount: BigInt(position.coin.value) }, settlementSlots(results), MAX_BATCH)
-  const tx = vault.functions.settle({ arkadeScript: [proof] }).from(position.coin).to(outputs)
+  if (fast && descriptor.beacon.fastSettlement !== 1) throw new Error('Vault has no fast settlement leaf')
+  const tx = vault.functions[fast ? 'settleFast' : 'settle']({ arkadeScript: [proof] }).from(position.coin).to(outputs)
     .withPacket(new UnknownPacket(45, proof))
   return { builder: continuation(tx, descriptor, position, false), results }
 }
@@ -575,6 +577,7 @@ export async function verifyIndexedBeaconReceipt(client: Client, descriptor: Poo
 }
 
 type ReceiptVault = PoolGameDescriptor | ((orderScript: string) => Promise<PoolGameDescriptor>)
+type ReceiptWatch = { direct?: { key: string; details: BeaconAdmission } }
 
 function orderOutputReader(client: Client) {
   return createTxidBatchReader<VirtualCoin>(async ids => {
@@ -604,6 +607,7 @@ export function createBeaconReceiptReader(client: Client, payoutScripts?: Readon
   const readIndexedTx = transactionReader(client)
   const load = orderOutputReader(client)
   const readInput = batchInputs ? createPoolInputReader(index(client)) : undefined
+  const watchState: ReceiptWatch | undefined = watch ? {} : undefined
   // A watch can poll the same order and admission repeatedly. Retain the indexed
   // sources for that session and always read VTXO state from the index.
   const sources = new Map<string, Transaction>()
@@ -620,11 +624,12 @@ export function createBeaconReceiptReader(client: Client, payoutScripts?: Readon
   return async (vault: ReceiptVault, orderTxid: string, report?: (progress: BeaconReceiptProgress) => void, observe?: ObserveReceipt) => {
     if (!/^[0-9a-f]{64}$/.test(orderTxid)) throw new Error('Invalid order ID')
     try {
-      return await indexedReceipt(client, vault, orderTxid, load, readTx, payoutScripts, report, observe, watch, readInput)
+      return await indexedReceipt(client, vault, orderTxid, load, readTx, payoutScripts, report, observe, watchState, readInput)
     } catch (error) {
       // A renewal can be marked spent before its replacement is visible.
       if (error instanceof PendingRenewal) return undefined
       sources.clear()
+      if (watchState) watchState.direct = undefined
       throw error
     }
   }
@@ -677,7 +682,8 @@ async function signedAdmission(client: Client, descriptor: PoolGameDescriptor, a
 
 async function indexedDirectReceipt(client: Client, descriptor: PoolGameDescriptor, first: VirtualCoin,
   load: (txid: string) => Promise<VirtualCoin | undefined>, readTx: ReadTransaction, payoutScripts?: ReadonlySet<string>,
-  report?: (progress: BeaconReceiptProgress) => void, observe?: ObserveReceipt, readInput?: ReadInput): Promise<FlipReceipt | undefined> {
+  report?: (progress: BeaconReceiptProgress) => void, observe?: ObserveReceipt, readInput?: ReadInput,
+  watch?: ReceiptWatch): Promise<FlipReceipt | undefined> {
   if (first.vout !== 0 || first.assets?.length !== 1 || first.assets[0].assetId !== descriptor.controlAssetId ||
       first.assets[0].amount !== 1n) throw new Error('Not a canonical direct vault admission')
   const admission = await readTx(first.txid)
@@ -690,11 +696,19 @@ async function indexedDirectReceipt(client: Client, descriptor: PoolGameDescript
   const vault = createPoolGameVault(client, descriptor)
   if (admission.getOutput(0).amount !== BigInt(first.value)) throw new Error('Admission differs from its indexed output')
   const initial = poolGamePositionFromSource(vault, descriptor, first, admission, first)
+  // Every poll reads the output afresh. Reuse its admission proof while the
+  // same output remains unspent. Check the admission inputs again if we
+  // observe a spend or renewal and need to verify the settlement.
+  const key = watch && !isVtxoSpent(first) && !first.arkTxId && !first.isSwept && !first.isUnrolled
+    ? JSON.stringify([descriptor, first.txid, first.vout, first.script, first.value, first.createdAt]) : undefined
+  const cached = key !== undefined && watch?.direct?.key === key ? structuredClone(watch.direct.details) : undefined
+  if (watch && !cached) watch.direct = undefined
   const [details, head] = await Promise.all([
-    directAdmission(client, descriptor, admission, initial, ticket, readTx, readInput),
+    cached ?? directAdmission(client, descriptor, admission, initial, ticket, readTx, readInput),
     traverseRenewals(client, descriptor, initial, true),
   ])
   if (!details) return
+  if (watch && key !== undefined && !cached) watch.direct = { key, details: structuredClone(details) }
   const spent = head.coin as VirtualCoin, ticketHex = hex.encode(ticket)
   const evidence = (settlement?: VirtualCoin): BeaconReceiptEvidence => ({
     ...details, admissionTxid: admission.id, headTxid: head.coin.txid, settlementTxid: settlement?.txid ?? null,
@@ -727,12 +741,12 @@ async function indexedDirectReceipt(client: Client, descriptor: PoolGameDescript
 async function indexedReceipt(client: Client, resolve: ReceiptVault, orderTxid: string,
   load: (txid: string) => Promise<VirtualCoin | undefined>, readTx: ReadTransaction,
   payoutScripts?: ReadonlySet<string>, report?: (progress: BeaconReceiptProgress) => void,
-  observe?: ObserveReceipt, watch = false, readInput?: ReadInput): Promise<FlipReceipt | 'refunded' | undefined> {
+  observe?: ObserveReceipt, watch?: ReceiptWatch, readInput?: ReadInput): Promise<FlipReceipt | 'refunded' | undefined> {
   const first = await load(orderTxid)
   if (!first) return undefined
   const descriptor = typeof resolve === 'function' ? await resolve(first.script) : resolve
   if (descriptor.beacon.directAdmission === 1 && first.script === hex.encode(createPoolGameVault(client, descriptor).pkScript)) {
-    return indexedDirectReceipt(client, descriptor, first, load, readTx, payoutScripts, report, observe, readInput)
+    return indexedDirectReceipt(client, descriptor, first, load, readTx, payoutScripts, report, observe, readInput, watch)
   }
   const { drand } = descriptor.beacon
   const chain = drand ? { drand } : {}
@@ -1007,6 +1021,8 @@ export interface BeaconSettlementAttempt {
 
 export async function executeBeaconStep(client: Client, descriptor: PoolGameDescriptor,
   relayOptions?: BeaconReadOptions & {
+    settlementWallet?: Wallet
+    onFastSettlement?: (txid: string, elapsedMs: number) => void
     expectedRound?: number
     recoveryOnly?: boolean
     /** Browser helpers refund only the ticket held by their own order lock. */
@@ -1039,17 +1055,28 @@ export async function executeBeaconStep(client: Client, descriptor: PoolGameDesc
     let failure: 'proof-failed' | 'build-failed' | 'submission-failed' = 'proof-failed'
     const attempt = { round: batch.round, txid: head.coin.txid, vout: head.coin.vout }
     try {
+      const { relays, signal, fetch, timeoutMs, proofStore, retryNotFound = now - drawAtMs < 3000 } = relayOptions ?? {}
       const { signature } = await readArcadeRound(batch.round, {
-        retryNotFound: now - drawAtMs < 3000, ...relayOptions,
+        relays, signal, fetch, timeoutMs, proofStore, retryNotFound,
       }, drand)
       relayOptions?.signal?.throwIfAborted()
       if (retries?.spends.draining) return { action: 'waiting' }
       failure = 'build-failed'
       relayOptions?.onDrawProof?.({ ...attempt, signature })
-      builder = buildBeaconSettlement(client, descriptor, head, signature).builder
+      const signer = descriptor.beacon.fastSettlement === 1 ? relayOptions?.settlementWallet : undefined
+      let publish: Awaited<ReturnType<typeof prepareFastSettlement>> | undefined
+      if (signer) {
+        const fast = buildBeaconSettlement(client, descriptor, head, signature, true).builder
+        publish = await prepareFastSettlement(fast, signer, descriptor.operatorPubkey,
+          signal, relayOptions?.onFastSettlement).catch(() => undefined)
+        signal?.throwIfAborted()
+        if (retries?.spends.draining) return { action: 'waiting' }
+        if (publish) builder = fast
+      }
+      builder ??= buildBeaconSettlement(client, descriptor, head, signature).builder
       failure = 'submission-failed'
       startMs = Date.now()
-      settled = await (retries ? retries.spends.send(builder, index(client)) : builder.send())
+      settled = await (retries ? retries.spends.send(builder, index(client), publish) : publish ? publish() : builder.send())
     } catch (error) {
       const endMs = Date.now()
       relayOptions?.signal?.throwIfAborted()

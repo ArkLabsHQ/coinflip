@@ -11,6 +11,7 @@ type Index = Pick<IndexerProvider, 'getVtxos' | 'getVirtualTxs'>
 const decode = (psbt: string) => Transaction.fromPSBT(base64.decode(psbt))
 
 export interface KeeperTiming {
+  oneShot?: true
   txid: string
   submitMs: number
   betweenMs: number

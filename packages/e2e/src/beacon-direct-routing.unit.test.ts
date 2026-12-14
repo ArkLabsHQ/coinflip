@@ -37,6 +37,36 @@ function service(descriptor: PoolGameDescriptor, navSats = '50000') {
   }
 }
 
+it('only suggests earlier draws after recent fast admissions, clearing on slow or ambiguous submission', async () => {
+  const main = service(primary), peer = service(secondary)
+  const app = express().use(createBeaconRoutes(main, peer))
+  let clock = 0
+  const time = jest.spyOn(performance, 'now').mockImplementation(() => clock)
+  const hint = async () => (await request(app).post('/api/beacon/route').send({ stakeSats: 500, code: 0 })
+    .expect(200)).body.shortDraw
+  const play = (status = 200) => request(app).post('/api/beacon/direct')
+    .send({ controlAssetId: primary.controlAssetId }).expect(status)
+  try {
+    await play()
+    await play()
+    expect(await hint()).toBeUndefined()
+    await play()
+    expect(await hint()).toBe(true)
+    clock += 300001
+    expect(await hint()).toBeUndefined()
+    for (let i = 0; i < 3; i++) await play()
+    expect(await hint()).toBe(true)
+    main.directAdmission.mockImplementationOnce(async (_body, sent) => { sent(); clock += 1501; return orderTxid })
+    await play()
+    expect(await hint()).toBeUndefined()
+    for (let i = 0; i < 3; i++) await play()
+    expect(await hint()).toBe(true)
+    main.directAdmission.mockImplementationOnce(async (_body, sent) => { sent(); throw new Error('No response') })
+    await play(202)
+    expect(await hint()).toBeUndefined()
+  } finally { time.mockRestore() }
+})
+
 it('routes simultaneous requests to distinct eligible vaults and exposes both heads', async () => {
   const main = service(primary, '40000'), peer = service(secondary)
   const app = express().use(createBeaconRoutes(main, peer))

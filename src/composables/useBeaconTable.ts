@@ -6,6 +6,7 @@ import { getSDKWallet, walletTable } from '@/store/modules/ark/walletRuntime'
 import { copyToClipboard } from '@/utils/clipboard'
 import type { FlipReceipt } from 'arkade-coinflip/beacon-market'
 import { readGuestTable, type TableStatus } from '@/services/beaconMarket'
+import { PublicReadRateLimit } from '@/services/guestRequest'
 import type { Wallet } from '@arkade-os/sdk'
 
 type WalletOperations = typeof import('@/services/beaconTable')
@@ -16,6 +17,8 @@ const progress = ref('')
 const receipt = shallowRef<{ owner: string | null; value: FlipReceipt }>()
 const change = shallowRef<{ view: symbol; refreshed: boolean }>()
 const numberFormat = new Intl.NumberFormat()
+const POLL_MS = 6_000
+const IDLE_PAIRED_POLL_MS = 12_000
 
 export function formatAmount(value: number | bigint) {
   return numberFormat.format(value)
@@ -55,9 +58,12 @@ export function useBeaconTable() {
   let published = 0
   let disposed = false
   let timer: ReturnType<typeof setInterval>
+  let lastReadAt = -Infinity
+  let retryAt = 0
 
-  async function refresh(force = false) {
+  async function refresh(force = false, fresh = force) {
     if (disposed || (reading > 0 && !force)) return
+    lastReadAt = Date.now()
     const request = ++requested
     reading += 1
     const walletAtStart = wallet.value
@@ -69,17 +75,19 @@ export function useBeaconTable() {
           if (!isCurrent() || status.value) return
           status.value = saved
           statusError.value = ''
-        })
-        : await readGuestTable()
+        }, fresh)
+        : await readGuestTable(fresh)
       if (isCurrent()) {
         published = request
         status.value = current
         statusError.value = ''
+        retryAt = 0
       }
     } catch (error) {
       if (isCurrent()) {
         published = request
-        if (force) status.value = undefined
+        if (error instanceof PublicReadRateLimit) retryAt = error.retryAt
+        else if (force) status.value = undefined
         statusError.value = error instanceof Error ? error.message : 'The table could not be reached.'
       }
     } finally {
@@ -91,20 +99,29 @@ export function useBeaconTable() {
     status.value = undefined
     statusError.value = ''
     actionError.value = ''
-    void refresh(true)
+    void refresh(true, false)
   })
   watch(change, update => {
     if (update?.view !== view || !update.refreshed) void refresh(true)
   })
+  function poll() {
+    if (document.hidden || pending.value) return
+    const table = status.value
+    const idle = table?.receiptVault?.beacon.pairedDirect === 1 && table.available &&
+      !table.liquidityBusy && !table.pending && !table.liquidityPending && !table.missingSnapshot &&
+      !table.admissionPause && !statusError.value
+    const next = lastReadAt + (idle ? IDLE_PAIRED_POLL_MS : POLL_MS)
+    if (Date.now() >= Math.max(next, retryAt)) void refresh()
+  }
   onMounted(() => {
     void refresh()
-    timer = setInterval(() => {
-      if (!document.hidden && !pending.value) void refresh()
-    }, 6_000)
+    timer = setInterval(poll, POLL_MS)
+    document.addEventListener('visibilitychange', poll)
   })
   onUnmounted(() => {
     disposed = true
     clearInterval(timer)
+    document.removeEventListener('visibilitychange', poll)
   })
 
   async function perform<T>(action: TableAction<T>, initialProgress: string, refreshBeforeCompletion = false) {

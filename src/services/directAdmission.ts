@@ -9,12 +9,13 @@ import { betCode, variantCode, type Side, type ArcadeVariant } from 'arkade-coin
 import { withTimeout } from '@/utils/withTimeout'
 import { arcadeApi } from './arcadeLane'
 import { createBeaconWake } from './beaconWake'
+import { readRateLimit } from './guestRequest'
 
 export function isDirectStage(stage: PoolBootstrapStage): stage is DirectStage {
   return 'direct' in stage && !!stage.direct
 }
 
-export async function routeDirectWager(stakeSats: number, bet: Side | number | ArcadeVariant): Promise<string> {
+export async function routeDirectWager(stakeSats: number, bet: Side | number | ArcadeVariant) {
   const code = typeof bet === 'object' ? variantCode(bet) : betCode(bet)
   const response = await fetch(arcadeApi + '/api/beacon/route', {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -25,12 +26,12 @@ export async function routeDirectWager(stakeSats: number, bet: Side | number | A
   if (!response.ok || !response.headers.get('content-type')?.includes('json')) {
     throw new Error('The table could not route this wager. Try again shortly.')
   }
-  const reply = await response.json() as { controlAssetId?: unknown } | null
+  const reply = await response.json() as { controlAssetId?: unknown; shortDraw?: unknown } | null
   const controlAssetId = reply?.controlAssetId
   if (typeof controlAssetId !== 'string' || !/^[a-f0-9]{68}$/.test(controlAssetId)) {
     throw new Error('The table returned an invalid vault.')
   }
-  return controlAssetId
+  return { controlAssetId, shortDraw: reply?.shortDraw === true }
 }
 
 // No wallet submission on resume. The relay never returns a signed transaction,
@@ -72,6 +73,12 @@ export async function confirmDirectAdmission(wallet: Wallet, stage: DirectStage,
           progress('Checking admission…')
         }
       } catch (error) {
+        const limited = readRateLimit(error)
+        if (limited) {
+          const next = Math.min(limited.retryAt, deadline)
+          while (!declined && Date.now() < next) await wake.wait(next - Date.now())
+          continue
+        }
         if (error instanceof PoolSpendConflict && await confirmedPoolReplacement(wallet.indexerProvider,
           error.coin, stage.arkTxid).catch(() => false)) return 'declined'
       }

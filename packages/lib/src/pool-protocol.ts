@@ -72,6 +72,7 @@ export interface BeaconVaultPolicy extends TokenVaultFees {
   atomicLiquidity?: 1
   directAdmission?: 1
   pairedDirect?: 1
+  fastSettlement?: 1
   drand?: 'evmnet'
 }
 
@@ -114,7 +115,11 @@ export function validateBeaconVaultPolicy(policy: BeaconVaultPolicy): BeaconVaul
   if (policy.pairedDirect !== undefined && (policy.pairedDirect !== 1 || policy.directAdmission !== 1)) {
     throw new Error('Paired vaults require Direct admission')
   }
+  if (policy.fastSettlement !== undefined && (policy.fastSettlement !== 1 || policy.pairedDirect !== 1)) {
+    throw new Error('One-shot settlement requires paired Direct vaults')
+  }
   return { ...validateTokenVaultFees(policy), games: 2,
+    ...(policy.fastSettlement === 1 ? { fastSettlement: 1 as const } : {}),
     ...(policy.pairedDirect === 1 ? { pairedDirect: 1 as const } : {}),
     ...(policy.directAdmission === 1 ? { directAdmission: 1 as const } : {}),
     ...(policy.drand === 'evmnet' ? { drand: 'evmnet' as const } : {}),

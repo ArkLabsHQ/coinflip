@@ -18,7 +18,21 @@ Earlier contracts include the [evmnet batch vault](beacon_arcade_evmnet.ark) and
 
 `quicknet_check.ark` tests a published Quicknet signature on a separate, fixed-return output. Both paths pay the entire value to the same script. Only the checked path may publish packet 45. See the [MutinyNet compatibility check](../docs/BEACON.md#mutinynet-compatibility-check).
 
-The same Arkade operator key authorizes script execution and cosigns spends. Both Direct programs add the pool wallet’s intake signature to the `direct` leaf. That leaf spends one idle vault together with fully signed player inputs and commits one ticket. See the [Direct transaction layout and signing rules](../docs/BEACON.md#direct-wager-admission).
+The same Arkade operator key authorizes script execution and cosigns spends. Direct programs add the pool wallet’s intake signature to the `direct` leaf. That leaf spends one idle vault together with fully signed player inputs and commits one ticket. See the [Direct transaction layout and signing rules](../docs/BEACON.md#direct-wager-admission).
+
+[BeaconArcadeFast](beacon_arcade_fast.ark) adds an optional one-call settlement leaf for new paired vaults. Both settlement leaves verify the proof for the round stored on the funded vault, enforce exact winner payments and return the remainder to the same vault with its control token. The public leaf is available to any keeper. The fast leaf uses the pool intake key to presign the checkpoint so Arkade can finalize in the submit call.
+
+```mermaid
+flowchart LR
+  Funded["Funded vault with one ticket and control token"] --> Public["settle<br/>Arkade operator"]
+  Funded --> Fast["settleFast<br/>Intake key and Arkade operator"]
+  Public --> Check{"Recorded round proof and exact payouts"}
+  Fast --> Check
+  Check -->|Valid proof and outputs| Idle["Same vault and control token<br/>Remaining sats"]
+  Check -->|Valid proof and outputs| Winner["Winner payout when due"]
+  Check -->|Wrong proof or payment| Reject["Spend refused"]
+  Plain["Separate transfer to the vault address"] --> NoControl["No control token<br/>Outside the pool"]
+```
 
 The diagram shows the mixed-batch flow used by earlier vaults.
 

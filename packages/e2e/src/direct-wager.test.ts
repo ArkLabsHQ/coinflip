@@ -3,7 +3,7 @@ import { hex } from '@scure/base'
 import { EvmnetProofUnavailableError } from '@arkade-os/spellbook/evmnet'
 import { readArcadeRound } from 'arkade-coinflip/dist/beacon-receipt.js'
 import {
-  discoverBeaconOrders, executeBeaconStep, recoverBeaconReceipt, timeOfBeaconRound,
+  createBeaconReceiptReader, discoverBeaconOrders, executeBeaconStep, timeOfBeaconRound,
   verifyFlipReceipt, verifyIndexedBeaconReceipt,
 } from 'arkade-coinflip/dist/beacon-vault.js'
 import { directRequest, relayDirectWager } from 'arkade-coinflip/dist/direct-relay.js'
@@ -106,6 +106,19 @@ it('survives an abandoned wager and funds two independent Direct games before ei
 
     const settle = async ({ descriptor, readHead, idle, stage, funded, player, playerClient, preWagerBalance }:
       Awaited<ReturnType<typeof admit>>) => {
+      const readReceipt = createBeaconReceiptReader(playerClient, undefined, { watch: true })
+      let getVtxos = jest.spyOn(player.indexerProvider, 'getVtxos')
+      const queried = ({ txid, vout }: { txid: string; vout: number }) =>
+        getVtxos.mock.calls.filter(([query]) => query?.outpoints?.some(point => point.txid === txid && point.vout === vout))
+      const report = jest.fn()
+      expect(await readReceipt(descriptor, stage.arkTxid, report)).toBeUndefined()
+      expect(await readReceipt(descriptor, stage.arkTxid, report)).toBeUndefined()
+      expect(report).toHaveBeenCalledTimes(2)
+      expect(report).toHaveBeenLastCalledWith(expect.objectContaining({ phase: 'admitted', headTxid: stage.arkTxid }))
+      expect(queried(funded.coin)).toHaveLength(2)
+      expect(queried(idle.coin)).toHaveLength(1)
+      getVtxos.mockRestore()
+
       const drawAt = timeOfBeaconRound(stage.direct.round, 'evmnet') * 1_000
       await sleep(Math.max(0, drawAt - Date.now()))
       await waitForIndexedResult('committed evmnet proof', async () => {
@@ -122,10 +135,13 @@ it('survives an abandoned wager and funds two independent Direct games before ei
       const [receipt] = settled.receipts ?? []
       expect(receipt).toMatchObject({ orderTxid: stage.arkTxid, txid: settled.txid, stakeSats: stake, drand: 'evmnet' })
       expect(verifyFlipReceipt(receipt!)).toBe(true)
+      getVtxos = jest.spyOn(player.indexerProvider, 'getVtxos')
       const replay = await waitForIndexedResult('direct wager receipt', async () => {
-        const found = await recoverBeaconReceipt(playerClient, descriptor, stage.arkTxid)
+        const found = await readReceipt(descriptor, stage.arkTxid)
         return found && found !== 'refunded' ? found : undefined
       })
+      expect(queried(idle.coin).length).toBeGreaterThan(0)
+      getVtxos.mockRestore()
       expect(replay).toEqual(receipt)
       expect(await verifyIndexedBeaconReceipt(playerClient, descriptor, replay)).toMatchObject({
         orderTxid: stage.arkTxid, admissionTxid: stage.arkTxid, settlementTxid: settled.txid,
@@ -155,7 +171,7 @@ it('survives an abandoned wager and funds two independent Direct games before ei
       stageDirectWager(disconnected, disconnectedClient, other.descriptor, stake, 'tails', async () => {}),
     ])
     const [a, b] = await Promise.all([
-      admit(lane, heads, player, playerClient, first.expectedBalance),
+      admit({ ...lane, idle: first.final }, heads, player, playerClient, first.expectedBalance),
       admit(other, tails, disconnected, disconnectedClient, disconnectedBalance),
     ])
     expect(a.funded.coin.txid).not.toBe(b.funded.coin.txid)

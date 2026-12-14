@@ -11,6 +11,7 @@ import BeaconTableView from './BeaconTableView.vue'
 import BeaconPoolView from './BeaconPoolView.vue'
 import { observePoolOperator, otherPoolsKey, type OtherPools } from '@/services/otherPools'
 import type { TableStatus } from '@/services/beaconTable'
+import { PublicReadRateLimit } from '@/services/guestRequest'
 import mutinynet from '@/services/mutinynet.json'
 
 const api = vi.hoisted(() => ({
@@ -153,6 +154,34 @@ async function mount(component: typeof BeaconPoolView | typeof BeaconTableView, 
 type TableView = Awaited<ReturnType<typeof mount>>
 
 describe('Beacon casino', () => {
+  it('polls an idle paired table less often and honors Retry-After while healing', async () => {
+    vi.useFakeTimers()
+    const visibility = vi.spyOn(document, 'hidden', 'get').mockReturnValue(false)
+    const pool = guestPool('paired')
+    const market = { ...pool, receiptVault: { ...pool.receiptVault, beacon: { ...pool.receiptVault.beacon, pairedDirect: 1 } } }
+    api.readTable.mockResolvedValue(market)
+    try {
+      const table = await mount(BeaconTableView)
+      await vi.advanceTimersByTimeAsync(0)
+      expect(api.readTable).toHaveBeenCalledOnce()
+      await vi.advanceTimersByTimeAsync(6_000)
+      expect(api.readTable).toHaveBeenCalledOnce()
+      api.readTable.mockImplementationOnce(async () => { throw new PublicReadRateLimit('17') })
+      await vi.advanceTimersByTimeAsync(6_000)
+      expect(api.readTable).toHaveBeenCalledTimes(2)
+      expect(table.text()).toContain('Live table unavailable')
+      await vi.advanceTimersByTimeAsync(12_000)
+      expect(api.readTable).toHaveBeenCalledTimes(2)
+      api.readTable.mockResolvedValueOnce({ ...market, liquidityBusy: true })
+      await vi.advanceTimersByTimeAsync(6_000)
+      expect(api.readTable).toHaveBeenCalledTimes(3)
+      await vi.advanceTimersByTimeAsync(6_000)
+      expect(api.readTable).toHaveBeenCalledTimes(4)
+    } finally {
+      visibility.mockRestore()
+      vi.useRealTimers()
+    }
+  })
   it('lets a wallet-free visitor play without sending a wager', async () => {
     const table = await mount(BeaconTableView, false)
     await table.submit('Coinflip')

@@ -3,7 +3,7 @@ import { acceptsDeployment } from './mutinynet'
 import { rememberHistoryVault } from './walletPools'
 import { drawProofFor } from './drawProof'
 import { drandLabel, type DrandChain } from './drandChain'
-import { guestRequest } from './guestRequest'
+import { guestRequest, PublicReadRateLimit } from './guestRequest'
 import { isRecoveryOnlyVault, poolRenewalSchedule, reportedPoolWatch, type PoolRenewalWatch } from 'arkade-coinflip'
 import { pairedDescriptors } from 'arkade-coinflip/dist/pool-protocol.js'
 import { fundedBeaconExposure, gameForBet, maxBeaconStake, MIN_STAKE, settlementDelayed, type FlipReceipt } from 'arkade-coinflip/beacon-market'
@@ -160,8 +160,27 @@ export async function publicState(): Promise<PublicState> {
   return parseState(await fetch(stateUrl(), { signal: AbortSignal.timeout(8000), cache: 'no-store' }))
 }
 
-export async function readGuestTable() {
-  return projectTable(await parseState(await guestRequest(stateUrl())))
+let displayRead: { started: number; reply: Promise<PublicState> } | undefined
+export function publicTableState(fresh = false): Promise<PublicState> {
+  const now = Date.now()
+  // The guest-to-wallet transition often starts both reads together. Share
+  // an in-flight reply only during that burst. Manual probes can supersede it.
+  if (!fresh && displayRead && now - displayRead.started < 1_000) return displayRead.reply
+  const response = fresh
+    ? fetch(stateUrl(), { signal: AbortSignal.timeout(8000), cache: 'no-store' })
+    : guestRequest(stateUrl())
+  const reply = response.then(response => {
+    if (response.status === 429) throw new PublicReadRateLimit(response.headers.get('Retry-After'))
+    return parseState(response)
+  }).finally(() => {
+    if (displayRead?.reply === reply) displayRead = undefined
+  })
+  displayRead = { started: now, reply }
+  return reply
+}
+
+export async function readGuestTable(fresh = false) {
+  return projectTable(await publicTableState(fresh))
 }
 
 type Account = {

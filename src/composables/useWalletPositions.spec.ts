@@ -9,6 +9,7 @@ const mocks = vi.hoisted(() => ({
   verifyPoolBootstrap: vi.fn(),
   readPoolSnapshot: vi.fn(),
   readPairedPoolSnapshots: vi.fn(),
+  spendablePoolCoins: vi.fn(),
   vaultLiquidityCoins: vi.fn(),
   requestPositionCosts: vi.fn<typeof import('@/services/poolCheck').requestPositionCosts>(),
 }))
@@ -19,7 +20,9 @@ vi.mock('arkade-coinflip/dist/pool-game-vault.js', () => ({
   readPoolSnapshot: mocks.readPoolSnapshot,
   readPairedPoolSnapshots: mocks.readPairedPoolSnapshots,
 }))
-vi.mock('@/services/beaconLiquidity', () => ({ vaultLiquidityCoins: mocks.vaultLiquidityCoins }))
+vi.mock('@/services/beaconLiquidity', () => ({
+  spendablePoolCoins: mocks.spendablePoolCoins, vaultLiquidityCoins: mocks.vaultLiquidityCoins,
+}))
 vi.mock('@/services/poolCheck', () => ({ requestPositionCosts: mocks.requestPositionCosts }))
 
 const operator = 'http://127.0.0.1:46820'
@@ -55,10 +58,10 @@ beforeEach(() => {
   mocks.connect.mockResolvedValue({ dispose: vi.fn() })
   mocks.verifyPoolBootstrap.mockResolvedValue(undefined)
   mocks.readPoolSnapshot.mockResolvedValue(snapshot)
-  mocks.vaultLiquidityCoins.mockImplementation(async (_wallet, _client, descriptor) => ({
-    shareCoins: descriptor.shareAssetId === 'main' ? [coin(50n)] : [],
-    agingShareCoins: [],
-  }))
+  mocks.vaultLiquidityCoins.mockImplementation(async (_wallet, _client, descriptor, readCoins) => {
+    await readCoins()
+    return { shareCoins: descriptor.shareAssetId === 'main' ? [coin(50n)] : [], agingShareCoins: [] }
+  })
   mocks.requestPositionCosts.mockImplementation(() => cancel)
 })
 
@@ -75,6 +78,8 @@ describe('Wallet pool positions', () => {
     await vi.waitFor(() => expect(view.status.value).toBe('ready'))
     expect(fetchPool.mock.calls.map(([url]) => url)).toEqual(['/api/lanes', '/api/beacon', '/lanes/north/api/beacon'])
     expect(mocks.verifyPoolBootstrap).toHaveBeenCalledTimes(2)
+    expect(mocks.connect).toHaveBeenCalledOnce()
+    expect(mocks.spendablePoolCoins).toHaveBeenCalledOnce()
     expect(view.positions.value).toEqual([
       { id: 'primary', name: 'Main', href: '/pool', state: 'held', shareUnits: 50n, heldSats: 330n, netSats: 496n, returnStatus: 'checking' },
       { id: 'north', name: 'North', href: '/lanes/north/pool', state: 'empty', shareUnits: 0n },
@@ -84,6 +89,9 @@ describe('Wallet pool positions', () => {
     ], expect.any(Function))
     mocks.requestPositionCosts.mock.calls[0][2]([501n])
     expect(view.positions.value[0]).toMatchObject({ heldSats: 330n, netSats: 496n, costSats: 501n, pnlSats: -5n, returnStatus: 'known' })
+    await view.refresh()
+    expect(mocks.connect).toHaveBeenCalledTimes(2)
+    expect(mocks.spendablePoolCoins).toHaveBeenCalledTimes(2)
   })
 
   it.each([true, false])('prices a shared token once from both indexed vaults (matching supply %s)', async complete => {
@@ -165,7 +173,7 @@ describe('Wallet pool positions', () => {
     ])
     expect(view.positions.value[0].netSats).toBeUndefined()
     expect(view.positions.value[1].shareUnits).toBeUndefined()
-    expect(mocks.connect).toHaveBeenCalledTimes(2)
+    expect(mocks.connect).toHaveBeenCalledOnce()
     expect(mocks.requestPositionCosts).not.toHaveBeenCalled()
   })
 

@@ -15,6 +15,7 @@ import arcadeArtifact from './artifact/beacon_arcade.json'
 import evmnetArtifact from './artifact/beacon_arcade_evmnet.json'
 import directArtifact from './artifact/beacon_arcade_direct.json'
 import pairedArtifact from './artifact/beacon_arcade_paired.json'
+import fastArtifact from './artifact/beacon_arcade_fast.json'
 import pairedLiquidityArtifact from './artifact/beacon_paired_liquidity.json'
 import { pairedDescriptors, isSecondaryVault } from './pool-protocol'
 export { pairedDescriptors, isSecondaryVault } from './pool-protocol'
@@ -131,9 +132,11 @@ const atomicProgram = arkade.programFromArtifact(atomicArtifact, atomicOptions)
 const evmnetProgram = arkade.programFromArtifact(evmnetArtifact, atomicOptions)
 const directProgram = arkade.programFromArtifact(directArtifact, atomicOptions)
 const pairedProgram = arkade.programFromArtifact(pairedArtifact, { singleOperatorKey: true, contracts: [pairedLiquidityArtifact] })
+const fastProgram = arkade.programFromArtifact(fastArtifact, { singleOperatorKey: true, contracts: [pairedLiquidityArtifact] })
 
 export function beaconVaultArtifact(policy: BeaconVaultPolicy) {
   validateBeaconVaultPolicy(policy)
+  if (policy.fastSettlement === 1) return fastArtifact
   if (policy.pairedDirect === 1) return pairedArtifact
   if (policy.directAdmission === 1) return directArtifact
   if (policy.drand === 'evmnet') return evmnetArtifact
@@ -150,7 +153,8 @@ export function createPoolGameVault(client: arkade.Arkade, descriptor: PoolGameD
   }
   const pair = descriptor.beacon.pairedDirect && pairedDescriptors(descriptor)
   const second = isSecondaryVault(descriptor)
-  const program = pair ? pairedProgram : descriptor.beacon.directAdmission === 1 ? directProgram
+  const program = descriptor.beacon.fastSettlement === 1 ? fastProgram
+    : pair ? pairedProgram : descriptor.beacon.directAdmission === 1 ? directProgram
     : descriptor.beacon.drand === 'evmnet' ? evmnetProgram
     : descriptor.beacon.atomicLiquidity === 1 ? atomicProgram : descriptor.beacon.admissionProof === 1 ? checkedProgram : arcadeProgram
   return new arkade.ArkadeContract(client, program, {

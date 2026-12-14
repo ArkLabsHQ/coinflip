@@ -56,6 +56,7 @@ beforeEach(() => {
     return new Response(null, { status: 404 })
   })
   mocks.connect.mockResolvedValue({ dispose: vi.fn() })
+  mocks.spendablePoolCoins.mockResolvedValue([coin(50n)])
   mocks.verifyPoolBootstrap.mockResolvedValue(undefined)
   mocks.readPoolSnapshot.mockResolvedValue(snapshot)
   mocks.vaultLiquidityCoins.mockImplementation(async (_wallet, _client, descriptor, readCoins) => {
@@ -71,6 +72,24 @@ afterEach(() => {
 })
 
 describe('Wallet pool positions', () => {
+  it('skips all vault and proof lookups for an asset-free wallet', async () => {
+    mocks.spendablePoolCoins.mockResolvedValue([{ value: 1000 }])
+    const view = mount()
+    await vi.waitFor(() => expect(view.status.value).toBe('ready'))
+    expect(view.positions.value.map(p => p.state)).toEqual(['empty', 'empty'])
+    expect(fetchPool).toHaveBeenCalledExactlyOnceWith('/api/lanes', expect.anything())
+    expect(mocks.connect).not.toHaveBeenCalled()
+    expect(mocks.verifyPoolBootstrap).not.toHaveBeenCalled()
+    expect(mocks.requestPositionCosts).not.toHaveBeenCalled()
+  })
+
+  it('does not present a failed coin sync as zero holdings', async () => {
+    mocks.spendablePoolCoins.mockRejectedValue(new Error('offline'))
+    const view = mount()
+    await vi.waitFor(() => expect(view.status.value).toBe('error'))
+    expect(view.positions.value.map(p => p.state)).toEqual(['unavailable', 'unavailable'])
+  })
+
   it('loads by lane only while enabled and uses indexed proceeds and verified acquisition cost', async () => {
     const view = mount(false)
     expect(fetchPool).not.toHaveBeenCalled()

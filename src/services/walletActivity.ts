@@ -7,11 +7,12 @@ import { liquidityOrderContract, recoverLiquidityOutcome } from 'arkade-coinflip
 import { decodeLiquidityOrder, LIQUIDITY_ORDER_PACKET } from 'arkade-coinflip/liquidity-order'
 import { readPoolActivity } from 'arkade-coinflip/dist/pool-activity.js'
 import { pairedDescriptors } from 'arkade-coinflip/dist/pool-protocol.js'
-import { createPoolGameVault, createPoolTransactionReader, readPoolSnapshot, verifyPoolBootstrap, type PoolGameDescriptor,
+import { createPoolGameVault, createPoolTransactionReader, readPoolSnapshot, readPoolBootstrapSources, type PoolGameDescriptor,
   type PoolGameSnapshot } from 'arkade-coinflip/dist/pool-game-vault.js'
 import { games } from '@/components/arcade/games'
 import { ownedPayoutScripts } from './payoutScripts'
 import { readWalletPools } from './walletPools'
+import { displayOperatorInfo } from './displayOperator'
 
 export interface WalletActivityDetails {
   kind: 'wager' | 'payout' | 'pool-deposit' | 'pool-withdrawal' | 'refund'
@@ -105,12 +106,12 @@ function addMatch(matches: Matches, id: string, direction: TxType, amount: numbe
   matches.set(id, found)
 }
 
-// A page can end between a wager and its payout. Reuse the verified receipt,
-// then match both sides against the expanded list, including direction and amount.
-// Refreshes and wallet switches create a new reader. Pending games, refunds and
-// LP transfers always go back through verification.
+// Only completed, verified wagers survive reopening Activity. Re-match both
+// sides against the current wallet rows, including direction and amount.
+const verifiedByWallet = new WeakMap<Wallet, Map<string, VerifiedGame>>()
 export function activityPages(wallet: Wallet, history: readonly Activity[]) {
-  const games = new Map<string, VerifiedGame>()
+  const games = verifiedByWallet.get(wallet) ?? new Map<string, VerifiedGame>()
+  verifiedByWallet.set(wallet, games)
   return (limit: number, signal?: AbortSignal) => readWalletActivity(wallet, history.slice(0, limit), signal, games)
 }
 
@@ -133,7 +134,9 @@ export async function readWalletActivity(wallet: Wallet, history: readonly Activ
     return false
   })
   if (!entries.length) return rowDetails(history, matches)
-  const client = await arkade.Arkade.connect({ arkade: wallet.arkProvider, indexer: wallet.indexerProvider, network: wallet.network })
+  const client = await arkade.Arkade.connect({
+    arkade: { getInfo: () => displayOperatorInfo(wallet) }, indexer: wallet.indexerProvider, network: wallet.network,
+  })
   try {
     const [pools, scripts] = await Promise.all([indexedPools(client, signal), ownedPayoutScripts(wallet)])
     signal?.throwIfAborted()
@@ -145,7 +148,7 @@ export async function readWalletActivity(wallet: Wallet, history: readonly Activ
     const verify = (pool: IndexedPool) => {
       const existing = bootstraps.get(pool)
       if (existing) return existing
-      const next = verifyPoolBootstrap(pool.vault, pool.descriptor, wallet.indexerProvider)
+      const next = readPoolBootstrapSources(pool.vault, pool.descriptor, read)
       bootstraps.set(pool, next)
       return next
     }
@@ -183,7 +186,10 @@ export async function readWalletActivity(wallet: Wallet, history: readonly Activ
         return
       }
       const settled = { stake: stakeSats, detail, txid: result.txid, payout: result.payoutSats }
-      if (!signal?.aborted) verified.set(source.id, settled)
+      if (!signal?.aborted) {
+        verified.set(source.id, settled)
+        if (verified.size > 128) verified.delete(verified.keys().next().value!)
+      }
       addPayout(settled)
     }
 

@@ -1,4 +1,5 @@
 import type { ActionContext } from 'vuex'
+import { ref } from 'vue'
 import { hex } from '@scure/base'
 import type { State as RootState } from '@/store'
 import type { SettlementEvent, Wallet } from '@arkade-os/sdk'
@@ -28,6 +29,8 @@ export function walletTable(connected: Wallet) {
 }
 
 let walletGeneration = 0
+export const activityRevision = ref(0)
+let historyRead: { revision: number; promise: Promise<void> } | undefined
 // Share one boarding settlement between balance refreshes and manual requests.
 const settleOnce = singleFlight(async (eventCallback?: (event: SettlementEvent) => void): Promise<string> => {
   const w = sdkWallet
@@ -62,12 +65,16 @@ let refreshTrailing: ReturnType<typeof setTimeout> | null = null
 let refreshMaxWait: ReturnType<typeof setTimeout> | null = null
 let refreshQuiet = true
 function scheduleRefresh(dispatch: (type: string, payload?: unknown) => Promise<unknown>): void {
-  const refresh = () => { dispatch('refreshBalance').catch(() => { /* transient */ }) }
+  const refresh = () => dispatch('refreshBalance').catch(() => { /* transient */ })
   const flush = () => {
     if (refreshTrailing) { clearTimeout(refreshTrailing); refreshTrailing = null }
     if (refreshMaxWait) { clearTimeout(refreshMaxWait); refreshMaxWait = null }
     refreshQuiet = true
-    refresh()
+    // A replacement output can change activity without changing a single balance.
+    const generation = walletGeneration, before = activityRevision.value
+    void refresh().then(() => {
+      if (generation === walletGeneration && activityRevision.value === before) activityRevision.value++
+    })
   }
   if (refreshQuiet) { refreshQuiet = false; refresh() } // leading edge — immediate
   if (refreshTrailing) clearTimeout(refreshTrailing)
@@ -76,6 +83,7 @@ function scheduleRefresh(dispatch: (type: string, payload?: unknown) => Promise<
 }
 
 async function releaseWallet(): Promise<void> {
+  historyRead = undefined
   clearTimeout(startupReadTimer)
   startupReadTimer = undefined
   if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null }
@@ -251,6 +259,10 @@ export function refreshBalance(ctx: ArkCtx) {
   return updateBalance(ctx)
 }
 
+function balanceKey(balance: ArkState['walletBalance']) {
+  return JSON.stringify(balance, (_, value) => typeof value === 'bigint' ? value.toString() : value)
+}
+
 async function updateBalance({ commit, state, dispatch }: ArkCtx, startupRead?: () => boolean) {
   const wallet = sdkWallet
   if (!wallet || state.status !== 'connected') return
@@ -264,6 +276,7 @@ async function updateBalance({ commit, state, dispatch }: ArkCtx, startupRead?: 
       clearTimeout(startupReadTimer)
       startupReadTimer = undefined
     }
+    if (refreshQuiet && balanceKey(state.walletBalance) !== balanceKey(balance)) activityRevision.value++
     commit('SET_WALLET_BALANCE', balance)
     commit('SET_BALANCE_SYNCED', synced)
 
@@ -278,20 +291,37 @@ async function updateBalance({ commit, state, dispatch }: ArkCtx, startupRead?: 
   }
 }
 
-export async function refreshHistory({ commit, state }: ArkCtx) {
+export async function refreshHistory({ state, commit }: ArkCtx) {
   const wallet = sdkWallet
   if (!wallet || state.status !== 'connected') return
-  commit('SET_ACTIVITY_STATUS', state.activityHistory.length ? 'ready' : 'loading')
-  try {
-    const activities = await withTimeout(wallet.getActivityHistory(), TIMEOUTS.api, 'load activity')
-    if (wallet !== sdkWallet) return
-    commit('SET_ACTIVITY_HISTORY', activities)
-    commit('SET_ACTIVITY_STATUS', 'ready')
-  } catch (error) {
-    if (wallet !== sdkWallet) return
-    console.error('Failed to refresh history:', error)
-    commit('SET_ACTIVITY_STATUS', 'error')
+  if (historyRead) {
+    historyRead.revision = activityRevision.value
+    return historyRead.promise
   }
+  const request = { revision: activityRevision.value, promise: Promise.resolve() }
+  historyRead = request
+  request.promise = (async () => {
+    try {
+      commit('SET_ACTIVITY_STATUS', state.activityHistory.length ? 'ready' : 'loading')
+      while (request === historyRead) {
+        const revision = request.revision
+        try {
+          const activities = await withTimeout(wallet.getActivityHistory(), TIMEOUTS.api, 'load activity')
+          if (request !== historyRead || revision !== request.revision) continue
+          commit('SET_ACTIVITY_HISTORY', activities)
+          commit('SET_ACTIVITY_STATUS', 'ready')
+        } catch (error) {
+          if (request !== historyRead || revision !== request.revision) continue
+          console.error('Failed to refresh history:', error)
+          commit('SET_ACTIVITY_STATUS', 'error')
+        }
+        break
+      }
+    } finally {
+      if (request === historyRead) historyRead = undefined
+    }
+  })()
+  return request.promise
 }
 
 export async function sendBitcoin(_ctx: ArkCtx, { address, amount }: { address: string; amount: number }) {

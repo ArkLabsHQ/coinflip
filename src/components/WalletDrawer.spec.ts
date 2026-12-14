@@ -3,10 +3,11 @@ import { createApp, h, nextTick, ref } from 'vue'
 import { createStore } from 'vuex'
 import { createMemoryHistory, createRouter } from 'vue-router'
 import WalletDrawer from './WalletDrawer.vue'
+import { activityRevision } from '@/store/modules/ark/walletRuntime'
 
 const mocks = vi.hoisted(() => ({ receive: vi.fn(), copy: vi.fn(async () => true), wallet: {} }))
 vi.mock('@/services/walletReceive', () => ({ receiveLightningAddress: mocks.receive }))
-vi.mock('@/store/modules/ark/walletRuntime', () => ({ getSDKWallet: () => mocks.wallet }))
+vi.mock('@/store/modules/ark/walletRuntime', () => ({ getSDKWallet: () => mocks.wallet, activityRevision: ref(0) }))
 vi.mock('@/utils/clipboard', () => ({ copyToClipboard: mocks.copy }))
 vi.mock('@/services/swaps', () => ({ createLnDeposit: vi.fn(), waitForDeposit: vi.fn(), sendPayment: vi.fn() }))
 
@@ -15,7 +16,7 @@ beforeEach(() => vi.clearAllMocks())
 afterEach(() => { cleanups.forEach(cleanup => cleanup()); cleanups.clear() })
 
 async function mountDrawer(options: { status?: string; synced?: boolean; formatted?: string | null; mutiny?: boolean } = {}) {
-  const actions = { refresh: vi.fn(async () => {}), reconnect: vi.fn(async () => {}), send: vi.fn(async () => {}) }
+  const actions = { refresh: vi.fn(async () => {}), history: vi.fn(async () => {}), reconnect: vi.fn(async () => {}), send: vi.fn(async () => {}) }
   const store = createStore({
     state: {
       formatted: options.formatted === undefined ? '0' : options.formatted,
@@ -35,7 +36,7 @@ async function mountDrawer(options: { status?: string; synced?: boolean; formatt
     },
     actions: {
       'ark/refreshBalance': actions.refresh, 'ark/checkConnection': actions.reconnect,
-      'ark/sendBitcoin': actions.send, 'ark/refreshHistory': vi.fn(async () => {}),
+      'ark/sendBitcoin': actions.send, 'ark/refreshHistory': actions.history,
     },
   })
   const router = createRouter({ history: createMemoryHistory(),
@@ -59,6 +60,26 @@ async function mountDrawer(options: { status?: string; synced?: boolean; formatt
 }
 
 describe('WalletDrawer balance freshness', () => {
+  it('refreshes only visible activity on wallet events and allows manual refresh', async () => {
+    const { host, actions, tab, open } = await mountDrawer({ synced: true })
+    activityRevision.value++
+    await nextTick()
+    expect(actions.history).not.toHaveBeenCalled()
+    tab('Activity').click()
+    await nextTick()
+    expect(actions.history).toHaveBeenCalledOnce()
+    activityRevision.value++
+    await nextTick()
+    expect(actions.history).toHaveBeenCalledTimes(2)
+    click(host, 'Refresh')
+    expect(actions.history).toHaveBeenCalledTimes(3)
+    open.value = false
+    await nextTick()
+    activityRevision.value++
+    await nextTick()
+    expect(actions.history).toHaveBeenCalledTimes(3)
+  })
+
   it.each([
     ['disconnected', 1, 0],
     ['connecting', 0, 0],

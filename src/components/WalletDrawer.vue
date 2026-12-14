@@ -252,7 +252,7 @@ import { copyToClipboard } from '@/utils/clipboard'
 import { isCredentialBackupSupported, saveWalletToBrowser } from '@/utils/credentialBackup'
 import { detectLnurlInput, resolveLnurlToInvoice } from '@/utils/lnurl'
 import { encodeBip21 } from '@/utils/bip21'
-import { getSDKWallet } from '@/store/modules/ark/walletRuntime'
+import { activityRevision, getSDKWallet } from '@/store/modules/ark/walletRuntime'
 import { MUTINYNET_OPERATOR } from '@/services/mutinynet'
 import WalletActivity from './WalletActivity.vue'
 import WalletPositions from './WalletPositions.vue'
@@ -455,18 +455,11 @@ export default defineComponent({
         store.dispatch('ark/refreshHistory').catch(() => { /* transient */ })
       }
     }
-    watch([tab, ready], loadActivityIfViewing)
+    watch([tab, ready, activityRevision], loadActivityIfViewing)
     // Manual retry from the Activity error state.
     function retryActivity() {
       store.dispatch('ark/refreshHistory').catch(() => { /* surfaced via activityStatus */ })
     }
-
-    // Live Activity: the SDK contract-watcher commits a new walletBalance on
-    // every vtxo_received / vtxo_spent. When that happens while the Activity
-    // tab is open, refresh the history in place so a settled flip appears
-    // without the user reopening the tab. Other tabs / idle sessions stay
-    // zero-fetch (loadActivityIfViewing is gated on tab === 'activity').
-    watch(() => store.state.ark.walletBalance, loadActivityIfViewing)
 
     // ── Deposit state ─────────────────────────────────────────────
     const depositAmount = ref<number | null>(null)

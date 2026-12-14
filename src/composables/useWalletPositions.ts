@@ -3,6 +3,7 @@ import { arkade, type Wallet } from '@arkade-os/sdk'
 import { quoteVaultPosition } from '@arkade-os/spellbook/token-vault'
 import { poolDisplayName, poolLink } from '@/services/arcadeLane'
 import { discoverWalletPools, readWalletPool } from '@/services/walletPools'
+import { displayOperatorInfo } from '@/services/displayOperator'
 import { requestPositionCosts, type PoolEvidence, type PositionCosts } from '@/services/poolCheck'
 import type { TableStatus } from '@/services/beaconMarket'
 import { totalShareLotSats } from '@/utils/shareLotSats'
@@ -114,7 +115,7 @@ export function useWalletPositions(wallet: Readonly<Ref<Wallet | null>>, enabled
     const connect = () => {
       if (readsFinished) throw new Error('Pool position read has ended')
       return client ??= arkade.Arkade.connect({
-        arkade: account.arkProvider, indexer: account.indexerProvider, network: account.network,
+        arkade: { getInfo: () => displayOperatorInfo(account) }, indexer: account.indexerProvider, network: account.network,
       })
     }
     let coins: ReturnType<Wallet['getSpendableVtxos']> | undefined
@@ -130,6 +131,15 @@ export function useWalletPositions(wallet: Readonly<Ref<Wallet | null>>, enabled
       let modules: ReturnType<typeof loadPositionModules> | undefined
       const loadModules = () => modules ??= loadPositionModules()
       const readCoins = () => coins ??= loadModules().then(([, liquidity]) => liquidity.spendablePoolCoins(account))
+      // LP shares always carry an asset. A synced, asset-free wallet needs
+      // no current or historical vault lookups to establish an empty position.
+      const spendable = await withTimeout(readCoins(), POSITION_READ_TIMEOUT_MS, 'Read wallet assets')
+      if (!current()) return
+      if (!spendable.some(coin => coin.assets?.length)) {
+        positions.value = ids.map(id => ({ ...rowFor(id), state: 'empty', shareUnits: 0n }))
+        status.value = complete ? 'ready' : 'error'
+        return
+      }
       await Promise.all(ids.map(async id => {
         const row = rowFor(id)
         try {

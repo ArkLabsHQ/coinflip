@@ -1,5 +1,6 @@
 import { arkade, isRetryableProviderError, type Wallet } from '@arkade-os/sdk'
 import { ownedPayoutScripts } from './payoutScripts'
+import { displayOperatorInfo } from './displayOperator'
 import { hex } from '@scure/base'
 import { EvmnetProofUnavailableError, waitForEvmnetRound } from '@arkade-os/spellbook/evmnet'
 import { isRecoveryOnlyVault } from 'arkade-coinflip'
@@ -172,9 +173,7 @@ async function readWalletTable(wallet: Wallet, key: string, current: () => boole
   let funding: TableStatus['funding']
   const shareLots: TableStatus['shareLots'] = []
   let snapshot = state.snapshot
-  // Direct funding classification and Arkade contract derivation use the
-  // same live operator information. Re-read it on the next display refresh.
-  const directInfo = descriptor.beacon.directAdmission === 1 ? wallet.getArkadeInfo({ requireLive: true }) : undefined
+  const directInfo = descriptor.beacon.directAdmission === 1 ? displayOperatorInfo(wallet, fresh) : undefined
   const client = await (directInfo
     ? arkade.Arkade.connect({ arkade: { getInfo: () => directInfo }, indexer: wallet.indexerProvider, network: wallet.network })
     : connect(wallet))

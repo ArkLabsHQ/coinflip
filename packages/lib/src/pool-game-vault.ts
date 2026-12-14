@@ -315,12 +315,24 @@ export async function readPoolSnapshot(contract: Contract, descriptor: PoolGameD
   return position && poolGameSnapshot(position)
 }
 
-/** One script query and one source batch for the display. Signing always re-reads the selected vault. */
+// Only retain the last pair of source transactions for display. The live
+// control outputs, scripts, amounts and expiry are checked on every read.
+const displaySources = new WeakMap<Indexer, Map<string, Transaction>>()
+function allowIndividualLookup(error: unknown) {
+  for (let depth = 0, cause = error; depth < 4 && cause instanceof Error; depth++, cause = cause.cause) {
+    if (('status' in cause && (cause.status === 429 || cause.status === 503)) ||
+        (cause.name === 'ProviderUnavailableError' && /\b(429|503)\b/.test(cause.message))) throw error
+  }
+  return undefined
+}
+
 export async function readPairedPoolSnapshots(client: arkade.Arkade, descriptor: PoolGameDescriptor, indexer: Indexer) {
   const pair = pairedDescriptors(descriptor)
   const contracts = pair.map(lane => createPoolGameVault(client, lane))
   const scripts = contracts.map(contract => hex.encode(contract.pkScript))
-  const live = await getAllNormalizedVtxos(indexer, scripts, { spendableOnly: true }).catch(() => undefined)
+  const live = await getAllNormalizedVtxos(indexer, scripts, { spendableOnly: true }).catch(allowIndividualLookup)
+  const previous = displaySources.get(indexer)
+  const sources = new Map<string, Transaction>()
   const read = createPoolTransactionReader(indexer)
   async function snapshot(i: 0 | 1) {
     const lane = pair[i], contract = contracts[i]
@@ -331,12 +343,16 @@ export async function readPairedPoolSnapshots(client: arkade.Arkade, descriptor:
     if (!coins?.length) return separate()
     const coin = coins[0]
     if (coins.length !== 1 || coin.isUnrolled || coin.expiresAtHeight !== undefined) return
-    const tx = await read(coin.txid).catch(() => undefined)
+    const tx = previous?.get(coin.txid) ?? await read(coin.txid).catch(allowIndividualLookup)
     if (!tx) return separate()
     if (tx.getOutput(coin.vout).amount !== BigInt(coin.value)) return
-    return poolGameSnapshot(poolGamePositionFromSource(contract, lane, coin, tx, coin))
+    const result = poolGameSnapshot(poolGamePositionFromSource(contract, lane, coin, tx, coin))
+    sources.set(coin.txid, tx)
+    return result
   }
-  return Promise.all([snapshot(0).catch(() => undefined), snapshot(1).catch(() => undefined)])
+  const result = await Promise.all([snapshot(0).catch(allowIndividualLookup), snapshot(1).catch(allowIndividualLookup)])
+  displaySources.set(indexer, sources)
+  return result
 }
 
 function memberInput(contract: Contract, member: NormalizedExtendedVirtualCoin): { input: ArkTxInput; script: Uint8Array } {

@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { checkConnection, disconnect, getSDKWallet, refreshBalance, walletTable } from './walletRuntime'
+import { activityRevision, checkConnection, disconnect, getSDKWallet, refreshBalance, refreshHistory, walletTable } from './walletRuntime'
 
 const mocks = vi.hoisted(() => ({ create: vi.fn(), restore: vi.fn(), sync: vi.fn(), sdkLoads: 0, tableLoads: 0, read: vi.fn() }))
 vi.mock('@/services/beaconTable', () => {
@@ -25,7 +25,7 @@ vi.mock('@/services/swaps', () => ({ initSwaps: vi.fn(async () => {}), destroySw
 
 const context = () => ({
   commit: vi.fn(),
-  state: { server: 'http://operator.test', status: 'connected', balanceSynced: false },
+  state: { server: 'http://operator.test', status: 'connected', balanceSynced: false, activityHistory: [] },
   rootState: { wallet: { privateKey: 'key', publicKey: 'pubkey' } },
   dispatch: vi.fn(async () => {}),
 })
@@ -39,12 +39,13 @@ const wallet = {
     unilateralExitDelay: 1024n, boardingExitDelay: 2048n, sessionDuration: 30n,
   })),
   getBalance: vi.fn(),
+  getActivityHistory: vi.fn(),
   getContractManager: vi.fn(async () => ({ getSyncState: () => ({ mode: 'online', lastSyncedAt: 1 }) })),
   clearSyncCursor: vi.fn(),
   getVtxoManager: vi.fn(async () => ({ migrateDeprecatedSignerVtxos: async () => {} })),
   getAddress: vi.fn(async () => 'ark'),
   getBoardingAddress: vi.fn(async () => 'onchain'),
-  notifyIncomingFunds: vi.fn(async () => vi.fn()),
+  notifyIncomingFunds: vi.fn(async (_notify: () => void) => vi.fn()),
   settle: vi.fn(async () => 'settled'),
   dispose: vi.fn(async () => {}),
 }
@@ -59,12 +60,74 @@ function startupContext() {
   const actions = ctx as unknown as WalletContext
   ctx.commit.mockImplementation((mutation, value) => {
     if (mutation === 'SET_BALANCE_SYNCED') ctx.state.balanceSynced = value
+    if (mutation === 'SET_WALLET_BALANCE') actions.state.walletBalance = value
   })
   ctx.dispatch.mockImplementation(async () => { await refreshBalance(actions) })
   return actions
 }
 
 describe('Arcade wallet connection', () => {
+  it('distinguishes unchanged reads, same-total balance moves and actual events', async () => {
+    const ctx = startupContext()
+    const first = { boarding: { confirmed: 0 }, settled: 0, preconfirmed: 500, assets: [{ amount: 1n }] }
+    wallet.getBalance.mockResolvedValue(first)
+    await checkConnection(ctx)
+    const before = activityRevision.value
+    wallet.getBalance.mockResolvedValue(structuredClone(first))
+    await refreshBalance(ctx)
+    expect(activityRevision.value).toBe(before)
+    wallet.getBalance.mockResolvedValue({ ...first, settled: 500, preconfirmed: 0 })
+    await refreshBalance(ctx)
+    expect(activityRevision.value).toBe(before + 1)
+    const notify = wallet.notifyIncomingFunds.mock.calls[0][0]
+    notify()
+    notify()
+    await vi.advanceTimersByTimeAsync(1200)
+    expect(activityRevision.value).toBe(before + 2)
+    await disconnect()
+    notify()
+    await vi.advanceTimersByTimeAsync(1200)
+    expect(activityRevision.value).toBe(before + 2)
+  })
+
+  it('shares an ongoing scan and runs one trailing scan for newer activity', async () => {
+    const ctx = startupContext()
+    wallet.getBalance.mockResolvedValue({ boarding: { confirmed: 0 } })
+    await checkConnection(ctx)
+    const pending = Promise.withResolvers<unknown[]>()
+    wallet.getActivityHistory.mockReturnValueOnce(pending.promise).mockResolvedValue([{ id: 'latest' }])
+    const scans = [refreshHistory(ctx), refreshHistory(ctx), refreshHistory(ctx)]
+    const notify = wallet.notifyIncomingFunds.mock.calls[0][0]
+    for (let i = 0; i < 2; i++) {
+      notify()
+      await vi.advanceTimersByTimeAsync(1200)
+      scans.push(refreshHistory(ctx))
+    }
+    expect(wallet.getActivityHistory).toHaveBeenCalledOnce()
+    pending.resolve([])
+    await Promise.all(scans)
+    expect(wallet.getActivityHistory).toHaveBeenCalledTimes(2)
+    expect(ctx.commit).not.toHaveBeenCalledWith('SET_ACTIVITY_HISTORY', [])
+    expect(ctx.commit).toHaveBeenCalledWith('SET_ACTIVITY_HISTORY', [{ id: 'latest' }])
+    await refreshHistory(ctx)
+    expect(wallet.getActivityHistory).toHaveBeenCalledTimes(3)
+  })
+
+  it('drops an old scan across reconnect, even when the SDK returns the same wallet', async () => {
+    const ctx = context() as unknown as WalletContext
+    await checkConnection(ctx)
+    const pending = Promise.withResolvers<unknown[]>()
+    wallet.getActivityHistory.mockReturnValueOnce(pending.promise).mockResolvedValueOnce([])
+    const old = refreshHistory(ctx)
+    await disconnect()
+    await checkConnection(ctx)
+    await refreshHistory(ctx)
+    pending.resolve([{ id: 'old' }])
+    await old
+    expect(wallet.getActivityHistory).toHaveBeenCalledTimes(2)
+    expect(ctx.commit).not.toHaveBeenCalledWith('SET_ACTIVITY_HISTORY', [{ id: 'old' }])
+  })
+
   it('leaves the SDK unloaded on guest startup', async () => {
     expect(sdkLoadsOnStartup).toBe(0)
     expect(tableLoadsOnStartup).toBe(0)

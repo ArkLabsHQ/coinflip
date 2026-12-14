@@ -32,7 +32,7 @@ vi.mock('arkade-coinflip/dist/pool-game-vault.js', () => ({
   createPoolGameVault: mocks.created,
   readPoolSnapshot: mocks.snapshot,
   createPoolTransactionReader: () => mocks.source,
-  verifyPoolBootstrap: mocks.verify,
+  readPoolBootstrapSources: mocks.verify,
 }))
 vi.mock('arkade-coinflip/dist/pool-activity.js', () => ({ readPoolActivity: mocks.history }))
 vi.mock('./payoutScripts', () => ({ ownedPayoutScripts: () => new Set([owner]) }))
@@ -101,7 +101,11 @@ describe('wallet activity', () => {
     expect(labels.get('pending')?.outcome).toBe('lost')
     expect(labels.get('win')?.kind).toBe('payout')
     expect(labels.has('wrong')).toBe(false)
-    expect((await activityPages(wallet, rows)(2)).get('won')?.outcome).toBe('lost')
+    mocks.receipt.mockClear()
+    expect((await activityPages(wallet, [...rows])(2)).get('won')?.outcome).toBe('won')
+    expect(mocks.receipt).not.toHaveBeenCalled()
+    expect((await activityPages(wallet, [activity('won', '1', -999)])(1)).has('won')).toBe(false)
+    expect((await activityPages({ ...wallet } as Wallet, rows)(2)).get('won')?.outcome).toBe('lost')
   })
 
   it('finds historical wagers across pools, and labels only the corresponding owned payout', async () => {

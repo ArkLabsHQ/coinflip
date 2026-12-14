@@ -161,8 +161,8 @@ it('keeps the other vault open when a draw stalls and prices shares from both va
 
 it.each(['peer', 'unrelated'])('requires the routing response to belong to the selected pair (%s)', async mode => {
   const state = pairedState()
-  const getArkadeInfo = vi.fn(async () => ({ unilateralExitDelay: 512n }))
-  const wallet = Object.assign(tab(), { getArkadeInfo })
+  const getOperatorInfo = vi.fn(async () => ({ unilateralExitDelay: 512n }))
+  const wallet = Object.assign(tab(), { getOperatorInfo })
   vi.spyOn(Date, 'now').mockReturnValue(1797196706000)
   vi.mocked(readPairedPoolSnapshots).mockResolvedValue([state.snapshot!, state.peer.snapshot!])
   const routes = vi.fn<(options: RequestInit) => Response>()
@@ -183,7 +183,7 @@ it.each(['peer', 'unrelated'])('requires the routing response to belong to the s
     return stage
   })
   await readTable(wallet)
-  expect(getArkadeInfo).toHaveBeenCalledExactlyOnceWith({ requireLive: true })
+  expect(getOperatorInfo).toHaveBeenCalledExactlyOnceWith({ requireLive: true })
   expect(arkade.Arkade.connect).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
     arkade: { getInfo: expect.any(Function) },
   }))
@@ -209,7 +209,7 @@ it.each(['peer', 'unrelated'])('requires the routing response to belong to the s
 it.each(['confirmed', 'declined'])('overlaps a Direct proof with submission and only reveals after indexed admission (%s)', async mode => {
   const descriptor = { ...first.descriptor, minHouseEdgeBps: 100,
     beacon: { ...first.descriptor.beacon, drand: 'evmnet', atomicLiquidity: 1, directAdmission: 1 } }
-  const wallet = Object.assign(tab(), { getArkadeInfo: async () => ({ unilateralExitDelay: 512n }) })
+  const wallet = Object.assign(tab(), { getOperatorInfo: async () => ({ unilateralExitDelay: 512n }) })
   const admitted = Promise.withResolvers<string>(), payout = Promise.withResolvers<object>()
   const drawRequest = vi.fn(() => Response.json({ round: drawRound, signature }))
   vi.spyOn(Date, 'now').mockReturnValue(1797196706000)

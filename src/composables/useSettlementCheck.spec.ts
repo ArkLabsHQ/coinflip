@@ -2,11 +2,13 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { effectScope, nextTick, shallowRef } from 'vue'
 import type { BeaconReceiptEvidence, FlipReceipt } from 'arkade-coinflip/beacon-vault'
 import type { TableStatus } from '@/services/beaconMarket'
-import type { SettledReceiptLookup } from '@/services/beaconReceiptLookup'
+import type { Wallet } from '@arkade-os/sdk'
+import { lookupBeaconReceipt, type SettledReceiptLookup } from '@/services/beaconReceiptLookup'
 import { requestSettlementCheck } from '@/services/poolCheck'
 import { useSettlementCheck } from './useSettlementCheck'
 
 vi.mock('@/services/poolCheck', () => ({ requestSettlementCheck: vi.fn() }))
+vi.mock('@/services/beaconReceiptLookup', () => ({ lookupBeaconReceipt: vi.fn() }))
 
 const receipt = { orderTxid: 'a'.repeat(64), txid: 'b'.repeat(64) } as FlipReceipt
 const evidence = { orderTxid: receipt.orderTxid, settlementTxid: receipt.txid } as BeaconReceiptEvidence
@@ -18,7 +20,35 @@ const start = () => {
   const check = scope.run(() => useSettlementCheck(shallowRef(null), status))!
   return { scope, status, ...check }
 }
-afterEach(() => vi.resetAllMocks())
+afterEach(() => { vi.useRealTimers(); vi.resetAllMocks() })
+
+describe('Wallet settlement replay', () => {
+  it.each(['recover', 'offline', 'switch', 'mismatch'])('limits the read retry to the selected wallet and receipt (%s)', async mode => {
+    vi.useFakeTimers()
+    const scope = effectScope()
+    const wallet = shallowRef({} as Wallet)
+    const lookup = vi.mocked(lookupBeaconReceipt)
+    if (mode === 'mismatch') lookup.mockResolvedValueOnce({ status: 'refunded' })
+    else lookup.mockRejectedValueOnce(new Error('indexer request failed'))
+    if (mode === 'recover') lookup.mockResolvedValueOnce({ status: 'settled', receipt, evidence })
+    else lookup.mockRejectedValue(new Error('indexer request failed'))
+    const { verifyProof, proofResult } = scope.run(() => useSettlementCheck(wallet, shallowRef()))!
+    await verifyProof(receipt)
+    await vi.advanceTimersByTimeAsync(9_999)
+    expect(lookup).toHaveBeenCalledOnce()
+    if (mode === 'switch') wallet.value = {} as Wallet
+    await vi.advanceTimersByTimeAsync(30_000)
+    expect(lookup).toHaveBeenCalledTimes(mode === 'switch' || mode === 'mismatch' ? 1 : 2)
+    if (mode === 'switch') expect(proofResult.value).toBeUndefined()
+    if (mode === 'mismatch') expect(proofResult.value?.label).toContain('does not match')
+    if (mode === 'offline') expect(proofResult.value?.label).toContain('unavailable')
+    if (mode === 'recover') {
+      expect(lookup).toHaveBeenLastCalledWith(receipt.orderTxid, wallet.value)
+      expect(proofResult.value?.evidence).toBe(evidence)
+    }
+    scope.stop()
+  })
+})
 
 describe('Guest settlement replay', () => {
   it('continues the requested check when the receipt arrives before the pool', async () => {

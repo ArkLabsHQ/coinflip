@@ -278,15 +278,18 @@ export function poolGamePositionFromSource(contract: Contract, descriptor: PoolG
   return position
 }
 
+function unspentControls(coins: Awaited<ReturnType<typeof getAllNormalizedVtxos>>, script: string, assetId: string) {
+  return coins.filter(coin => coin.script === script && !isVtxoSpent(coin) && coin.assets?.length === 1 &&
+    coin.assets[0].assetId === assetId && coin.assets[0].amount === 1n)
+}
+
 /** `includeExpired` admits expired or swept heads for batch renewal and display; offchain operations must not spend them. */
 export async function readPoolGamePosition(contract: Contract, descriptor: PoolGameDescriptor, indexer: Indexer,
   options: { includeExpired?: boolean } = {}): Promise<PoolGamePosition | undefined> {
   assertContract(contract, descriptor)
   const script = hex.encode(contract.pkScript)
   const controlOutputs = async (spendableOnly: boolean) =>
-    (await getAllNormalizedVtxos(indexer, [script], { spendableOnly })).filter(coin =>
-      coin.script === script && !isVtxoSpent(coin) && coin.assets?.length === 1 &&
-      coin.assets[0].assetId === descriptor.controlAssetId && coin.assets[0].amount === 1n)
+    unspentControls(await getAllNormalizedVtxos(indexer, [script], { spendableOnly }), script, descriptor.controlAssetId)
   const live = await controlOutputs(true)
   const coins = live.length ? live : await controlOutputs(false)
   if (coins.length > 1) throw new Error('Multiple unspent pool control outputs')
@@ -306,6 +309,30 @@ export async function readPoolGamePosition(contract: Contract, descriptor: PoolG
 export async function readPoolSnapshot(contract: Contract, descriptor: PoolGameDescriptor, indexer: Indexer): Promise<PoolGameSnapshot | undefined> {
   const position = await readPoolGamePosition(contract, descriptor, indexer, { includeExpired: true })
   return position && poolGameSnapshot(position)
+}
+
+/** One script query and one source batch for the display. Signing always re-reads the selected vault. */
+export async function readPairedPoolSnapshots(client: arkade.Arkade, descriptor: PoolGameDescriptor, indexer: Indexer) {
+  const pair = pairedDescriptors(descriptor)
+  const contracts = pair.map(lane => createPoolGameVault(client, lane))
+  const scripts = contracts.map(contract => hex.encode(contract.pkScript))
+  const live = await getAllNormalizedVtxos(indexer, scripts, { spendableOnly: true }).catch(() => undefined)
+  const read = createPoolTransactionReader(indexer)
+  async function snapshot(i: 0 | 1) {
+    const lane = pair[i], contract = contracts[i]
+    const coins = live && unspentControls(live, scripts[i], lane.controlAssetId)
+    // Missing or expired outputs need the individual history lookup. A refused
+    // aggregate request must not suppress a healthy sibling.
+    const separate = () => readPoolSnapshot(contract, lane, indexer).catch(() => undefined)
+    if (!coins?.length) return separate()
+    const coin = coins[0]
+    if (coins.length !== 1 || coin.isUnrolled || coin.expiresAtHeight !== undefined) return
+    const tx = await read(coin.txid).catch(() => undefined)
+    if (!tx) return separate()
+    if (tx.getOutput(coin.vout).amount !== BigInt(coin.value)) return
+    return poolGameSnapshot(poolGamePositionFromSource(contract, lane, coin, tx, coin))
+  }
+  return Promise.all([snapshot(0).catch(() => undefined), snapshot(1).catch(() => undefined)])
 }
 
 function memberInput(contract: Contract, member: NormalizedExtendedVirtualCoin): { input: ArkTxInput; script: Uint8Array } {

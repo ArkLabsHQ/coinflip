@@ -9,7 +9,7 @@ import { stageDirectWager } from 'arkade-coinflip/dist/direct-wager.js'
 import { recoverLiquidityOutcome, stageLiquidityOrder } from 'arkade-coinflip/dist/liquidity-input.js'
 import { matchesPoolActivity, readPoolActivity, readPoolLotCosts, readRetiredPoolActivity } from 'arkade-coinflip/dist/pool-activity.js'
 import {
-  bootstrapPool, createPoolGameVault, poolGameSnapshot, readPoolGamePosition, type PoolBootstrapJournal,
+  bootstrapPool, createPoolGameVault, poolGameSnapshot, readPairedPoolSnapshots, readPoolGamePosition, type PoolBootstrapJournal,
 } from 'arkade-coinflip/dist/pool-game-vault.js'
 import { pairedDescriptors, POOL_RESERVE_SATS } from 'arkade-coinflip/dist/pool-protocol.js'
 import { quoteVaultDeposit, quoteVaultWithdrawal } from 'arkade-coinflip/dist/token-vault/index.js'
@@ -58,6 +58,13 @@ it('settles concurrent Direct games and deposits, redeems and closes one shared 
     const initialSupply = opened0.state.supply
     expect(opened0.state).toMatchObject({ navSats: 50_000n, phase: 'idle' })
     expect(opened2.state).toMatchObject({ navSats: 50_001n, phase: 'idle', supply: initialSupply })
+    const display = {
+      getVtxos: jest.fn(indexer.getVtxos.bind(indexer)),
+      getVirtualTxs: jest.fn(indexer.getVirtualTxs.bind(indexer)),
+    }
+    expect(await readPairedPoolSnapshots(keeper, primary, display)).toEqual([poolGameSnapshot(opened0), poolGameSnapshot(opened2)])
+    expect(display.getVtxos).toHaveBeenCalledTimes(1)
+    expect(display.getVirtualTxs).toHaveBeenCalledTimes(1)
     await expect(stageBeaconOrder(player, playerClient, primary, 1_000, 'heads', async () => {}))
       .rejects.toThrow('Paired vaults require Direct wagers')
 
@@ -75,6 +82,9 @@ it('settles concurrent Direct games and deposits, redeems and closes one shared 
       waitForVaultHead(read2, { txid: second.arkTxid, vout: 0 }),
     ])
     expect([funded0.state.phase, funded2.state.phase]).toEqual(['funded', 'funded'])
+    expect(await readPairedPoolSnapshots(keeper, primary, display)).toEqual([poolGameSnapshot(funded0), poolGameSnapshot(funded2)])
+    expect(display.getVtxos).toHaveBeenCalledTimes(2)
+    expect(display.getVirtualTxs).toHaveBeenCalledTimes(2)
     expect([funded0.state.supply, funded2.state.supply]).toEqual([initialSupply, initialSupply])
     const pending = await readPoolActivity(keeper, primary, poolGameSnapshot(funded0), { requireCurrent: true })
     expect(pending).toMatchObject({

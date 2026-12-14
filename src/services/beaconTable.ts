@@ -12,7 +12,7 @@ import {
   type BeaconAdmission, type BeaconReceiptProgress, type BeaconReceiptEvidence, type BeaconSettlementAttempt, type FlipReceipt, type Side,
 } from 'arkade-coinflip/beacon-vault'
 import {
-  createPoolGameVault, pairedDescriptors, poolInputPolicy, readPoolSnapshot, submitPoolWalletStage, verifyPoolBootstrap,
+  createPoolGameVault, pairedDescriptors, poolInputPolicy, readPairedPoolSnapshots, readPoolSnapshot, submitPoolWalletStage, verifyPoolBootstrap,
   type PoolBootstrapStage, type PoolGameDescriptor,
 } from 'arkade-coinflip/dist/pool-game-vault.js'
 import {
@@ -176,14 +176,12 @@ async function readWalletTable(wallet: Wallet, key: string, current: () => boole
     const prior = table.get(wallet)
     const knownPolicy = prior && JSON.stringify(prior) === JSON.stringify(descriptor)
     const paired = pairedPeer(state)?.descriptor
-    const [indexed, coins, , directFunding, indexedPeer] = await Promise.all([
-      Promise.resolve(readPoolSnapshot(contract, descriptor, wallet.indexerProvider)).catch(error => {
-        if (descriptor.beacon.pairedDirect !== 1) throw error
-      }),
+    const [[indexed, indexedPeer], coins, , directFunding] = await Promise.all([
+      paired ? readPairedPoolSnapshots(client, descriptor, wallet.indexerProvider)
+        : Promise.all([readPoolSnapshot(contract, descriptor, wallet.indexerProvider), undefined]),
       vaultLiquidityCoins(wallet, client, descriptor),
       knownPolicy ? undefined : verifyPoolBootstrap(contract, descriptor, wallet.indexerProvider),
       descriptor.beacon.directAdmission === 1 ? Promise.all([wallet.identity.xOnlyPublicKey(), wallet.getArkadeInfo()]) : undefined,
-      paired && Promise.resolve(readPoolSnapshot(createPoolGameVault(client, paired), paired, wallet.indexerProvider)).catch(() => undefined),
     ])
     snapshot = indexed ?? null
     for (const [lots, ready] of [[coins.shareCoins, true], [coins.agingShareCoins, false]] as const) {

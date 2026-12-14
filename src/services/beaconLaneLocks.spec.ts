@@ -6,7 +6,7 @@ import policy from './mutinynet.json'
 import { readWagerHistory } from './wagerHistory'
 import { projectTable } from './beaconMarket'
 import { tableWagerEquity } from './arcadeOdds'
-import { readPoolSnapshot } from 'arkade-coinflip/dist/pool-game-vault.js'
+import { readPairedPoolSnapshots } from 'arkade-coinflip/dist/pool-game-vault.js'
 
 const api = vi.hoisted(() => ({
   lane: 'primary', stageBeaconOrder: vi.fn(), recoverBeaconReceipt: vi.fn(), verifyFlipReceipt: vi.fn(),
@@ -27,7 +27,7 @@ vi.mock('arkade-coinflip/beacon-vault', async original => ({
   createBeaconReceiptReader: (client: unknown) => (...args: unknown[]) => api.recoverBeaconReceipt(client, ...args),
 }))
 vi.mock('arkade-coinflip/dist/pool-game-vault.js', async original => ({
-  ...await original<object>(), ...api, createPoolGameVault: vi.fn(), verifyPoolBootstrap: vi.fn(), readPoolSnapshot: vi.fn(),
+  ...await original<object>(), ...api, createPoolGameVault: vi.fn(), verifyPoolBootstrap: vi.fn(), readPoolSnapshot: vi.fn(), readPairedPoolSnapshots: vi.fn(),
   poolInputPolicy: () => ({ minTTL: 6000 }),
 }))
 vi.mock('./beaconLiquidity', () => ({
@@ -163,8 +163,7 @@ it.each(['peer', 'unrelated'])('requires the routing response to belong to the s
   const state = pairedState()
   const wallet = Object.assign(tab(), { getArkadeInfo: async () => ({ unilateralExitDelay: 512n }) })
   vi.spyOn(Date, 'now').mockReturnValue(1797196706000)
-  vi.mocked(readPoolSnapshot).mockImplementation(async (_contract, descriptor) =>
-    descriptor.controlAssetId === state.descriptor.controlAssetId ? state.snapshot : state.peer.snapshot)
+  vi.mocked(readPairedPoolSnapshots).mockResolvedValue([state.snapshot!, state.peer.snapshot!])
   const routes = vi.fn<(options: RequestInit) => Response>()
     .mockImplementation(() => Response.json({
       controlAssetId: mode === 'peer' ? state.peer.descriptor.controlAssetId : 'dc'.repeat(34),

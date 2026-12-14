@@ -1,14 +1,12 @@
 import { onScopeDispose, ref, shallowRef, watch, type Ref } from 'vue'
 import { arkade, type Wallet } from '@arkade-os/sdk'
 import { quoteVaultPosition } from '@arkade-os/spellbook/token-vault'
-import { pairedDescriptors } from 'arkade-coinflip/dist/pool-protocol.js'
-import { poolLink } from '@/services/arcadeLane'
+import { poolDisplayName, poolLink } from '@/services/arcadeLane'
 import { discoverWalletPools, readWalletPool } from '@/services/walletPools'
 import { requestPositionCosts, type PoolEvidence, type PositionCosts } from '@/services/poolCheck'
 import type { TableStatus } from '@/services/beaconMarket'
 import { totalShareLotSats } from '@/utils/shareLotSats'
 import { withTimeout } from '@/utils/withTimeout'
-import policy from '@/services/mutinynet.json'
 
 export interface WalletPoolPosition {
   id: string
@@ -25,15 +23,8 @@ export interface WalletPoolPosition {
 
 type WalletPositionsStatus = 'idle' | 'loading' | 'ready' | 'error'
 const POSITION_READ_TIMEOUT_MS = 8_000
-function formatPoolName(id: string) {
-  if (id === 'primary') return 'Main'
-  if (id === 'paired') return 'Direct'
-  if (id === 'direct' && policy.defaultPool === 'paired') return 'Direct archive'
-  return id[0].toUpperCase() + id.slice(1)
-}
-
 function rowFor(id: string): WalletPoolPosition {
-  return { id, name: formatPoolName(id), href: poolLink(id, '/pool'), state: 'unavailable' }
+  return { id, name: poolDisplayName(id), href: poolLink(id, '/pool'), state: 'unavailable' }
 }
 
 function operatorEndpoint(value: unknown) {
@@ -75,12 +66,10 @@ async function loadPoolPosition(wallet: Wallet, id: string, modules: () => Retur
     let evidence: PoolEvidence | undefined
     if (lots.length) {
       signal.throwIfAborted()
-      const readSnapshot = (lane: typeof descriptor, laneContract = vault.createPoolGameVault(client, lane)) =>
-        vault.readPoolSnapshot(laneContract, lane, wallet.indexerProvider).catch(() => undefined)
       const paired = descriptor.beacon.pairedDirect === 1
-      const [snapshot, peerSnapshot] = await Promise.all([
-        readSnapshot(descriptor, contract), paired && readSnapshot(pairedDescriptors(descriptor)[1]),
-      ])
+      const [snapshot, peerSnapshot] = paired
+        ? await vault.readPairedPoolSnapshots(client, descriptor, wallet.indexerProvider)
+        : [await vault.readPoolSnapshot(contract, descriptor, wallet.indexerProvider).catch(() => undefined)]
       if (snapshot && (!paired || peerSnapshot && snapshot.supply === peerSnapshot.supply)) {
         evidence = { descriptor, snapshot, ...(peerSnapshot && { peerSnapshot }) }
       }

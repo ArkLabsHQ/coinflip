@@ -8,6 +8,7 @@ const mocks = vi.hoisted(() => ({
   createPoolGameVault: vi.fn(),
   verifyPoolBootstrap: vi.fn(),
   readPoolSnapshot: vi.fn(),
+  readPairedPoolSnapshots: vi.fn(),
   vaultLiquidityCoins: vi.fn(),
   requestPositionCosts: vi.fn<typeof import('@/services/poolCheck').requestPositionCosts>(),
 }))
@@ -16,6 +17,7 @@ vi.mock('arkade-coinflip/dist/pool-game-vault.js', () => ({
   createPoolGameVault: mocks.createPoolGameVault,
   verifyPoolBootstrap: mocks.verifyPoolBootstrap,
   readPoolSnapshot: mocks.readPoolSnapshot,
+  readPairedPoolSnapshots: mocks.readPairedPoolSnapshots,
 }))
 vi.mock('@/services/beaconLiquidity', () => ({ vaultLiquidityCoins: mocks.vaultLiquidityCoins }))
 vi.mock('@/services/poolCheck', () => ({ requestPositionCosts: mocks.requestPositionCosts }))
@@ -93,8 +95,7 @@ describe('Wallet pool positions', () => {
     fetchPool.mockImplementation(async url => url === '/api/lanes'
       ? Response.json({ lanes: ['primary'] }) : Response.json({ descriptor }))
     mocks.vaultLiquidityCoins.mockResolvedValue({ shareCoins: [coin(50n)], agingShareCoins: [] })
-    mocks.readPoolSnapshot.mockImplementation(async (_contract, pool) =>
-      pool.controlAssetId === descriptor.controlAssetId ? snapshot : peerSnapshot)
+    mocks.readPairedPoolSnapshots.mockResolvedValue([snapshot, peerSnapshot])
     const view = mount()
     await vi.waitFor(() => expect(view.status.value).toBe('ready'))
     expect(view.positions.value).toHaveLength(1)

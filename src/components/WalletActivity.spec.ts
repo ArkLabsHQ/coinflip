@@ -1,12 +1,17 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createApp, h, nextTick, ref, shallowRef } from 'vue'
 import type { Activity, Wallet } from '@arkade-os/sdk'
+import type { WalletActivityDetails } from '@/services/walletActivity'
 import WalletActivity from './WalletActivity.vue'
 
-vi.mock('@/services/walletActivity', () => ({ activityPages: () => async () => new Map() }))
+const readActivity = vi.hoisted(() => vi.fn<() => Promise<Map<string, WalletActivityDetails>>>())
+vi.mock('@/services/walletActivity', () => ({ activityPages: () => readActivity }))
 
 let dispose: (() => void) | undefined
-beforeEach(() => vi.useFakeTimers())
+beforeEach(() => {
+  vi.useFakeTimers()
+  readActivity.mockReset().mockResolvedValue(new Map())
+})
 afterEach(() => {
   dispose?.()
   dispose = undefined
@@ -37,6 +42,19 @@ async function setStatus(view: ReturnType<typeof mountActivity>, status: string)
   view.status.value = status
   await nextTick()
 }
+
+it('distinguishes Direct from the standalone archive in wallet history', async () => {
+  const view = mountActivity('ready')
+  const poolIds = ['paired', 'direct', 'primary', 'north']
+  readActivity.mockResolvedValue(new Map(poolIds.map(poolId => [poolId, {
+    poolId, kind: 'wager', label: 'Coinflip wager',
+  }])))
+  view.history.value = poolIds.map(id => ({ id, amount: -500, txs: [], createdAt: 0, settled: true }))
+  await vi.waitFor(() => {
+    const names = [...view.host.querySelectorAll('.meta span')].map(row => row.textContent?.split(' · ')[0])
+    expect(names).toEqual(['Direct', 'Direct archive', 'Main', 'North'])
+  })
+})
 
 describe('Wallet Activity history retry', () => {
   it('retries once through the loading and error cycle and resets after a successful read', async () => {

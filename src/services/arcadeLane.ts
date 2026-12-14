@@ -26,6 +26,13 @@ export function poolLink(id: string, page: string, game?: unknown) {
   return typeof game === 'string' ? base + '?game=' + encodeURIComponent(game) : base
 }
 
+export function poolDisplayName(id: string) {
+  if (id === 'primary') return 'Main'
+  if (id === 'paired') return 'Direct'
+  if (id === 'direct' && policy.defaultPool === 'paired') return 'Direct archive'
+  return id[0].toUpperCase() + id.slice(1)
+}
+
 // A full navigation selects a different vault. Never retarget an open transaction.
 const path = globalThis.location?.pathname ?? '/'
 export const poolId = poolFromPath(path)

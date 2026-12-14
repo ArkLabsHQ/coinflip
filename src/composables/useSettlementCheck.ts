@@ -28,6 +28,7 @@ export function useSettlementCheck(wallet: Ref<Wallet | null>, status: Ref<Table
     cancel = undefined
   }
   onScopeDispose(resetProof)
+  watch(wallet, resetProof)
   watch(() => wallet.value ? null : JSON.stringify(status.value?.receiptVault), (next, previous) => {
     // The receipt link can load before the table. Continue only the check
     // the visitor requested. Never switch an active replay to another vault.
@@ -47,7 +48,7 @@ export function useSettlementCheck(wallet: Ref<Wallet | null>, status: Ref<Table
 
   async function verifyProof(receipt: FlipReceipt) {
     resetProof()
-    const active = { receipt, label: 'Checking the indexed settlement…', checking: true }
+    let active = { receipt, label: 'Checking the indexed settlement…', checking: true }
     proofResult.value = active
     const finish = (label: string, evidence?: BeaconReceiptEvidence) => {
       if (proofResult.value === active) proofResult.value = { receipt, label, evidence }
@@ -69,12 +70,26 @@ export function useSettlementCheck(wallet: Ref<Wallet | null>, status: Ref<Table
       })
       return
     }
-    try {
-      const found = await lookupBeaconReceipt(receipt.orderTxid, connected)
-      if (found.status === 'pending') finish(unavailable)
-      else if (found.status === 'settled' && sameFlipReceipt(found.receipt, receipt)) finish(verified, found.evidence)
-      else finish(mismatch)
-    } catch { finish(unavailable) }
+    // Both wallets can hit the indexer's rate limit together. Retry the
+    // read once after the cooldown. Never resubmit or change the ticket.
+    const replay = async (retry: boolean) => {
+      if (proofResult.value !== active || wallet.value !== connected) return
+      try {
+        const found = await lookupBeaconReceipt(receipt.orderTxid, connected)
+        if (found.status === 'pending') finish(unavailable)
+        else if (found.status === 'settled' && sameFlipReceipt(found.receipt, receipt)) finish(verified, found.evidence)
+        else finish(mismatch)
+      } catch (error) {
+        if (proofResult.value !== active || wallet.value !== connected) return
+        if (!retry || !(error instanceof Error) ||
+            !/indexer request failed|network request failed|failed to fetch|\b429\b/i.test(error.message)) return finish(unavailable)
+        active = { ...active, label: 'Arkade is busy. Retrying this receipt in 10 seconds…' }
+        proofResult.value = active
+        const timer = setTimeout(() => { void replay(false) }, 10_000)
+        cancel = () => clearTimeout(timer)
+      }
+    }
+    await replay(true)
   }
   return { proofResult, resetProof, showSettlement, verifyProof }
 }

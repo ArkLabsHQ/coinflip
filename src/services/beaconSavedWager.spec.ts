@@ -13,7 +13,10 @@ const api = vi.hoisted(() => ({
   executeBeaconStep: vi.fn(),
   refundExpiredBeaconOrder: vi.fn(),
 }))
-vi.mock('arkade-coinflip/beacon-vault', async original => ({ ...await original<object>(), ...api }))
+vi.mock('arkade-coinflip/beacon-vault', async original => ({
+  ...await original<object>(), ...api,
+  createBeaconReceiptReader: (client: unknown) => (...args: unknown[]) => api.recoverBeaconReceipt(client, ...args),
+}))
 vi.mock('arkade-coinflip/dist/pool-game-vault.js', async original => ({ ...await original<object>(), ...api }))
 
 const key = 'coinflip:beacon-order:v1:regtest:' + 'aa'.repeat(32)
@@ -194,7 +197,7 @@ describe('saved wager receipt deadlines', () => {
       const readStart = phase === 'after admission' ? 450 : 0
       await vi.advanceTimersByTimeAsync(readStart + 7_999)
       expect(expired).not.toHaveBeenCalled()
-      expect(progress).toHaveBeenLastCalledWith(phase === 'after admission' ? 'Waiting for settlement…' : 'Joining a batch…')
+      expect(progress).toHaveBeenLastCalledWith(phase === 'after admission' ? 'Waiting for settlement…' : 'Confirming ticket…')
       const report = api.recoverBeaconReceipt.mock.calls.at(-1)?.[3]
       expect(report).toBeTypeOf('function')
 
@@ -212,7 +215,7 @@ describe('saved wager receipt deadlines', () => {
       held.resolve('refunded')
       await vi.advanceTimersByTimeAsync(0)
       expect(progress).toHaveBeenCalledTimes(progressUpdates)
-      expect(retryProgress.mock.calls).toEqual([['Joining a batch…']])
+      expect(retryProgress.mock.calls).toEqual([['Confirming ticket…']])
       expect(retryOutcome).not.toHaveBeenCalled()
       expect(localStorage.getItem(key)).toBe(raw)
       expect(readWagerHistory(key)).toEqual([])

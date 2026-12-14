@@ -2,7 +2,8 @@ import Database from 'better-sqlite3'
 import express from 'express'
 import request from 'supertest'
 import { QUICKNET, timeOfRound } from '@arkade-os/spellbook/quicknet'
-import { arkade, type Wallet } from '@arkade-os/sdk'
+import { arkade, asset, networks, SingleKey, Transaction, type SubscriptionResponse, type Wallet } from '@arkade-os/sdk'
+import { base64 } from '@scure/base'
 import type { PoolGameDescriptor, PoolGameSnapshot } from 'arkade-coinflip'
 import { executeBeaconStep, recoverCheckedAdmission, recoverIndexedBeaconBatch, recoverBeaconReceipt, refundNextBeaconOrder, type FlipReceipt } from 'arkade-coinflip/dist/beacon-vault.js'
 import { registerBeaconRenewals } from 'arkade-coinflip/dist/beacon-executor.js'
@@ -1811,6 +1812,131 @@ describe('Beacon server lifecycle', () => {
       expect((await beacon.state(true)).status).toBe('ready')
       expect(executeBeaconStep).not.toHaveBeenCalled()
     } finally { beacon.stop(); jest.useRealTimers() }
+  })
+
+  it('publishes the four latest keeper timings without exposing transaction contents', async () => {
+    await pool.beginBootstrap(setup)
+    await pool.finishBootstrap(descriptor)
+    const operator = {
+      submitTx: jest.fn(async (arkTx: string, checkpoints: string[]) => ({
+        arkTxid: Transaction.fromPSBT(base64.decode(arkTx)).id, signedCheckpointTxs: checkpoints,
+      })),
+      finalizeTx: jest.fn(async () => {}),
+    }
+    const wallet = { arkProvider: operator, indexerProvider: {} } as unknown as Wallet
+    jest.mocked(arkade.Arkade.connect).mockImplementation(async options => ({ arkProvider: options.arkade } as arkade.Arkade))
+    jest.spyOn(console, 'error').mockImplementation(() => {})
+    beacon = new BeaconService(wallet, pool, adapter, receipts, maintain)
+    const route = express().use(createBeaconRoutes(beacon))
+    const ids: string[] = []
+    jest.mocked(executeBeaconStep).mockImplementation(async client => {
+      const tx = new Transaction({ version: 3 })
+      const script = Uint8Array.from(Buffer.from(descriptor.operatorPayoutPkScript, 'hex'))
+      tx.addInput({ txid: (ids.length + 1).toString(16).padStart(64, '0'), index: 0, witnessUtxo: { script, amount: 500n } })
+      tx.addOutput({ script, amount: 500n })
+      const psbt = base64.encode(tx.toPSBT())
+      await client.arkProvider.submitTx!(psbt, [psbt])
+      await client.arkProvider.finalizeTx!(tx.id, [psbt])
+      ids.unshift(tx.id)
+      return { action: 'admitted' }
+    })
+    for (let i = 0; i < 6; i++) expect(await beacon.tick()).toBe(true)
+    const { body } = await request(route).get('/api/beacon').expect(200)
+    expect(body.keeperTimings).toEqual(ids.slice(0, 4).map(txid => ({
+      txid, submitMs: expect.any(Number), betweenMs: expect.any(Number),
+      finalizeMs: expect.any(Number), totalMs: expect.any(Number),
+    })))
+  })
+
+  it('wakes on indexed orders and keeps polling if the stream fails', async () => {
+    const atomic = {
+      ...descriptor,
+      controlAssetId: asset.AssetId.create('11'.repeat(32), 0).toString(),
+      shareAssetId: asset.AssetId.create('22'.repeat(32), 1).toString(),
+      beacon: { ...descriptor.beacon, atomicLiquidity: 1 as const },
+    }
+    await pool.beginBootstrap(setup)
+    await pool.finishBootstrap(atomic)
+    const privateKey = new Uint8Array(32)
+    privateKey[31] = 3
+    const operatorKey = await SingleKey.fromPrivateKey(privateKey).xOnlyPublicKey()
+    jest.mocked(arkade.Arkade.connect).mockResolvedValue({
+      network: networks.regtest, operatorKey, operatorExitDelay: 1536n, serverExitDelay: 1536n,
+    } as arkade.Arkade)
+    const subscribeForScripts = jest.fn(async (_scripts: string[]) => 'orders').mockResolvedValueOnce('old-orders')
+    const unsubscribeForScripts = jest.fn(async () => {})
+    let send!: (event: SubscriptionResponse) => void
+    const getSubscription = jest.fn(async function* (_id: string, signal: AbortSignal) {
+      while (!signal.aborted) {
+        const next = deferred<SubscriptionResponse | undefined>()
+        const abort = () => next.resolve(undefined)
+        signal.addEventListener('abort', abort, { once: true })
+        send = next.resolve
+        const event = await next.pending
+        signal.removeEventListener('abort', abort)
+        if (event) yield event
+      }
+    })
+    const wallet = { indexerProvider: { subscribeForScripts, getSubscription, unsubscribeForScripts } } as unknown as Wallet
+    beacon = new BeaconService(wallet, pool, adapter, receipts, maintain)
+    const step = jest.mocked(executeBeaconStep).mockResolvedValue({ action: 'waiting' })
+    const held = deferred<void>()
+    const publish = (script?: string) => send({
+      scripts: script ? [script] : [], spentVtxos: [], sweptVtxos: [],
+      newVtxos: script ? [{ script } as SubscriptionResponse['newVtxos'][number]] : [],
+    })
+    jest.useFakeTimers()
+    try {
+      beacon.start()
+      await jest.advanceTimersByTimeAsync(0)
+      const [wager, liquidity] = subscribeForScripts.mock.calls[0][0]
+      expect(subscribeForScripts.mock.calls[0][0]).toHaveLength(2)
+      expect(wager).toMatch(/^5120[0-9a-f]{64}$/)
+      expect(liquidity).not.toBe(wager)
+      expect(step).toHaveBeenCalledTimes(1)
+      publish()
+      await jest.advanceTimersByTimeAsync(99)
+      expect(step).toHaveBeenCalledTimes(1)
+
+      step.mockImplementationOnce(async () => { await held.pending; return { action: 'waiting' } })
+      publish(wager)
+      await jest.advanceTimersByTimeAsync(100)
+      expect(step).toHaveBeenCalledTimes(2)
+      publish(liquidity)
+      await jest.advanceTimersByTimeAsync(10)
+      publish(wager)
+      await jest.advanceTimersByTimeAsync(10)
+      expect(step).toHaveBeenCalledTimes(2)
+      held.resolve()
+      await jest.advanceTimersByTimeAsync(100)
+      expect(step).toHaveBeenCalledTimes(3)
+
+      const replacement = { ...atomic, controlAssetId: asset.AssetId.create('aa'.repeat(32), 0).toString(), bootstrapTxid: 'cc'.repeat(32) }
+      db.prepare('UPDATE arcade_bootstrap SET descriptor_json=? WHERE id=1').run(JSON.stringify(replacement))
+      await jest.advanceTimersByTimeAsync(1000)
+      expect(getSubscription.mock.calls[0][1].aborted).toBe(true)
+      expect(unsubscribeForScripts).toHaveBeenCalledWith('old-orders')
+      expect(subscribeForScripts.mock.calls[1][0]).toHaveLength(2)
+      expect(subscribeForScripts.mock.calls[1][0]).not.toContain(wager)
+
+      beacon.stop()
+      await jest.advanceTimersByTimeAsync(0)
+      expect(getSubscription.mock.calls[1][1].aborted).toBe(true)
+      expect(unsubscribeForScripts).toHaveBeenCalledWith('orders')
+      const calls = step.mock.calls.length
+      await jest.advanceTimersByTimeAsync(15_000)
+      expect(step).toHaveBeenCalledTimes(calls)
+
+      subscribeForScripts.mockRejectedValueOnce(new Error('Indexer subscription unavailable'))
+      beacon.start()
+      await jest.advanceTimersByTimeAsync(1000)
+      expect(subscribeForScripts).toHaveBeenCalledTimes(3)
+      expect(getSubscription).toHaveBeenCalledTimes(2)
+      expect(step).toHaveBeenCalledTimes(calls + 2)
+      await jest.advanceTimersByTimeAsync(10_000)
+      expect(subscribeForScripts).toHaveBeenCalledTimes(4)
+      expect(getSubscription).toHaveBeenCalledTimes(3)
+    } finally { held.resolve(); beacon.stop(); jest.useRealTimers() }
   })
 
   it('pauses only the stalled lane and renews watches while its original operation is unresolved', async () => {

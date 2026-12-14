@@ -159,7 +159,7 @@ The beacon depends on drand’s threshold assumptions and the unpredictability o
 | Bootstrap | Founder coins, then newly issued control and share outputs | Vault with one control unit, founder with all initial shares | Founder wallet signs both transactions |
 | Queue | One to eight fresh plain wallet coins | Exact stake at order output 0, optional change to the same wallet | Wallet signs a ticket with a fixed return script and deadline |
 | Admit | Idle control output at 0, then one to six orders | Same control script at 0 holding previous balance plus every stake | Anyone, before the chosen round and each order deadline |
-| Settle | One funded vault | Same idle vault at 0, then one output per winning ticket in slot order | Anyone with the committed Quicknet proof |
+| Settle | One funded vault | Same idle vault at 0, then one output per winning ticket in slot order | Anyone with the proof for the committed drand chain and round |
 | Refund | One unfilled order after its deadline | Entire stake at the recorded payout script | Anyone |
 | Subscribe or redeem | Idle head and an authenticated member stage | New control head with the updated balance and a member carrier with the exact asset change | Wallet signs the transaction and its bounds |
 | Renew | Registration proof for the expiring output | Same script, value, assets and state in a new batch | Executor or another keeper, within the renewal window |
@@ -167,6 +167,14 @@ The beacon depends on drand’s threshold assumptions and the unpredictability o
 Offchain transactions also carry a zero-value extension and anchor. The last LP can retire the vault, burning the control unit and all remaining shares. They receive the remaining NAV, and the original 330-sat carrier goes to its pinned destination. See [LP accounting](TOKEN_VAULT.md) for fee rounding, units, examples and the last burn.
 
 The constructor fixes the asset IDs, reserve destination, deposit and withdrawal fees, recovery margin, edge and maximum aggregate exposure. The default application sets a 100-basis-point edge and 2,000-basis-point exposure limit. Neither the casino nor an LP can switch a head to different rules. Changing terms means issuing a separate vault. Activation verification checks the original issuance, direct checkpoint spends and starting supply.
+
+### When the player sees a result
+
+Playing a game requires no Arkade round registration. The wallet funds a ticket offchain. The keeper watches the order and liquidity scripts and rechecks the index on notification, with a one-second idle poll as a fallback. It can admit one to six tickets and one compatible liquidity order together. A solo player can be the only ticket in that transaction. The same vault must settle before admitting the next group. Main and North have separate control outputs.
+
+Arkade can publish the spent inputs before the new vault output. During that gap, the player's browser can check the signed admission, every checkpoint, the indexed spent inputs, the vault control asset and the exact ticket slot. The browser derives the expected signing keys and leaves from the local contracts. Missing evidence leaves the ticket pending. Once it verifies the committed evmnet draw, the browser can show the result while the payout is still pending. Only a verified indexed settlement completes the ticket.
+
+The operator's transaction timestamps measure when processing started. To measure latency, time the wallet submit, first verifiable admission, draw reveal and complete receipt from the same click. Each lane's `GET /api/beacon` can include `keeperTimings` for the four most recent successful keeper submissions since startup. Match by transaction ID. `submitMs` and `finalizeMs` time the two operator requests, `betweenMs` covers the intervening checks and journal write, and `totalMs` covers all three. These durations exclude discovery, index propagation and the browser. The client never uses them to verify a wager.
 
 ## Reproducing a draw
 

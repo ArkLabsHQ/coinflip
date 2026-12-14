@@ -12,7 +12,10 @@ const api = vi.hoisted(() => ({
 vi.mock('./arcadeLane', async original => ({
   ...await original<object>(), get poolId() { return api.lane },
 }))
-vi.mock('arkade-coinflip/beacon-vault', async original => ({ ...await original<object>(), ...api }))
+vi.mock('arkade-coinflip/beacon-vault', async original => ({
+  ...await original<object>(), ...api,
+  createBeaconReceiptReader: (client: unknown) => (...args: unknown[]) => api.recoverBeaconReceipt(client, ...args),
+}))
 vi.mock('arkade-coinflip/dist/pool-game-vault.js', async original => ({
   ...await original<object>(), ...api, createPoolGameVault: vi.fn(), verifyPoolBootstrap: vi.fn(), readPoolSnapshot: vi.fn(),
 }))
@@ -109,7 +112,7 @@ const drawRound = 23225211
 const signature = '02b338055e58aa37fb4e36798dde01c2d662e711f9461b64c6d83384b377ad1d1ef32a8d559294e0983b0d9a0a7f912aa3d5c970d41310c7010f14a1ba4639e4'
 const ticketHex = '4d3f020effb61cf7f8eedbdddb9c04df5bece03e19974c30d6624e771b3435f9f401000000c70b1f6b007805d34ddd326157958eec3fc817b601'
 
-it.each(['verified', 'wrong round', 'different stake'])('previews only the indexed ticket with a valid evmnet proof (%s)', async mode => {
+it.each(['verified', 'signed', 'settling', 'wrong round', 'different stake'])('previews only the indexed ticket with a valid evmnet proof (%s)', async mode => {
   const descriptor = { ...first.descriptor, minHouseEdgeBps: 100, beacon: { ...first.descriptor.beacon, drand: 'evmnet' } }
   const raw = JSON.stringify({ descriptor, stage: first.stage })
   localStorage.setItem(main, raw)
@@ -119,7 +122,7 @@ it.each(['verified', 'wrong round', 'different stake'])('previews only the index
   vi.stubGlobal('fetch', async () => Response.json({ round: mode === 'wrong round' ? drawRound + 1 : drawRound, signature }))
   const report = vi.fn()
   api.recoverBeaconReceipt.mockImplementationOnce(async (_client, _descriptor, _order, notify) => {
-    notify({ phase: 'admitted', round: drawRound, admission, ticketHex })
+    notify({ phase: mode === 'signed' ? 'accepted' : mode === 'settling' ? 'verifying' : 'admitted', round: drawRound, admission, ticketHex })
   }).mockImplementationOnce(async () => {
     expect(localStorage.getItem(main)).toBe(raw)
     expect(readWagerHistory(main)).toEqual([])
@@ -127,7 +130,7 @@ it.each(['verified', 'wrong round', 'different stake'])('previews only the index
   })
   await resumeTable(tab(), report, orderTxid)
   const draws = report.mock.calls.flatMap(([, draw]) => draw ? [draw] : [])
-  expect(draws).toEqual(mode === 'verified'
+  expect(draws).toEqual(['verified', 'signed', 'settling'].includes(mode)
     ? [{ code: 0, roll: 0, orderTxid, round: drawRound, stakeSats: 500, payoutSats: 990 }] : [])
   expect(localStorage.getItem(main)).toBeNull()
 })
@@ -142,7 +145,7 @@ it('stays on an indexed spend while its payout is publishing and never attempts 
     notify({ phase: 'verifying', round: 34757129 })
   }).mockImplementationOnce(async () => ({ orderTxid }))
   expect(await resumeTable(tab(), report, orderTxid)).toEqual({ orderTxid })
-  expect(report.mock.calls).toEqual([['Joining a batch…'], ['Verifying payout…']])
+  expect(report.mock.calls).toEqual([['Confirming ticket…'], ['Verifying payout…']])
   expect(api.recoverBeaconReceipt).toHaveBeenCalledTimes(2)
   expect(api.submitPoolWalletStage).not.toHaveBeenCalled()
   expect(arkade.Arkade.connect).toHaveBeenCalledTimes(1)

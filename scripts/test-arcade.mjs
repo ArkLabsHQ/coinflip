@@ -230,7 +230,7 @@ async function practiceDuringLiveWager(page, place) {
   try {
     await place.click()
     await page.locator('.arcade-stage.is-waiting').waitFor({ timeout: 15_000 })
-    await page.locator('.casino-result').filter({ hasText: 'Joining a batch' }).waitFor()
+    await page.locator('.casino-result').filter({ hasText: 'Confirming ticket' }).waitFor()
     assert.equal(await page.locator('.casino-result strong + span').count(), 0)
     assert(await page.locator('.game-wager .casino-primary').isDisabled())
     if (process.env.ARCADE_CAPTURE) await page.screenshot({ path: process.env.ARCADE_CAPTURE + '-waiting.png' })
@@ -540,7 +540,7 @@ async function watchWagerAfterReload(page) {
   await page.route(indexReads, pauseReceipt)
   try {
     await wagerButton(page, action).click()
-    await page.locator('.casino-result').filter({ hasText: 'Joining a batch' }).waitFor({ timeout: 15_000 })
+    await page.locator('.casino-result').filter({ hasText: 'Confirming ticket' }).waitFor({ timeout: 15_000 })
     const journal = await savedWager(page)
     assert.equal(journal?.confirmed, true)
     orderTxid = journal.orderTxid

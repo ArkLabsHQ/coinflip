@@ -528,7 +528,9 @@ export async function submitPoolWalletStage(wallet: Wallet, stage: PoolBootstrap
   save: (next: PoolBootstrapStage) => Promise<void>, beforeSend?: () => void): Promise<PoolBootstrapStage> {
   let current = stage
   const built = bootstrapTransactions(current)
-  if (!await bootstrapAccepted(wallet, current)) {
+  const isIndexed = async (batchSuccessor = false) =>
+    !!await indexedPoolSpend(wallet.indexerProvider, built, { batchSuccessor })
+  if (!await isIndexed()) {
     if (!current.finalizeCheckpointTxs) {
       current = { ...current, submitted: true }
       await save(current)
@@ -552,11 +554,12 @@ export async function submitPoolWalletStage(wallet: Wallet, stage: PoolBootstrap
         throw new Error('Wallet staging finalization removed an approved owner signature')
       }
     }
-    if (!await bootstrapAccepted(wallet, current)) {
+    // One-shot submission may already have published the complete spend.
+    if (!await isIndexed(true)) {
       beforeSend?.()
       await wallet.arkProvider.finalizeTx(current.arkTxid, current.finalizeCheckpointTxs!)
+      await waitFor(async () => await isIndexed(true) ? true : undefined, 'pool wallet staging exact spend proof')
     }
-    await waitFor(async () => await bootstrapAccepted(wallet, current) ? true : undefined, 'pool wallet staging exact spend proof')
   }
   current = { ...current, confirmed: true }
   await save(current)

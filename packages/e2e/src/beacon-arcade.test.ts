@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import { ArkError, arkade, asset, isVtxoSpent, SingleKey, Transaction, UnknownPacket, type Wallet } from '@arkade-os/sdk'
+import { ArkError, arkade, asset, isVtxoSpent, SingleKey, Transaction, UnknownPacket, type VirtualCoin, type Wallet } from '@arkade-os/sdk'
 import { base64, hex } from '@scure/base'
 import Database from 'better-sqlite3'
 import { BEACON_SCHEMA, BeaconService, OperatorProofGate, SQLiteBeaconReceipts } from 'arkade-coinflip-server'
@@ -309,6 +309,7 @@ it('settles six arcade games, isolates a stalled batch and recovers its original
       }
     }
     const read = createBeaconReceiptReader(bettorA)
+    const getTxs = a.indexerProvider.getVirtualTxs.bind(a.indexerProvider)
     const txPages = jest.spyOn(a.indexerProvider, 'getVirtualTxs')
     const getCoins = a.indexerProvider.getVtxos.bind(a.indexerProvider)
     const coinPages = jest.spyOn(a.indexerProvider, 'getVtxos')
@@ -351,6 +352,59 @@ it('settles six arcade games, isolates a stalled batch and recovers its original
           for (const observer of observed) expect(observer).not.toHaveBeenCalled()
         }
         expect(await Promise.all(ids.map(id => read(descriptor, id)))).toEqual(settled.receipts)
+
+        const orderId = ids[0]
+        const orderCoin = orders.vtxos.find((coin: VirtualCoin) => coin.txid === orderId)
+        const checkpointId = orderCoin?.spentBy
+        expect(checkpointId).toMatch(/^[a-f0-9]{64}$/)
+        // The spend is visible before the successor VTXO. Even a complete
+        // signed admission is progress only. Never return a receipt here.
+        for (const mode of ['signed', 'missing signature', 'wrong input']) {
+          const pending = createBeaconReceiptReader(bettorA, undefined, { watch: true })
+          const report = jest.fn(), record = jest.fn()
+          coinPages.mockResolvedValueOnce({ vtxos: [orderCoin] }).mockResolvedValueOnce({ vtxos: [] })
+          if (mode === 'wrong input') coinPages.mockResolvedValueOnce({ vtxos: [orderCoin] })
+          if (mode === 'missing signature') txPages.mockImplementationOnce(async ids => {
+            const result = await getTxs(ids)
+            return { ...result, txs: result.txs.map(encoded => {
+              const tx = Transaction.fromPSBT(base64.decode(encoded))
+              if (tx.id !== accepted.txid) return encoded
+              return base64.encode(Transaction.fromRaw(tx.toBytes()).toPSBT())
+            }) }
+          })
+          expect(await pending(descriptor, orderId, report, record)).toBeUndefined()
+          expect(record).not.toHaveBeenCalled()
+          if (mode === 'signed') expect(report).toHaveBeenCalledWith(expect.objectContaining({
+            phase: 'accepted', admission: expect.objectContaining({ orderTxid: orderId, slot: 0, round: acceptedRound }),
+          }))
+          else expect(report).not.toHaveBeenCalled()
+        }
+
+        const watch = createBeaconReceiptReader(bettorA, undefined, { watch: true })
+        let settlementAvailable = false
+        txPages.mockClear().mockImplementation(async ids => {
+          const result = await getTxs(ids)
+          return settlementAvailable ? result : {
+            ...result, txs: result.txs.filter(encoded => Transaction.fromPSBT(base64.decode(encoded)).id !== settled.txid),
+          }
+        })
+        coinPages.mockClear()
+        coinPages.mockResolvedValueOnce({ vtxos: [orderCoin] }).mockResolvedValueOnce(admissions).mockResolvedValueOnce({ vtxos: [] })
+        const progress = jest.fn()
+        expect(await watch(descriptor, orderId, progress)).toBeUndefined()
+        expect(txPages.mock.calls[0][0]).toEqual(expect.arrayContaining([orderId, accepted.txid, checkpointId]))
+        expect(txPages.mock.calls.flatMap(([ids]) => ids).filter(id => id === checkpointId)).toHaveLength(1)
+        expect(progress).toHaveBeenLastCalledWith(expect.objectContaining({
+          phase: 'verifying', admission: expect.objectContaining({ orderTxid: orderId, slot: 0, round: acceptedRound }),
+        }))
+
+        txPages.mockClear()
+        coinPages.mockClear()
+        settlementAvailable = true
+        expect(await watch(descriptor, orderId)).toEqual(settled.receipts![0])
+        expect(txPages).toHaveBeenCalledTimes(1)
+        expect(txPages).toHaveBeenCalledWith([settled.txid])
+        expect(coinPages).toHaveBeenCalledTimes(3)
       }
     } finally {
       txPages.mockRestore()

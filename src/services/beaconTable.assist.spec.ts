@@ -18,7 +18,8 @@ vi.mock('@arkade-os/sdk', async importOriginal => {
 })
 vi.mock('arkade-coinflip/beacon-vault', async importOriginal => ({
   ...await importOriginal<typeof import('arkade-coinflip/beacon-vault')>(),
-  recoverBeaconReceipt: mocks.recover, refundExpiredBeaconOrder: mocks.refund,
+  createBeaconReceiptReader: (client: unknown) => (...args: unknown[]) => mocks.recover(client, ...args),
+  refundExpiredBeaconOrder: mocks.refund,
   executeBeaconStep: mocks.step, verifyFlipReceipt: mocks.verifyReceipt,
 }))
 vi.mock('arkade-coinflip/dist/pool-game-vault.js', async importOriginal => ({
@@ -85,6 +86,38 @@ describe('Browser wager recovery during stalled assistance', () => {
     await vi.advanceTimersByTimeAsync(0)
     expect(refundRunner.dispose).toHaveBeenCalledOnce()
     expect(mocks.step).not.toHaveBeenCalled()
+  })
+
+  it('lets an accepted evmnet spend finish indexing before racing the keeper or declaring a delay', async () => {
+    const evmnet = { ...descriptor, beacon: { ...descriptor.beacon, drand: 'evmnet' } }
+    const raw = JSON.stringify({ descriptor: evmnet, stage: {
+      arkTxid: orderTxid, confirmed: true, inputOutpoints: [{ txid: '11'.repeat(32), vout: 0 }],
+    } })
+    localStorage.setItem(key, raw)
+    const round = 23_239_831
+    vi.setSystemTime(new Date('2026-12-14T09:32:00Z'))
+    let phase = 'accepted'
+    mocks.recover.mockImplementation(async (_client, _descriptor, _order, report) => {
+      report({ phase, round, drand: 'evmnet' })
+    })
+    const action = resumeTable(wallet, vi.fn(), orderTxid)
+    // The operator's timestamp already exceeds the old draw-based cutoff.
+    await vi.advanceTimersByTimeAsync(7_500)
+    expect(mocks.step).not.toHaveBeenCalled()
+    phase = 'admitted'
+    await vi.advanceTimersByTimeAsync(6_000)
+    expect(mocks.step).not.toHaveBeenCalled()
+    expect(localStorage.getItem(key)).toBe(raw)
+    await vi.advanceTimersByTimeAsync(3_000)
+    expect(mocks.step).toHaveBeenCalledOnce()
+    phase = 'verifying'
+    await vi.advanceTimersByTimeAsync(4_000)
+    expect(localStorage.getItem(key)).toBe(raw)
+    const result = { ...receipt, drand: 'evmnet' }
+    mocks.recover.mockResolvedValue(result)
+    await vi.advanceTimersByTimeAsync(1_000)
+    await expect(action).resolves.toEqual(result)
+    expect(localStorage.getItem(key)).toBeNull()
   })
 
   it('shows a verified indexed payout while the vault submit is held', async () => {

@@ -1,15 +1,17 @@
 import { traceKeeperSubmit } from './submit-trace.js'
 import { operatorUrl } from '../wallet.js'
-import { KeeperFinalizer } from './finalizer.js'
+import { KeeperFinalizer, type KeeperTiming } from './finalizer.js'
 import { readIndexedReceipt, type BeaconReceiptState } from './receipt.js'
 import { arkade, type Wallet } from '@arkade-os/sdk'
+import { hex } from '@scure/base'
 import { beaconChainHash, verifyBeaconProofRecord, type BeaconProofRecord, type Drand } from './proof.js'
 import { assertRecentQuicknetCheck, type AdmissionRecovery } from 'arkade-coinflip/dist/quicknet-check.js'
 import { readPoolActivity, readRetiredPoolActivity } from 'arkade-coinflip/dist/pool-activity.js'
 import { isRecoveryOnlyVault, poolKeeperPriorityAt, poolRenewalSchedule, WATCH_REFRESH_MS, type PoolRenewalWatch, type PoolGameDescriptor, type PoolGameSnapshot } from 'arkade-coinflip'
 import { canReplayRejectedBatch } from 'arkade-coinflip/dist/pool-protocol.js'
 import type { OperatorProofGate } from './operator-proof.js'
-import { BeaconOrderRetries, executeBeaconStep, refundNextBeaconOrder, recoverCheckedAdmission, recoverIndexedBeaconBatch, recoverRetiredBeaconBatch, settlementDelayed, type BeaconSettlementAttempt, type FlipReceipt } from 'arkade-coinflip/dist/beacon-vault.js'
+import { BeaconOrderRetries, beaconOrderContract, executeBeaconStep, refundNextBeaconOrder, recoverCheckedAdmission, recoverIndexedBeaconBatch, recoverRetiredBeaconBatch, settlementDelayed, type BeaconSettlementAttempt, type FlipReceipt } from 'arkade-coinflip/dist/beacon-vault.js'
+import { liquidityOrderContract } from 'arkade-coinflip/dist/liquidity-input.js'
 import { observeKeeperSubmissions, type RefundQueue } from 'arkade-coinflip/dist/beacon-recovery.js'
 import { registerBeaconRenewals, type BeaconExecutorConfig } from 'arkade-coinflip/dist/beacon-executor.js'
 import { TABLE_RESPONSE_TIMEOUT_MS, INDEX_RESPONSE_TIMEOUT_MS, PoolReads } from '../pool/reads.js'
@@ -27,6 +29,7 @@ export interface BeaconPublicState {
   status: 'unconfigured' | 'ready' | 'busy' | 'delayed' | 'unavailable' | 'paused'
   admissionPause?: 'unsupported-proof' | 'recovery-only' | 'keeper-delayed'
   drawProof?: BeaconProofRecord
+  keeperTimings?: KeeperTiming[]
   renewalWatch?: PoolRenewalWatch
   settlementIssue?: BeaconSettlementAttempt['issue']
   settlementIssueAt?: number
@@ -42,6 +45,7 @@ export type { BeaconReceiptState } from './receipt.js'
 
 export class BeaconService {
   private readonly finalizer?: KeeperFinalizer
+  private keeperTimings: KeeperTiming[] = []
   private readonly clients: Partial<Record<'keeper' | RefundQueue | 'guest', Promise<arkade.Arkade>>> = {}
   // A lost getInfo reply still owns its slot. Reserve a retry independently for each worker.
   private readonly connecting = {
@@ -68,6 +72,8 @@ export class BeaconService {
   private readonly retries = new BeaconOrderRetries({ waitForRefundMs: 1000, onLateError: error => this.logError(error) })
   private readonly scanningRefunds = new Set<RefundQueue>()
   private supervisor?: AbortController
+  private wakeKeeper?: () => void
+  private orderWatch?: { id: string; lifetime: AbortController; retryAt?: number }
   private readonly startedAt = Date.now()
   private lastProgressAt = 0
   private drawAtMs?: number
@@ -114,7 +120,9 @@ export class BeaconService {
       getVtxos: opts => reads.run('coins', () => provider.getVtxos(opts)),
       getVirtualTxs: (ids, opts) => reads.run('transactions', () => provider.getVirtualTxs(ids, opts)),
     }
-    const operator = scope === 'guest' ? this.wallet.arkProvider : this.finalizer?.providerFor(scope) ?? this.wallet.arkProvider
+    const operator = scope === 'guest' ? this.wallet.arkProvider : this.finalizer?.providerFor(scope, scope === 'keeper' ? timing => {
+      if (!this.closed) this.keeperTimings = [timing, ...this.keeperTimings.filter(sample => sample.txid !== timing.txid)].slice(0, 4)
+    } : undefined) ?? this.wallet.arkProvider
     this.clients[scope] ??= this.connecting[scope].run(scope, () => arkade.Arkade.connect({
       arkade: scope === 'keeper' ? observeKeeperSubmissions(operator,
         (send, capture) => traceKeeperSubmit(operatorUrl, send, capture)) : operator,
@@ -270,6 +278,7 @@ export class BeaconService {
         const drawProof = snapshot.phase === 'funded' && snapshot.batch && snapshot.outpoint.vout === 0
           ? this.drawProof(snapshot.outpoint.txid, snapshot.batch.round, descriptor.beacon.drand) : undefined
         return { status, descriptor, snapshot, recent, drawProof, settlementIssue, admissionPause,
+          keeperTimings: this.keeperTimings.length ? this.keeperTimings : undefined,
           ...this.admissionEvidence(descriptor),
           rejectedSettlement: outcome ? attempt?.rejectedSettlement : undefined,
           ...(history && { rejectionHistory: history }),
@@ -281,6 +290,7 @@ export class BeaconService {
     }
     const admissionPause = await this.admissionPause(descriptor)
     return { status: 'unavailable', descriptor, snapshot: null, recent, admissionPause, ...this.admissionEvidence(descriptor),
+      keeperTimings: this.keeperTimings.length ? this.keeperTimings : undefined,
       error: 'The current vault state is unavailable' }
   }
 
@@ -463,11 +473,47 @@ export class BeaconService {
     return this.pendingTick = this.runTick()
   }
 
+  private watchOrders(descriptor?: PoolGameDescriptor) {
+    const indexer = this.wallet.indexerProvider
+    const wake = this.wakeKeeper
+    const id = descriptor?.bootstrapTxid
+    const current = this.orderWatch
+    if (current && current.id === id && (current.retryAt ?? Infinity) > Date.now()) return
+    current?.lifetime.abort()
+    this.orderWatch = undefined
+    if (!wake || !descriptor || !id || !indexer?.subscribeForScripts || !indexer.getSubscription) return
+
+    const watch: NonNullable<BeaconService['orderWatch']> = { id, lifetime: new AbortController() }
+    this.orderWatch = watch
+    const { signal } = watch.lifetime
+    void (async () => {
+      let subscriptionId: string | undefined
+      try {
+        const client = await this.connect()
+        if (signal.aborted) return
+        const scripts = [hex.encode(beaconOrderContract(client, descriptor).pkScript)]
+        if (descriptor.beacon.atomicLiquidity === 1) scripts.push(hex.encode(liquidityOrderContract(client, descriptor).pkScript))
+        subscriptionId = await indexer.subscribeForScripts(scripts, undefined, AbortSignal.any([signal, AbortSignal.timeout(INDEX_RESPONSE_TIMEOUT_MS)]))
+        if (signal.aborted) return
+        for await (const event of indexer.getSubscription(subscriptionId, signal)) {
+          // Notifications only advance a poll. A fresh index read validates every candidate.
+          if (!signal.aborted && event.newVtxos.some(coin => scripts.includes(coin.script))) wake()
+        }
+      } catch {
+        // Polls remain authoritative even when the stream or subscription endpoint is unavailable.
+      } finally {
+        watch.retryAt = Date.now() + 10_000
+        if (subscriptionId) void indexer.unsubscribeForScripts?.(subscriptionId).catch(() => {})
+      }
+    })()
+  }
+
   private async runTick(): Promise<boolean> {
     this.drawAtMs = undefined
     try {
       const descriptor = await this.descriptor()
       if (this.retries.spends.draining) return false
+      this.watchOrders(descriptor)
       // An empty lane completes healthy polls while the operator funds a vault.
       // Avoid showing a keeper outage on the first read after activation.
       if (!descriptor) {
@@ -691,7 +737,20 @@ export class BeaconService {
     const lifetime = new AbortController()
     this.supervisor = lifetime
     this.supervise(lifetime.signal)
+    let running = false
+    let wakeRequested = false
+    let nextPoll = 0
+    let backoffUntil = 0
+    const schedule = (delay: number) => {
+      if (lifetime.signal.aborted) return
+      clearTimeout(this.timer)
+      nextPoll = Date.now() + delay
+      this.timer = setTimeout(() => { void scan() }, delay)
+      this.timer.unref()
+    }
     const scan = async () => {
+      running = true
+      wakeRequested = false
       let delay = 1000
       const deferrals = this.retries.deferrals
       // A restart while a submit is unresolved resumes its observer, not a second spend.
@@ -701,18 +760,26 @@ export class BeaconService {
         else if (this.drawAtMs !== undefined) delay = Math.min(delay, Math.max(20, this.drawAtMs - Date.now()))
       } catch (error) {
         delay = this.retries.deferrals !== deferrals ? 250 : 3000
+        backoffUntil = Date.now() + delay
         this.logError(error)
       }
-      if (!lifetime.signal.aborted) {
-        this.timer = setTimeout(() => { void scan() }, delay)
-        this.timer.unref()
-      }
+      running = false
+      if (wakeRequested && Date.now() >= backoffUntil) delay = Math.min(delay, 100)
+      schedule(delay)
+    }
+    this.wakeKeeper = () => {
+      if (lifetime.signal.aborted) return
+      if (running) wakeRequested = true
+      else if (Date.now() >= backoffUntil && nextPoll > Date.now() + 100) schedule(100)
     }
     void scan()
   }
 
   private stopScheduling() {
     this.stopped = true
+    this.wakeKeeper = undefined
+    this.orderWatch?.lifetime.abort()
+    this.orderWatch = undefined
     this.supervisor?.abort()
     if (this.timer) clearTimeout(this.timer)
   }

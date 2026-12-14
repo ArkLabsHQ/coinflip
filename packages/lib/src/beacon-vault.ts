@@ -1,7 +1,8 @@
 import {
   arkade, asset, buildOffchainTx, Extension, getAllNormalizedVtxos, isVtxoSpent, Transaction, UnknownPacket,
-  type VirtualCoin, type Wallet,
+  scriptFromTapLeafScript, verifyTapscriptSignatures, type VirtualCoin, type Wallet,
 } from '@arkade-os/sdk'
+import { tapLeafHash } from '@scure/btc-signer/payment.js'
 import { base64, hex } from '@scure/base'
 import { QuicknetProofUnavailableError } from '@arkade-os/spellbook/quicknet'
 import { quicknetOrderTiming } from '@arkade-os/spellbook/quicknet-clock'
@@ -126,9 +127,10 @@ export async function stageBeaconOrder(wallet: Wallet, client: Client, descripto
   assertVaultFundingAllowed(descriptor, client.network?.name, wallet.network?.name)
   const code = betCode(side)
   const contract = createPoolGameVault(client, descriptor)
-  const [, position] = await Promise.all([
+  const [, position, coins] = await Promise.all([
     verifyPoolBootstrap(contract, descriptor, index(client)),
     readPoolGamePosition(contract, descriptor, index(client)),
+    wallet.getSpendableVtxos({ withRecoverable: false, requireSynced: true, genericallySpendableOnly: true }),
   ])
   if (position?.state.batch && settlementDelayed(position.state.batch.round, undefined, descriptor.beacon.drand)) {
     throw new Error('Settlement is delayed. New wagers are paused until the pool catches up.')
@@ -138,7 +140,6 @@ export async function stageBeaconOrder(wallet: Wallet, client: Client, descripto
       quoteBeaconBet(stake, code, descriptor.minHouseEdgeBps).payoutSats <= stake) throw new Error('Stake is outside the available vault limit')
   if (!Number.isInteger(validFor) || validFor < 3 || validFor > 120) throw new Error('Order lifetime is out of range')
   const expires = clock() + validFor, ttl = poolInputPolicy(client).minTTL
-  const coins = await wallet.getSpendableVtxos({ withRecoverable: false, requireSynced: true, genericallySpendableOnly: true })
   const funding = selectBeaconFunding(coins.filter(c => (!available || available(c)) && !c.assets?.length && !isVtxoSpent(c) && !c.isSwept && !c.isUnrolled &&
     c.expiresAt && c.expiresAt.getTime() > (expires + ttl + 60) * 1000 && c.expiresAtHeight === undefined), stake)
   if (!funding.length) throw new Error('Choose a stake your fresh wallet funds can cover with spendable change')
@@ -447,7 +448,7 @@ async function replaySettledBatch(client: Client, descriptor: PoolGameDescriptor
 
 export type BeaconAdmission = Pick<FlipReceipt, 'orderTxid' | 'round' | 'slot' | 'stakeSats' | 'code' | 'drand'>
 /** Admission identifies the funded order. Only a settled receipt proves an outcome. */
-export type BeaconReceiptProgress = { phase: 'admitted' | 'verifying'; round: number; drand?: BeaconDrand; admission?: BeaconAdmission; headTxid?: string; ticketHex?: string }
+export type BeaconReceiptProgress = { phase: 'accepted' | 'admitted' | 'verifying'; round: number; drand?: BeaconDrand; admission?: BeaconAdmission; headTxid?: string; ticketHex?: string }
 
 /** One proof read. Renewal changes the current head, never the original admission time. */
 export type BeaconReceiptEvidence = BeaconAdmission & ReturnType<typeof quicknetOrderTiming> & {
@@ -505,25 +506,84 @@ export async function readIndexedPendingTicket(client: Client, descriptor: PoolG
 }
 
 /** Share one reader across concurrent lookups. Each ticket still needs an independent indexed proof. */
-export function createBeaconReceiptReader(client: Client, payoutScripts?: ReadonlySet<string>) {
-  const readTx = transactionReader(client)
+export function createBeaconReceiptReader(client: Client, payoutScripts?: ReadonlySet<string>, { watch = false } = {}) {
+  const readIndexedTx = transactionReader(client)
   const load = orderOutputReader(client)
+  // A watch can poll the same order and admission repeatedly. Retain the indexed
+  // sources for that session and always read VTXO state from the index.
+  const sources = new Map<string, Transaction>()
+  const readTx: ReadTransaction = watch ? async id => {
+    const saved = sources.get(id)
+    if (saved) return saved
+    const tx = await readIndexedTx(id)
+    if (tx) {
+      if (sources.size >= 24) sources.delete(sources.keys().next().value!)
+      sources.set(id, tx)
+    }
+    return tx
+  } : readIndexedTx
   return async (vault: ReceiptVault, orderTxid: string, report?: (progress: BeaconReceiptProgress) => void, observe?: ObserveReceipt) => {
     if (!/^[0-9a-f]{64}$/.test(orderTxid)) throw new Error('Invalid order ID')
     try {
-      return await indexedReceipt(client, vault, orderTxid, load, readTx, payoutScripts, report, observe)
+      return await indexedReceipt(client, vault, orderTxid, load, readTx, payoutScripts, report, observe, watch)
     } catch (error) {
       // A renewal can be marked spent before its replacement is visible.
       if (error instanceof PendingRenewal) return undefined
+      sources.clear()
       throw error
     }
   }
 }
 
+// Arkd publishes accepted spends before it projects the funded output. At
+// this point the operator has signed the whole admission and its checkpoints.
+// This proof can start the draw preview, never finish a receipt or a refund.
+async function signedAdmission(client: Client, descriptor: PoolGameDescriptor, admission: Transaction,
+  round: number, count: number, readTx: ReadTransaction): Promise<Transaction[] | undefined> {
+  const mixed = descriptor.beacon.atomicLiquidity === 1 && admission.inputsLength === count + 2
+  if (!mixed && admission.inputsLength !== count + 1) return
+  const vault = createPoolGameVault(client, descriptor), order = beaconOrderContract(client, descriptor)
+  const lp = mixed ? liquidityOrderContract(client, descriptor) : undefined
+  const inputs = [
+    { contract: vault, fn: vault.unlock.admit({ arkadeScript: [round] }).fn },
+    ...Array.from({ length: count }, () => ({ contract: order, fn: order.unlock.fill().fn })),
+    ...(lp ? [{ contract: lp, fn: lp.unlock.fill().fn }] : []),
+  ]
+  const checkpoints = await Promise.all(inputs.map((_, vin) => readTx(hex.encode(admission.getInput(vin).txid!))))
+  if (!checkpoints.every((tx): tx is Transaction => !!tx)) return
+  const outpoints = checkpoints.map(tx => {
+    const source = tx.getInput(0)
+    return { txid: hex.encode(source.txid!), vout: source.index! }
+  })
+  if (new Set(outpoints.map(p => p.txid + ':' + p.vout)).size !== inputs.length) return
+  const { vtxos } = await index(client).getVtxos({ outpoints, spendableOnly: false })
+  for (const [vin, checkpoint] of checkpoints.entries()) {
+    const origin = outpoints[vin], input = admission.getInput(vin)
+    const prev = checkpoint.getInput(0).witnessUtxo, output = checkpoint.getOutput(0)
+    const matches = vtxos.filter(coin => coin.txid === origin.txid && coin.vout === origin.vout)
+    const coin = matches[0], { contract, fn } = inputs[vin]
+    if (matches.length !== 1 || !isVtxoSpent(coin) || coin.arkTxId !== admission.id || coin.spentBy !== checkpoint.id ||
+        coin.script !== hex.encode(contract.pkScript) || !prev || hex.encode(prev.script) !== coin.script ||
+        prev.amount !== BigInt(coin.value) || checkpoint.inputsLength !== 1 || checkpoint.id !== hex.encode(input.txid!) ||
+        input.index !== 0 || !input.witnessUtxo || !output.script || input.witnessUtxo.amount !== output.amount ||
+        hex.encode(input.witnessUtxo.script) !== hex.encode(output.script)) return
+    if (vin === 0 && (coin.assets?.length !== 1 || coin.assets[0].assetId !== descriptor.controlAssetId ||
+        coin.assets[0].amount !== 1n)) return
+    // Resolve the signer and leaf from our own compiled contract, never from
+    // the signatures supplied by the index. Require SIGHASH_DEFAULT.
+    const leaf = tapLeafHash(scriptFromTapLeafScript(fn.tapLeafScript))
+    const keys = fn.signerKeys.map((key: Uint8Array) => hex.encode(key))
+    if (keys.length !== 1) return
+    verifyTapscriptSignatures(checkpoint, 0, keys, undefined, undefined, leaf)
+    verifyTapscriptSignatures(admission, vin, keys, undefined, undefined, leaf)
+  }
+  return checkpoints.slice(1, count + 1)
+}
+
 async function indexedReceipt(client: Client, resolve: ReceiptVault, orderTxid: string,
   load: (txid: string) => Promise<VirtualCoin | undefined>, readTx: ReadTransaction,
   payoutScripts?: ReadonlySet<string>, report?: (progress: BeaconReceiptProgress) => void,
-  observe?: ObserveReceipt): Promise<FlipReceipt | 'refunded' | undefined> {
+  observe?: ObserveReceipt, watch = false): Promise<FlipReceipt | 'refunded' | undefined> {
   const first = await load(orderTxid)
   if (!first) return undefined
   const descriptor = typeof resolve === 'function' ? await resolve(first.script) : resolve
@@ -533,9 +593,17 @@ async function indexedReceipt(client: Client, resolve: ReceiptVault, orderTxid: 
   const script = beaconOrderContract(client, descriptor).pkScript
   if (first.script !== hex.encode(script)) throw new Error('Not a vault order')
   const order = first.settledBy && !first.arkTxId ? await followBeaconRenewals(client, { txid: orderTxid, vout: 0 }, script, [44]) : first
-  if (!order.arkTxId) return undefined
-  const [indexed, admission, original] = await Promise.all([load(order.arkTxId), readTx(order.arkTxId), readTx(orderTxid)])
-  if (!indexed || !admission || !original) return undefined
+  if (!order.arkTxId) {
+    if (watch) void readTx(orderTxid).catch(() => undefined)
+    return undefined
+  }
+  // The spent input can tell us which checkpoint to request in the same round
+  // trip as the admission. The admission itself still determines the input set.
+  const [indexed, admission, original, checkpoint] = await Promise.all([
+    load(order.arkTxId), readTx(order.arkTxId), readTx(orderTxid),
+    watch && order.spentBy && /^[0-9a-f]{64}$/.test(order.spentBy) ? readTx(order.spentBy) : undefined,
+  ])
+  if (!admission || !original || (!indexed && (!watch || !report || admission.inputsLength < 2))) return undefined
   const vault = createPoolGameVault(client, descriptor)
   const ticket = packet(original, 44)
   if (payoutScripts && !payoutScripts.has(hex.encode(decodeArcadeTicket(ticket).script))) {
@@ -551,8 +619,6 @@ async function indexedReceipt(client: Client, resolve: ReceiptVault, orderTxid: 
   if (!batch || !tickets?.some(item => hex.encode(item) === hex.encode(ticket))) {
     throw new Error('Ticket is missing from admission')
   }
-  const head = await traverseRenewals(client, descriptor, initial, true)
-  const spent = head.coin as VirtualCoin
   // Match the exact input even when two orders copied the same ticket bytes.
   const identify = (checkpoints: Transaction[]): BeaconAdmission => {
     if (checkpoints.some((_, slot) => admission.getInput(slot + 1).index !== 0)) throw new Error('Invalid admission inputs')
@@ -563,27 +629,48 @@ async function indexedReceipt(client: Client, resolve: ReceiptVault, orderTxid: 
         first.assets?.length || order.assets?.length) throw new Error('Admission differs from the original order')
     return { orderTxid, round: batch.round, ...fields, ...chain }
   }
+  if (!indexed) {
+    // A private or partially projected index may omit signatures. Keep polling
+    // for the regular funded-output proof without advancing the journal.
+    const signed = await signedAdmission(client, descriptor, admission, batch.round, tickets.length, readTx).catch(() => undefined)
+    if (!signed) return undefined
+    const details = identify(signed)
+    if (signed[details.slot]?.id !== order.spentBy) return undefined
+    report?.({ phase: 'accepted', round: batch.round, ...chain, headTxid: admission.id, admission: details, ticketHex: hex.encode(ticket) })
+    return undefined
+  }
+  const head = await traverseRenewals(client, descriptor, initial, true)
+  const spent = head.coin as VirtualCoin
   const evidence = (details: BeaconAdmission, settlement?: VirtualCoin): BeaconReceiptEvidence => ({
     ...details, admissionTxid: admission.id, headTxid: head.coin.txid, settlementTxid: settlement?.txid ?? null,
     ...orderTiming(batch.round, {
       order: first.createdAt, admission: indexed.createdAt, settlement: settlement?.createdAt,
     }),
   })
+  const reportAdmission = (details: BeaconAdmission, phase: BeaconReceiptProgress['phase'] = 'admitted') => report?.({
+    phase, round: batch.round, ...chain, headTxid: head.coin.txid, admission: details, ticketHex: hex.encode(ticket),
+  })
+  const readAdmissionCheckpoints = () => readCheckpoints(client, descriptor, admission, tickets.length,
+    txid => checkpoint?.id === txid ? Promise.resolve(checkpoint) : readTx(txid))
   if (!spent?.arkTxId) {
     if (!report && !observe) return undefined
-    const checkpoints = await readCheckpoints(client, descriptor, admission, tickets.length, readTx)
+    const checkpoints = await readAdmissionCheckpoints()
     if (!checkpoints.every((tx): tx is Transaction => !!tx)) return undefined
     const details = identify(checkpoints)
     observe?.(evidence(details))
-    report?.({ phase: 'admitted', round: batch.round, ...chain, headTxid: head.coin.txid, admission: details, ticketHex: hex.encode(ticket) })
+    reportAdmission(details)
     return undefined
   }
   report?.({ phase: 'admitted', round: batch.round, ...chain })
   report?.({ phase: 'verifying', round: batch.round, ...chain })
   const [indexedSettlement, settlement, checkpoints] = await Promise.all([
-    load(spent.arkTxId), readTx(spent.arkTxId), readCheckpoints(client, descriptor, admission, tickets.length, readTx),
+    load(spent.arkTxId), readTx(spent.arkTxId), readAdmissionCheckpoints().then(checkpoints => {
+      if (!checkpoints.every((tx): tx is Transaction => !!tx)) return undefined
+      if (watch && report) reportAdmission(identify(checkpoints), 'verifying')
+      return checkpoints
+    }),
   ])
-  if (!indexedSettlement || !settlement || !checkpoints.every((tx): tx is Transaction => !!tx)) return undefined
+  if (!indexedSettlement || !settlement || !checkpoints) return undefined
   const record = (await receipts(client, descriptor, head, settlement, checkpoints)).find(r => r.orderTxid === order.txid)
   if (!record || record.ticketHex !== hex.encode(ticket)) throw new Error('Ticket is missing from settlement')
   if (observe) {

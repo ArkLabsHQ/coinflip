@@ -208,10 +208,38 @@ describe('pool bootstrap durable exact transactions', () => {
     f.lose('before-acceptance')
     await expect(bootstrapPool(f.wallet().value, options, f.persistence)).rejects.toThrow(/before acceptance/)
     const original = copy(f.journal().genesis!), wallet = f.wallet().value
+    const outputs = jest.spyOn(wallet.indexerProvider, 'getVtxos')
+    const transactions = jest.spyOn(wallet.indexerProvider, 'getVirtualTxs')
     await submitPoolWalletStage(wallet, original, next => f.persistence.save({ ...f.journal(), genesis: next }))
+    const successor = { txid: original.arkTxid, vout: 0 }
+    expect(outputs.mock.calls.map(([filter]) => filter)).toEqual([
+      { outpoints: original.inputOutpoints, spendableOnly: false },
+      { outpoints: [...original.inputOutpoints, successor], spendableOnly: false },
+    ])
+    expect(transactions).toHaveBeenCalledTimes(1)
+    expect(f.finalizeTx).not.toHaveBeenCalled()
     expect(await verifyPoolWalletStage(wallet, f.journal().genesis!)).toBe(true)
     expect(f.calls[1]).toEqual(f.calls[0])
     expect(f.journal().genesis!.arkTx).toBe(original.arkTx)
+  })
+
+  it('confirms a previously indexed wallet stage without resubmitting or repeating its proof', async () => {
+    const f = await fixture(), wallet = f.wallet().value
+    f.lose('genesis')
+    await expect(bootstrapPool(wallet, options, f.persistence)).rejects.toThrow(/submit response lost/)
+    const original = f.journal().genesis!
+    const outputs = jest.spyOn(wallet.indexerProvider, 'getVtxos')
+    const transactions = jest.spyOn(wallet.indexerProvider, 'getVirtualTxs')
+    const save = jest.fn(async () => {})
+    const beforeSend = jest.fn()
+
+    await expect(submitPoolWalletStage(wallet, original, save, beforeSend)).resolves.toEqual({ ...original, confirmed: true })
+    expect(save).toHaveBeenCalledTimes(1)
+    expect(outputs).toHaveBeenCalledTimes(2)
+    expect(transactions).toHaveBeenCalledTimes(1)
+    expect(f.submitTx).toHaveBeenCalledTimes(1)
+    expect(f.finalizeTx).not.toHaveBeenCalled()
+    expect(beforeSend).not.toHaveBeenCalled()
   })
 
   it('persists exact wallet-stage finalization and resumes it after a lost response', async () => {

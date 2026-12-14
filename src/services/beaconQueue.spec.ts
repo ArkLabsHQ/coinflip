@@ -34,8 +34,9 @@ describe('Receipt polling', () => {
   })
 
   it('checks quickly around admission and the real draw time, backing off for a busy queue', () => {
-    expect(nextReceiptCheckMs(start, undefined, start)).toBe(450)
-    expect(nextReceiptCheckMs(start, undefined, start + 5_000)).toBe(1_000)
+    expect(nextReceiptCheckMs(start, undefined, start)).toBe(350)
+    expect(nextReceiptCheckMs(start, undefined, start + 5_000)).toBe(350)
+    expect(nextReceiptCheckMs(start, undefined, start + 7_000)).toBe(1_000)
     const round = start + 8_000
     expect(nextReceiptCheckMs(start, round, start)).toBe(3_500)
     expect(nextReceiptCheckMs(start, round, start + 6_000)).toBe(2_150)

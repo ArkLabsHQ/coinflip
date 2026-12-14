@@ -17,7 +17,8 @@ export function nextReceiptCheckMs(start: number, roundAt: number | undefined, n
     if (untilRound > 0) return Math.min(BEACON_QUEUE_INTERVAL_MS, untilRound + 150)
     if (untilRound > -2_000) return 450
   }
-  return now - start < 2_000 ? 450 : 1_000
+  // A two-step operator admission often lands 4–6 seconds after funding.
+  return roundAt === undefined && now - start < 7_000 ? 350 : 1_000
 }
 
 function claimScan(key: string): boolean {

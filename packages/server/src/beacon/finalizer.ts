@@ -10,6 +10,14 @@ type Provider = Pick<Wallet['arkProvider'], 'getInfo' | 'submitTx' | 'finalizeTx
 type Index = Pick<IndexerProvider, 'getVtxos' | 'getVirtualTxs'>
 const decode = (psbt: string) => Transaction.fromPSBT(base64.decode(psbt))
 
+export interface KeeperTiming {
+  txid: string
+  submitMs: number
+  betweenMs: number
+  finalizeMs: number
+  totalMs: number
+}
+
 class RecoverySweep {
   readonly jobs = new Set<Promise<void>>()
   private after = 0
@@ -79,8 +87,11 @@ export class KeeperFinalizer {
     this.provider = this.providerFor('keeper')
   }
 
-  providerFor(scope: FinalizationScope): Provider {
+  providerFor(scope: FinalizationScope, onPublished?: (timing: KeeperTiming) => void): Provider {
     const operator = this.operator
+    // The lane runs one keeper publish at a time. This sample belongs to its provider,
+    // separate from the admin check provider and the journal recovery workers.
+    let submitted: { txid: string; startedAt: number; finishedAt: number } | undefined
     return {
       getInfo: () => operator.getInfo(),
       submitTx: async (arkTx, checkpoints) => {
@@ -93,6 +104,7 @@ export class KeeperFinalizer {
           // their original owner. prepare still compares every original byte.
           const store = this.queues[await this.store.owner(txid) ?? scope].store
           if (await store.prepare(intent) === 'signed') throw new Error('Keeper transaction already accepted')
+          const startedAt = onPublished && performance.now()
           const reply = await operator.submitTx(arkTx, checkpoints).catch(async error => {
             // Other failures can be lost acceptance replies. Retain the original.
             if (error instanceof ArkError && error.name === 'INVALID_ARK_PSBT' && error.metadata?.tx === arkTx) {
@@ -100,6 +112,7 @@ export class KeeperFinalizer {
             }
             throw error
           })
+          const finishedAt = onPublished && performance.now()
           assertSubmittedArkTxid(reply, original, 'keeper')
           // Save the response before control returns to the SDK. Even if this
           // promotion fails, let the SDK finish the already accepted spend.
@@ -107,14 +120,30 @@ export class KeeperFinalizer {
             verifiedKeeperCheckpoints(checkpoints.map(decode), reply.signedCheckpointTxs)
             await store.accept(intent, reply.signedCheckpointTxs)
           } catch { this.warning() }
+          if (startedAt !== undefined && finishedAt !== undefined) submitted = { txid, startedAt, finishedAt }
           return reply
         } finally { this.live.delete(txid) }
       },
       finalizeTx: async (txid, signed) => {
         this.live.set(txid, Date.now())
+        const sample = submitted?.txid === txid ? submitted : undefined
+        if (sample) submitted = undefined
+        const finalizeStart = sample && performance.now()
         try {
           await operator.finalizeTx(txid, signed)
+          const finishedAt = sample && performance.now()
           this.acknowledged.add(txid)
+          if (sample && finalizeStart !== undefined && finishedAt !== undefined) {
+            try {
+              onPublished?.({
+                txid,
+                submitMs: Math.round(sample.finishedAt - sample.startedAt),
+                betweenMs: Math.round(finalizeStart - sample.finishedAt),
+                finalizeMs: Math.round(finishedAt - finalizeStart),
+                totalMs: Math.round(finishedAt - sample.startedAt),
+              })
+            } catch { /* Diagnostics cannot change the confirmed result. */ }
+          }
         } finally { this.live.delete(txid) }
       },
     }

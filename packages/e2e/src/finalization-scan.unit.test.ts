@@ -38,6 +38,44 @@ function fixture() {
   return { db, store, coins, operator, index }
 }
 
+it('reports only acknowledged publishes and isolates each operator call from the time between them', async () => {
+  const { db, store, operator, index } = fixture()
+  const keeper = new KeeperFinalizer(operator, index, store)
+  const report = jest.fn(() => { throw new Error('timings unavailable') })
+  const provider = keeper.providerFor('keeper', report)
+  jest.useFakeTimers()
+  try {
+    const first = row(1).intent
+    const second = row(2).intent
+    operator.submitTx.mockImplementation(async (psbt: string, checkpoints: string[]) => {
+      jest.advanceTimersByTime(73)
+      return { arkTxid: Transaction.fromPSBT(base64.decode(psbt)).id, signedCheckpointTxs: checkpoints }
+    })
+    operator.finalizeTx.mockRejectedValueOnce(new Error('finalize failed')).mockImplementation(async () => {
+      jest.advanceTimersByTime(113)
+    })
+    await provider.submitTx(first.arkTx, first.checkpoints)
+    expect(report).not.toHaveBeenCalled()
+    await expect(provider.finalizeTx(first.txid, first.checkpoints)).rejects.toThrow('finalize failed')
+    expect(report).not.toHaveBeenCalled()
+
+    await provider.submitTx(second.arkTx, second.checkpoints)
+    jest.advanceTimersByTime(41)
+    expect(report).not.toHaveBeenCalled()
+    await expect(provider.finalizeTx(second.txid, second.checkpoints)).resolves.toBeUndefined()
+    expect(report).toHaveBeenCalledTimes(1)
+    expect(report).toHaveBeenCalledWith({
+      txid: second.txid, submitMs: 73, betweenMs: 41, finalizeMs: 113, totalMs: 227,
+    })
+
+    // The operator's check uses its own provider and never reports a game timing.
+    const check = row(3).intent
+    await keeper.provider.submitTx(check.arkTx, check.checkpoints)
+    await keeper.provider.finalizeTx(check.txid, check.checkpoints)
+    expect(report).toHaveBeenCalledTimes(1)
+  } finally { jest.useRealTimers(); db.close() }
+})
+
 it('revisits a temporarily missing accepted input while new rows fill every scan', async () => {
   const { db, store, coins, operator, index } = fixture()
   try {

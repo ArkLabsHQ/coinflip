@@ -79,6 +79,7 @@ export function createOrderSourceReader(indexer: OrderIndexer, queue: string): T
 
 type SpendIndex = Pick<IndexerProvider, 'getVtxos' | 'getVirtualTxs'>
 type Build = { arkTx: Transaction; checkpoints: Transaction[] }
+type SpendReadOptions = { batchSuccessor?: boolean }
 
 export async function readPoolSource(txid: string, indexer: Pick<IndexerProvider, 'getVirtualTxs'>): Promise<Transaction> {
   const txs = (await indexer.getVirtualTxs([txid])).txs.map(encoded => Transaction.fromPSBT(base64.decode(encoded))).filter(tx => tx.id === txid)
@@ -93,8 +94,8 @@ export class PoolSpendConflict extends Error {
 }
 
 /** No receipt on partial indexing. Check the original inputs, checkpoints and first output before trusting a txid. */
-export async function indexedPoolSpend(indexer: SpendIndex, built: Build): Promise<Transaction | undefined> {
-  if (await indexedPoolSpendInputs(indexer, built)) return readPoolSource(built.arkTx.id, indexer)
+export async function indexedPoolSpend(indexer: SpendIndex, built: Build, options?: SpendReadOptions): Promise<Transaction | undefined> {
+  if ((await indexedPoolSpendProgress(indexer, built, options))?.successor) return readPoolSource(built.arkTx.id, indexer)
 }
 
 export async function indexedPoolSpendInputs(indexer: SpendIndex, built: Build): Promise<VirtualCoin[] | undefined> {
@@ -103,7 +104,7 @@ export async function indexedPoolSpendInputs(indexer: SpendIndex, built: Build):
 }
 
 /** Matching spent inputs can precede finalization. Only a matching successor resolves the spend. */
-export async function indexedPoolSpendProgress(indexer: SpendIndex, { arkTx, checkpoints }: Build) {
+export async function indexedPoolSpendProgress(indexer: SpendIndex, { arkTx, checkpoints }: Build, options?: SpendReadOptions) {
   if (!checkpoints.length || checkpoints.length !== arkTx.inputsLength) throw new Error('Incomplete pool spend')
   const outpoints = checkpoints.map((checkpoint, vin) => {
     const input = arkTx.getInput(vin), source = checkpoint.getInput(0)
@@ -111,7 +112,9 @@ export async function indexedPoolSpendProgress(indexer: SpendIndex, { arkTx, che
         !input.txid || hex.encode(input.txid) !== checkpoint.id || input.index !== 0) throw new Error('Invalid pool checkpoint')
     return { txid: hex.encode(source.txid), vout: source.index }
   })
-  const coins = (await indexer.getVtxos({ outpoints, spendableOnly: false })).vtxos
+  const successor = { txid: arkTx.id, vout: 0 }
+  const batchSuccessor = options?.batchSuccessor === true
+  const coins = (await indexer.getVtxos({ outpoints: batchSuccessor ? [...outpoints, successor] : outpoints, spendableOnly: false })).vtxos
   const inputs: VirtualCoin[] = []
   for (const [vin, point] of outpoints.entries()) {
     const matches = coins.filter(value => value.txid === point.txid && value.vout === point.vout)
@@ -124,8 +127,8 @@ export async function indexedPoolSpendProgress(indexer: SpendIndex, { arkTx, che
   }
   if (inputs.length !== outpoints.length) return
   const first = arkTx.getOutput(0)
-  const indexed = (await indexer.getVtxos({ outpoints: [{ txid: arkTx.id, vout: 0 }], spendableOnly: false })).vtxos
-  const outputs = indexed.filter(c => c.txid === arkTx.id && c.vout === 0)
+  const indexed = batchSuccessor ? coins : (await indexer.getVtxos({ outpoints: [successor], spendableOnly: false })).vtxos
+  const outputs = indexed.filter(c => c.txid === successor.txid && c.vout === successor.vout)
   if (outputs.length === 0) return { inputs, successor: false }
   if (outputs.length !== 1 || BigInt(outputs[0].value) !== first.amount ||
       !first.script || outputs[0].script !== hex.encode(first.script)) return

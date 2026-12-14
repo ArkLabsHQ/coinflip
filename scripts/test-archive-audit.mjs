@@ -41,3 +41,22 @@ test('rejects another archive order and mode before reading any network state', 
   assert.equal(result.status, 1)
   assert.match(result.stderr, /--archive requires the MutinyNet audit/)
 })
+
+test('reads the selected lane and requires the exact pinned activation', async t => {
+  const { primary, north } = policy.activations
+  const path = '/api/beacon'
+  const reads = t.mock.method(globalThis, 'fetch', async () => Response.json({
+    descriptor: { ...descriptor, bootstrapTxid: primary },
+  }))
+  await assert.rejects(inspectLiveWager(undefined, { lane: 'north' }), /pinned MutinyNet north/)
+  assert.equal(new URL(reads.mock.calls[0].arguments[0]).pathname, '/lanes/north' + path)
+
+  reads.mock.mockImplementation(async () => Response.json({ descriptor: { ...descriptor, bootstrapTxid: north } }))
+  await assert.rejects(inspectLiveWager(undefined), /pinned MutinyNet primary/)
+  assert.equal(new URL(reads.mock.calls[1].arguments[0]).pathname, path)
+  assert.equal(await inspectLiveWager(undefined, { lane: 'north' }), undefined)
+
+  await assert.rejects(inspectLiveWager(undefined, { lane: 'constructor' }), /pinned MutinyNet lane/)
+  await assert.rejects(inspectLiveWager(originalWager, { lane: 'north', archivedPrimary: descriptor }), /primary lane/)
+  assert.equal(reads.mock.callCount(), 3)
+})

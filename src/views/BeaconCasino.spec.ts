@@ -1291,7 +1291,7 @@ describe('Beacon casino', () => {
     const draw = Promise.withResolvers<unknown>()
     api.readTable.mockResolvedValue({ ...arcade, busy: true })
     api.playTable.mockImplementation((_wallet, _stake, _code, report) => {
-      report('Joining a batch…')
+      report('Confirming ticket…')
       return draw.promise
     })
     const table = await mount(BeaconTableView)
@@ -1303,7 +1303,7 @@ describe('Beacon casino', () => {
     const primary = table.view.querySelector<HTMLButtonElement>('.casino-primary')!
     expect(primary.disabled).toBe(true)
     primary.form!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))
-    expect(table.view.querySelector('.casino-result')?.textContent).toContain('Joining a batch')
+    expect(table.view.querySelector('.casino-result')?.textContent).toContain('Confirming ticket')
     await table.submit('Practice')
     await table.submit('Dice')
     await table.submit('Roll dice')

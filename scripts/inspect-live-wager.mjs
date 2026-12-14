@@ -17,21 +17,19 @@ const operator = policy.operator
 export const originalWager = '16c317b3ad1e2a27c5927a7353aa24338572c2eb1c834da0648861d7fd67ae1f'
 const validId = id => typeof id === 'string' && id.length === 64 && /^[a-f0-9]{64}$/.test(id)
 
-const publicData = path => readPublicJson(app + '/api/beacon' + path)
-
-function assertPinnedPrimary(descriptor, historical = false) {
-  const allowed = historical ? policy.historical : [policy.activations.primary]
+function assertPinnedVault(descriptor, lane, historical = false) {
+  const allowed = historical ? policy.historical : [policy.activations[lane]]
   assert(descriptor?.network === 'mutinynet' &&
-    allowed.includes(descriptor.bootstrapTxid) &&
+    validId(descriptor.bootstrapTxid) && allowed.includes(descriptor.bootstrapTxid) &&
     typeof descriptor.operatorUrl === 'string' &&
-    descriptor.operatorUrl.replace(/\/$/, '') === operator, 'Expected the pinned MutinyNet primary vault descriptor')
+    descriptor.operatorUrl.replace(/\/$/, '') === operator, `Expected the pinned MutinyNet ${lane} vault descriptor`)
 }
 
 export function readArchivedPrimary(path) {
   let descriptor
   try { descriptor = JSON.parse(readFileSync(path, 'utf8')) }
   catch { throw new Error('Cannot read the archived vault descriptor JSON') }
-  assertPinnedPrimary(descriptor, true)
+  assertPinnedVault(descriptor, 'primary', true)
   assert(descriptor.version === 1 && descriptor.beacon?.games === 2 &&
     Array.isArray(descriptor.checkpointPsbts) && descriptor.checkpointPsbts.length === 2,
   'Expected a vault descriptor with both bootstrap checkpoints')
@@ -47,7 +45,7 @@ async function transaction(indexer, id) {
   return tx
 }
 
-async function chooseOrder(state, indexer) {
+async function chooseOrder(state, indexer, publicData) {
   if (state.snapshot?.phase !== 'funded') return state.recent?.[0]?.orderTxid
   const activity = await publicData('/activity')
   assert.equal(activity.head, state.snapshot.outpoint.txid, 'Vault changed while selecting a live wager. Retry.')
@@ -155,21 +153,26 @@ async function traceSettlement(client, descriptor, head, signature, state, issue
 }
 
 /** Indexer times are Unix seconds. A proof fetched now cannot date its first publication. */
-export async function inspectLiveWager(requested, { traceRejection = false, archivedPrimary } = {}) {
+export async function inspectLiveWager(requested, { traceRejection = false, archivedPrimary, lane = 'primary' } = {}) {
+  assert(typeof lane === 'string' && Object.hasOwn(policy.activations, lane) && validId(policy.activations[lane]),
+    'Expected a pinned MutinyNet lane')
   if (archivedPrimary !== undefined) {
+    assert.equal(lane, 'primary', 'Archived inspection requires the primary lane')
     assert.equal(requested, originalWager, 'Archived inspection requires the original MutinyNet order')
-    assertPinnedPrimary(archivedPrimary, true)
+    assertPinnedVault(archivedPrimary, lane, true)
   }
+  const prefix = lane === 'primary' ? '' : '/lanes/' + lane
+  const publicData = path => readPublicJson(app + prefix + '/api/beacon' + path)
   let state = await publicData('').catch(error => {
     if (archivedPrimary === undefined) throw error
   })
   const archived = archivedPrimary !== undefined && state?.descriptor?.bootstrapTxid !== archivedPrimary.bootstrapTxid
   if (archived) state = { descriptor: archivedPrimary }
   const descriptor = state?.descriptor
-  assertPinnedPrimary(descriptor, archived)
-  const source = archived ? { descriptorSource: 'archive' } : {}
+  assertPinnedVault(descriptor, lane, archived)
+  const source = archived ? { descriptorSource: 'archive' } : lane === 'primary' ? {} : { lane }
   const indexer = new RestIndexerProvider(operator)
-  const orderTxid = requested?.trim().toLowerCase() || await chooseOrder(state, indexer)
+  const orderTxid = requested?.trim().toLowerCase() || await chooseOrder(state, indexer, publicData)
   if (!orderTxid) return
   assert(validId(orderTxid), 'Expected a live wager transaction ID')
   const client = await arkade.Arkade.connect({ arkade: new RestOperatorProvider(operator), indexer, network: networks.mutinynet })
@@ -216,7 +219,8 @@ export async function inspectLiveWager(requested, { traceRejection = false, arch
       ...evidence, ...source, ...(archived && verifiedHead && { indexedEquitySats: String(verifiedHead.state.navSats) }),
       renewal, status: receipt ? 'settled' : 'pending', proof, observedAt, settlementIssue,
       ...trace,
-      ...(receipt ? {} : { pendingSinceDrawSec: observedAt >= drawAt ? observedAt - drawAt : null }),
+      ...(receipt ? { roll: receipt.roll, payoutSats: receipt.payoutSats } :
+        { pendingSinceDrawSec: observedAt >= drawAt ? observedAt - drawAt : null }),
     }
   } finally { await client.dispose() }
 }

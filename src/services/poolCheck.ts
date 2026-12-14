@@ -9,6 +9,7 @@ export type { AdmissionRecovery }
 export interface PoolEvidence {
   descriptor: PoolGameDescriptor
   snapshot: PoolGameSnapshot
+  peerSnapshot?: PoolGameSnapshot
 }
 
 export type PoolCheckResult = 'verified' | 'mismatch' | 'changed' | 'unavailable'

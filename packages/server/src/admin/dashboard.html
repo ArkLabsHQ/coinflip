@@ -142,8 +142,8 @@
         <label>Deposit fee <small>(basis points)</small><input name="depositFeeBps" required type="number" min="0" max="1000" step="1" value="50"></label>
         <label>Withdrawal fee <small>(basis points)</small><input name="withdrawalFeeBps" required type="number" min="0" max="1000" step="1" value="75"></label>
       </div>
-      <p><label><input type="checkbox" id="atomic-liquidity" name="atomicLiquidity">Batch liquidity transfers with wagers</label></p>
-      <p class="muted">Uses a separate vault contract. Each batch can include one deposit or partial withdrawal. Unfilled requests can be refunded after their deadline.</p>
+      <p><label><input type="checkbox" id="atomic-liquidity" name="atomicLiquidity"><span id="liquidity-label">Batch liquidity transfers with wagers</span></label></p>
+      <p class="muted" id="liquidity-detail">Uses a separate vault contract. Each batch can include one deposit or partial withdrawal. Unfilled requests can be refunded after their deadline.</p>
       <div id="setup-quicknet">
         <div id="quicknet-check-field" class="quicknet" role="region" aria-labelledby="quicknet-title" hidden>
           <h3 id="quicknet-title">Beacon compatibility</h3>
@@ -220,7 +220,9 @@
   const lanePath = /^\/lanes\/([a-z][a-z0-9-]{0,23})\/?$/.exec(location.pathname)
   const lane = location.pathname === '/' ? 'primary' :
     lanePath?.[0] === location.pathname && lanePath[1] !== 'primary' ? lanePath[1] : undefined
-  const poolName = id => id === 'primary' ? 'Main pool' : id === 'direct' ? 'Direct pool' : 'Pool ' + id
+  const paired = lane === 'paired'
+  const carriers = paired ? 990 : 660
+  const poolName = id => id === 'primary' ? 'Main pool' : id === 'direct' ? 'Direct pool' : id === 'paired' ? 'Direct · 2 vaults' : 'Pool ' + id
   const sats = value => value == null ? '—' : BigInt(value).toLocaleString() + ' sats'
   const percent = value => Number(value) / 100 + '%'
   const statusNames = {
@@ -289,7 +291,7 @@
     if (['mutinynet', 'regtest'].includes(wallet?.network)) return 'evmnet'
   }
 
-  function directAdmission() { return lane === 'direct' && setupDrand() === 'evmnet' }
+  function directAdmission() { return (paired || lane === 'direct') && setupDrand() === 'evmnet' }
 
   function requestedDrand() {
     return quicknetContext() === 'resume' ? state?.descriptor?.beacon?.drand : setupDrand()
@@ -454,7 +456,7 @@
     const equity = byId('equity')
     if (state?.status !== 'unconfigured' || !equity.validity.valid ||
         !Number.isSafeInteger(wallet?.balance.available)) return
-    return Math.max(0, equity.valueAsNumber + 660 - wallet.balance.available)
+    return Math.max(0, equity.valueAsNumber + carriers - wallet.balance.available)
   }
 
   function faucetKey() {
@@ -509,10 +511,11 @@
     set('capacity', '')
     if (!creating || gap === undefined) return
     const equity = byId('equity').valueAsNumber
-    const requirement = sats(equity + 660) + ' required, including 660 sats for the vault and share outputs.'
+    const requirement = sats(equity + carriers) + ' required, including ' + carriers + ' sats for the vault and share outputs.'
     set('funding', requirement + (gap ? ' Add ' + sats(gap) + ' to the operator wallet.' : ' Check that the funds are fresh and free of assets.'))
-    if (equity < 155900 || equity > 999500) {
-      set('capacity', 'For a 500-sat ticket in every game, start with 155,900 to 999,500 sats of equity.')
+    if (paired ? equity < 311800 : equity < 155900 || equity > 999500) {
+      set('capacity', paired ? 'For a 500-sat ticket in every game on both vaults, start with at least 311,800 sats of combined equity.'
+        : 'For a 500-sat ticket in every game, start with 155,900 to 999,500 sats of equity.')
     }
     if (!gap || wallet.network !== 'mutinynet' || !wallet.address || wallet.balance.boarding.total > 0) return
     const waiting = Number(localStorage.getItem(faucetKey())) > Date.now()
@@ -631,10 +634,15 @@
     set('vault-name', descriptor?.name)
     byId('activation').hidden = wallet?.network !== 'mutinynet' || !/^[0-9a-f]{64}$/.test(descriptor?.bootstrapTxid)
     set('activation-tx', descriptor?.bootstrapTxid)
-    set('nav', sats(snapshot?.navSats))
+    const peer = state?.peer?.snapshot
+    const combined = snapshot && peer && snapshot.supply === peer.supply
+    set('nav', sats(paired ? (combined ? BigInt(snapshot.navSats) + BigInt(peer.navSats) : null) : snapshot?.navSats))
+    if (paired && descriptor) {
+      set('vault-status', [state, state.peer].map(s => statusNames[s?.status] || 'Unavailable').join(' · '))
+    }
     set('supply', snapshot ? (Number(snapshot.supply) / 1000000).toLocaleString(undefined, { maximumFractionDigits: 6 }) : null)
     renderExecutor(state?.executor)
-    set('liquidity-mode', descriptor ? (descriptor.beacon.atomicLiquidity === 1 ? 'Batched with wagers' : 'Idle vault only') : null)
+    set('liquidity-mode', descriptor ? (paired ? 'Shared LP token · both vaults idle' : descriptor.beacon.atomicLiquidity === 1 ? 'Batched with wagers' : 'Idle vault only') : null)
     set('fees', descriptor ? percent(descriptor.beacon.depositFeeBps) + ' / ' + percent(descriptor.beacon.withdrawalFeeBps) : null)
     set('terms', descriptor ? percent(descriptor.minHouseEdgeBps) + ' / ' + percent(descriptor.maxStakeBps) : null)
     set('expiry', snapshot?.expiresAt ? new Date(snapshot.expiresAt).toLocaleString()
@@ -843,12 +851,12 @@
     const direct = directAdmission()
     reviewedPlan = { name, initialNavSats, beacon: { depositFeeBps, withdrawalFeeBps, games: 2,
       ...(atomic && { admissionProof: 1, atomicLiquidity: 1 }), ...(drand && { drand }),
-      ...(direct && { directAdmission: 1 }) },
+      ...(direct && { directAdmission: 1 }), ...(paired && { pairedDirect: 1 }) },
       ...(quicknetCheck && { quicknetCheck }) }
     byId('review-quicknet').hidden = !quicknetCheck
     set('review-summary', name + ' · ' + sats(initialNavSats) + ' in equity · ' +
       percent(depositFeeBps) + ' deposit fee · ' + percent(withdrawalFeeBps) + ' withdrawal fee. ' +
-      (atomic ? 'Liquidity transfers can join wager batches.' : 'Liquidity transfers require an idle vault.') +
+      (paired ? 'Two Direct vaults share one LP token. Transfers rebalance both idle vaults.' : atomic ? 'Liquidity transfers can join wager batches.' : 'Liquidity transfers require an idle vault.') +
       (direct ? ' Each wager is funded and admitted in a single transaction.' : '') +
       (drand ? ' Draws use ' + beaconLabel(drand) + ' on drand mainnet. Use only test sats.' : ''))
     byId('confirm').returnValue = 'cancel'
@@ -867,6 +875,12 @@
     }
   })
   if (lane) {
+    if (paired) {
+      set('liquidity-label', 'Share one LP token across both Direct vaults')
+      set('liquidity-detail', 'The initial equity is split equally. Each vault can play independently. Deposits and withdrawals use the combined equity and rebalance both vaults when idle. Unfilled requests are refundable after their deadline.')
+      byId('plan').elements.namedItem('name').value = 'Direct'
+      byId('equity').value = '320000'
+    }
     set('pool-label', poolName(lane))
     void showPools().catch(() => undefined)
     refresh().catch(error => notice(error.message, true))

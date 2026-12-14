@@ -84,6 +84,33 @@ describe('Wallet pool positions', () => {
     expect(view.positions.value[0]).toMatchObject({ heldSats: 330n, netSats: 496n, costSats: 501n, pnlSats: -5n, returnStatus: 'known' })
   })
 
+  it.each([true, false])('prices a shared token once from both indexed vaults (matching supply %s)', async complete => {
+    const genesis = '2a'.repeat(32)
+    const descriptor = { ...main, controlAssetId: genesis + '0000', shareAssetId: genesis + '0100',
+      beacon: { ...main.beacon, directAdmission: 1, pairedDirect: 1 } }
+    const peerSnapshot = { ...snapshot, outpoint: { txid: 'dd'.repeat(32), vout: 2 },
+      supply: complete ? snapshot.supply : '101', navSats: '500' }
+    fetchPool.mockImplementation(async url => url === '/api/lanes'
+      ? Response.json({ lanes: ['primary'] }) : Response.json({ descriptor }))
+    mocks.vaultLiquidityCoins.mockResolvedValue({ shareCoins: [coin(50n)], agingShareCoins: [] })
+    mocks.readPoolSnapshot.mockImplementation(async (_contract, pool) =>
+      pool.controlAssetId === descriptor.controlAssetId ? snapshot : peerSnapshot)
+    const view = mount()
+    await vi.waitFor(() => expect(view.status.value).toBe('ready'))
+    expect(view.positions.value).toHaveLength(1)
+    expect(view.positions.value[0]).toMatchObject({
+      state: 'held', shareUnits: 50n, netSats: complete ? 744n : undefined,
+    })
+    if (complete) {
+      expect(mocks.requestPositionCosts).toHaveBeenCalledExactlyOnceWith({ descriptor, snapshot, peerSnapshot },
+        expect.any(Array), expect.any(Function))
+      mocks.requestPositionCosts.mock.calls[0][2]([701n])
+      expect(view.positions.value[0]).toMatchObject({ pnlSats: 43n, returnStatus: 'known' })
+    } else {
+      expect(mocks.requestPositionCosts).not.toHaveBeenCalled()
+    }
+  })
+
   it('checks both holdings and withholds total cost and P&L when one acquisition is untraceable', async () => {
     mocks.vaultLiquidityCoins.mockImplementation(async (_wallet, _client, descriptor) => ({
       shareCoins: descriptor.shareAssetId === 'main' ? [coin(50n)] : [coin(25n, 'dd')],

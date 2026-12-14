@@ -5,12 +5,32 @@ import { indexedPoolSpendProgress, PoolSpendConflict } from 'arkade-coinflip/dis
 import type { PoolBootstrapStage } from 'arkade-coinflip/dist/pool-game-vault.js'
 import type { DirectStage } from 'arkade-coinflip/dist/direct-wager.js'
 import { directRequest } from 'arkade-coinflip/dist/direct-relay.js'
+import { betCode, variantCode, type Side, type ArcadeVariant } from 'arkade-coinflip/beacon-market'
 import { withTimeout } from '@/utils/withTimeout'
 import { arcadeApi } from './arcadeLane'
 import { createBeaconWake } from './beaconWake'
 
 export function isDirectStage(stage: PoolBootstrapStage): stage is DirectStage {
   return 'direct' in stage && !!stage.direct
+}
+
+export async function routeDirectWager(stakeSats: number, bet: Side | number | ArcadeVariant): Promise<string> {
+  const code = typeof bet === 'object' ? variantCode(bet) : betCode(bet)
+  const response = await fetch(arcadeApi + '/api/beacon/route', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ stakeSats, code }), redirect: 'error',
+    signal: AbortSignal.timeout(8000), cache: 'no-store',
+  })
+  if (response.status === 409) throw new Error('No vault can accept this wager right now. Refresh and try again.')
+  if (!response.ok || !response.headers.get('content-type')?.includes('json')) {
+    throw new Error('The table could not route this wager. Try again shortly.')
+  }
+  const reply = await response.json() as { controlAssetId?: unknown } | null
+  const controlAssetId = reply?.controlAssetId
+  if (typeof controlAssetId !== 'string' || !/^[a-f0-9]{68}$/.test(controlAssetId)) {
+    throw new Error('The table returned an invalid vault.')
+  }
+  return controlAssetId
 }
 
 // No wallet submission on resume. The relay never returns a signed transaction,

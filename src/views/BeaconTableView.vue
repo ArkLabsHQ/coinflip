@@ -2,7 +2,7 @@
   <main class="casino-content arcade-content">
     <header v-if="archivedPool" class="casino-page-heading">
       <div>
-        <h1>{{ poolId === 'primary' ? 'Main' : 'North' }} archive</h1>
+        <h1>{{ poolId === 'primary' ? 'Main' : poolId === 'direct' ? 'Direct' : 'North' }} archive</h1>
         <p>This pool has closed. You can still check an old wager here.</p>
       </div>
       <a class="casino-link" href="/">Play on Direct →</a>
@@ -311,10 +311,10 @@
         <button v-if="timeline" type="button" class="casino-text-button" @click="copyReceiptLink(lookupInput)">Copy receipt link</button>
         <WagerTimeline v-if="timeline" :timeline="timeline" :proof="roundProof" :settlement="receiptDraw"
           :stale="receiptHeadChanged" @retry-proof="proofRetry++" />
-        <template v-if="timeline && receiptDraw && status?.renewal">
-          <PendingIndexCheck v-if="!wallet && pendingAdmission && status.poolEvidence"
-            :admission="pendingAdmission" :timeline="timeline" :evidence="status.poolEvidence" />
-          <VaultRenewal :renewal="status.renewal" />
+        <template v-if="timeline && receiptDraw && inspectedVault?.renewal">
+          <PendingIndexCheck v-if="!wallet && pendingAdmission && inspectedVault.evidence"
+            :admission="pendingAdmission" :timeline="timeline" :evidence="inspectedVault.evidence" />
+          <VaultRenewal :renewal="inspectedVault.renewal" />
         </template>
       </details>
     </section>
@@ -339,6 +339,7 @@ import { lookupBeaconReceipt, ReceiptLookupUnavailable, UnverifiedReceipt, type 
 import { usePracticeDraw } from '@/composables/usePracticeDraw'
 import { drandLabel, drandProofUrl } from '@/services/drandChain'
 import { useWagerProof } from '@/composables/useWagerProof'
+import { tableWagerEquity } from '@/services/arcadeOdds'
 import PendingIndexCheck from '@/components/arcade/PendingIndexCheck.vue'
 import VaultRenewal from '@/components/arcade/VaultRenewal.vue'
 import WagerTimeline from '@/components/arcade/WagerTimeline.vue'
@@ -465,7 +466,8 @@ const maximum = computed(() => {
   if (practice.value) return 1_000_000
   const table = status.value
   if (!table) return undefined
-  return table.maxStakeBps ? maxBeaconStake(table.navSats, table.maxStakeBps, code.value, edge.value) : table.maxStakeSats
+  const nav = tableWagerEquity(table, code.value, edge.value)
+  return table.maxStakeBps ? maxBeaconStake(nav, table.maxStakeBps, code.value, edge.value) : table.maxStakeSats
 })
 const freshFunding = computed(() => status.value?.funding?.fresh.map(value => ({ value })))
 const canFund = computed(() => !freshFunding.value || (validStake.value !== undefined &&
@@ -524,7 +526,8 @@ const capacityNotice = computed<{ message: string; wins?: number; poolLink?: boo
   if (cap >= minimumStake && (entered === undefined || entered <= cap)) return
 
   const wager = entered !== undefined && entered >= minimumStake ? entered : minimumStake
-  const { navSats, maxStakeBps } = market
+  const { maxStakeBps } = market
+  const navSats = tableWagerEquity(market, code.value, edge.value)
   const capacity = (sats: number) => maxStakeBps && sats <= 1_000_000
     ? beaconStakeCapacity(navSats, maxStakeBps, code.value, edge.value, sats)
     : undefined
@@ -710,19 +713,32 @@ const pendingAdmission = shallowRef<BeaconAdmission>()
 const lookupStale = ref(false)
 const proofRetry = ref(0)
 const roundProof = useWagerProof(timeline, inspecting, proofRetry)
-const receiptDraw = computed(() => {
-  const { draw, poolHead } = status.value ?? {}
-  return !lookupStale.value && timeline.value && draw?.round === timeline.value.round &&
-    draw.drand === timeline.value.drand && timeline.value.headTxid === poolHead ? draw : undefined
+const inspectedVault = computed(() => {
+  const market = status.value
+  const headTxid = timeline.value?.headTxid
+  if (!market || !headTxid) return undefined
+  if (market.poolHead === headTxid && market.draw) {
+    return { draw: market.draw, evidence: market.poolEvidence, renewal: market.renewal }
+  }
+  return market.peer?.head === headTxid ? market.peer : undefined
 })
-const receiptHeadChanged = computed(() => !!timeline.value && !!status.value?.poolHead &&
-  timeline.value.headTxid !== status.value.poolHead)
+const receiptDraw = computed(() => {
+  const draw = inspectedVault.value?.draw
+  return !lookupStale.value && timeline.value && draw?.round === timeline.value.round &&
+    draw.drand === timeline.value.drand ? draw : undefined
+})
+const receiptHeadChanged = computed(() => {
+  const market = status.value
+  const head = timeline.value?.headTxid
+  return !!head && !!(market?.poolHead || market?.peer?.head) &&
+    head !== market?.poolHead && head !== market?.peer?.head
+})
 
 // Recheck on a new head, including renewal. Only a new receipt can replace
 // the pending state, even if the relay proof is already verified.
-watch([() => status.value?.poolHead, inspecting], ([head, open]) => {
+watch([() => status.value?.poolHead, () => status.value?.peer?.head, inspecting], ([, , open]) => {
   if (!open) cancelLookup()
-  else if (head && timeline.value && head !== timeline.value.headTxid && !lookupBusy.value &&
+  else if (receiptHeadChanged.value && !lookupBusy.value &&
       lookupTimer === undefined && (wallet.value || (guestLookup && !document.hidden))) void lookup()
 })
 

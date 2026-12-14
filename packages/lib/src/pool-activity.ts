@@ -4,20 +4,18 @@ import { poolInputPolicy } from './fresh-pool-input'
 import { verifyPoolRetirement } from './pool-retirement'
 import { pinVaultLineage, summarizeVaultActivity, traceVaultLineage } from '@arkade-os/spellbook/token-vault'
 import { hex } from '@scure/base'
+import { PoolHeadChanged, PoolReportMismatch, readPairedPoolHistory, type PoolHistoryDeposit as Deposit, type PoolHistoryPoint as Point } from './paired-pool-history'
 import {
   createPoolGameVault, POOL_RESERVE_SATS, createPoolSourceInspector, createPoolTransactionReader, readPoolBootstrapSources,
-  type PoolGameDescriptor, type PoolGameSnapshot, type PoolGameState,
+  type PoolGameDescriptor, type PoolGameSnapshot,
 } from './pool-game-vault'
 
 // Only decoded states and their incoming links survive a successful replay.
-interface Deposit { shares: bigint; costSats: bigint; script: string; value: bigint }
-type Point = PoolGameState & { txid: string; lockedStakeSats: bigint; deposit?: Deposit }
 const verified = new WeakMap<NonNullable<arkade.Arkade['indexer']>, {
   policy: string; pin: ReturnType<typeof pinVaultLineage>; points: Point[]
 }>()
 
-export class PoolHeadChanged extends Error {}
-export class PoolReportMismatch extends Error {}
+export { PoolHeadChanged, PoolReportMismatch }
 
 interface ActivityOptions {
   requireCurrent?: boolean
@@ -26,7 +24,7 @@ interface ActivityOptions {
 }
 
 export async function readPoolActivity(client: arkade.Arkade, descriptor: PoolGameDescriptor, snapshot: PoolGameSnapshot,
-  options: ActivityOptions = {}) {
+  options: ActivityOptions = {}): Promise<PoolActivityReport> {
   return (await poolHistory(client, descriptor, snapshot, options)).report
 }
 
@@ -88,13 +86,20 @@ export async function readRetiredPoolActivity(client: arkade.Arkade, descriptor:
   const last = points[points.length - 1], burnTxid = chain[chain.length - 1].arkTxId
   if (!burnTxid || report.lockedStakeSats !== '0') throw new PoolReportMismatch('Incomplete final redemption')
   const { head, supply, events: _events, ...totals } = report
+  const finalWithdrawal = 'equitySats' in report ? BigInt(report.equitySats) : last.navSats
   return {
-    ...totals, lastIdleTxid: head, burnTxid, sharesBurned: supply, finalWithdrawalSats: last.navSats.toString(),
-    withdrawalsSats: (BigInt(report.withdrawalsSats) + last.navSats).toString(), supply: '0', equitySats: '0',
+    ...totals, lastIdleTxid: head, burnTxid, sharesBurned: supply, finalWithdrawalSats: finalWithdrawal.toString(),
+    withdrawalsSats: (BigInt(report.withdrawalsSats) + finalWithdrawal).toString(), supply: '0', equitySats: '0',
   }
 }
 
 async function poolHistory(client: arkade.Arkade, descriptor: PoolGameDescriptor, snapshot: PoolGameSnapshot | 'retired',
+  options: ActivityOptions, shared?: SourceReader) {
+  if (descriptor.beacon.pairedDirect === 1) return readPairedPoolHistory(client, descriptor, snapshot, options.eventTxids, shared)
+  return singlePoolHistory(client, descriptor, snapshot, options, shared)
+}
+
+async function singlePoolHistory(client: arkade.Arkade, descriptor: PoolGameDescriptor, snapshot: PoolGameSnapshot | 'retired',
   options: ActivityOptions, shared?: SourceReader) {
   const indexer = client.indexer
   if (!indexer || snapshot !== 'retired' && snapshot.outpoint.vout !== 0) throw new Error('Missing pool index')
@@ -254,7 +259,7 @@ export async function readPoolLotCosts(client: arkade.Arkade, descriptor: PoolGa
   })
 }
 
-export type PoolActivityReport = Awaited<ReturnType<typeof readPoolActivity>>
+export type PoolActivityReport = Awaited<ReturnType<typeof singlePoolHistory>>['report'] & { siblingHead?: string; equitySats?: string }
 
 /** Compare the complete public report, including event order. JSON key order is irrelevant. */
 export function matchesPoolActivity(indexed: PoolActivityReport, reported: PoolActivityReport) {
@@ -262,6 +267,7 @@ export function matchesPoolActivity(indexed: PoolActivityReport, reported: PoolA
     return Object.keys(actual).every(key => actual[key as keyof T] === claim[key as keyof T])
   }
   const { events, ...totals } = indexed
-  return sameFields(totals, reported) && events.length === reported.events.length &&
+  return indexed.siblingHead === reported.siblingHead && indexed.equitySats === reported.equitySats &&
+    sameFields(totals, reported) && events.length === reported.events.length &&
     events.every((row, i) => !!reported.events[i] && sameFields(row, reported.events[i]))
 }

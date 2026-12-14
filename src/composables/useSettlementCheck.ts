@@ -55,7 +55,8 @@ export function useSettlementCheck(wallet: Ref<Wallet | null>, status: Ref<Table
     const connected = wallet.value
     if (!connected) {
       const saved = lookup?.value
-      const descriptor = (saved?.receipt === receipt ? saved.receiptVault : undefined) ?? status.value?.receiptVault
+      const descriptor = (saved?.receipt === receipt ? saved.receiptVault : undefined) ??
+        status.value?.receiptVaults?.get(receipt.orderTxid) ?? status.value?.receiptVault
       if (!descriptor) {
         awaitingVault = receipt
         return finish('Settlement verification is unavailable. It will resume when the pool details load.')

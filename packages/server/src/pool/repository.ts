@@ -1,6 +1,7 @@
 import { SettlementEventType as EventType } from '@arkade-os/sdk'
 import { poolBatchFinalizationId } from 'arkade-coinflip/dist/pool-batch-replay.js'
 import type { PoolGameDescriptor } from 'arkade-coinflip'
+import { pairedDescriptors } from 'arkade-coinflip/dist/pool-protocol.js'
 import type { PoolBootstrapJournal, PoolRenewalJournal, PoolRenewalReceipt } from 'arkade-coinflip/dist/pool-game-vault.js'
 import type { SQLExecutor } from '../db.js'
 
@@ -80,9 +81,18 @@ export interface PoolOperationRow {
 }
 
 export class SQLitePoolRepository {
-  constructor(private readonly db: SQLExecutor) {}
+  constructor(private readonly db: SQLExecutor, private readonly primary?: SQLitePoolRepository) {}
 
-  bootstrap(): Promise<PoolBootstrapRow | undefined> {
+  async bootstrap(): Promise<PoolBootstrapRow | undefined> {
+    if (this.primary) {
+      // Activation is a single transaction. Never persist an independently
+      // mutable second bootstrap or replay the founder's journal twice.
+      const saved = await this.primary.bootstrap()
+      if (saved?.status !== 'ready' || !saved.descriptor_json) return
+      const descriptor: PoolGameDescriptor = JSON.parse(saved.descriptor_json)
+      const peer = pairedDescriptors(descriptor)[1]
+      return { ...saved, journal_json: null, descriptor_json: JSON.stringify(peer) }
+    }
     return this.db.get<PoolBootstrapRow>('SELECT * FROM arcade_bootstrap WHERE id = 1')
   }
   async beginBootstrap(request: unknown): Promise<boolean> {

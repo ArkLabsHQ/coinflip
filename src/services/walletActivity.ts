@@ -6,6 +6,7 @@ import { gameForBet, ticketVariant, type ArcadeGame } from 'arkade-coinflip/beac
 import { liquidityOrderContract, recoverLiquidityOutcome } from 'arkade-coinflip/liquidity-input'
 import { decodeLiquidityOrder, LIQUIDITY_ORDER_PACKET } from 'arkade-coinflip/liquidity-order'
 import { readPoolActivity } from 'arkade-coinflip/dist/pool-activity.js'
+import { pairedDescriptors } from 'arkade-coinflip/dist/pool-protocol.js'
 import { createPoolGameVault, createPoolTransactionReader, readPoolSnapshot, verifyPoolBootstrap, type PoolGameDescriptor,
   type PoolGameSnapshot } from 'arkade-coinflip/dist/pool-game-vault.js'
 import { games } from '@/components/arcade/games'
@@ -82,12 +83,14 @@ async function indexedPools(client: Client, signal?: AbortSignal) {
   return states.flatMap((state): IndexedPool[] => {
     const { descriptor } = state
     try {
-      return [{
-        ...state, vault: createPoolGameVault(client, descriptor),
-        wager: hex.encode(beaconOrderContract(client, descriptor).pkScript),
-        liquidity: descriptor.beacon.atomicLiquidity === 1
-          ? hex.encode(liquidityOrderContract(client, descriptor).pkScript) : undefined,
-      }]
+      const lanes = descriptor.beacon.pairedDirect === 1 ? pairedDescriptors(descriptor) : [descriptor]
+      return lanes.map((lane, i) => ({
+        id: state.id, descriptor: lane, snapshot: i === 0 ? state.snapshot : null,
+        vault: createPoolGameVault(client, lane),
+        wager: hex.encode(beaconOrderContract(client, lane).pkScript),
+        liquidity: i === 0 && lane.beacon.atomicLiquidity === 1
+          ? hex.encode(liquidityOrderContract(client, lane).pkScript) : undefined,
+      }))
     } catch { return [] }
   })
 }
@@ -217,7 +220,8 @@ export async function readWalletActivity(wallet: Wallet, history: readonly Activ
       // An LP-only batch can look exactly like a direct staged transfer. Its
       // funding order is already verified by liquidity() above. Counting that
       // proof twice would make both wallet rows ambiguous.
-      const input = source.inputsLength >= 2 ? source.getInput(source.inputsLength - 1) : undefined
+      const liquidityVin = descriptor.beacon.pairedDirect === 1 ? 1 : source.inputsLength - 1
+      const input = source.inputsLength >= 2 ? source.getInput(liquidityVin) : undefined
       const checkpoint = input?.txid && input.index === 0 ? await read(hex.encode(input.txid)) : undefined
       const staged = checkpoint?.inputsLength === 1 ? checkpoint.getInput(0) : undefined
       if (pool.liquidity && staged?.witnessUtxo?.script && hex.encode(staged.witnessUtxo.script) === pool.liquidity) return

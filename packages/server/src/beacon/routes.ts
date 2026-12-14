@@ -4,15 +4,29 @@ import { createDuelRoutes } from './duels.js'
 import { PoolError, type PoolService } from '../pool/service.js'
 import type { BeaconService } from './service.js'
 import { TABLE_RESPONSE_TIMEOUT_MS, INDEX_RESPONSE_TIMEOUT_MS, waitForRead } from '../pool/reads.js'
+import { directRouting, type BeaconRoutePool } from './direct-routing.js'
 
-export function createBeaconRoutes(beacon: Pick<BeaconService, 'state' | 'receipt' | 'activity' | 'retirement'> & Partial<Pick<BeaconService, 'directAdmission'>>): Router {
+export function createBeaconRoutes(beacon: BeaconRoutePool, peer?: BeaconRoutePool): Router {
   const router = Router()
+  const direct = directRouting(beacon, peer)
+  router.post('/api/beacon/route', json({ limit: '1kb', inflate: false }), async (req, res) => {
+    res.set('Cache-Control', 'no-store')
+    try {
+      const controlAssetId = await waitForRead(direct.choose(req.body?.stakeSats, req.body?.code), TABLE_RESPONSE_TIMEOUT_MS)
+      if (controlAssetId) res.json({ controlAssetId })
+      else res.status(409).json({ error: 'No vault can currently accept this wager' })
+    } catch (error) {
+      if (error instanceof RangeError) res.status(400).json({ error: 'Invalid wager terms' })
+      else res.status(503).json({ error: 'Wager routing is unavailable' })
+    }
+  })
   router.post('/api/beacon/direct', json({ limit: '4kb', inflate: false }), async (req, res) => {
     res.set('Cache-Control', 'no-store')
     let sent = false
     try {
-      if (!beacon.directAdmission) throw new Error('Unavailable')
-      const txid = await beacon.directAdmission(req.body, () => { sent = true })
+      const pool = await direct.admissionPool(req.body?.controlAssetId)
+      if (!pool?.directAdmission) throw new Error('Unavailable')
+      const txid = await pool.directAdmission(req.body, () => { sent = true })
       res.json({ status: 'accepted', txid })
     } catch {
       // A transport failure after submit is ambiguous. Never leak signed
@@ -25,7 +39,8 @@ export function createBeaconRoutes(beacon: Pick<BeaconService, 'state' | 'receip
   router.get('/api/beacon', async (_req, res) => {
     res.set('Cache-Control', 'no-store')
     try {
-      res.json(await waitForRead(beacon.state(), TABLE_RESPONSE_TIMEOUT_MS))
+      const { primary, peer } = await waitForRead(direct.table(), TABLE_RESPONSE_TIMEOUT_MS)
+      res.json(peer ? { ...primary, peer } : primary)
     } catch {
       res.status(503).json({ error: 'Beacon table is unavailable' })
     }
@@ -48,7 +63,7 @@ export function createBeaconRoutes(beacon: Pick<BeaconService, 'state' | 'receip
       res.status(503).json({ error: 'Pool retirement has not been verified' })
     }
   })
-  router.get('/api/beacon/receipts/:orderTxid', createReceiptRoute(id => beacon.receipt(id)))
+  router.get('/api/beacon/receipts/:orderTxid', createReceiptRoute(direct.receipt))
   return router
 }
 
@@ -68,8 +83,10 @@ export function createReceiptRoute(lookup: BeaconService['receipt']): RequestHan
   }
 }
 
-export function createBeaconAdminRoutes(pool: Pick<PoolService, 'bootstrap' | 'bootstrapStatus'> & Partial<Pick<PoolService, 'bootstrapReview'>>, beacon: Pick<BeaconService, 'state' | 'executorStatus' | 'proofRecovery' | 'settlementAttempts' | 'resumeAdmissions'>,
-  work = new AdminWork(), directOnly = false): Router {
+type AdminBeacon = Pick<BeaconService, 'state' | 'executorStatus' | 'proofRecovery' | 'settlementAttempts' | 'resumeAdmissions'>
+
+export function createBeaconAdminRoutes(pool: Pick<PoolService, 'bootstrap' | 'bootstrapStatus'> & Partial<Pick<PoolService, 'bootstrapReview'>>, beacon: AdminBeacon,
+  work = new AdminWork(), directOnly = false, peer?: AdminBeacon & Pick<BeaconService, 'descriptor'>): Router {
   const router = Router()
   router.get('/api/admin/beacon', work.handle(async (_req, res) => {
     res.set('Cache-Control', 'no-store')
@@ -77,18 +94,34 @@ export function createBeaconAdminRoutes(pool: Pick<PoolService, 'bootstrap' | 'b
       const bootstrapStatus = await pool.bootstrapStatus()
       const state = await beacon.state(true)
       const status = bootstrapStatus === 'creating' || bootstrapStatus === 'unknown' ? 'initializing' : state.status
-      const [proofRecovery, settlementAttempts] = await Promise.all([
+      const peerState = peer && state.descriptor?.beacon.pairedDirect === 1 ? peer.state(true) : undefined
+      const [proofRecovery, settlementAttempts, secondary] = await Promise.all([
         beacon.proofRecovery(state.snapshot, state.descriptor?.beacon.drand), beacon.settlementAttempts(state.snapshot),
+        peerState?.catch(() => undefined),
       ])
       const review = status === 'initializing' ? await pool.bootstrapReview?.() : undefined
-      res.json({ ...state, status, bootstrapStatus, ...review, executor: beacon.executorStatus(), proofRecovery, settlementAttempts })
+      res.json({ ...state, status, bootstrapStatus, ...review, executor: beacon.executorStatus(), proofRecovery, settlementAttempts,
+        ...(secondary && peer && { peer: { ...secondary, executor: peer.executorStatus() } }) })
     } catch {
       res.status(503).json({ error: 'Beacon setup status is unavailable' })
     }
   }))
   router.post('/api/admin/beacon/resume', work.handle(async (req, res) => {
     try {
-      if (await beacon.resumeAdmissions(req.body?.quicknetCheck)) {
+      const control = req.body?.controlAssetId
+      let target: AdminBeacon = beacon
+      if (control !== undefined) {
+        if (typeof control !== 'string' || !/^[a-f0-9]{68}$/.test(control)) {
+          res.status(400).json({ error: 'Invalid vault control asset' })
+          return
+        }
+        if (peer && (await peer.descriptor())?.controlAssetId === control) target = peer
+        else if ((await beacon.state()).descriptor?.controlAssetId !== control) {
+          res.status(409).json({ error: 'Vault unavailable' })
+          return
+        }
+      }
+      if (await target.resumeAdmissions(req.body?.quicknetCheck)) {
         res.json({ resumed: true })
       } else {
         res.status(409).json({ error: 'Use a paused, idle checked vault and a proof funded after the latest rejection and keeper restart.' })
@@ -99,6 +132,12 @@ export function createBeaconAdminRoutes(pool: Pick<PoolService, 'bootstrap' | 'b
   }))
   router.post('/api/admin/beacon/bootstrap', work.handle(async (req, res) => {
     try {
+      const setup = req.body?.beacon
+      if ((!peer && setup?.pairedDirect === 1) ||
+          (peer && setup?.pairedDirect !== 1 && await pool.bootstrapStatus() === 'unconfigured')) {
+        res.status(409).json({ error: 'Use the paired Direct dashboard to create a shared pool with two vaults.' })
+        return
+      }
       if (directOnly && req.body?.beacon?.directAdmission !== 1 &&
           await pool.bootstrapStatus() === 'unconfigured') {
         res.status(409).json({ error: 'Open the Direct pool to create a direct-admission vault.' })

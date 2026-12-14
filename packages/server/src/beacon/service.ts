@@ -10,7 +10,7 @@ import { beaconChainHash, verifyBeaconProofRecord, type BeaconProofRecord, type 
 import { assertRecentQuicknetCheck, type AdmissionRecovery } from 'arkade-coinflip/dist/quicknet-check.js'
 import { readPoolActivity, readRetiredPoolActivity } from 'arkade-coinflip/dist/pool-activity.js'
 import { isRecoveryOnlyVault, poolKeeperPriorityAt, poolRenewalSchedule, WATCH_REFRESH_MS, type PoolRenewalWatch, type PoolGameDescriptor, type PoolGameSnapshot } from 'arkade-coinflip'
-import { canReplayRejectedBatch } from 'arkade-coinflip/dist/pool-protocol.js'
+import { canReplayRejectedBatch, isSecondaryVault } from 'arkade-coinflip/dist/pool-protocol.js'
 import type { OperatorProofGate } from './operator-proof.js'
 import { BeaconOrderRetries, beaconOrderContract, executeBeaconStep, refundNextBeaconOrder, recoverCheckedAdmission, recoverIndexedBeaconBatch, recoverRetiredBeaconBatch, settlementDelayed, type BeaconSettlementAttempt, type FlipReceipt } from 'arkade-coinflip/dist/beacon-vault.js'
 import { liquidityOrderContract } from 'arkade-coinflip/dist/liquidity-input.js'
@@ -108,7 +108,7 @@ export class BeaconService {
       wallet.arkProvider, wallet.indexerProvider, receipts.keeperFinalizations, error => this.logError(error))
   }
 
-  private async descriptor(): Promise<PoolGameDescriptor | undefined> {
+  async descriptor(): Promise<PoolGameDescriptor | undefined> {
     const bootstrap = await this.pool.bootstrap()
     if (bootstrap?.status !== 'ready' || !bootstrap.descriptor_json) return
     const descriptor = JSON.parse(bootstrap.descriptor_json) as PoolGameDescriptor
@@ -302,6 +302,10 @@ export class BeaconService {
     const { descriptor, snapshot } = await this.state()
     if (!descriptor || !snapshot) throw new Error('Pool snapshot unavailable')
     const head = snapshot.outpoint.txid
+    // Either head may advance while the other is unchanged.
+    if (descriptor.beacon.pairedDirect === 1) {
+      return this.histories.run(head, async () => readPoolActivity(await this.connect('guest'), descriptor, snapshot, { requireCurrent: true }))
+    }
     if (this.ledger?.head === head) return this.ledger.result
     const result = this.histories.run(head, async () => readPoolActivity(await this.connect('guest'), descriptor, snapshot))
     this.ledger = { head, result }
@@ -480,6 +484,12 @@ export class BeaconService {
   private readonly directWork = new Set<Promise<string>>()
   private directHead?: { txid: string; until: number }
 
+  async canRouteDirect(head: string): Promise<boolean> {
+    return !this.stopped && !this.closed && this.directWork.size < 8 &&
+      !(this.directHead?.txid === head && this.directHead.until > Date.now()) &&
+      !await this.pool.activeRenewal()
+  }
+
   async directAdmission(request: unknown, sending: () => void): Promise<string> {
     const descriptor = await this.descriptor()
     if (!descriptor?.beacon.directAdmission || this.stopped || this.closed || this.directWork.size >= 8 ||
@@ -528,9 +538,12 @@ export class BeaconService {
       try {
         const client = await this.connect()
         if (signal.aborted) return
-        const scripts = [hex.encode(beaconOrderContract(client, descriptor).pkScript)]
+        const paired = descriptor.beacon.pairedDirect === 1
+        const scripts = paired ? [] : [hex.encode(beaconOrderContract(client, descriptor).pkScript)]
         if (descriptor.beacon.directAdmission === 1) scripts.push(hex.encode(createPoolGameVault(client, descriptor).pkScript))
-        if (descriptor.beacon.atomicLiquidity === 1) scripts.push(hex.encode(liquidityOrderContract(client, descriptor).pkScript))
+        if (descriptor.beacon.atomicLiquidity === 1 && !isSecondaryVault(descriptor)) {
+          scripts.push(hex.encode(liquidityOrderContract(client, descriptor).pkScript))
+        }
         subscriptionId = await indexer.subscribeForScripts(scripts, undefined, AbortSignal.any([signal, AbortSignal.timeout(INDEX_RESPONSE_TIMEOUT_MS)]))
         if (signal.aborted) return
         for await (const event of indexer.getSubscription(subscriptionId, signal)) {
@@ -747,7 +760,9 @@ export class BeaconService {
       let next = 2000
       try {
         const descriptor = await this.descriptor()
-        if (!descriptor || signal.aborted || (queue === 'liquidity' && descriptor.beacon.atomicLiquidity !== 1)) return
+        if (!descriptor || signal.aborted) return
+        if (queue === 'liquidity' ? descriptor.beacon.atomicLiquidity !== 1 || isSecondaryVault(descriptor)
+          : descriptor.beacon.pairedDirect === 1) return
         const client = await this.connect(queue)
         if (signal.aborted) return
         const result = await refundNextBeaconOrder(client, descriptor, this.retries, signal, queue)

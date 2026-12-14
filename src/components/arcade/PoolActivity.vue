@@ -165,6 +165,7 @@ function isEvent(value: unknown): value is ActivityEvent {
 function isActivity(value: unknown): value is Activity {
   const data = value as Partial<Activity> | null
   return !!data && typeof data.head === 'string' && /^[a-f0-9]{64}$/.test(data.head) &&
+    (data.siblingHead === undefined || (typeof data.siblingHead === 'string' && /^[a-f0-9]{64}$/.test(data.siblingHead))) &&
     isAmount(data.initialSupply) && BigInt(data.initialSupply) > 0n &&
     isAmount(data.supply) && BigInt(data.supply) > 0n && totals.every(key => isAmount(data[key], key === 'gamePnlSats')) &&
     Array.isArray(data.events) && data.events.length <= 60 && data.events.every(isEvent)
@@ -190,13 +191,14 @@ let initial = props.retired || props.head || cached?.url === historyUrl ? undefi
 onScopeDispose(() => first.abort())
 
 const vaultId = () => props.evidence?.descriptor.controlAssetId
-watch([() => props.head, () => props.navSats, () => props.supply, vaultId, retry], ([head, nav, supply, vault, revision], _, cleanup) => {
+const peerHead = () => props.evidence?.peerSnapshot?.outpoint.txid
+watch([() => props.head, peerHead, () => props.navSats, () => props.supply, vaultId, retry], ([head, peer, nav, supply, vault, revision], _, cleanup) => {
   activity.value = undefined
   failed.value = false
   loading.value = true
   visible.value = pageSize
   if (!head || nav === undefined || supply === undefined) return
-  if (cached?.url === historyUrl && cached.vault === vault && cached.report.head === head &&
+  if (cached?.url === historyUrl && cached.vault === vault && cached.report.head === head && cached.report.siblingHead === peer &&
       cached.nav === nav && cached.supply === supply) {
     activity.value = cached.report
     loading.value = false
@@ -208,16 +210,17 @@ watch([() => props.head, () => props.navSats, () => props.supply, vaultId, retry
   const controller = started ? first : new AbortController()
   let timer: ReturnType<typeof setTimeout> | undefined
   let queuedAttempt: number | undefined
-  const current = () => !controller.signal.aborted && props.head === head && props.navSats === nav &&
+  const current = () => !controller.signal.aborted && props.head === head && peerHead() === peer && props.navSats === nav &&
     props.supply === supply && vaultId() === vault && retry.value === revision
 
   const load = async (attempt: number, preloaded?: Promise<HistoryRead>) => {
     const result = await (preloaded ?? readHistory(controller.signal))
     if (!current()) return
     const report = 'data' in result && isActivity(result.data) ? result.data : undefined
-    if (report?.head === head) {
+    if (report?.head === head && report.siblingHead === peer) {
       try {
-        if (!Number.isSafeInteger(nav) || report.supply !== String(supply)) throw new Error('Pool history has changed')
+        if (!Number.isSafeInteger(nav) || report.supply !== String(supply) ||
+            (peer !== undefined && report.equitySats !== String(nav))) throw new Error('Pool history has changed')
         const amounts = Object.fromEntries(totals.map(key => [key, BigInt(report[key])])) as TokenVaultActivityTotals
         assertVaultActivityTotals(amounts, BigInt(nav))
         cached = { url: historyUrl, vault, nav, supply, report }
@@ -229,7 +232,7 @@ watch([() => props.head, () => props.navSats, () => props.supply, vaultId, retry
     }
     failed.value = true
     loading.value = false
-    const transient = 'transient' in result ? result.transient : report && report.head !== head
+    const transient = 'transient' in result ? result.transient : report && (report.head !== head || report.siblingHead !== peer)
     if (transient && attempt < retryDelays.length) {
       queuedAttempt = attempt + 1
       if (!document.hidden) timer = setTimeout(runQueued, retryDelays[attempt])

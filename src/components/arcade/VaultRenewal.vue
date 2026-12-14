@@ -1,14 +1,14 @@
 <template>
   <details class="vault-renewal" :data-txid="renewal.txid" :data-watch="renewal.watch?.status">
     <summary>
-      Vault output and renewal
+      {{ label ?? 'Vault output and renewal' }}
       <span v-if="renewal.funded && renewal.watch?.status !== 'registered'" class="renewal-warning">{{ watchLabel }}</span>
     </summary>
     <p>{{ saved ? 'Schedule calculated from the saved vault’s indexed output.' : 'Schedule reported by the pool.' }}</p>
     <dl>
       <div>
         <dt>Vault outpoint</dt>
-        <dd><code>{{ renewal.txid }}:0</code></dd>
+        <dd><code>{{ renewal.txid }}:{{ renewal.vout ?? 0 }}</code></dd>
       </div>
       <template v-if="times.length">
         <div v-for="time in times" :key="time.label">
@@ -42,7 +42,7 @@ import { computed } from 'vue'
 import { poolKeeperPriorityAt } from 'arkade-coinflip'
 import type { VaultRenewalInfo } from '@/services/beaconMarket'
 
-const props = defineProps<{ renewal: VaultRenewalInfo; saved?: boolean }>()
+const props = defineProps<{ renewal: VaultRenewalInfo; saved?: boolean; label?: string }>()
 const height = new Intl.NumberFormat()
 const utc = new Intl.DateTimeFormat(undefined, {
   year: 'numeric', month: 'short', day: 'numeric',

@@ -19,7 +19,7 @@ export { MAX_DIRECT_WAGER_INPUTS } from './beacon-market'
 
 /** Wallet signatures only. The relay adds its vault signatures before sending. */
 export interface DirectStage extends PoolBootstrapStage {
-  direct: { round: number; ticketHex: string; headTxid: string; ownerPubkey: string }
+  direct: { round: number; ticketHex: string; headTxid: string; ownerPubkey: string; controlAssetId?: string }
 }
 
 export function directWalletScript(ownerPubkey: Uint8Array, operatorPubkey: Uint8Array, exitDelay: bigint) {
@@ -60,7 +60,7 @@ export async function buildDirectWager(client: arkade.Arkade, descriptor: PoolGa
   }
   quoteBeaconBatch(descriptor, Number(state.navSats), [ticket])
   if (!inputs.length || inputs.length > MAX_DIRECT_WAGER_INPUTS) throw new Error('Invalid direct wager input count')
-  const points = new Set([position.coin.txid + ':0'])
+  const points = new Set([position.coin.txid + ':' + position.coin.vout])
   let total = 0n
   for (const input of inputs) {
     const point = input.txid + ':' + input.vout
@@ -158,7 +158,8 @@ export async function stageDirectWager(wallet: Wallet, client: arkade.Arkade, de
     const stage: DirectStage = {
       arkTxid: arkTx.id, arkTx: base64.encode(arkTx.toPSBT()), checkpointTxs: checkpoints.map(tx => base64.encode(tx.toPSBT())),
       inputOutpoints, submitted: false,
-      direct: { round, ticketHex: hex.encode(ticket), headTxid: position.coin.txid, ownerPubkey },
+      direct: { round, ticketHex: hex.encode(ticket), headTxid: position.coin.txid, ownerPubkey,
+        ...(descriptor.beacon.pairedDirect && { controlAssetId: descriptor.controlAssetId }) },
     }
     await save(stage)
     return stage

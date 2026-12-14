@@ -3,7 +3,7 @@ import express from 'express'
 import cors from 'cors'
 import path from 'node:path'
 import { randomUUID } from 'node:crypto'
-import { archivedPool, openPrimaryDb, PrimaryDatabaseMissing, type PoolStorage, isLaneId, listLaneIds, openLaneDb, type SQLExecutor } from './db.js'
+import { archivedPool, openPeerJournals, openPrimaryDb, PrimaryDatabaseMissing, type PoolStorage, isLaneId, listLaneIds, openLaneDb, type SQLExecutor } from './db.js'
 import { openWallet, operatorUrl } from './wallet.js'
 import { createQuicknetRoutes, restoreCheckHold } from './admin/quicknet.js'
 import { adminAccess } from './admin/access.js'
@@ -28,10 +28,8 @@ export { SQLitePoolRepository, POOL_SCHEMA } from './pool/repository.js'
 
 const adminHost = process.env.ADMIN_HOST || '127.0.0.1'
 
-async function openPool(db: SQLExecutor, close: () => void, id: string, proofs: OperatorProofGate, lifetime: AbortSignal,
-  directOnly: boolean) {
-  const repo = new SQLitePoolRepository(db)
-  const receipts = new SQLiteBeaconReceipts(db)
+async function restoreProofHistory(repo: SQLitePoolRepository, receipts: SQLiteBeaconReceipts,
+  id: string, proofs: OperatorProofGate, lifetime: AbortSignal) {
   let retry: NodeJS.Timeout | undefined
   let closed = false
   const stopHistory = () => { closed = true; clearTimeout(retry) }
@@ -55,6 +53,16 @@ async function openPool(db: SQLExecutor, close: () => void, id: string, proofs: 
   }
   // Existing vaults can recover while a different lane's proof history is unreadable.
   await restore()
+  return stopHistory
+}
+
+async function openPool(db: SQLExecutor, close: () => void, id: string, proofs: OperatorProofGate, lifetime: AbortSignal,
+  directOnly: boolean) {
+  const repo = new SQLitePoolRepository(db)
+  const receipts = new SQLiteBeaconReceipts(db)
+  const stopHistory = await restoreProofHistory(repo, receipts, id, proofs, lifetime)
+  let journals: PoolStorage | undefined
+  let stopPeerHistory: (() => void) | undefined
   let wallet: Awaited<ReturnType<typeof openWallet>> | undefined
   try {
     wallet = await openWallet(db, lifetime)
@@ -66,10 +74,25 @@ async function openPool(db: SQLExecutor, close: () => void, id: string, proofs: 
     const publicUrl = process.env.BEACON_EXECUTOR_URL?.trim()
     const adminUrl = process.env.BEACON_EXECUTOR_ADMIN_URL?.trim()
     if (!!publicUrl !== !!adminUrl) console.warn('Configure both Executor endpoints to delegate renewals.')
-    const beacon = new BeaconService(wallet, repo, adapter, receipts,
-      canStart => pool.maintain(canStart), publicUrl && adminUrl ? { publicUrl, adminUrl } : undefined, proofs, directOnly)
-    return { wallet, pool, beacon, adminWork: new AdminWork(), close: () => { stopHistory(); close() } }
+    const executor = publicUrl && adminUrl ? { publicUrl, adminUrl } : undefined
+    const beacon = new BeaconService(wallet, repo, adapter, receipts, canStart => pool.maintain(canStart), executor, proofs, directOnly)
+    let peer: { pool: PoolService; beacon: BeaconService } | undefined
+    if (id === 'paired') {
+      journals = openPeerJournals()
+      const peerRepo = new SQLitePoolRepository(journals.executor, repo)
+      const history = new SQLiteBeaconReceipts(journals.executor)
+      stopPeerHistory = await restoreProofHistory(peerRepo, history, 'paired:2', proofs, lifetime)
+      const secondary = new PoolService(peerRepo, adapter, proofs)
+      await secondary.restoreStartupHolds()
+      peer = { pool: secondary, beacon: new BeaconService(wallet, peerRepo, adapter, history,
+        canStart => secondary.maintain(canStart), executor, proofs, true) }
+    }
+    return { wallet, pool, beacon, peer, adminWork: new AdminWork(),
+      start() { beacon.start(); peer?.beacon.start() },
+      close() { stopPeerHistory?.(); journals?.close(); stopHistory(); close() } }
   } catch (error) {
+    stopPeerHistory?.()
+    journals?.close()
     stopHistory()
     await wallet?.dispose()
     throw error
@@ -92,8 +115,13 @@ export async function bootstrap() {
     console.error('Cannot list independent pools', error)
   }
   const lanes = new Set([...discovered, ...requested])
-  const ids = directOnly ? ['direct'] : ['primary', ...[...lanes].sort()]
-  const proofs = new OperatorProofGate(ids, discoveryFailed)
+  // Stage a fresh independent wallet only alongside the pinned, funded
+  // predecessor. A blank or previously damaged volume must fail closed.
+  const stagePair = directOnly && discovered.includes('direct') && !discoveryFailed &&
+    (await new OfflineReceipts(operatorUrl).descriptor(archivedPool('direct')).catch(() => undefined))
+      ?.bootstrapTxid === '326acfdd8f7c5714fd980c2d1316d38fb8b2a8162eedc29fdf40af6dcd1cccaa'
+  const ids = directOnly ? (stagePair ? ['direct', 'paired'] : ['direct']) : ['primary', ...[...lanes].sort()]
+  const proofs = new OperatorProofGate(ids.includes('paired') ? [...ids, 'paired:2'] : ids, discoveryFailed)
   const running = new Map<string, Lane>()
   const opening = new Map<string, PoolStorage>()
   const pending = new Set<Promise<void>>()
@@ -183,7 +211,7 @@ export async function bootstrap() {
   for (const id of ids) {
     const primary = id === 'primary'
     const base = primary ? '' : '/lanes/' + id
-    const publicPaths = directOnly ? [base, ''] : [base]
+    const publicPaths = directOnly && id === 'direct' ? [base, ''] : [base]
     const web = express.Router(), ops = express.Router()
     let startupError: PrimaryDatabaseMissing | undefined
     const ready: express.RequestHandler = (_req, res, next) => {
@@ -210,7 +238,8 @@ export async function bootstrap() {
       } else ready(req, res, next)
     })
     admin.use(base || '/', ops)
-    let allowNew = !discoveryFailed && !discovered.includes(id) && (!directOnly || process.env.REQUIRE_EXISTING_WALLET !== '1')
+    let allowNew = !discoveryFailed && !discovered.includes(id) && (!directOnly || process.env.REQUIRE_EXISTING_WALLET !== '1' ||
+      id === 'paired' && stagePair)
     let delay = 5000
     const begin = () => {
       const job = initialize()
@@ -232,12 +261,12 @@ export async function bootstrap() {
           return
         }
         if (!primary) web.get('/api/network', (_req, res) => { res.json(network(lane)) })
-        web.use(createBeaconRoutes(lane.beacon))
+        web.use(createBeaconRoutes(lane.beacon, lane.peer?.beacon))
         ops.use(createAdminRoutes(lane.wallet, lane.adminWork))
         ops.use(createQuicknetRoutes(lane.wallet, storage.executor, lane.adminWork, lane.beacon))
-        ops.use(createBeaconAdminRoutes(lane.pool, lane.beacon, lane.adminWork, directOnly))
+        ops.use(createBeaconAdminRoutes(lane.pool, lane.beacon, lane.adminWork, directOnly, lane.peer?.beacon))
         running.set(id, lane)
-        if (started) lane.beacon.start()
+        if (started) lane.start()
         console.log('Pool online', id, lane.wallet.network.name)
         if (primary) for (const launch of newPools) launch()
       } catch (error) {
@@ -266,7 +295,7 @@ export async function bootstrap() {
     start() {
       if (started || lifetime.signal.aborted) return
       started = true
-      for (const lane of running.values()) lane.beacon.start()
+      for (const lane of running.values()) lane.start()
     },
     stop(requestsClosed?: Promise<void>) {
       if (shutdown) return shutdown
@@ -274,7 +303,8 @@ export async function bootstrap() {
       for (const timer of retries.values()) clearTimeout(timer)
       const lanes = Array.from(running.values(), async lane => {
         lane.pool.stopRenewals()
-        await Promise.all([lane.beacon.shutdown(), lane.adminWork.drain(), requestsClosed])
+        lane.peer?.pool.stopRenewals()
+        await Promise.all([lane.beacon.shutdown(), lane.peer?.beacon.shutdown(), lane.adminWork.drain(), requestsClosed])
         await dispose(lane)
       })
       return shutdown = Promise.allSettled([...pending, ...lanes, requestsClosed]).then(results => {

@@ -169,6 +169,29 @@ describe('wallet activity', () => {
     expect(mocks.receipt).toHaveBeenCalledTimes(3)
   })
 
+  it('labels a wager and payout from the second vault under the shared pool', async () => {
+    const genesis = 'ff'.repeat(32)
+    const descriptor = { ...main, controlAssetId: genesis + '0000',
+      beacon: { ...main.beacon, directAdmission: 1, pairedDirect: 1 } }
+    const peer = genesis + '0200'
+    vi.mocked(fetch).mockImplementation(async path => path === '/api/lanes' ? Response.json({ lanes: ['primary'] }) :
+      Response.json({ descriptor, snapshot: null }))
+    mocks.created.mockImplementation((_, pool) => ({ pkScript: hex.decode(pool.controlAssetId === peer ? north.vault : main.vault) }))
+    const admitted = wager('1', north.vault, owner, 0)
+    mocks.source.mockImplementation(async id => id === admitted.id ? admitted : undefined)
+    mocks.receipt.mockImplementation(async (pool, id, __, observe) => {
+      expect(pool.controlAssetId).toBe(peer)
+      observe({ admissionTxid: id, orderTxid: id, slot: 0, stakeSats: 1000, code: 0 })
+      return { txid: '2'.repeat(64), payoutSats: 1980 }
+    })
+    const rows = [activity('wager', '1', -1000), activity('payment', '2', 1980)]
+    expect(await readWalletActivity(wallet, rows)).toEqual(new Map([
+      ['wager', { kind: 'wager', label: 'Coinflip wager', poolId: 'primary', game: 'coin', outcome: 'won' }],
+      ['payment', { kind: 'payout', label: 'Coinflip payout', poolId: 'primary', game: 'coin', outcome: 'won' }],
+    ]))
+    expect(mocks.receipt).toHaveBeenCalledOnce()
+  })
+
   it.each([true, false])('uses the verified redemption credit when member change is SENT (snapshot available %s)', async present => {
     const tx = '1'.repeat(64), row = activity('redemption', '1', -4500)
     row.txs[0].amount = -4500

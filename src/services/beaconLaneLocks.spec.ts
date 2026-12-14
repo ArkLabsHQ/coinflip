@@ -4,6 +4,9 @@ import { arkade, type Wallet } from '@arkade-os/sdk'
 import { checkSavedWager, playTable, readTable, resumeTable } from './beaconTable'
 import policy from './mutinynet.json'
 import { readWagerHistory } from './wagerHistory'
+import { projectTable } from './beaconMarket'
+import { tableWagerEquity } from './arcadeOdds'
+import { readPoolSnapshot } from 'arkade-coinflip/dist/pool-game-vault.js'
 
 const api = vi.hoisted(() => ({
   lane: 'primary', stageBeaconOrder: vi.fn(), recoverBeaconReceipt: vi.fn(), verifyFlipReceipt: vi.fn(),
@@ -119,6 +122,85 @@ it('shows saved wagers before public reads, bounds stalled reads and ignores lat
 const drawRound = 23225211
 const signature = '02b338055e58aa37fb4e36798dde01c2d662e711f9461b64c6d83384b377ad1d1ef32a8d559294e0983b0d9a0a7f912aa3d5c970d41310c7010f14a1ba4639e4'
 const ticketHex = '4d3f020effb61cf7f8eedbdddb9c04df5bece03e19974c30d6624e771b3435f9f401000000c70b1f6b007805d34ddd326157958eec3fc817b601'
+
+function pairedState() {
+  const genesis = 'ac'.repeat(32)
+  const descriptor = { ...first.descriptor, version: 1, name: 'Direct', operatorUrl: 'http://localhost:7070',
+    controlAssetId: genesis + '0000', shareAssetId: genesis + '0100', operatorPubkey: 'ab'.repeat(32),
+    operatorPayoutPkScript: '5120' + 'ab'.repeat(32), operatorFeeBps: 0, minHouseEdgeBps: 100, maxStakeBps: 2000,
+    network: 'regtest', bootstrapTxid: 'af'.repeat(32), checkpointPsbts: ['', ''] as [string, string],
+    beacon: { games: 2, pairedDirect: 1, drand: 'evmnet', atomicLiquidity: 1, directAdmission: 1, admissionProof: 1,
+      depositFeeBps: 50, withdrawalFeeBps: 75 },
+  } as const
+  const snapshot = { outpoint: { txid: 'bf'.repeat(32), vout: 0 }, navSats: '50000', supply: '90000000000',
+    phase: 'idle', valueSats: '50330', readyForOperations: true, expiresAt: null, expiresAtHeight: null,
+    admissionClosesAt: null, rescueOpensAt: null, requiredLifetimeSeconds: 6000, recoveryMarginSeconds: 2400 } as const
+  return {
+    descriptor, snapshot, recent: [],
+    peer: { descriptor: { ...descriptor, controlAssetId: genesis + '0200' },
+      snapshot: { ...snapshot, outpoint: { txid: 'df'.repeat(32), vout: 2 }, navSats: '40000', valueSats: '40330' }, recent: [] },
+  }
+}
+
+it('keeps the other vault open when a draw stalls and prices shares from both vaults', () => {
+  const state = pairedState()
+  const paused = {
+    ...state, status: 'paused' as const, admissionPause: 'unsupported-proof' as const,
+  }
+  const table = projectTable(paused)
+  expect(table).toMatchObject({
+    available: true, busy: false, navSats: 90_000, supply: 90_000_000_000n, maxStakeSats: 8_000,
+    poolEvidence: { peerSnapshot: { outpoint: state.peer.snapshot.outpoint } },
+  })
+  expect(table.admissionPause).toBeUndefined()
+  expect(tableWagerEquity(table, 2)).toBe(40_000)
+  const mismatch = projectTable({ ...paused, peer: { ...paused.peer, snapshot: { ...paused.peer.snapshot, supply: '1' } } })
+  expect(mismatch).toMatchObject({ available: true, liquidityReady: false, missingSnapshot: 'indexing', navSats: 0 })
+  expect(mismatch.poolEvidence).toBeUndefined()
+})
+
+it.each(['peer', 'unrelated'])('requires the routing response to belong to the selected pair (%s)', async mode => {
+  const state = pairedState()
+  const wallet = Object.assign(tab(), { getArkadeInfo: async () => ({ unilateralExitDelay: 512n }) })
+  vi.spyOn(Date, 'now').mockReturnValue(1797196706000)
+  vi.mocked(readPoolSnapshot).mockImplementation(async (_contract, descriptor) =>
+    descriptor.controlAssetId === state.descriptor.controlAssetId ? state.snapshot : state.peer.snapshot)
+  const routes = vi.fn<(options: RequestInit) => Response>()
+    .mockImplementation(() => Response.json({
+      controlAssetId: mode === 'peer' ? state.peer.descriptor.controlAssetId : 'dc'.repeat(34),
+    }))
+  vi.stubGlobal('fetch', async (url: string, options: RequestInit) => {
+    if (url.endsWith('/route')) return routes(options)
+    if (url.endsWith('/api/beacon')) return Response.json(state)
+    return Response.json({ round: drawRound, signature })
+  })
+  const admitted = Promise.withResolvers<string>()
+  api.confirmDirectAdmission.mockReturnValueOnce(admitted.promise)
+  api.stageDirectWager.mockImplementation(async (_wallet, _client, descriptor, _stake, _code, save) => {
+    expect(descriptor).toEqual(state.peer.descriptor)
+    const stage = { ...first.stage, confirmed: false, submitted: false, direct: { round: drawRound, ticketHex } }
+    await save(stage)
+    return stage
+  })
+  await readTable(wallet)
+  const result = playTable(wallet, 500, 'heads', progress)
+  if (mode === 'unrelated') {
+    await expect(result).rejects.toThrow('selected vault changed')
+    expect(api.stageDirectWager).not.toHaveBeenCalled()
+    expect(localStorage.getItem(main)).toBeNull()
+  } else {
+    await vi.waitFor(() => expect(api.confirmDirectAdmission).toHaveBeenCalledOnce())
+    expect(JSON.parse(localStorage.getItem(main)!).descriptor).toEqual(state.peer.descriptor)
+    admitted.resolve('confirmed')
+    api.recoverBeaconReceipt.mockResolvedValueOnce({ orderTxid: first.stage.arkTxid, drand: 'evmnet' })
+    await expect(result).resolves.toMatchObject({ orderTxid: first.stage.arkTxid })
+    expect(api.recoverBeaconReceipt.mock.calls[0][1]).toEqual(state.peer.descriptor)
+    expect(readWagerHistory(main)).toEqual([first.stage.arkTxid])
+  }
+  expect(routes).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+    method: 'POST', body: JSON.stringify({ stakeSats: 500, code: 0 }),
+  }))
+})
 
 it.each(['confirmed', 'declined'])('overlaps a Direct proof with submission and only reveals after indexed admission (%s)', async mode => {
   const descriptor = { ...first.descriptor, minHouseEdgeBps: 100,

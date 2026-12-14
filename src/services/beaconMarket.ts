@@ -5,6 +5,7 @@ import { drawProofFor } from './drawProof'
 import { drandLabel, type DrandChain } from './drandChain'
 import { guestRequest } from './guestRequest'
 import { isRecoveryOnlyVault, poolRenewalSchedule, reportedPoolWatch, type PoolRenewalWatch } from 'arkade-coinflip'
+import { pairedDescriptors } from 'arkade-coinflip/dist/pool-protocol.js'
 import { fundedBeaconExposure, gameForBet, maxBeaconStake, MIN_STAKE, settlementDelayed, type FlipReceipt } from 'arkade-coinflip/beacon-market'
 import type { BeaconSettlementIssue } from 'arkade-coinflip/beacon-vault'
 import type { PoolGameDescriptor, PoolGameSnapshot } from 'arkade-coinflip/dist/pool-game-vault.js'
@@ -13,6 +14,7 @@ import type { QueuedLiquidity, ShareLotOutpoint } from './beaconLiquidity'
 
 export interface VaultRenewalInfo {
   txid: string
+  vout?: number
   schedule: ReturnType<typeof poolRenewalSchedule>
   funded: boolean
   watch?: Pick<PoolRenewalWatch, 'status' | 'checkedAt'>
@@ -20,8 +22,10 @@ export interface VaultRenewalInfo {
 
 function renewalInfo(snapshot: PoolGameSnapshot, state: PublicState): VaultRenewalInfo | undefined {
   const { outpoint } = snapshot
-  if (outpoint?.vout !== 0 || !/^[a-f0-9]{64}$/.test(outpoint.txid)) return
-  const head = { txid: outpoint.txid, funded: snapshot.phase === 'funded', watch: reportedPoolWatch(state, snapshot) }
+  if ((outpoint?.vout !== 0 && (state.descriptor?.beacon.pairedDirect !== 1 || outpoint?.vout !== 2)) ||
+      !/^[a-f0-9]{64}$/.test(outpoint.txid)) return
+  const head = { txid: outpoint.txid, ...(outpoint.vout !== 0 && { vout: outpoint.vout }),
+    funded: snapshot.phase === 'funded', watch: reportedPoolWatch(state, snapshot) }
   try { return { ...head, schedule: poolRenewalSchedule(snapshot) } }
   catch { return { ...head, schedule: { kind: 'unknown' } } }
 }
@@ -54,6 +58,11 @@ export interface TableStatus {
   missingSnapshot?: 'unconfigured' | 'offline' | 'indexing' | 'recovering'
   reason?: string
   navSats: number
+  /** Per-vault equity available to accept a new wager in a paired pool. */
+  wagerNavSats?: number[]
+  liquidityReady?: boolean
+  liquidityBusy?: boolean
+  peer?: { renewal?: VaultRenewalInfo; draw?: TableStatus['draw']; evidence?: PoolEvidence; head?: string }
   supply: bigint
   shareLots: ShareLot[]
   minStakeSats: number
@@ -67,6 +76,7 @@ export interface TableStatus {
   expiresAt?: number
   /** Public candidates only. Check the draw and edge before displaying any result. */
   recent: FlipReceipt[]
+  receiptVaults?: ReadonlyMap<string, PoolGameDescriptor>
   funding?: { fresh: number[]; renewable: number[] }
   pending?: string
   liquidityPending?: boolean
@@ -87,6 +97,7 @@ export interface PublicState {
   descriptor: PoolGameDescriptor | null
   snapshot: PoolGameSnapshot | null
   recent: FlipReceipt[]
+  peer?: PublicState
 }
 
 export const unavailable: TableStatus = { available: false, navSats: 0, supply: 0n, shareLots: [], minStakeSats: MIN_STAKE,
@@ -128,6 +139,23 @@ async function parseState(response: Response): Promise<PublicState> {
   return response.json()
 }
 
+export function sameVaultDescriptor(a: PoolGameDescriptor, b: PoolGameDescriptor) {
+  const sorted = (value: object) => Object.entries(value).sort(([left], [right]) => left.localeCompare(right))
+  const key = ({ beacon, ...descriptor }: PoolGameDescriptor) => JSON.stringify([sorted(descriptor), sorted(beacon)])
+  return key(a) === key(b)
+}
+
+/** Match the sibling against the immutable constructor and activation of the pinned primary. */
+export function pairedPeer(state: PublicState): PublicState | undefined {
+  if (state.descriptor?.beacon?.pairedDirect !== 1 || !state.peer?.descriptor?.beacon) return
+  try {
+    const [primary, peer] = pairedDescriptors(state.descriptor)
+    if (sameVaultDescriptor(primary, state.descriptor) && sameVaultDescriptor(peer, state.peer.descriptor)) {
+      return { ...state.peer, descriptor: peer }
+    }
+  } catch { /* Invalid paired policy. */ }
+}
+
 export async function publicState(): Promise<PublicState> {
   return parseState(await fetch(stateUrl(), { signal: AbortSignal.timeout(8000), cache: 'no-store' }))
 }
@@ -136,15 +164,62 @@ export async function readGuestTable() {
   return projectTable(await parseState(await guestRequest(stateUrl())))
 }
 
-// Only the connected reader may supply an independently indexed head and wallet fields.
-// Keep the original API snapshot separate so stale keeper errors cannot cross batches.
-export function projectTable(state: PublicState, snapshot = state.snapshot, account?: {
+type Account = {
   direct?: boolean
   pending?: string
   shareLots?: TableStatus['shareLots']
   liquidityPending?: boolean
   funding?: TableStatus['funding']
-}, lane = poolId): TableStatus {
+}
+
+// Only the connected reader may supply an independently indexed head and wallet fields.
+// Keep the original API snapshot separate so stale keeper errors cannot cross batches.
+export function projectTable(state: PublicState, snapshot = state.snapshot, account?: Account,
+  lane = poolId, peerSnapshot?: PoolGameSnapshot | null): TableStatus {
+  const main = projectLane(state, snapshot, account, lane)
+  if (main.receiptVault?.beacon.pairedDirect !== 1) return main
+  const paired = pairedPeer(state)
+  const indexedPeer = peerSnapshot === undefined ? paired?.snapshot : peerSnapshot
+  const peer = paired && projectLane(paired, indexedPeer ?? null, account, lane, false)
+  const eligible = [main, peer].filter((table): table is TableStatus =>
+    !!table && table.available && !table.busy && !table.admissionPause)
+  const hasCapacity = eligible.length > 0
+  const canWait = [main, peer].some(table => !!table && table.available && !table.admissionPause)
+  const complete = !!snapshot && !!indexedPeer && main.supply > 0n && main.supply === peer?.supply
+  const liquidityBusy = snapshot?.phase === 'funded' || indexedPeer?.phase === 'funded'
+  const liquidityReady = complete && !!peer && main.available && peer.available && !liquidityBusy
+  const recent = [...new Map([...main.recent, ...(peer?.recent ?? [])].map(receipt => [receipt.orderTxid, receipt])).values()]
+    .sort((a, b) => b.round - a.round).slice(0, 30)
+  const receiptVaults = new Map<string, PoolGameDescriptor>()
+  for (const lane of [main, peer]) {
+    if (!lane?.receiptVault) continue
+    for (const receipt of lane.recent) receiptVaults.set(receipt.orderTxid, lane.receiptVault)
+  }
+  return {
+    ...main,
+    shareLots: account?.shareLots ?? main.shareLots,
+    funding: account?.funding ?? main.funding,
+    poolEvidence: complete && main.poolEvidence ? { ...main.poolEvidence, peerSnapshot: indexedPeer } : undefined,
+    missingSnapshot: complete ? undefined : 'indexing',
+    available: canWait,
+    busy: !hasCapacity && liquidityBusy,
+    admissionPause: hasCapacity || canWait ? undefined : main.admissionPause ?? peer?.admissionPause,
+    rejectedBatch: hasCapacity || canWait ? undefined : main.rejectedBatch,
+    settlementDelayed: !hasCapacity && !canWait && (main.settlementDelayed || peer?.settlementDelayed),
+    reason: !complete ? 'Waiting for both vaults to report the same share supply.'
+      : canWait ? undefined : main.reason ?? peer?.reason,
+    navSats: complete ? main.navSats + (peer?.navSats ?? 0) : 0,
+    liquidityReady,
+    liquidityBusy,
+    wagerNavSats: eligible.map(lane => lane.navSats),
+    maxStakeSats: Math.max(0, ...eligible.map(lane => lane.maxStakeSats)),
+    peer: peer ? { renewal: peer.renewal, draw: peer.draw, evidence: peer.poolEvidence, head: peer.poolHead } : undefined,
+    recent, receiptVaults,
+  }
+}
+
+function projectLane(state: PublicState, snapshot: PoolGameSnapshot | null, account: Account | undefined,
+  lane: string, remember = true): TableStatus {
   const { pending, shareLots = [], liquidityPending = false, direct = false, funding } = account ?? {}
   const { descriptor, recent } = state
   if (descriptor?.beacon?.games !== 2) {
@@ -158,7 +233,7 @@ export function projectTable(state: PublicState, snapshot = state.snapshot, acco
   if (drand !== undefined && drand !== 'evmnet') return { ...unavailable, pending, reason: 'Unsupported drand chain.' }
   const rejectedBatch = reportedRejection(state.rejectedBatch)
   if (!approved && !direct) return { ...unavailable, pending, reason: 'This vault does not match the approved pool.' }
-  if (approved && !direct) rememberHistoryVault(lane, descriptor)
+  if (approved && !direct && remember) rememberHistoryVault(lane, descriptor)
   const recoveryOnly = archivedPool || direct || isRecoveryOnlyVault(descriptor)
   const admissionPause = recoveryOnly || state.admissionPause === 'recovery-only' ? 'recovery-only'
     : rejectedBatch || state.admissionPause === 'unsupported-proof' ? 'unsupported-proof'

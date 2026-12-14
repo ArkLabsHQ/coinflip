@@ -18,7 +18,7 @@ export interface PoolStorage {
 }
 
 // Archive queries cannot create a database, migrate it or initialize its wallet.
-export function archivedPool(id: 'primary' | 'north'): Pick<SQLExecutor, 'get'> {
+export function archivedPool(id: 'primary' | 'north' | 'direct'): Pick<SQLExecutor, 'get'> {
   const filename = id === 'primary' ? DB_PATH : path.join(LANES_DIR, LANE_PREFIX + id, 'coinflip.db')
   return {
     async get<T>(sql: string, params?: unknown[]) {
@@ -125,11 +125,22 @@ export function openLaneDb(id: string, allowNew = true): PoolStorage {
   return openDatabase(filename, !fresh, 'Existing Arcade lane wallet required for ' + id)
 }
 
-function openDatabase(filename: string, existing: boolean, missingWallet: string): PoolStorage {
+// A peer has its own finalization, receipt and renewal journals, but never
+// creates a second signing identity. Only the paired wallet can open it.
+export function openPeerJournals(): PoolStorage {
+  const directory = path.join(LANES_DIR, LANE_PREFIX + 'paired')
+  assertDirectory(directory)
+  const file = path.join(directory, 'peer.db')
+  const info = fs.lstatSync(file, { throwIfNoEntry: false })
+  if (info && !info.isFile()) throw new Error('Invalid paired journal file')
+  return openDatabase(file, !!info, undefined)
+}
+
+function openDatabase(filename: string, existing: boolean, missingWallet: string | undefined): PoolStorage {
   // A contended lane retries independently. Never block every keeper on SQLite's synchronous busy wait.
   const connection = new Database(filename, { fileMustExist: existing, timeout: 0 })
   try {
-    if (existing && !connection.prepare('SELECT 1 FROM house_wallet WHERE id = 1').get()) {
+    if (existing && missingWallet && !connection.prepare('SELECT 1 FROM house_wallet WHERE id = 1').get()) {
       throw new Error(missingWallet)
     }
     initializeSchema(connection)

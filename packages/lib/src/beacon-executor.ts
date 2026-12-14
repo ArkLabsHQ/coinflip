@@ -1,9 +1,10 @@
-import { poolRenewalLead } from './pool-protocol'
+import { isSecondaryVault, poolRenewalLead } from './pool-protocol'
 import { registerExecutorRenewals, type ExecutorRenewalRegistration } from '@arkade-os/spellbook/renewal'
 import { arkade, RestExecutorProvider } from '@arkade-os/sdk'
 import memberArtifact from './artifact/beacon_member.json'
 import wagerArtifact from './artifact/beacon_wager.json'
 import liquidityArtifact from './artifact/beacon_liquidity.json'
+import pairedLiquidityArtifact from './artifact/beacon_paired_liquidity.json'
 import { liquidityOrderContract } from './liquidity-input'
 import { LIQUIDITY_ORDER_PACKET } from './liquidity-order'
 import orderArtifact from './artifact/beacon_order.json'
@@ -37,19 +38,24 @@ export async function registerBeaconRenewals(client: arkade.Arkade, descriptor: 
     beforeExpirySeconds,
   }
   const atomic = descriptor.beacon.atomicLiquidity === 1
+  const paired = descriptor.beacon.pairedDirect === 1
+  const liquidity = atomic && !isSecondaryVault(descriptor)
   const watches = await registerExecutorRenewals<string>({
     network: descriptor.network, operatorKey: client.operatorKey, executor, registry, signal: AbortSignal.timeout(45_000),
   }, {
     funded: { ...vault, packetTypes: [32, 33, 34, 35, 36, 37], packetGuard: { type: 35, value: Uint8Array.of(1) } },
     idle: { ...vault, packetTypes: [32, 33, 34, 35], packetGuard: { type: 35, value: Uint8Array.of(0) } },
-    ...(atomic && { liquidity: { artifact: liquidityArtifact, contract: liquidityOrderContract(client, descriptor), beforeExpirySeconds, packetTypes: [LIQUIDITY_ORDER_PACKET] } }),
-    orders: { artifact: atomic ? wagerArtifact : orderArtifact, contract: beaconOrderContract(client, descriptor), beforeExpirySeconds, packetTypes: [44] },
-    members: { artifact: memberArtifact, contract: createPoolFreshInput(client, descriptor), beforeExpirySeconds, packetTypes: [42, 43] },
+    ...(liquidity && { liquidity: { artifact: paired ? pairedLiquidityArtifact : liquidityArtifact,
+      contract: liquidityOrderContract(client, descriptor), beforeExpirySeconds, packetTypes: [LIQUIDITY_ORDER_PACKET] } }),
+    ...(!paired && {
+      orders: { artifact: atomic ? wagerArtifact : orderArtifact, contract: beaconOrderContract(client, descriptor), beforeExpirySeconds, packetTypes: [44] },
+      members: { artifact: memberArtifact, contract: createPoolFreshInput(client, descriptor), beforeExpirySeconds, packetTypes: [42, 43] },
+    }),
   })
   const registration = (watch: ExecutorRenewalRegistration) => ({ ...watch, id: String(watch.id) })
   return {
     idle: registration(watches.idle), funded: registration(watches.funded),
-    orders: registration(watches.orders), members: registration(watches.members),
-    ...(atomic && watches.liquidity && { liquidity: registration(watches.liquidity) }),
+    ...(!paired && { orders: registration(watches.orders), members: registration(watches.members) }),
+    ...(liquidity && watches.liquidity && { liquidity: registration(watches.liquidity) }),
   }
 }

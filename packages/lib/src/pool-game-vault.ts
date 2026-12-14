@@ -14,6 +14,10 @@ import { sha256 } from '@scure/btc-signer/utils.js'
 import arcadeArtifact from './artifact/beacon_arcade.json'
 import evmnetArtifact from './artifact/beacon_arcade_evmnet.json'
 import directArtifact from './artifact/beacon_arcade_direct.json'
+import pairedArtifact from './artifact/beacon_arcade_paired.json'
+import pairedLiquidityArtifact from './artifact/beacon_paired_liquidity.json'
+import { pairedDescriptors, isSecondaryVault } from './pool-protocol'
+export { pairedDescriptors, isSecondaryVault } from './pool-protocol'
 import atomicArtifact from './artifact/beacon_arcade_atomic.json'
 import wagerArtifact from './artifact/beacon_wager.json'
 import liquidityArtifact from './artifact/beacon_liquidity.json'
@@ -126,9 +130,11 @@ const atomicOptions = { singleOperatorKey: true, contracts: [memberArtifact, wag
 const atomicProgram = arkade.programFromArtifact(atomicArtifact, atomicOptions)
 const evmnetProgram = arkade.programFromArtifact(evmnetArtifact, atomicOptions)
 const directProgram = arkade.programFromArtifact(directArtifact, atomicOptions)
+const pairedProgram = arkade.programFromArtifact(pairedArtifact, { singleOperatorKey: true, contracts: [pairedLiquidityArtifact] })
 
 export function beaconVaultArtifact(policy: BeaconVaultPolicy) {
   validateBeaconVaultPolicy(policy)
+  if (policy.pairedDirect === 1) return pairedArtifact
   if (policy.directAdmission === 1) return directArtifact
   if (policy.drand === 'evmnet') return evmnetArtifact
   if (policy.atomicLiquidity === 1) return atomicArtifact
@@ -142,10 +148,13 @@ export function createPoolGameVault(client: arkade.Arkade, descriptor: PoolGameD
   if (descriptor.beacon.drand && !['mutinynet', 'regtest'].includes(descriptor.network)) {
     throw new Error('The BN254 vault is only available for MutinyNet and regtest')
   }
-  const program = descriptor.beacon.directAdmission === 1 ? directProgram
+  const pair = descriptor.beacon.pairedDirect && pairedDescriptors(descriptor)
+  const second = isSecondaryVault(descriptor)
+  const program = pair ? pairedProgram : descriptor.beacon.directAdmission === 1 ? directProgram
     : descriptor.beacon.drand === 'evmnet' ? evmnetProgram
     : descriptor.beacon.atomicLiquidity === 1 ? atomicProgram : descriptor.beacon.admissionProof === 1 ? checkedProgram : arcadeProgram
   return new arkade.ArkadeContract(client, program, {
+    ...(pair && { peerId: assetFields(pair[second ? 0 : 1].controlAssetId), lane: second ? 2n : 0n }),
     ...(descriptor.beacon.directAdmission === 1 ? { intake: toXOnly(hex.decode(descriptor.operatorPubkey)) } : {}),
     operatorKey: client.operatorKey,
     controlId: assetFields(descriptor.controlAssetId), shareId: assetFields(descriptor.shareAssetId),
@@ -201,13 +210,13 @@ export function createPoolSourceInspector(contract: Contract, descriptor: PoolGa
   assertContract(contract, descriptor)
   const script = Uint8Array.from(contract.pkScript), control = descriptor.controlAssetId
   return (tx: Transaction, coin: { txid: string; vout: number; value: number }): PoolSourceEvidence => {
-    const id = tx.id, output = tx.getOutput(0)
-    if (coin.vout !== 0 || coin.txid !== id || !Number.isSafeInteger(coin.value) ||
+    const id = tx.id, output = tx.getOutput(coin.vout)
+    if ((coin.vout !== 0 && !(coin.vout === 2 && isSecondaryVault(descriptor))) || coin.txid !== id || !Number.isSafeInteger(coin.value) ||
         output.amount !== BigInt(coin.value) || output.amount < 0n || output.amount > MAX_MONEY || !same(output.script, script)) {
       throw new Error('Pool position is not the canonical control output')
     }
     const ext = Extension.fromTx(tx), groups = ext.getAssetPacket()?.groups
-    const assets = groups?.flatMap((group, index) => group.outputs.filter(item => item.vout === 0)
+    const assets = groups?.flatMap((group, index) => group.outputs.filter(item => item.vout === coin.vout)
       .map(item => ({ assetId: (group.assetId ?? AssetId.create(id, index)).toString(), amount: item.amount }))) ?? []
     if (assets.length !== 1 || assets[0].assetId !== control || assets[0].amount !== 1n) {
       throw new Error('Pool position is not the canonical control output')
@@ -406,10 +415,18 @@ export async function readPoolBootstrapSources(contract: Contract, descriptor: P
   const groups = Extension.fromTx(genesis).getAssetPacket()?.groups
   const cg = groups?.[control.groupIndex], sg = groups?.[shares.groupIndex]
   if (!cg?.isIssuance() || cg.controlAsset || cg.outputs.length !== 1 || cg.outputs[0].amount !== 1n ||
-      !sg?.isIssuance() || sg.outputs.length !== 1 || sg.controlAsset?.ref.type !== AssetRefType.ByGroup || sg.controlAsset.ref.groupIndex !== control.groupIndex) throw new Error('Invalid pool genesis authority')
+      !sg?.isIssuance() || sg.outputs.length !== 1 || sg.controlAsset?.ref.type !== AssetRefType.ByGroup ||
+      sg.controlAsset.ref.groupIndex !== (descriptor.beacon.pairedDirect ? 0 : control.groupIndex)) throw new Error('Invalid pool genesis authority')
+  const pair = descriptor.beacon.pairedDirect && pairedDescriptors(descriptor)
   const supply = total(sg.outputs)
+  if (pair) {
+    const other = groups?.[isSecondaryVault(descriptor) ? 0 : 2]
+    if (groups?.length !== 3 || !other?.isIssuance() || other.controlAsset || other.outputs.length !== 1 ||
+        other.outputs[0].amount !== 1n || other.outputs[0].vout !== 0 || cg.outputs[0].vout !== 0 ||
+        sg.outputs[0].vout !== 1 || supply % POOL_SHARE_UNITS_PER_SAT !== 0n) throw new Error('Invalid paired vault issuance')
+  }
   const checkpoints = descriptor.checkpointPsbts.map(encoded => Transaction.fromPSBT(base64.decode(encoded)))
-  if (activation.inputsLength !== 2 || activation.outputsLength !== 4 || checkpoints.length !== 2 || new Set(checkpoints.map(tx => tx.id)).size !== 2) throw new Error('Invalid pool activation shape')
+  if (activation.inputsLength !== 2 || activation.outputsLength !== (pair ? 5 : 4) || checkpoints.length !== 2 || new Set(checkpoints.map(tx => tx.id)).size !== 2) throw new Error('Invalid pool activation shape')
   for (const [vin, output] of [cg.outputs[0], sg.outputs[0]].entries()) {
     const input = activation.getInput(vin), checkpoint = checkpoints.find(tx => tx.id === hex.encode(input.txid!))
     if (!checkpoint || input.index !== 0 || checkpoint.inputsLength !== 1 || checkpoint.outputsLength !== 2 ||
@@ -417,16 +434,27 @@ export async function readPoolBootstrapSources(contract: Contract, descriptor: P
         checkpoint.getOutput(0).amount !== genesis.getOutput(output.vout).amount || checkpoint.getOutput(1).amount !== 0n || !same(checkpoint.getOutput(1).script, P2A.script)) throw new Error('Pool activation does not directly spend its genesis')
   }
   const transfer = Extension.fromTx(activation).getAssetPacket(), controlMoved = transfer?.groups.find(group => group.assetId?.toString() === control.toString()), sharesMoved = transfer?.groups.find(group => group.assetId?.toString() === shares.toString())
-  const output = activation.getOutput(0), state = readState(activation, output.amount!)
-  if (transfer?.groups.length !== 2 || transfer.groups.some(group => group.isIssuance() || group.isReissuance()) ||
+  const slot = isSecondaryVault(descriptor) ? 2 : 0, tail = pair ? 3 : 2
+  const output = activation.getOutput(slot), state = readState(activation, output.amount!)
+  const siblingValue = pair ? activation.getOutput(2 - slot).amount! : 0n
+  if (pair) {
+    const sibling = pair[slot ? 0 : 1], other = transfer?.groups.find(g => g.assetId?.toString() === sibling.controlAssetId)
+    const nav = supply / POOL_SHARE_UNITS_PER_SAT
+    if (nav < 330n || nav > MAX_NAV || !same(activation.getOutput(2 - slot).script, createPoolGameVault(contract.client, sibling).pkScript) ||
+        activation.getOutput(0).amount !== nav / 2n + 330n || activation.getOutput(2).amount !== nav - nav / 2n + 330n ||
+        other?.inputs.length !== 1 || other.inputs[0].vin !== 0 || other.inputs[0].amount !== 1n ||
+        other.outputs.length !== 1 || other.outputs[0].vout !== 2 - slot || other.outputs[0].amount !== 1n ||
+        activation.getOutput(1).amount !== genesis.getOutput(1).amount) throw new Error('Invalid paired Direct activation')
+  }
+  if (transfer?.groups.length !== (pair ? 3 : 2) || transfer.groups.some(group => group.isIssuance() || group.isReissuance()) ||
       controlMoved?.inputs.length !== 1 || controlMoved.inputs[0].vin !== 0 || controlMoved.inputs[0].amount !== 1n ||
-      controlMoved.outputs.length !== 1 || controlMoved.outputs[0].vout !== 0 || controlMoved.outputs[0].amount !== 1n ||
+      controlMoved.outputs.length !== 1 || controlMoved.outputs[0].vout !== slot || controlMoved.outputs[0].amount !== 1n ||
       sharesMoved?.inputs.length !== 1 || sharesMoved.inputs[0].vin !== 1 || sharesMoved.inputs[0].amount !== supply ||
       sharesMoved.outputs.length !== 1 || sharesMoved.outputs[0].vout !== 1 || sharesMoved.outputs[0].amount !== supply ||
       !same(output.script, contract.pkScript) || state.phase !== 'idle' || state.supply !== supply ||
       !same(activation.getOutput(1).script, genesis.getOutput(sg.outputs[0].vout).script!) ||
-      output.amount! + activation.getOutput(1).amount! !== genesis.getOutput(cg.outputs[0].vout).amount! + genesis.getOutput(sg.outputs[0].vout).amount! ||
-      activation.getOutput(2).amount !== 0n || !Extension.isExtension(activation.getOutput(2).script!) || activation.getOutput(3).amount !== 0n || !same(activation.getOutput(3).script, P2A.script)) throw new Error('Pool activation changes genesis supply or destinations')
+      output.amount! + siblingValue + activation.getOutput(1).amount! !== genesis.getOutput(cg.outputs[0].vout).amount! + genesis.getOutput(sg.outputs[0].vout).amount! ||
+      activation.getOutput(tail).amount !== 0n || !Extension.isExtension(activation.getOutput(tail).script!) || activation.getOutput(tail + 1).amount !== 0n || !same(activation.getOutput(tail + 1).script, P2A.script)) throw new Error('Pool activation changes genesis supply or destinations')
   return { navSats: state.navSats, supply, activation, headSource: headSource as Transaction | undefined }
 }
 
@@ -662,9 +690,11 @@ export async function bootstrapPool(wallet: Wallet, options: PoolBootstrapReques
       releaseBootstrapHold(wallet, key)
     }
     const supply = initialNavSats * POOL_SHARE_UNITS_PER_SAT
+    const paired = preview.beacon.pairedDirect === 1
+    const capital = initialNavSats + (paired ? 660n : 330n)
     if (!journal.genesis) {
       await checkFunding()
-      const target = initialNavSats + 660n, coins: NormalizedExtendedVirtualCoin[] = []
+      const target = capital + 330n, coins: NormalizedExtendedVirtualCoin[] = []
       const plain = (await wallet.getSpendableVtxos({ requireSynced: true, genericallySpendableOnly: true })).filter(coin => !coin.assets?.length)
       const minimumExpiry = Date.now() + (poolInputPolicy(client).minTTL + 120) * 1000
       const available = plain.filter(coin => coin.expiresAtHeight === undefined && coin.expiresAt && coin.expiresAt.getTime() >= minimumExpiry).sort((a, b) => b.value - a.value)
@@ -676,8 +706,10 @@ export async function bootstrapPool(wallet: Wallet, options: PoolBootstrapReques
       }
       bootstrapHold(wallet, `${optionsHash}:genesis`, coins.map(coin => ({ txid: coin.txid, vout: coin.vout })))
       const change = selected - target, founderCarrier = 330n + (change < 330n ? change : 0n)
-      const genesisPacket = Packet.create([AssetGroup.create(null, null, [], [AssetOutput.create(0, 1n)], []), AssetGroup.create(null, AssetRef.fromGroupIndex(0), [], [AssetOutput.create(1, supply)], [])])
-      const outputs = [{ script, amount: initialNavSats + 330n }, { script, amount: founderCarrier }, ...(change >= 330n ? [{ script, amount: change }] : []), Extension.create([genesisPacket]).txOut()]
+      const singleton = () => AssetGroup.create(null, null, [], [AssetOutput.create(0, 1n)], [])
+      const genesisPacket = Packet.create([singleton(), AssetGroup.create(null, AssetRef.fromGroupIndex(0), [], [AssetOutput.create(1, supply)], []),
+        ...(paired ? [singleton()] : [])])
+      const outputs = [{ script, amount: capital }, { script, amount: founderCarrier }, ...(change >= 330n ? [{ script, amount: change }] : []), Extension.create([genesisPacket]).txOut()]
       const built = buildOffchainTx(coins.map(coin => ({ txid: coin.txid, vout: coin.vout, value: coin.value, tapTree: coin.tapTree, tapLeafScript: coin.forfeitTapLeafScript })), outputs, client.checkpoint)
       assertCurrent()
       const genesis = await signBootstrapStage(wallet, built)
@@ -697,8 +729,12 @@ export async function bootstrapPool(wallet: Wallet, options: PoolBootstrapReques
         return control && shares ? [control, shares] as const : undefined
       }, 'pool genesis outputs')
       bootstrapHold(wallet, `${optionsHash}:activation`, genesisCoins.map(coin => ({ txid: coin.txid, vout: coin.vout })))
-      const outputs = [{ script: contract.pkScript, amount: initialNavSats + 330n }, { script, amount: genesis.getOutput(1).amount! },
-        Extension.create([Packet.create([controlGroup(descriptor), AssetGroup.create(ids(descriptor).shares, null, [AssetInput.create(1, supply)], [AssetOutput.create(1, supply)], [])]),
+      const peer = paired && pairedDescriptors(descriptor)[1]
+      const first = paired ? initialNavSats / 2n : initialNavSats
+      const outputs = [{ script: contract.pkScript, amount: first + 330n }, { script, amount: genesis.getOutput(1).amount! },
+        ...(peer ? [{ script: createPoolGameVault(client, peer).pkScript, amount: initialNavSats - first + 330n }] : []),
+        Extension.create([Packet.create([controlGroup(descriptor), AssetGroup.create(ids(descriptor).shares, null, [AssetInput.create(1, supply)], [AssetOutput.create(1, supply)], []),
+          ...(peer ? [AssetGroup.create(ids(peer).control, null, [AssetInput.create(0, 1n)], [AssetOutput.create(2, 1n)], [])] : [])]),
           ...poolStatePackets({ supply, phase: 'idle' })]).txOut()]
       const built = buildOffchainTx(genesisCoins.map(coin => ({ txid: coin.txid, vout: coin.vout, value: coin.value, tapTree: coin.tapTree, tapLeafScript: coin.forfeitTapLeafScript })), outputs, client.checkpoint)
       const activation = await signBootstrapStage(wallet, built)

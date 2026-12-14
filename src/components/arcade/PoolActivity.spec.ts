@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createApp, h, nextTick, ref } from 'vue'
 import PoolActivity from './PoolActivity.vue'
+import type { PoolEvidence } from '@/services/poolCheck'
 
 let firstHead: string
 let nextHead: string
@@ -20,14 +21,22 @@ const activity = (head: string) => ({
 })
 
 let dispose: (() => void) | undefined
-function mount(waiting = false) {
+function mount(waiting = false, firstPeer?: string) {
   const head = ref(waiting ? undefined : firstHead)
+  const peer = ref(firstPeer)
   const view = document.createElement('main')
   document.body.appendChild(view)
-  const app = createApp({ render: () => h(PoolActivity, { head: head.value, supply: 100000000000n, navSats: head.value === nextHead ? 100300 : 99850 }) })
+  const app = createApp({ render: () => {
+    const evidence = peer.value ? {
+      descriptor: { controlAssetId: 'aa'.repeat(34) },
+      peerSnapshot: { outpoint: { txid: peer.value, vout: 0 } },
+    } as PoolEvidence : undefined
+    return h(PoolActivity, { head: head.value, supply: 100000000000n,
+      navSats: head.value === nextHead ? 100300 : 99850, evidence })
+  } })
   app.mount(view)
   dispose = () => { app.unmount(); view.remove() }
-  return { head, view }
+  return { head, peer, view }
 }
 
 beforeEach(() => {
@@ -90,6 +99,22 @@ describe('Pool activity', () => {
     await nextTick()
     expect(warm.view.textContent).not.toContain('-250')
     await vi.waitFor(() => expect(warm.view.textContent).toContain('+200'))
+    expect(fetch).toHaveBeenCalledTimes(2)
+  })
+
+  it('refetches the unified activity when the second vault changes without changing equity', async () => {
+    const firstPeer = 'ac'.repeat(32), secondPeer = 'bc'.repeat(32)
+    const report = { ...activity(firstHead), siblingHead: firstPeer, equitySats: '99850' }
+    const updated = Promise.withResolvers<Response>()
+    const fetch = vi.fn().mockResolvedValueOnce(Response.json(report)).mockReturnValueOnce(updated.promise)
+    vi.stubGlobal('fetch', fetch)
+    const { peer, view } = mount(false, firstPeer)
+    await vi.waitFor(() => expect(view.textContent).toContain('-250'))
+    peer.value = secondPeer
+    await nextTick()
+    expect(view.textContent).not.toContain('-250')
+    updated.resolve(Response.json({ ...report, siblingHead: secondPeer, lockedStakeSats: '1000' }))
+    await vi.waitFor(() => expect(view.textContent).toContain('-250'))
     expect(fetch).toHaveBeenCalledTimes(2)
   })
 

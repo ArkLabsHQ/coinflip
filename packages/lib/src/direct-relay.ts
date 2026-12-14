@@ -70,7 +70,8 @@ export async function relayDirectWager(wallet: Wallet, client: arkade.Arkade, de
     wallet.indexerProvider.getVtxos({ outpoints, spendableOnly: true }),
     wallet.getArkadeInfo(), wallet.identity.xOnlyPublicKey(),
   ]), Math.min(6000, scheduled * 1000 - Date.now() - 1100))
-  if (!position || position.coin.txid !== body.headTxid || position.coin.vout !== 0 ||
+  if (!position || position.coin.txid !== body.headTxid ||
+      (descriptor.beacon.pairedDirect === 1 && body.controlAssetId !== descriptor.controlAssetId) ||
       !poolGameSnapshot(position).readyForOperations || position.state.phase !== 'idle' ||
       hex.encode(intake) !== descriptor.operatorPubkey || body.ownerPubkey === descriptor.operatorPubkey ||
       info.network !== descriptor.network) throw new Error('Direct pool changed')

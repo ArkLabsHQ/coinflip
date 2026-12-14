@@ -2,16 +2,17 @@
   <main class="casino-content">
     <header class="casino-page-heading">
       <div>
-        <h1>{{ archivedPool ? (poolId === 'primary' ? 'Main' : 'North') + ' archive' : viewingSaved ? 'Saved vault' : 'Liquidity pool' }}</h1>
+        <h1>{{ archivedPool ? archiveName + ' archive' : viewingSaved ? 'Saved vault' : 'Liquidity pool' }}</h1>
         <p v-if="retirement">All shares have been redeemed. You can still check receipts and recover saved transfers.</p>
-        <p v-else-if="archivedPool">This pool has closed. You can redeem spendable shares with the original wallet. <a class="casino-link" href="/pool">Open Direct →</a></p>
+        <p v-else-if="archivedPool">This pool has closed. You can redeem spendable shares with the original wallet. <a class="casino-link" href="/pool">Open active pool →</a></p>
         <p v-else-if="viewingSaved">Your wallet found this vault on Arkade using its saved details. New deposits and wagers are closed.</p>
         <p v-else-if="setupPending">The current pool has no funding yet.</p>
+        <p v-else-if="paired">Both vaults share one token. Your shares track the combined results of every game.</p>
         <p v-else>Provide Bitcoin for live wagers and own a share of the pool.</p>
         <button v-if="viewingSaved && setupPending" type="button" class="casino-text-button saved-return" :disabled="pending || renewing" @click="showSaved = false">← Back to current pool</button>
       </div>
       <span class="casino-tag">
-        <span class="casino-dot" :class="{ 'is-live': !poolNotice && status?.available && !status.busy && !status.admissionPause }"></span>
+        <span class="casino-dot" :class="{ 'is-live': !poolNotice && liquidityAvailable && !liquidityBusy && !status?.admissionPause }"></span>
         {{ poolLabel }}
       </span>
     </header>
@@ -50,7 +51,8 @@
             {{ formatAmount(heldLotSats) }} sats are held with your shares, separate from the share value and profit or loss.
             Redeem each lot in full to return all its held sats to your spendable balance.
           </p>
-          <VaultRenewal v-if="status.renewal" :renewal="status.renewal" :saved="viewingSaved" />
+          <VaultRenewal v-if="status.renewal" :renewal="status.renewal" :saved="viewingSaved" :label="paired ? 'First vault output and renewal' : undefined" />
+          <VaultRenewal v-if="status.peer?.renewal" :renewal="status.peer.renewal" :saved="viewingSaved" label="Second vault output and renewal" />
           <details class="casino-asset">
             <summary>Share token</summary>
             <div>
@@ -151,8 +153,8 @@
           :disabled="pending || !!status?.pending || transferPending" @busy="renewing = $event" @renewed="afterRenewal" />
         <p v-if="actionError" class="casino-message is-error" role="alert">{{ actionError }}</p>
         <p v-else-if="!poolNotice && status?.settlementDelayed" class="casino-message" role="status">{{ status.reason }}</p>
-        <p v-else-if="!poolNotice && status?.busy && !liquidityOrder" class="casino-message" role="status">
-          {{ canQueue ? 'You can queue a transfer while the current batch settles.' : 'A batch is settling. Transfers reopen once the pool is ready.' }}
+        <p v-else-if="!poolNotice && liquidityBusy && !liquidityOrder" class="casino-message" role="status">
+          {{ paired ? 'You can transfer shares once both vaults are idle.' : canQueue ? 'You can queue a transfer while the current batch settles.' : 'A batch is settling. Transfers reopen once the pool is ready.' }}
         </p>
         <p v-else-if="!poolNotice && status?.admissionPause" class="casino-message" role="status">
           New wagers and deposits are paused. You can still withdraw shares when the pool is ready.
@@ -170,6 +172,7 @@
     </div>
 
     <LiveDrawStatus v-if="status?.draw && !poolNotice" :saved="viewingSaved" :draw="status.draw" :snapshot="status.poolEvidence?.snapshot" />
+    <LiveDrawStatus v-if="status?.peer?.draw && !poolNotice" :saved="viewingSaved" :draw="status.peer.draw" :snapshot="status.peer.evidence?.snapshot" />
     <PoolActivity v-if="!archivedPool && !status?.savedVault && (retirement || !status || status.poolHead)" :retired="retirement" :head="status?.poolHead" :evidence="status?.poolEvidence" :nav-sats="status?.navSats" :supply="status?.supply" />
 
     <section v-if="!retirement" class="casino-ledger" aria-labelledby="pool-rules-heading">
@@ -215,6 +218,10 @@ const {
   status, statusError, actionError, pending, progress, initialized, wallet, balance, owner,
   refresh, afterRenewal, perform, copied, copy, connect,
 } = useBeaconTable()
+const archiveName = poolId === 'primary' ? 'Main' : poolId === 'direct' ? 'Direct' : 'North'
+const paired = computed(() => status.value?.receiptVault?.beacon.pairedDirect === 1)
+const liquidityAvailable = computed(() => status.value?.liquidityReady ?? status.value?.available)
+const liquidityBusy = computed(() => status.value?.liquidityBusy ?? status.value?.busy)
 const renewing = ref(false)
 const withdrawing = ref(archivedPool)
 const amount = ref('')
@@ -372,8 +379,8 @@ const poolLabel = computed(() => {
   if (status.value?.settlementDelayed) return 'Settlement delayed'
   if (status.value?.admissionPause === 'recovery-only') return 'Recovery only'
   if (status.value?.admissionPause) return 'Wagers paused'
-  if (status.value?.busy) return 'Settling a batch'
-  return status.value?.available ? 'Pool active' : 'Transfers paused'
+  if (liquidityBusy.value) return 'Settling a batch'
+  return liquidityAvailable.value ? 'Pool active' : 'Transfers paused'
 })
 const showActions = computed(() => !poolNotice.value || transferPending.value || !!txid.value || !!actionError.value)
 const lotKey = (lot: ShareLotOutpoint) => `${lot.txid}:${lot.vout}`
@@ -405,7 +412,8 @@ const withdrawalAmount = computed(() => {
   return BigInt(whole || '0') * POOL_SHARE_UNITS_PER_SAT + BigInt(fraction.padEnd(6, '0'))
 })
 const canQueue = computed(() => status.value?.receiptVault?.beacon.atomicLiquidity === 1 &&
-  !status.value?.admissionPause && (!withdrawing.value || withdrawalAmount.value !== status.value.supply))
+  (paired.value ? !!liquidityAvailable.value && (withdrawing.value || !status.value?.admissionPause)
+    : !status.value?.admissionPause && (!withdrawing.value || withdrawalAmount.value !== status.value.supply)))
 const quote = computed(() => {
   const market = status.value
   if (!market || market.supply === 0n || market.navSats <= 0) return undefined
@@ -461,9 +469,9 @@ const button = computed(() => {
   if (pending.value) return { disabled: true, label: progress.value || 'Waiting for wallet…' }
   if (transferPending.value) return { disabled: true, label: 'Transfer in progress' }
   if (status.value?.settlementDelayed) return { disabled: true, label: 'Transfers paused' }
-  if (status.value?.busy && !canQueue.value) return { disabled: true, label: 'Settling a batch…' }
+  if (liquidityBusy.value && !canQueue.value) return { disabled: true, label: 'Settling a batch…' }
   if (status.value?.admissionPause && !withdrawing.value) return { disabled: true, label: 'Deposits paused' }
-  if (!status.value?.available || poolNotice.value) return { disabled: true, label: 'Transfers paused' }
+  if (!liquidityAvailable.value || poolNotice.value) return { disabled: true, label: 'Transfers paused' }
   if (!initialized.value) return { disabled: false, label: 'Set up wallet' }
   if (!wallet.value) return { disabled: false, label: 'Connect wallet' }
   if (!withdrawing.value && balance.value === null) return { disabled: true, label: 'Syncing balance…' }

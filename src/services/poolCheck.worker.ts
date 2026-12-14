@@ -1,5 +1,5 @@
 import { arkade, RestOperatorProvider } from '@arkade-os/sdk'
-import { canReplayRejectedBatch } from 'arkade-coinflip/dist/pool-protocol.js'
+import { canReplayRejectedBatch, isSecondaryVault } from 'arkade-coinflip/dist/pool-protocol.js'
 import { PoolIndexer } from 'arkade-coinflip/dist/pool-indexer.js'
 import { matchesPoolActivity, PoolHeadChanged, PoolReportMismatch, readPoolActivity, readPoolLotCosts, readRetiredPoolActivity, withCurrentPoolHistory } from 'arkade-coinflip/dist/pool-activity.js'
 import { readIndexedPendingTicket, recoverCheckedAdmission, recoverIndexedBeaconBatch, recoverRetiredBeaconBatch, verifyIndexedBeaconReceipt } from 'arkade-coinflip/beacon-vault'
@@ -13,7 +13,8 @@ let provider: { url: string; indexer: PoolIndexer } | undefined
 async function verify(request: PoolCheckRequest): Promise<PoolCheckResult | PositionCosts | SettlementCheck | VerifiedBatchCheck | RetirementCheck> {
   const { descriptor } = request
   const url = poolIndexTarget(descriptor, self.location.hostname)
-  if (!url || descriptor.beacon.games !== 2 || ('snapshot' in request && request.snapshot.outpoint.vout !== 0) ||
+  if (!url || descriptor.beacon.games !== 2 || ('snapshot' in request && request.snapshot.outpoint.vout !== 0 &&
+      !(request.snapshot.outpoint.vout === 2 && isSecondaryVault(descriptor))) ||
       ('retirement' in request && request.retirement !== true) ||
       ('rejectedBatch' in request && !canReplayRejectedBatch(request.snapshot, request.rejectedBatch)) ||
       ('retiredBatch' in request && (typeof request.retiredBatch?.txid !== 'string' || request.retiredBatch.txid.length !== 64 ||

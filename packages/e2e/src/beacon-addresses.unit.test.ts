@@ -2,7 +2,8 @@ import { arkade, asset, networks, SingleKey } from '@arkade-os/sdk'
 import { hex } from '@scure/base'
 import { beaconOrderContract } from 'arkade-coinflip/dist/beacon-vault'
 import { registerBeaconRenewals } from 'arkade-coinflip/dist/beacon-executor'
-import { createPoolFreshInput, createPoolGameVault, type PoolGameDescriptor } from 'arkade-coinflip/dist/pool-game-vault'
+import { liquidityOrderContract } from 'arkade-coinflip/dist/liquidity-input'
+import { createPoolFreshInput, createPoolGameVault, pairedDescriptors, type PoolGameDescriptor } from 'arkade-coinflip/dist/pool-game-vault'
 
 async function fixture() {
   const key = async (last: number) => {
@@ -26,17 +27,9 @@ async function fixture() {
   return { client, descriptor }
 }
 
-it('pins the deployed Arcade script addresses and registers their renewal templates', async () => {
-  const { client, descriptor } = await fixture()
-  const member = createPoolFreshInput(client, descriptor)
-  const order = beaconOrderContract(client, descriptor)
-  const vault = createPoolGameVault(client, descriptor)
-  expect(hex.encode(vault.pkScript)).toBe('51200be3e14458fd6454f05f2dd3b471795e0ef4f751e5c777efc082a03447419ff1')
-  expect(hex.encode(member.pkScript)).toBe('5120140ef2cb29eb0a2b9573fe62ca2dfbe979a27ac225eb1f11a68941c4172201c8')
-  expect(hex.encode(order.pkScript)).toBe('51206d90dea51577a38fc06ee173896ea47176514c6d811185d9552fe48c08090a73')
+async function renewals(client: arkade.Arkade, descriptor: PoolGameDescriptor, watches: arkade.ArkadeContract[]) {
   const artifacts: string[] = []
   const templateBindings: string[] = []
-  const watches = [vault, vault, order, member]
   const fetcher: typeof fetch = async (input, init) => {
     const url = new URL(String(input))
     const payload = init?.body && JSON.parse(String(init.body))
@@ -63,7 +56,41 @@ it('pins the deployed Arcade script addresses and registers their renewal templa
   const urls = { adminUrl: 'http://admin.invalid', publicUrl: 'http://executor.invalid' }
   const mockFetch = jest.spyOn(globalThis, 'fetch').mockImplementation(fetcher)
   const result = await registerBeaconRenewals(client, descriptor, urls).finally(() => mockFetch.mockRestore())
+  return { artifacts, templateBindings, result }
+}
+
+it('pins the deployed Arcade script addresses and registers their renewal templates', async () => {
+  const { client, descriptor } = await fixture()
+  const member = createPoolFreshInput(client, descriptor)
+  const order = beaconOrderContract(client, descriptor)
+  const vault = createPoolGameVault(client, descriptor)
+  expect(hex.encode(vault.pkScript)).toBe('51200be3e14458fd6454f05f2dd3b471795e0ef4f751e5c777efc082a03447419ff1')
+  expect(hex.encode(member.pkScript)).toBe('5120140ef2cb29eb0a2b9573fe62ca2dfbe979a27ac225eb1f11a68941c4172201c8')
+  expect(hex.encode(order.pkScript)).toBe('51206d90dea51577a38fc06ee173896ea47176514c6d811185d9552fe48c08090a73')
+  const watches = [vault, vault, order, member]
+  const { artifacts, templateBindings, result } = await renewals(client, descriptor, watches)
   expect(artifacts).toEqual(['BeaconArcade', 'BeaconOrder', 'BeaconMember'])
   expect(templateBindings).toEqual(['1', '1', '2', '3'].map(id => id.repeat(64)))
-  expect([result.idle.address, result.funded.address, result.orders.address, result.members.address]).toEqual(watches.map(watch => watch.address))
+  expect([result.idle.address, result.funded.address, result.orders?.address, result.members?.address]).toEqual(watches.map(watch => watch.address))
+})
+
+it('registers both Direct vaults and registers their shared liquidity renewal once', async () => {
+  const { client, descriptor } = await fixture()
+  const [main, peer] = pairedDescriptors({ ...descriptor,
+    shareAssetId: asset.AssetId.create('01'.repeat(32), 1).toString(),
+    beacon: { ...descriptor.beacon, directAdmission: 1, pairedDirect: 1, atomicLiquidity: 1, admissionProof: 1, drand: 'evmnet' },
+  })
+  const first = createPoolGameVault(client, main), second = createPoolGameVault(client, peer)
+  const lp = liquidityOrderContract(client, main)
+  const primary = await renewals(client, main, [first, first, lp])
+  const secondary = await renewals(client, peer, [second, second])
+  expect(first.address).not.toBe(second.address)
+  expect(primary.artifacts).toEqual(['BeaconArcadePaired', 'BeaconPairedLiquidity'])
+  expect(secondary.artifacts).toEqual(['BeaconArcadePaired'])
+  expect(primary.result.liquidity?.address).toBe(lp.address)
+  expect(secondary.result.liquidity).toBeUndefined()
+  for (const { result } of [primary, secondary]) {
+    expect(result.members).toBeUndefined()
+    expect(result.orders).toBeUndefined()
+  }
 })

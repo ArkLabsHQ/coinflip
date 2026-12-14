@@ -1,5 +1,6 @@
 import { renewalSchedule, type RenewalSchedule } from '@arkade-os/spellbook/renewal'
 import { validateTokenVaultFees, type TokenVaultFees } from './token-vault'
+import type { PoolGameDescriptor } from './pool-game-vault'
 
 export const POOL_RESERVE_SATS = 330n
 export const POOL_SHARE_UNITS_PER_SAT = 1_000_000n
@@ -32,9 +33,10 @@ export function canReplayRejectedBatch(snapshot: WatchTarget & { batch?: { round
 export function reportedPoolWatch(state: { renewalWatch?: PoolRenewalWatch; snapshot: WatchTarget | null },
   snapshot: WatchTarget, now = Date.now()): Pick<PoolRenewalWatch, 'status' | 'checkedAt'> | undefined {
   const watch = state.renewalWatch
-  if (watch?.version !== 1 || watch.txid !== snapshot.outpoint.txid || watch.vout !== 0 || snapshot.outpoint.vout !== 0 ||
+  if (watch?.version !== 1 || watch.txid !== snapshot.outpoint.txid || watch.vout !== snapshot.outpoint.vout ||
+      (watch.vout !== 0 && watch.vout !== 2) ||
       watch.phase !== snapshot.phase || state.snapshot?.outpoint?.txid !== watch.txid ||
-      state.snapshot.outpoint.vout !== 0 || state.snapshot.phase !== watch.phase) return
+      state.snapshot.outpoint.vout !== watch.vout || state.snapshot.phase !== watch.phase) return
   const { status, checkedAt } = watch
   if (status === 'keeper-only' || status === 'checking') return { status }
   if (status === 'retrying' && checkedAt === undefined) return { status }
@@ -69,7 +71,22 @@ export interface BeaconVaultPolicy extends TokenVaultFees {
   admissionProof?: 1
   atomicLiquidity?: 1
   directAdmission?: 1
+  pairedDirect?: 1
   drand?: 'evmnet'
+}
+
+// Both identities are determined by the share genesis. Asset IDs encode
+// the group as a little-endian uint16 after the 32-byte transaction ID.
+export function pairedDescriptors(descriptor: PoolGameDescriptor): [PoolGameDescriptor, PoolGameDescriptor] {
+  const genesis = descriptor.shareAssetId.slice(0, 64)
+  if (descriptor.beacon.pairedDirect !== 1 || descriptor.beacon.directAdmission !== 1 ||
+      !/^[0-9a-f]{64}$/.test(genesis) || descriptor.shareAssetId !== genesis + '0100' ||
+      ![genesis + '0000', genesis + '0200'].includes(descriptor.controlAssetId)) throw new Error('Invalid paired Direct identities')
+  return [{ ...descriptor, controlAssetId: genesis + '0000' }, { ...descriptor, controlAssetId: genesis + '0200' }]
+}
+
+export function isSecondaryVault(descriptor: PoolGameDescriptor) {
+  return descriptor.beacon.pairedDirect === 1 && descriptor.controlAssetId === pairedDescriptors(descriptor)[1].controlAssetId
 }
 
 type VaultPolicy = { network: string; beacon: BeaconVaultPolicy }
@@ -94,7 +111,11 @@ export function validateBeaconVaultPolicy(policy: BeaconVaultPolicy): BeaconVaul
   if (policy.directAdmission !== undefined && (policy.directAdmission !== 1 || policy.drand !== 'evmnet')) {
     throw new Error('Direct admission requires the evmnet vault')
   }
+  if (policy.pairedDirect !== undefined && (policy.pairedDirect !== 1 || policy.directAdmission !== 1)) {
+    throw new Error('Paired vaults require Direct admission')
+  }
   return { ...validateTokenVaultFees(policy), games: 2,
+    ...(policy.pairedDirect === 1 ? { pairedDirect: 1 as const } : {}),
     ...(policy.directAdmission === 1 ? { directAdmission: 1 as const } : {}),
     ...(policy.drand === 'evmnet' ? { drand: 'evmnet' as const } : {}),
     ...(policy.admissionProof === 1 ? { admissionProof: 1 as const } : {}),

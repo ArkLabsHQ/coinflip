@@ -12,7 +12,7 @@ import {
   type BeaconAdmission, type BeaconReceiptProgress, type BeaconReceiptEvidence, type BeaconSettlementAttempt, type FlipReceipt, type Side,
 } from 'arkade-coinflip/beacon-vault'
 import {
-  createPoolGameVault, poolInputPolicy, readPoolSnapshot, submitPoolWalletStage, verifyPoolBootstrap,
+  createPoolGameVault, pairedDescriptors, poolInputPolicy, readPoolSnapshot, submitPoolWalletStage, verifyPoolBootstrap,
   type PoolBootstrapStage, type PoolGameDescriptor,
 } from 'arkade-coinflip/dist/pool-game-vault.js'
 import {
@@ -22,13 +22,14 @@ import { availablePoolInputs, stageWriter, walletInputOwner } from './poolInputC
 import { guardJournal } from './guardJournal'
 import { nextReceiptCheckMs, scanBeaconQueue, scanBeaconRefund, shouldAssistQueue } from './beaconQueue'
 import { createBeaconWake } from './beaconWake'
-import { confirmDirectAdmission, isDirectStage } from './directAdmission'
+import { confirmDirectAdmission, isDirectStage, routeDirectWager } from './directAdmission'
 import { directFundingWindow, directWalletScript, stageDirectWager, type DirectStage } from 'arkade-coinflip/dist/direct-wager.js'
 import { readWagerHistory, rememberWager, wagerHistoryKey } from './wagerHistory'
 import { holdSavedStage, refreshPoolHolds, releaseFundedPoolInput, stageId, stageWithWalletHold, type FundedPoolContext, type SavedStage } from './fundedPoolJournal'
 import { archivedPool, directOnly, poolId, validPool } from './arcadeLane'
 import { acceptsDeployment } from './mutinynet'
-import { publicState, projectTable, readGuestTable, unavailable, type PublicState, type TableStatus } from './beaconMarket'
+import { pairedPeer, publicState, projectTable, readGuestTable, sameVaultDescriptor, unavailable,
+  type PublicState, type TableStatus } from './beaconMarket'
 
 export type { BeaconAdmission, FlipReceipt }
 export type VerifiedDraw = Pick<FlipReceipt, 'code' | 'roll' | 'round' | 'stakeSats' | 'orderTxid' | 'payoutSats'> & { variant?: ArcadeVariant }
@@ -42,7 +43,7 @@ const prefix = 'coinflip:beacon-order:v1:'
 const active = new Set<string>()
 const changedWager = 'The saved wager changed. Refresh before resuming.'
 const table = new WeakMap<Wallet, PoolGameDescriptor>()
-const liquidityPolicy = new WeakMap<Wallet, Pick<TableStatus, 'supply' | 'admissionPause' | 'available'>>()
+const liquidityPolicy = new WeakMap<Wallet, Pick<TableStatus, 'supply' | 'admissionPause' | 'available' | 'liquidityReady'>>()
 async function orderKey(wallet: Wallet) {
   const base = prefix + wallet.network.name + ':' + hex.encode(await wallet.identity.xOnlyPublicKey())
   return poolId === 'primary' ? base : base + ':lane:' + poolId
@@ -155,8 +156,8 @@ async function readWalletTable(wallet: Wallet, key: string, current: () => boole
   const unapproved = offered && !acceptsDeployment(offered, poolId)
   if (known && known.network === wallet.network.name &&
       (unapproved || offered?.beacon?.games !== 2 || (offered.controlAssetId !== known.controlAssetId &&
-        (await pendingVaultLiquidity(wallet, known) || (await wallet.getVtxos()).some(coin =>
-          coin.assets?.some(asset => asset.assetId === known.shareAssetId)))))) {
+        (await pendingVaultLiquidity(wallet, known) || (offered.beacon.pairedDirect !== 1 && (await wallet.getVtxos()).some(coin =>
+          coin.assets?.some(asset => asset.assetId === known.shareAssetId))))))) {
     savedVault = offered ? 'different' : state.status === 'unconfigured' ? 'unconfigured' : 'offline'
     state = { descriptor: known, snapshot: null, recent: [] }
   } else if (unapproved) {
@@ -174,11 +175,15 @@ async function readWalletTable(wallet: Wallet, key: string, current: () => boole
     const contract = createPoolGameVault(client, descriptor)
     const prior = table.get(wallet)
     const knownPolicy = prior && JSON.stringify(prior) === JSON.stringify(descriptor)
-    const [indexed, coins, , directFunding] = await Promise.all([
-      readPoolSnapshot(contract, descriptor, wallet.indexerProvider),
+    const paired = pairedPeer(state)?.descriptor
+    const [indexed, coins, , directFunding, indexedPeer] = await Promise.all([
+      Promise.resolve(readPoolSnapshot(contract, descriptor, wallet.indexerProvider)).catch(error => {
+        if (descriptor.beacon.pairedDirect !== 1) throw error
+      }),
       vaultLiquidityCoins(wallet, client, descriptor),
       knownPolicy ? undefined : verifyPoolBootstrap(contract, descriptor, wallet.indexerProvider),
       descriptor.beacon.directAdmission === 1 ? Promise.all([wallet.identity.xOnlyPublicKey(), wallet.getArkadeInfo()]) : undefined,
+      paired && Promise.resolve(readPoolSnapshot(createPoolGameVault(client, paired), paired, wallet.indexerProvider)).catch(() => undefined),
     ])
     snapshot = indexed ?? null
     for (const [lots, ready] of [[coins.shareCoins, true], [coins.agingShareCoins, false]] as const) {
@@ -198,7 +203,8 @@ async function readWalletTable(wallet: Wallet, key: string, current: () => boole
       funding = { fresh: coins.plainCoins.map(c => c.value), renewable: coins.renewable.map(c => c.value) }
     }
     const request = await readLiquidityRequest(wallet, descriptor)
-    const status = projectTable(state, snapshot, { pending: saved(key)?.stage.arkTxid, shareLots, liquidityPending: !!request, direct: !!savedVault, funding })
+    const status = projectTable(state, snapshot, { pending: saved(key)?.stage.arkTxid, shareLots, liquidityPending: !!request,
+      direct: !!savedVault, funding }, poolId, paired ? indexedPeer ?? null : undefined)
     if (savedVault) status.savedVault = savedVault
     status.liquidityOrder = request?.order
     status.liquidityRevision = request?.revision ?? null
@@ -213,6 +219,7 @@ async function readWalletTable(wallet: Wallet, key: string, current: () => boole
       }
     }
     writeVaultCache(`${entry}:${descriptor.controlAssetId}`, raw)
+    if (paired) writeVaultCache(`${entry}:${paired.controlAssetId}`, JSON.stringify(paired))
     return status
   } finally { client.dispose() }
 }
@@ -237,11 +244,15 @@ function selected(wallet: Wallet) {
   if (!descriptor) throw new Error('Refresh the table before confirming.')
   return descriptor
 }
-async function fundingClient(wallet: Wallet, descriptor: PoolGameDescriptor) {
+function assertFundingDeployment(wallet: Wallet, descriptor: PoolGameDescriptor) {
   if (!acceptsDeployment(descriptor, poolId)) throw new Error('This vault does not match the approved pool.')
   if (archivedPool || isRecoveryOnlyVault(descriptor, wallet.network?.name)) {
     throw new Error('New wagers and deposits are paused for this pool.')
   }
+}
+
+async function fundingClient(wallet: Wallet, descriptor: PoolGameDescriptor, withdrawal = false) {
+  assertFundingDeployment(wallet, descriptor)
   const [connected, market] = await Promise.allSettled([connect(wallet), publicState()])
   if (connected.status === 'rejected') throw connected.reason
   const client = connected.value
@@ -253,14 +264,45 @@ async function fundingClient(wallet: Wallet, descriptor: PoolGameDescriptor) {
         state.descriptor.bootstrapTxid !== descriptor.bootstrapTxid || state.descriptor.operatorUrl !== descriptor.operatorUrl ||
         state.descriptor.network !== descriptor.network || state.descriptor.beacon.admissionProof !== descriptor.beacon.admissionProof ||
         state.descriptor.beacon.directAdmission !== descriptor.beacon.directAdmission ||
+        state.descriptor.beacon.pairedDirect !== descriptor.beacon.pairedDirect ||
         state.descriptor.beacon.drand !== descriptor.beacon.drand ||
         state.descriptor.beacon.atomicLiquidity !== descriptor.beacon.atomicLiquidity) {
       throw new Error('Pool changed. Refresh before funding.')
+    }
+    if (descriptor.beacon.pairedDirect === 1) {
+      if (!sameVaultDescriptor(descriptor, state.descriptor)) throw new Error('Pool changed. Refresh before funding.')
+      const status = projectTable(state)
+      if (!status.liquidityReady || (!withdrawal && status.admissionPause)) {
+        throw new Error('Both vaults need to be ready before a pool transfer.')
+      }
+      return client
     }
     if (state.rejectedBatch || state.admissionPause || state.status === 'paused' || state.status === 'delayed' || state.status === 'unavailable') {
       throw new Error('New wagers and deposits are paused for this pool.')
     }
     return client
+  } catch (error) {
+    await client.dispose()
+    throw error
+  }
+}
+
+async function connectToWager(wallet: Wallet, initial: PoolGameDescriptor, stake: number, bet: Side | number | ArcadeVariant) {
+  if (initial.beacon.pairedDirect !== 1) {
+    return { descriptor: initial, client: await fundingClient(wallet, initial) }
+  }
+  assertFundingDeployment(wallet, initial)
+  const lanes = pairedDescriptors(initial)
+  const [connected, route] = await Promise.allSettled([connect(wallet), routeDirectWager(stake, bet)])
+  if (connected.status === 'rejected') throw connected.reason
+  const client = connected.value
+  try {
+    if (route.status === 'rejected') throw route.reason
+    const descriptor = lanes.find(lane => lane.controlAssetId === route.value)
+    if (!descriptor || !sameVaultDescriptor(initial, selected(wallet))) {
+      throw new Error('The selected vault changed. Refresh before confirming.')
+    }
+    return { client, descriptor }
   } catch (error) {
     await client.dispose()
     throw error
@@ -511,7 +553,7 @@ export async function playTable(wallet: Wallet, stake: number, side: Side | numb
   const key = await orderKey(wallet)
   return exclusive(journalLock(key), async () => {
     if (saved(key)) throw new Error('Resume your previous wager first.')
-    const descriptor = selected(wallet), client = await fundingClient(wallet, descriptor)
+    const { descriptor, client } = await connectToWager(wallet, selected(wallet), stake, side)
     const previewLife = new AbortController()
     let directPreview: Promise<VerifiedDraw | undefined> | undefined
     try {
@@ -634,8 +676,13 @@ export async function checkSavedWager(wallet: Wallet, publish: (result: SavedWag
 function receiptVaultResolver(wallet: Wallet, client: arkade.Arkade, key: string, localOnly: boolean) {
   const archive = key + ':vault:'
   const current = table.get(wallet)
+  const candidatesFor = (descriptor?: PoolGameDescriptor) => descriptor?.beacon.pairedDirect === 1
+    ? pairedDescriptors(descriptor) : descriptor ? [descriptor] : []
   const candidates = [current, cachedVault(localStorage.getItem(key + ':vault')),
     ...Object.keys(localStorage).filter(entry => entry.startsWith(archive)).map(entry => cachedVault(localStorage.getItem(entry)))]
+    .flatMap(descriptor => {
+      try { return candidatesFor(descriptor) } catch { return [] }
+    })
   const verified = new Map<string, Promise<PoolGameDescriptor>>()
   async function resolve(script: string) {
     const matchesOrder = (descriptor: PoolGameDescriptor | undefined): descriptor is PoolGameDescriptor => {
@@ -653,13 +700,12 @@ function receiptVaultResolver(wallet: Wallet, client: arkade.Arkade, key: string
     }
     if (!descriptor && !current && !localOnly) {
       await readTable(wallet)
-      const activeVault = table.get(wallet)
-      if (matchesOrder(activeVault)) descriptor = activeVault
+      descriptor = candidatesFor(table.get(wallet)).find(matchesOrder)
     }
     if (!descriptor && !localOnly && directOnly && !archivedPool) {
       const { readWalletPools } = await import('./walletPools')
       const history = await readWalletPools(wallet.network.name)
-      descriptor = history.map(row => row.descriptor).find(matchesOrder)
+      descriptor = history.flatMap(row => candidatesFor(row.descriptor)).find(matchesOrder)
     }
     if (!descriptor) throw new Error('This browser has no saved vault for that wager.')
     if (descriptor !== table.get(wallet)) {
@@ -716,12 +762,19 @@ export async function depositTable(wallet: Wallet, sats: number, minimum?: bigin
   const descriptor = selected(wallet), client = await fundingClient(wallet, descriptor)
   try {
     if (descriptor.beacon.atomicLiquidity !== 1) return await depositVaultLiquidity(wallet, client, descriptor, BigInt(sats), minimum)
-    if (!liquidityPolicy.get(wallet)?.available || minimum === undefined) throw new Error('Refresh your deposit quote before funding.')
+    const policy = liquidityPolicy.get(wallet)
+    if (!(policy?.liquidityReady ?? policy?.available) || minimum === undefined) throw new Error('Refresh your deposit quote before funding.')
     return await queueVaultLiquidity(wallet, client, descriptor, 'deposit', BigInt(sats), minimum)
   } finally { client.dispose() }
 }
 export async function withdrawTable(wallet: Wallet, shares: bigint, minimum: bigint, shareLot: ShareLotOutpoint) {
   const descriptor = selected(wallet), policy = liquidityPolicy.get(wallet)
+  if (descriptor.beacon.pairedDirect === 1) {
+    if (!policy?.liquidityReady) throw new Error('Both vaults need to be ready before a pool transfer.')
+    const client = await fundingClient(wallet, descriptor, true)
+    try { return await queueVaultLiquidity(wallet, client, descriptor, 'withdraw', shares, minimum, shareLot) }
+    finally { client.dispose() }
+  }
   if (descriptor.beacon.atomicLiquidity !== 1 || policy?.admissionPause || shares === policy?.supply) {
     const client = await connect(wallet)
     try {

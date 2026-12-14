@@ -75,7 +75,7 @@ function receiptVaultFor(vault: PoolGameDescriptor | undefined, receipt: FlipRec
       vault.minHouseEdgeBps !== receipt.edgeBps) return
   try {
     if ((acceptsDeployment(vault, poolId) || approvedHistoricalActivation(vault) ||
-        (directOnly && poolId === 'direct' && approvedActivation(vault, 'primary'))) &&
+        (directOnly && approvedActivation(vault))) &&
         poolIndexTarget(vault, globalThis.location?.hostname ?? '')) return vault
   } catch { return }
 }

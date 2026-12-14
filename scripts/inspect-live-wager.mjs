@@ -10,7 +10,7 @@ import { poolRenewalSchedule } from 'arkade-coinflip'
 import { createPoolGameVault, verifyPoolBootstrap, readPoolGamePosition, poolGameSnapshot } from 'arkade-coinflip/dist/pool-game-vault.js'
 import { readPublicJson } from './public-read.mjs'
 import { describeSpend } from './signer-input.mjs'
-import { mutinynet as policy, mutinynetApp as app, mutinynetBeaconPath } from './mutinynet-pools.mjs'
+import { ledgerForVault, mutinynet as policy, mutinynetApp as app, mutinynetBeaconPath, poolVaults } from './mutinynet-pools.mjs'
 
 const operator = policy.operator
 export const originalWager = '16c317b3ad1e2a27c5927a7353aa24338572c2eb1c834da0648861d7fd67ae1f'
@@ -59,6 +59,31 @@ async function chooseOrder(state, indexer, publicData) {
   assert.equal(checkpoint.inputsLength, 1)
   assert.equal(checkpoint.getInput(0).index, 0)
   return hex.encode(checkpoint.getInput(0).txid)
+}
+
+async function pairedOrders(vaults, publicData) {
+  const rounds = new Set(vaults.filter(vault => vault.snapshot?.phase === 'funded').map(vault => vault.snapshot.batch?.round))
+  const recent = vaults.flatMap(vault => vault.recent?.[0]?.orderTxid ?? [])
+  if (!rounds.size || vaults.some(vault => !vault.snapshot)) return recent.filter(validId)
+  const report = ledgerForVault(await publicData('/activity'), vaults)
+  const admissions = report.events.filter(event => event.kind === 'admission' && rounds.has(event.round)).map(event => event.txid)
+  return [...new Set([...admissions.slice(0, vaults.length), ...recent])].filter(validId)
+}
+
+async function choosePairedVault(client, vaults, orderTxids) {
+  const byScript = new Map(vaults.map((state, slot) => {
+    const vault = createPoolGameVault(client, state.descriptor)
+    return [hex.encode(vault.pkScript), { state, slot }]
+  }))
+  const { vtxos } = await client.indexer.getVtxos({
+    outpoints: orderTxids.map(txid => ({ txid, vout: 0 })), spendableOnly: false,
+  })
+  for (const orderTxid of orderTxids) {
+    const coin = vtxos.find(value => value.txid === orderTxid && value.vout === 0)
+    const match = byScript.get(coin?.script)
+    if (match && coin.assets?.length === 1 && coin.assets[0].assetId === match.state.descriptor.controlAssetId &&
+        coin.assets[0].amount === 1n) return { ...match, orderTxid }
+  }
 }
 
 function compareRejection(client, descriptor, signature, { arkTx, checkpoints }, reported) {
@@ -165,17 +190,39 @@ export async function inspectLiveWager(requested, { traceRejection = false, arch
   let state = await publicData('').catch(error => {
     if (archivedPrimary === undefined) throw error
   })
-  const archived = archivedPrimary !== undefined && state?.descriptor?.bootstrapTxid !== archivedPrimary.bootstrapTxid
+  let archived = archivedPrimary !== undefined && state?.descriptor?.bootstrapTxid !== archivedPrimary.bootstrapTxid
   if (archived) state = { descriptor: archivedPrimary }
-  const descriptor = state?.descriptor
-  assertPinnedVault(descriptor, lane, archived)
-  const source = archived ? { descriptorSource: 'archive' } : lane === 'primary' ? {} : { lane }
+  assertPinnedVault(state?.descriptor, lane, archived)
+  if (lane === 'paired') assert(state.descriptor.beacon?.pairedDirect === 1, 'Expected paired Direct vaults')
+  const vaults = poolVaults(state)
   const indexer = new RestIndexerProvider(operator)
-  const orderTxid = requested?.trim().toLowerCase() || await chooseOrder(state, indexer, publicData)
-  if (!orderTxid) return
-  assert(validId(orderTxid), 'Expected a live wager transaction ID')
+  const explicit = requested?.trim().toLowerCase()
+  const candidates = explicit ? [explicit] : vaults.length === 2 ? await pairedOrders(vaults, publicData) :
+    [await chooseOrder(state, indexer, publicData)].filter(Boolean)
+  if (!candidates.length) return
+  assert(candidates.every(validId), 'Expected a live wager transaction ID')
   const client = await arkade.Arkade.connect({ arkade: new RestOperatorProvider(operator), indexer, network: networks.mutinynet })
   try {
+    let orderTxid = candidates[0], slot
+    if (vaults.length === 2) {
+      const selected = await choosePairedVault(client, vaults, candidates)
+      if (selected) {
+        ({ state, slot, orderTxid } = selected)
+      } else if (explicit) {
+        // The bare receipt URL may resolve a historical Direct or Main
+        // ticket after cutover. Use the API as a hint only, then verify the
+        // pinned activation and transaction independently through Arkade.
+        const proposed = (await publicData('/receipts/' + explicit).catch(() => undefined))?.receiptVault
+        if (!proposed || proposed.bootstrapTxid === state.descriptor.bootstrapTxid) return
+        const priorLane = Object.entries(policy.activations).find(([, txid]) => txid === proposed.bootstrapTxid)?.[0]
+        assertPinnedVault(proposed, priorLane ?? 'primary', priorLane === undefined)
+        archived = true
+        state = { descriptor: proposed }
+      } else return
+    }
+    const { descriptor } = state
+    const source = { ...(archived && { descriptorSource: 'archive' }), ...(lane !== 'primary' && { lane }),
+      ...(slot !== undefined && { vault: slot + 1 }), controlAssetId: descriptor.controlAssetId }
     const vault = createPoolGameVault(client, descriptor)
     await verifyPoolBootstrap(vault, descriptor, indexer)
     let evidence
@@ -216,7 +263,9 @@ export async function inspectLiveWager(requested, { traceRejection = false, arch
       : {}
     return {
       ...evidence, ...source, ...(archived && verifiedHead && { indexedEquitySats: String(verifiedHead.state.navSats) }),
-      renewal, status: receipt ? 'settled' : 'pending', proof, observedAt, settlementIssue,
+      renewal, ...(verifiedHead && { indexedHead: { vout: verifiedHead.coin.vout, navSats: String(verifiedHead.state.navSats),
+        lockedStakeSats: String(BigInt(verifiedHead.coin.value) - verifiedHead.state.navSats - 330n) } }),
+      status: receipt ? 'settled' : 'pending', proof, observedAt, settlementIssue,
       ...trace,
       ...(receipt ? { roll: receipt.roll, payoutSats: receipt.payoutSats } :
         { pendingSinceDrawSec: observedAt >= drawAt ? observedAt - drawAt : null }),

@@ -88,6 +88,11 @@
         <div><dt>Beacon round</dt><dd id="round">—</dd></div>
       </dl>
       <p class="muted" id="vault-detail"></p>
+      <details id="paired-balances" hidden open>
+        <summary>Direct vaults</summary>
+        <p class="muted" id="primary-balance"></p>
+        <p class="muted" id="secondary-balance"></p>
+      </details>
       <details id="activation" hidden>
         <summary>Vault activation</summary>
         <p class="muted">Public play requires this activation transaction to match the one approved in the website build.</p>
@@ -278,6 +283,11 @@
   function needsQuicknetCheck() {
     return wallet?.network === 'mutinynet' && (state?.status === 'unconfigured' ||
       (state?.status === 'initializing' && state.awaitingGenesisCheck))
+  }
+
+  function resumeTarget() {
+    return [state, state?.peer].find(view => !view?.rejectedBatch && view?.status === 'paused' &&
+      view.admissionPause === 'unsupported-proof' && view.snapshot?.readyForOperations)
   }
 
   function quicknetContext() {
@@ -637,8 +647,17 @@
     const peer = state?.peer?.snapshot
     const combined = snapshot && peer && snapshot.supply === peer.supply
     set('nav', sats(paired ? (combined ? BigInt(snapshot.navSats) + BigInt(peer.navSats) : null) : snapshot?.navSats))
+    byId('paired-balances').hidden = !paired || !descriptor
     if (paired && descriptor) {
       set('vault-status', [state, state.peer].map(s => statusNames[s?.status] || 'Unavailable').join(' · '))
+      for (const [index, view] of [state, state.peer].entries()) {
+        const head = view?.snapshot
+        const parts = ['Vault ' + (index + 1), sats(head?.navSats), statusNames[view?.status] || 'Unavailable',
+          executorNames[view?.executor?.status] || 'Watch unconfirmed']
+        if (head?.batch) parts.push('Round ' + head.batch.round.toLocaleString())
+        if (head?.expiresAt) parts.push('Expires ' + new Date(head.expiresAt).toLocaleString())
+        set(index ? 'secondary-balance' : 'primary-balance', parts.join(' · '))
+      }
     }
     set('supply', snapshot ? (Number(snapshot.supply) / 1000000).toLocaleString(undefined, { maximumFractionDigits: 6 }) : null)
     renderExecutor(state?.executor)
@@ -670,7 +689,9 @@
         : state?.admissionPause === 'keeper-delayed'
           ? 'The keeper is waiting for a vault operation. New wagers and deposits pause until it catches up. Expired orders are checked separately.'
           : '')
-    byId('resume-admissions').hidden = !!rejected || !(state?.status === 'paused' && state.admissionPause === 'unsupported-proof' && snapshot?.readyForOperations)
+    const target = resumeTarget()
+    byId('resume-admissions').hidden = !target
+    if (paired && target) set('resume-button', 'Verify and resume vault ' + (target === state ? 1 : 2))
     set('settlement-attempts', fundedRound ? settlementAttemptSummary(state.settlementAttempts, snapshot, proofLabel) : '')
     const resuming = state?.status === 'initializing'
     byId('setup').hidden = !state || !['unconfigured', 'initializing'].includes(state.status)
@@ -792,7 +813,9 @@
     const quicknetCheck = selectedCheck()
     if (!quicknetCheck) return notice('Verify a recent beacon check before resuming wagers.', true)
     void action(async () => {
-      await request('/api/admin/beacon/resume', { quicknetCheck })
+      const controlAssetId = resumeTarget()?.descriptor?.controlAssetId
+      if (paired && !controlAssetId) throw new Error('Refresh the pool before resuming.')
+      await request('/api/admin/beacon/resume', { quicknetCheck, ...(paired && { controlAssetId }) })
       byId('resume-admissions').reset()
       return 'Proof verified. This pool can accept wagers again.'
     })

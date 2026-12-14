@@ -111,18 +111,18 @@ async function waitForHealth(api: Runtime['api'], offline?: string) {
   }
 }
 
-it('starts only Direct on MutinyNet and leaves old wallets closed when reading archived receipts', async () => {
+it('starts only paired Direct on MutinyNet and leaves old wallets closed when reading archived receipts', async () => {
   process.env.BEACON_LANES = 'north,green'
   Object.assign(wallets, { operatorUrl: 'https://mutinynet.arkade.sh/' })
   await seedMain()
   await seedGreen()
-  const direct = storage.openLaneDb('direct')
+  const paired = storage.openLaneDb('paired')
   try {
-    await direct.executor.run('INSERT INTO house_wallet(id,private_key_hex,public_key_hex) VALUES(1,?,?)', ['fake', 'direct'])
-  } finally { direct.close() }
+    await paired.executor.run('INSERT INTO house_wallet(id,private_key_hex,public_key_hex) VALUES(1,?,?)', ['fake', 'paired'])
+  } finally { paired.close() }
   process.env.REQUIRE_EXISTING_WALLET = '1'
   const opened = jest.spyOn(wallets, 'openWallet').mockImplementation(async db => {
-    expect(await db.get('SELECT public_key_hex FROM house_wallet')).toEqual({ public_key_hex: 'direct' })
+    expect(await db.get('SELECT public_key_hex FROM house_wallet')).toEqual({ public_key_hex: 'paired' })
     return fakeWallet()
   })
   const runtime = await server.bootstrap()
@@ -130,16 +130,16 @@ it('starts only Direct on MutinyNet and leaves old wallets closed when reading a
     expect((await waitForHealth(runtime.api)).status).toBe(200)
     const { api, admin } = runtime
     for (const suffix of ['', '?proofHistory=true&drand=evmnet']) {
-      expect((await request(api).get('/api/lanes' + suffix).expect(200)).body.lanes).toEqual(['direct'])
+      expect((await request(api).get('/api/lanes' + suffix).expect(200)).body.lanes).toEqual(['paired'])
     }
-    await request(admin).get('/').auth(adminUser, adminPassword).expect(302).expect('location', '/lanes/direct/')
-    await request(admin).get('/api/lanes').auth(adminUser, adminPassword).expect({ lanes: ['direct'] })
+    await request(admin).get('/').auth(adminUser, adminPassword).expect(302).expect('location', '/lanes/paired/')
+    await request(admin).get('/api/lanes').auth(adminUser, adminPassword).expect({ lanes: ['paired'] })
     await request(admin).get('/lanes/north/').auth(adminUser, adminPassword).expect(404)
-    for (const base of ['', '/lanes/direct']) {
+    for (const base of ['', '/lanes/paired']) {
       await request(api).get(base + '/api/beacon').expect(200).expect({ status: 'unconfigured', descriptor: null, snapshot: null, recent: [] })
       await request(api).post(base + '/api/beacon/direct').send({}).expect(409)
     }
-    for (const id of ['primary', 'green', 'north']) {
+    for (const id of ['primary', 'green', 'north', 'direct']) {
       await request(api).post('/lanes/' + id + '/api/beacon/direct').send({}).expect(404)
     }
     const archived = await request(api).get('/lanes/primary/api/beacon').expect(200)
@@ -165,7 +165,7 @@ it('never creates a replacement Direct wallet or falls back to Main when Direct 
     await request(runtime.api).get('/api/beacon').expect(503)
     await request(runtime.api).get('/health').expect(503)
     await request(runtime.api).get(receiptPath + receipt.orderTxid).expect(200)
-    expect(existsSync(join(directory, 'lanes', 'lane-direct'))).toBe(false)
+    expect(existsSync(join(directory, 'lanes', 'lane-paired'))).toBe(false)
     expect(opened).not.toHaveBeenCalled()
     expect(log).toHaveBeenCalled()
   } finally { await runtime.stop() }

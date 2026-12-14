@@ -8,9 +8,10 @@ afterEach(() => {
 
 describe('hosted vault selection', () => {
   it.each([
-    ['/', 'direct', '', false],
-    ['/pool', 'direct', '', false],
-    ['/lanes/direct/pool', 'direct', '/lanes/direct', false],
+    ['/', 'paired', '', false],
+    ['/pool', 'paired', '', false],
+    ['/lanes/paired/pool', 'paired', '/lanes/paired', false],
+    ['/lanes/direct/pool', 'direct', '/lanes/direct', true],
     ['/lanes/primary/pool', 'primary', '/lanes/primary', true],
     ['/lanes/north/', 'north', '/lanes/north', true],
   ] as const)('binds %s to the correct journal and requests', async (pathname, id, prefix, archive) => {
@@ -20,11 +21,12 @@ describe('hosted vault selection', () => {
     expect(lane.arcadeApi).toBe(prefix)
     expect(lane.arcadeBase).toBe(prefix + '/')
     expect(lane.archivedPool).toBe(archive)
-    expect(lane.poolLink('direct', '/pool')).toBe('/pool')
+    expect(lane.poolLink('paired', '/pool')).toBe('/pool')
+    expect(lane.poolLink('direct', '/pool')).toBe('/lanes/direct/pool')
     expect(lane.poolLink('primary', '/pool')).toBe('/lanes/primary/pool')
     expect(() => lane.poolFromPath('/lanes/unpinned/')).toThrow()
     const { discoverWalletPools } = await import('./walletPools')
-    expect((await discoverWalletPools()).ids).toEqual(['direct', 'primary', 'north'])
+    expect((await discoverWalletPools()).ids).toEqual(['paired', 'primary', 'north', 'direct'])
   })
 
   it('leaves other hosts multi-pool', async () => {

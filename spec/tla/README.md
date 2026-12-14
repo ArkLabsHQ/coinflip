@@ -11,6 +11,7 @@ Run `npm run test:models` with Node 22+ and Java 21. It runs the same checks as 
 | [CasinoProgress](CasinoProgress.tla) | 6,786 | Two workers, one outstanding round and a separate vault. Refuse an incompatible scheme before admission, skip a rejected input, refresh stale heads, keep draws fixed, verify before opening. |
 | [OrderRecovery](OrderRecovery.md) | 305,008 | Wallet crash and resume, delayed acknowledgments, stale and incomplete index results, refund or fill, explicit withdrawal collection. |
 | [LiquidityBatch](LiquidityBatch.md) | 56 | One LP and up to two wagers. Check minimum returns, fees, share supply, owner, exposure after the LP change and conservation across settlement. |
+| [PairedDirect](PairedDirect.tla) | 137,097 | Two independent wagers with one share supply. Check exact-head signatures, deposits and withdrawals against combined equity, fee-free final redemption, and progress on the healthy lane when its peer is delayed. |
 | [MixedScheduling](MixedScheduling.tla) | 10,860 | Two busy vaults or one paused vault. Protect an LP transfer and a displaced wager when a full mixed admission would exceed capacity or exposure. |
 | [RefundScheduling](RefundScheduling.tla) | 35,016 | Either refund queue can keep working when the other stalls in discovery or submission. Restart preserves indexed priority for a manual turn. |
 | [SourceDiscovery](SourceDiscovery.tla) | 116,736 | Independent queues recover a readable target despite persistent failures in both halves of a 32-row page. |
@@ -38,6 +39,30 @@ Run `npm run test:models` with Node 22+ and Java 21. It runs the same checks as 
 | [WorkerConnect](WorkerConnect.tla) | 36,288 | Give each of four roles a connection retry despite a lost reply. Bound outstanding requests and discard obsolete replies. |
 
 These are separate abstractions. The counts measure each model independently. TLC checks every reachable state at these bounds. It does not execute the VM, a relay, browser storage, the enclave or real-time scheduling. Cryptography, the authoritative index, valid signatures, the funding inputs and the approved bootstrap identity are inputs to these models. The six games share the same admission and settlement machinery. The accounting fixture uses coin and dice tickets, with all subsets of winners. Separate [game tests](../../packages/e2e/src/beacon-games.unit.test.ts) exercise the payout rules.
+
+## Paired Direct vaults
+
+Each vault can accept a wager, settle and renew independently. The router suggests an available vault without reserving it. Only a signed spend of a current head funds a wager. A shared LP transfer prices the share against both vaults' equity and spends both idle heads together. Without two idle heads, an unfilled transfer can be refunded after its deadline.
+
+~~~mermaid
+stateDiagram-v2
+  state "Game on either vault" as Game {
+    [*] --> Idle
+    Idle --> Idle: hint leaves head available
+    Idle --> Funded: signed spend of the current head
+    Funded --> Funded: preserve round at renewal
+    Funded --> Idle: keeper settles using the committed proof
+  }
+  state "One shared LP order" as LP {
+    [*] --> Pending: fund request
+    Pending --> Filled: current idle pair and live deadline
+    Filled --> [*]: partial withdrawal or deposit updates both vaults
+    Filled --> Closed: last LP redeems all combined equity
+    Pending --> Refunded: deadline reached, independent of both heads
+  }
+~~~
+
+The bounded check assumes that the operator and index eventually process valid operations on the healthy vault, and that its draw proofs arrive. The other vault may wait forever. The checked progress property allows final redemption to close the pool. LP fill availability still depends on both vaults becoming idle before the deadline. The [paired regtest](../../packages/e2e/src/paired-direct.test.ts) executes the actual contracts, including both concurrent admissions, proof settlement and LP transactions.
 
 ```mermaid
 stateDiagram-v2

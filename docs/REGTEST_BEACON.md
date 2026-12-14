@@ -93,10 +93,13 @@ $env:REGTEST_CONTAINER_PREFIX = 'cfbeacon-'
 $env:REGTEST_BTC_CONTAINER = 'cfbeacon-bitcoin'
 npm run test -w arkade-coinflip-e2e -- --runTestsByPath src/beacon-vault.test.ts src/beacon-arcade.test.ts
 npm run test -w arkade-coinflip-e2e -- --runTestsByPath src/direct-wager.test.ts
+npm run test -w arkade-coinflip-e2e -- --runTestsByPath src/paired-direct.test.ts
 npm run test:live -- --run src/services/beaconLiquidity.live.spec.ts
 ```
 
 The Direct test rejects missing and invalid wallet checkpoint signatures before submission. It verifies that the disconnected player’s stake and the idle vault remain untouched. A second wallet admits and settles twice on the same vault. Between draws the original request fails against the newer output. The test replays the receipts and checks the wallet balances and pool ledger.
+
+The [paired Direct test](../packages/e2e/src/paired-direct.test.ts) opens both vaults from one genesis, funds two wagers before either settles and replays each receipt. It checks that both lineages reconcile to one share supply and one pool ledger. It also checks that a staged LP deposit waits when either vault is funded, then exercises the joint deposit, partial withdrawal and fee-free final redemption.
 
 The regular LP test exercises the Arcade vault, including a real renewal of the test wallet’s share asset under an early renewal threshold.
 

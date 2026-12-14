@@ -6,7 +6,7 @@ import { inspectPoolReadiness, inspectRetiredPool, reportedProofRejection, summa
 import { assertRecentQuicknetCheck } from 'arkade-coinflip/dist/quicknet-check.js'
 import { inspectLiveWager, originalWager, readArchivedPrimary } from './inspect-live-wager.mjs'
 import { auditPoolSelection, auditProofHistory, poolAuditRegistry } from './pool-audit-history.mjs'
-import { mutinynet, mutinynetApp, mutinynetBeaconPath } from './mutinynet-pools.mjs'
+import { ledgerForVault, mutinynet, mutinynetApp, mutinynetBeaconPath, poolVaults } from './mutinynet-pools.mjs'
 
 const { values } = parseArgs({
   options: { regtest: { type: 'boolean' }, check: { type: 'string' }, archive: { type: 'string' }, drand: { type: 'string' } },
@@ -65,11 +65,16 @@ async function inspect(id) {
     if (!values.regtest && descriptor.bootstrapTxid !== mutinynet.activations[id]) {
       return result({ failure: 'unapproved-activation' })
     }
+    if (!values.regtest && id === 'paired' && descriptor.beacon?.pairedDirect !== 1) {
+      return result({ failure: 'unapproved-pair' })
+    }
     if (descriptor.beacon?.drand !== undefined && descriptor.beacon.drand !== 'evmnet') return result({ failure: 'unexpected-drand' })
     const claimedDrand = descriptor.beacon?.drand ?? 'quicknet'
     if (poolDrand && claimedDrand !== poolDrand) return result({ failure: 'pool-drand-changed' })
     poolDrand = claimedDrand
-    const rejection = values.regtest ? undefined : reportedProofRejection(state)
+    let vaults
+    try { vaults = poolVaults(state) } catch { return result({ failure: 'invalid-vault-pair' }) }
+    const rejection = values.regtest ? undefined : vaults.map(reportedProofRejection).find(Boolean)
     if (rejection) observedRejection = { ...observedRejection, ...rejection }
     if (!snapshot) {
       if (state.status === 'unconfigured') return result({ failure: 'unfunded' })
@@ -79,7 +84,32 @@ async function inspect(id) {
       } catch { return result({ failure: 'no-snapshot' }) }
     }
     try {
-      const indexed = await withIndexer(client => inspectPoolReadiness(client, state, report))
+      if (vaults.length === 1) return result({ indexed: await withIndexer(client => inspectPoolReadiness(client, state, report)) })
+      if (!vaults[1].snapshot) return result({ failure: 'missing-peer-snapshot' })
+      let ledger
+      try { ledger = vaults.map((_, slot) => ledgerForVault(report, vaults, slot)) }
+      catch { throw new PoolHeadChanged('Pair moved while reading its ledger') }
+      const details = await withIndexer(client => Promise.all(
+        vaults.map((vault, slot) => inspectPoolReadiness(client, vault, ledger[slot])),
+      ))
+      const [first, second] = details
+      if (first.head !== second.siblingHead || first.siblingHead !== second.head ||
+          first.equitySats !== second.equitySats || first.supply !== second.supply) {
+        throw new PoolHeadChanged('Pair moved during index verification')
+      }
+      assert.notEqual(first.script, second.script, 'Pair must bind different vault scripts')
+      const limitsIfIdle = first.limitsIfIdle.map((limit, index) => ({
+        ...limit, maxStakeSats: Math.max(limit.maxStakeSats, second.limitsIfIdle[index].maxStakeSats),
+      }))
+      const vaultDetails = details.map((detail, slot) => {
+        const { outpoint, phase, controlAssetId, script, renewal, reportedWatch, admissionClosesAt,
+          blockers, limitsIfIdle, round, exposure } = detail
+        return { outpoint, phase, controlAssetId, script, equitySats: vaults[slot].snapshot.navSats,
+          renewal, reportedWatch, admissionClosesAt, blockers, limitsIfIdle, round, exposure }
+      })
+      const indexed = { ...first, vaults: vaultDetails, limitsIfIdle, totalSats: String(BigInt(first.totalSats) + BigInt(second.totalSats)),
+        admissionClosesAt: Math.min(first.admissionClosesAt ?? 0, second.admissionClosesAt ?? 0) || null,
+        blockers: [...new Set(details.flatMap(detail => detail.blockers))] }
       return result({ indexed })
     } catch (error) {
       if (!(error instanceof PoolHeadChanged)) return result({ failure: 'unverified' })

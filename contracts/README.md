@@ -2,7 +2,11 @@
 
 ## Beacon
 
-New MutinyNet pools pin `beacon.drand = "evmnet"` with checked admission and atomic liquidity in [beacon_arcade_evmnet.ark](beacon_arcade_evmnet.ark). [evmnet_check.ark](evmnet_check.ark) tests the fixed-return path with the same BN254 pairing. Earlier vaults remain bound to Quicknet. Setting both `beacon.admissionProof` and `beacon.atomicLiquidity` to `1` at creation selects [atomic LP batches](../docs/BEACON.md#atomic-liquidity-and-wager-admission). The new programs are `beacon_arcade_atomic.ark`, `beacon_wager.ark` and `beacon_liquidity.ark`. Existing contracts keep their original code hashes. Its admission path verifies a fixed, published Quicknet signature before accepting the batch. The settlement path separately verifies the selected future round. The original `beacon_arcade.ark` remains pinned for existing vaults. Each version implements [six games in one batch](../docs/ARCADE.md) with a shared exposure limit. The vault defines game selection, admission, payout and exposure checks. It uses these Arkade sources from `@arkade-os/spellbook`.
+The MutinyNet pair uses [beacon_arcade_paired.ark](beacon_arcade_paired.ark) with `beacon.drand = "evmnet"` and `beacon.pairedDirect = 1`. Its two control assets and one LP share asset share a genesis. [evmnet_check.ark](evmnet_check.ark) tests the fixed-return path with the same BN254 pairing. Both vaults use the same compiled program with different control IDs and input roles for liquidity fills. Each admits and settles one game at a time without spending its peer.
+
+The [paired liquidity order](beacon_paired_liquidity.ark) fixes the LP’s payout destination, requested amount, minimum return and deadline. In an ordinary fill, inputs 0 and 2 spend the idle control outputs and input 1 spends the order. The continued vaults use outputs 0 and 2, and the LP receives output 1. Both vault scripts enforce the same share supply and balanced split of the new equity. A final fill sends all equity and the LP order’s carrier to output 1, returns both vault carriers in output 0 and burns both controls and the last shares.
+
+Earlier contracts include the [evmnet batch vault](beacon_arcade_evmnet.ark) and the original Quicknet vaults. Setting both `beacon.admissionProof` and `beacon.atomicLiquidity` to `1` on a Quicknet descriptor selects [atomic LP batches](../docs/BEACON.md#atomic-liquidity-and-wager-admission) in `beacon_arcade_atomic.ark`, `beacon_wager.ark` and `beacon_liquidity.ark`. The admission path verifies a fixed published signature, and settlement verifies the selected future round. Earlier vaults still use their original code hashes. The mixed-batch vault defines the game rules and exposure cap and uses these Arkade sources from `@arkade-os/spellbook`.
 
 | Package path | Purpose |
 | --- | --- |
@@ -14,7 +18,9 @@ New MutinyNet pools pin `beacon.drand = "evmnet"` with checked admission and ato
 
 `quicknet_check.ark` tests a published Quicknet signature on a separate, fixed-return output. Both paths pay the entire value to the same script. Only the checked path may publish packet 45. See the [MutinyNet compatibility check](../docs/BEACON.md#mutinynet-compatibility-check).
 
-The same Arkade operator key authorizes script execution and cosigns spends. The optional [Direct program](beacon_arcade_direct.ark) adds the pool wallet’s intake signature to its `direct` leaf. That leaf spends an idle vault together with fully signed player inputs, commits one ticket and preserves the staged, liquidity, renewal and settlement paths. See the [Direct transaction layout and signing rules](../docs/BEACON.md#direct-wager-admission).
+The same Arkade operator key authorizes script execution and cosigns spends. Both Direct programs add the pool wallet’s intake signature to the `direct` leaf. That leaf spends one idle vault together with fully signed player inputs and commits one ticket. See the [Direct transaction layout and signing rules](../docs/BEACON.md#direct-wager-admission).
+
+The diagram shows the mixed-batch flow used by earlier vaults.
 
 ```mermaid
 flowchart LR

@@ -115,12 +115,7 @@ export async function bootstrap() {
     console.error('Cannot list independent pools', error)
   }
   const lanes = new Set([...discovered, ...requested])
-  // Stage a fresh independent wallet only alongside the pinned, funded
-  // predecessor. A blank or previously damaged volume must fail closed.
-  const stagePair = directOnly && discovered.includes('direct') && !discoveryFailed &&
-    (await new OfflineReceipts(operatorUrl).descriptor(archivedPool('direct')).catch(() => undefined))
-      ?.bootstrapTxid === '326acfdd8f7c5714fd980c2d1316d38fb8b2a8162eedc29fdf40af6dcd1cccaa'
-  const ids = directOnly ? (stagePair ? ['direct', 'paired'] : ['direct']) : ['primary', ...[...lanes].sort()]
+  const ids = directOnly ? ['paired'] : ['primary', ...[...lanes].sort()]
   const proofs = new OperatorProofGate(ids.includes('paired') ? [...ids, 'paired:2'] : ids, discoveryFailed)
   const running = new Map<string, Lane>()
   const opening = new Map<string, PoolStorage>()
@@ -167,9 +162,9 @@ export async function bootstrap() {
   }
   const offline = (res: express.Response) => res.status(503).set('Cache-Control', 'no-store').json({ error: 'Pool is offline' })
   if (directOnly) {
-    admin.get('/', (_req, res) => res.redirect(302, '/lanes/direct/'))
+    admin.get('/', (_req, res) => res.redirect(302, '/lanes/paired/'))
     const history = new OfflineReceipts(operatorUrl)
-    for (const id of ['primary', 'north'] as const) {
+    for (const id of ['primary', 'north', 'direct'] as const) {
       const archive = archivedPool(id)
       const endpoint = '/lanes/' + id + '/api/beacon'
       api.get(endpoint, async (_req, res) => {
@@ -181,13 +176,12 @@ export async function bootstrap() {
       })
       api.get(endpoint + '/receipts/:orderTxid', createReceiptRoute(txid => history.lookup(archive, txid)))
     }
-    // Older shared Main links used the bare site root. Resolve saved receipts
-    // without starting a second keeper or forwarding any signed requests.
-    const main = archivedPool('primary')
+    // Both earlier default pools issued bare-root receipt links.
+    const archives = [archivedPool('direct'), archivedPool('primary')]
     api.get('/api/beacon/receipts/:orderTxid', async (req, res, next) => {
       const txid = req.params.orderTxid.toLowerCase()
       if (!/^[a-f0-9]{64}$/.test(txid)) return next()
-      const saved = await history.saved(main, txid).catch(() => undefined)
+      const saved = (await Promise.all(archives.map(db => history.saved(db, txid).catch(() => undefined)))).find(Boolean)
       if (!saved) return next()
       res.set('Cache-Control', 'no-store').json(saved)
     })
@@ -211,7 +205,7 @@ export async function bootstrap() {
   for (const id of ids) {
     const primary = id === 'primary'
     const base = primary ? '' : '/lanes/' + id
-    const publicPaths = directOnly && id === 'direct' ? [base, ''] : [base]
+    const publicPaths = directOnly ? [base, ''] : [base]
     const web = express.Router(), ops = express.Router()
     let startupError: PrimaryDatabaseMissing | undefined
     const ready: express.RequestHandler = (_req, res, next) => {
@@ -238,8 +232,7 @@ export async function bootstrap() {
       } else ready(req, res, next)
     })
     admin.use(base || '/', ops)
-    let allowNew = !discoveryFailed && !discovered.includes(id) && (!directOnly || process.env.REQUIRE_EXISTING_WALLET !== '1' ||
-      id === 'paired' && stagePair)
+    let allowNew = !discoveryFailed && !discovered.includes(id) && (!directOnly || process.env.REQUIRE_EXISTING_WALLET !== '1')
     let delay = 5000
     const begin = () => {
       const job = initialize()

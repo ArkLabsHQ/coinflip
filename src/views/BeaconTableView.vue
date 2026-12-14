@@ -430,7 +430,8 @@ const stake = ref('500')
 const wheel = ref(3)
 const ball = ref(7)
 const defaultWins = { slots: 4, wheel: 8, lottery: 1 }
-const coverage = ref({ ...defaultWins })
+// A 500-sat wager at 3.96× fits either opening Direct vault's 2,000-sat loss limit.
+const coverage = ref(poolId === 'paired' ? { slots: 16, wheel: 16, lottery: 16 } : { ...defaultWins })
 const variant = computed<ArcadeVariant | undefined>(() => {
   const kind = game.value
   if (kind !== 'slots' && kind !== 'wheel' && kind !== 'lottery') return

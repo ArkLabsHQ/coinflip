@@ -5,7 +5,7 @@ import { QUICKNET, QUICKNET_RELAYS } from '@arkade-os/spellbook/quicknet-clock'
 import { EVMNET, EVMNET_RELAYS } from '@arkade-os/spellbook/evmnet-clock'
 import { inspectLiveWager } from './inspect-live-wager.mjs'
 import { observePublicReads } from './public-read.mjs'
-import { mutinynet, mutinynetApp as app, mutinynetBeaconPath } from './mutinynet-pools.mjs'
+import { mutinynet, mutinynetApp as app, mutinynetBeaconPath, poolVaults } from './mutinynet-pools.mjs'
 
 const statePath = mutinynetBeaconPath(mutinynet.defaultPool)
 const stateUrl = app + statePath
@@ -87,9 +87,9 @@ async function timedIndexCheck(panel, first, again, mobile) {
 }
 
 async function checkRenewal(section, wager) {
-  const panel = section.locator('.vault-renewal')
+  const panel = section.locator('.vault-renewal[data-txid="' + wager.headTxid + '"]')
   await panel.locator('summary').click({ timeout })
-  assert.equal(await panel.locator('code').innerText(), wager.headTxid + ':0')
+  assert.equal(await panel.locator('code').innerText(), wager.headTxid + ':' + (wager.indexedHead?.vout ?? 0))
   const times = await panel.locator('time').evaluateAll(nodes => nodes.map(node => node.dateTime))
   const { expiresAt, opensAt, fallbackAt } = wager.renewal
   const watch = await panel.getAttribute('data-watch')
@@ -200,27 +200,40 @@ async function readPool(page, mobile, wager) {
       const first = document.querySelector('.pool-performance details')
       return {
         head: first?.querySelector('code')?.textContent,
+        vaultHeads: [...document.querySelectorAll('.casino-pool-overview .vault-renewal')].map(el => el.dataset.txid),
         equity: document.querySelector(equity)?.textContent,
         label: document.querySelector('.casino-tag')?.textContent?.trim(),
         historyVisible: !!document.querySelector(activity)?.getClientRects().length,
       }
     }, { equity, activity })
     const ledgers = await Promise.all(requests)
-    const ledger = ledgers.find(value => value && value.head === snapshot.head)
+    const ledger = ledgers.find(value => value && value.head === snapshot.head &&
+      (value.siblingHead === undefined || value.siblingHead === snapshot.vaultHeads[1]))
     if (ledger && snapshot.historyVisible) {
       const nav = BigInt(snapshot.equity.replace(/\D/g, ''))
+      if (ledger.siblingHead !== undefined) assert.equal(ledger.equitySats, String(nav), 'Shared pool equity differs')
       const amounts = Object.entries(ledger).filter(([key]) => key.endsWith('Sats'))
       assertVaultActivityTotals(Object.fromEntries(amounts.map(([key, value]) => [key, BigInt(value)])), nav)
     }
     let batch
-    if (ledger && ledger.head === wager.headTxid && wager.status === 'pending') {
-      const card = page.locator('.live-draw')
-      const proof = card.locator('.batch-proof[data-round="' + wager.round + '"]')
+    const currentWager = ledger && [ledger.head, ledger.siblingHead].includes(wager.headTxid) && wager.status === 'pending'
+    if (currentWager) {
+      const stake = BigInt(wager.indexedHead?.lockedStakeSats ?? ledger.lockedStakeSats)
+      const committedEquity = wager.indexedHead?.navSats ?? snapshot.equity.replace(/\D/g, '')
+      const amountLabel = value => BigInt(value).toLocaleString('en-US') + ' sats'
+      const card = page.locator('.live-draw').filter({
+        has: page.locator('.batch-proof[data-round="' + wager.round + '"]'),
+      }).filter({
+        has: page.locator('.batch-commitment strong').filter({ hasText: new RegExp('^' + amountLabel(committedEquity) + ' of pool equity$') }),
+      }).filter({
+        has: page.locator('.batch-totals dd').filter({ hasText: new RegExp('^' + amountLabel(stake) + '$') }),
+      }).first()
+      const proof = card.locator('.batch-proof')
       await proof.waitFor({ timeout })
       const amounts = await card.locator('.batch-totals dd').allTextContents()
       assert.equal(amounts.length, 3, 'Missing public stakes and potential payouts')
       const [stakes, payouts, loss] = amounts.map(value => BigInt(value.replace(/\D/g, '')))
-      assert.equal(stakes, BigInt(ledger.lockedStakeSats), 'Live draw differs from the indexed pool')
+      assert.equal(stakes, stake, 'Live draw differs from the indexed vault')
       assert.equal(loss, payouts - stakes, 'Pool loss must exclude player stakes')
       let browserProof = 'scheduled'
       if (Date.now() >= wager.drawAt * 1000) {
@@ -230,10 +243,10 @@ async function readPool(page, mobile, wager) {
       }
       const commitment = await card.locator('.batch-commitment strong').innerText({ timeout })
       const committedEquitySats = String(BigInt(commitment.replace(/\D/g, '')))
-      assert.equal(committedEquitySats, String(BigInt(snapshot.equity.replace(/\D/g, ''))), 'Commitment differs from pool equity')
+      assert.equal(committedEquitySats, String(BigInt(committedEquity)), 'Commitment differs from vault equity')
       batch = { round: wager.round, browserProof, committedEquitySats, maxPayoutSats: String(payouts), maxLossSats: String(loss) }
     }
-    const renewal = ledger?.head === wager.headTxid && wager.renewal?.kind === 'time'
+    const renewal = currentWager && wager.renewal?.kind === 'time'
       ? await checkRenewal(page.locator('.casino-pool-overview'), wager) : undefined
     let indexCheck, indexCheckMs
     if (ledger && snapshot.historyVisible) {
@@ -276,6 +289,11 @@ async function directVisit(context, mobile, errors, wager, pool) {
     if (pool) {
       const head = await page.locator('.pool-performance details code').first().textContent()
       assert.equal(head, data.head)
+      if (data.siblingHead !== undefined) {
+        const peer = page.locator('.casino-pool-overview .vault-renewal').nth(1)
+        assert.equal(await peer.getAttribute('data-txid'), data.siblingHead)
+        assert.equal(data.equitySats, (await page.locator(equity).innerText()).replace(/\D/g, ''))
+      }
       assertVaultActivityTotals(Object.fromEntries(Object.entries(data).filter(([key]) => key.endsWith('Sats'))
         .map(([key, value]) => [key, BigInt(value)])), BigInt((await page.locator(equity).innerText()).replace(/\D/g, '')))
     } else {
@@ -344,9 +362,10 @@ async function benchmark(browser, wager, mobile) {
     assert(stateResponse.ok(), 'Public Beacon API failed')
     const state = await stateResponse.json()
     assert.equal(state.descriptor?.bootstrapTxid, mutinynet.activations[mutinynet.defaultPool], 'Deployed vault changed')
+    const vaults = poolVaults(state)
     await page.waitForFunction(() => performance.getEntriesByName('first-contentful-paint').length > 0, null, { timeout })
     let liveBlocked
-    if (state.status === 'delayed') {
+    if (vaults.some(vault => vault.status === 'delayed') && vaults.every(vault => vault.status !== 'ready')) {
       const live = page.getByRole('button', { name: 'Live', exact: true })
       await page.locator('.live-pause').waitFor({ timeout })
       await live.click()
@@ -384,6 +403,10 @@ async function benchmark(browser, wager, mobile) {
     }, statePath)
     const pageTiming = {
       ...load, beaconMs: await resourceMs(page, stateUrl), poolState: state.status,
+      ...(vaults.length === 2 && { vaultStates: vaults.map(vault => ({
+        controlAssetId: vault.descriptor.controlAssetId, status: vault.status,
+        outpoint: vault.snapshot?.outpoint, equitySats: vault.snapshot?.navSats,
+      })) }),
       settlementIssue: state.settlementIssue, settlementIssueAt: state.settlementIssueAt, guestLiveBlocked: liveBlocked,
     }
     const source = drawSource(wager)

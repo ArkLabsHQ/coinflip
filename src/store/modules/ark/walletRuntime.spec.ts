@@ -25,7 +25,7 @@ vi.mock('@/services/swaps', () => ({ initSwaps: vi.fn(async () => {}), destroySw
 
 const context = () => ({
   commit: vi.fn(),
-  state: { server: 'http://operator.test', status: 'connected' },
+  state: { server: 'http://operator.test', status: 'connected', balanceSynced: false },
   rootState: { wallet: { privateKey: 'key', publicKey: 'pubkey' } },
   dispatch: vi.fn(async () => {}),
 })
@@ -39,7 +39,7 @@ const wallet = {
     unilateralExitDelay: 1024n, boardingExitDelay: 2048n, sessionDuration: 30n,
   })),
   getBalance: vi.fn(),
-  getContractManager: vi.fn(async () => ({ getSyncState: () => ({ status: 'synced' }) })),
+  getContractManager: vi.fn(async () => ({ getSyncState: () => ({ mode: 'online', lastSyncedAt: 1 }) })),
   clearSyncCursor: vi.fn(),
   getVtxoManager: vi.fn(async () => ({ migrateDeprecatedSignerVtxos: async () => {} })),
   getAddress: vi.fn(async () => 'ark'),
@@ -49,8 +49,20 @@ const wallet = {
   dispose: vi.fn(async () => {}),
 }
 
-beforeEach(() => { vi.clearAllMocks(); localStorage.clear(); mocks.create.mockResolvedValue(wallet) })
-afterEach(async () => { await disconnect() })
+beforeEach(() => { vi.clearAllMocks(); wallet.getBalance.mockReset(); localStorage.clear(); mocks.create.mockResolvedValue(wallet) })
+afterEach(async () => { await disconnect(); vi.useRealTimers(); vi.restoreAllMocks() })
+
+function startupContext() {
+  vi.useFakeTimers()
+  vi.spyOn(console, 'error').mockImplementation(() => {})
+  const ctx = context()
+  const actions = ctx as unknown as WalletContext
+  ctx.commit.mockImplementation((mutation, value) => {
+    if (mutation === 'SET_BALANCE_SYNCED') ctx.state.balanceSynced = value
+  })
+  ctx.dispatch.mockImplementation(async () => { await refreshBalance(actions) })
+  return actions
+}
 
 describe('Arcade wallet connection', () => {
   it('leaves the SDK unloaded on guest startup', async () => {
@@ -103,6 +115,66 @@ describe('Arcade wallet connection', () => {
     expect(walletTable(connected).readTable).toBe(mocks.read)
     await disconnect()
     expect(() => walletTable(connected)).toThrow('Wallet no longer connected')
+  })
+
+  it('recovers the initial balance after a failed and degraded read without starting a boarding settlement', async () => {
+    const ctx = startupContext()
+    wallet.getBalance.mockRejectedValueOnce(new Error('indexer unavailable'))
+      .mockResolvedValueOnce({ boarding: { confirmed: 500 } })
+      .mockResolvedValueOnce({ boarding: { confirmed: 500 } })
+    wallet.getContractManager.mockResolvedValueOnce({ getSyncState: () => ({ mode: 'degraded', lastSyncedAt: 1 }) })
+    await checkConnection(ctx)
+    await vi.advanceTimersByTimeAsync(1999)
+    expect(wallet.getBalance).toHaveBeenCalledOnce()
+    await vi.advanceTimersByTimeAsync(1)
+    expect(wallet.getBalance).toHaveBeenCalledTimes(2)
+    expect(ctx.state.balanceSynced).toBe(false)
+    await vi.advanceTimersByTimeAsync(3999)
+    expect(wallet.getBalance).toHaveBeenCalledTimes(2)
+    await vi.advanceTimersByTimeAsync(1)
+    expect(ctx.state.balanceSynced).toBe(true)
+    await vi.advanceTimersByTimeAsync(60000)
+    expect(wallet.getBalance).toHaveBeenCalledTimes(3)
+    expect(wallet.settle).not.toHaveBeenCalled()
+  })
+
+  it('bounds startup retries when the indexer stays unavailable', async () => {
+    const ctx = startupContext()
+    wallet.getBalance.mockRejectedValue(new Error('offline'))
+    await checkConnection(ctx)
+    await vi.advanceTimersByTimeAsync(60000)
+    expect(wallet.getBalance).toHaveBeenCalledTimes(4)
+    expect(ctx.state.balanceSynced).toBe(false)
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
+  it('discards a late startup read when another refresh succeeded first', async () => {
+    const ctx = startupContext()
+    const late = Promise.withResolvers<unknown>()
+    wallet.getBalance.mockRejectedValueOnce(new Error('offline')).mockReturnValueOnce(late.promise)
+      .mockResolvedValueOnce({ boarding: { confirmed: 0 } })
+    await checkConnection(ctx)
+    await vi.advanceTimersByTimeAsync(2000)
+    await refreshBalance(ctx)
+    late.resolve({ boarding: { confirmed: 500 } })
+    await vi.advanceTimersByTimeAsync(60000)
+    expect(ctx.commit).not.toHaveBeenCalledWith('SET_WALLET_BALANCE', { boarding: { confirmed: 500 } })
+    expect(wallet.getBalance).toHaveBeenCalledTimes(3)
+  })
+
+  it.each(['disconnect', 'wallet change', 'timely refresh'])('stops startup reads after %s', async reason => {
+    const ctx = startupContext()
+    wallet.getBalance.mockRejectedValueOnce(new Error('offline'))
+    await checkConnection(ctx)
+    if (reason === 'disconnect') await disconnect()
+    if (reason === 'wallet change') ctx.rootState.wallet.privateKey = 'other'
+    if (reason === 'timely refresh') {
+      wallet.getBalance.mockResolvedValueOnce({ boarding: { confirmed: 0 } })
+      await refreshBalance(ctx)
+      expect(ctx.state.balanceSynced).toBe(true)
+    }
+    await vi.advanceTimersByTimeAsync(60000)
+    expect(wallet.getBalance).toHaveBeenCalledTimes(reason === 'timely refresh' ? 2 : 1)
   })
 
   it('only auto-settles confirmed boarding outputs', async () => {

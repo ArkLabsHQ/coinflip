@@ -1,4 +1,4 @@
-import { arkade, type Wallet } from '@arkade-os/sdk'
+import { arkade, isRetryableProviderError, type Wallet } from '@arkade-os/sdk'
 import { ownedPayoutScripts } from './payoutScripts'
 import { hex } from '@scure/base'
 import { EvmnetProofUnavailableError, waitForEvmnetRound } from '@arkade-os/spellbook/evmnet'
@@ -432,6 +432,7 @@ async function observeOrder(wallet: Wallet, client: arkade.Arkade, key: string, 
   let fundedAt: number | undefined
   let lastAttempt = start
   let verifyingUntil = 0
+  let readBackoff = 1_000
   let previewing = false
   let round: number | undefined, assistedRound: number | undefined
   let rejected: BeaconSettlementAttempt | undefined
@@ -486,6 +487,14 @@ async function observeOrder(wallet: Wallet, client: arkade.Arkade, key: string, 
         retryAt = limited.retryAt
         return undefined
       }
+      // A dropped indexer request must not discard an already verified draw
+      // or trigger another spend. Keep the same reader and observation deadline.
+      if (isRetryableProviderError(error)) {
+        const throttled = error instanceof Error && /\b429\b/.test(error.message)
+        retryAt = Date.now() + (throttled ? 10_000 : readBackoff)
+        readBackoff = Math.min(8_000, readBackoff * 2)
+        return undefined
+      }
       if (error instanceof TimeoutError) {
         throw new Error('The Arkade index is taking too long. Your wager is saved. Check again without paying twice.')
       }
@@ -499,6 +508,7 @@ async function observeOrder(wallet: Wallet, client: arkade.Arkade, key: string, 
       }
       continue
     }
+    readBackoff = 1_000
     if (receipt) {
       if (receipt !== 'refunded' && (receipt.orderTxid !== stage.arkTxid || receipt.drand !== drand || !verifyFlipReceipt(receipt))) {
         throw new Error('The indexed draw could not be verified.')

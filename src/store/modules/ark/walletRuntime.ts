@@ -52,6 +52,7 @@ const settleOnce = singleFlight(async (eventCallback?: (event: SettlementEvent) 
 // client heals itself instead of stranding the user on "not connected".
 let reconnectTimer: ReturnType<typeof setTimeout> | null = null
 let reconnectAttempts = 0
+let startupReadTimer: ReturnType<typeof setTimeout> | undefined
 let stopJournalWatch: (() => void) | undefined
 let incomingFundsStop: (() => void) | null = null
 // Coalesce indexer events from one settlement into at most one trailing refresh.
@@ -75,6 +76,8 @@ function scheduleRefresh(dispatch: (type: string, payload?: unknown) => Promise<
 }
 
 async function releaseWallet(): Promise<void> {
+  clearTimeout(startupReadTimer)
+  startupReadTimer = undefined
   if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null }
   if (refreshTrailing) { clearTimeout(refreshTrailing); refreshTrailing = null }
   if (refreshMaxWait) { clearTimeout(refreshMaxWait); refreshMaxWait = null }
@@ -106,7 +109,8 @@ export function getSDKWallet(): Wallet | null {
 
 export const checkConnection = singleFlight(connectWallet)
 
-async function connectWallet({ commit, state, rootState, dispatch }: ArkCtx) {
+async function connectWallet(ctx: ArkCtx) {
+  const { commit, state, rootState, dispatch } = ctx
   const privateKey = rootState.wallet.privateKey
   const publicKey = rootState.wallet.publicKey || ''
   if (!privateKey) return null
@@ -202,6 +206,18 @@ async function connectWallet({ commit, state, rootState, dispatch }: ArkCtx) {
       if (current()) console.warn('Swap service unavailable:', error)
     })
     await dispatch('refreshBalance')
+    // Connecting can succeed while the indexer is unavailable. An idle wallet
+    // may never get another notification, so retry only the initial read.
+    const needed = () => current() && state.status === 'connected' && !state.balanceSynced
+    const retry = (delay: number) => {
+      if (!needed() || delay > 8000) return
+      startupReadTimer = setTimeout(async () => {
+        if (!needed()) return
+        await updateBalance(ctx, needed)
+        retry(delay * 2)
+      }, delay)
+    }
+    retry(2000)
     return current() ? info : null
   } catch (error) {
     if (!current()) return null
@@ -231,19 +247,27 @@ async function readSyncState(wallet: Wallet): Promise<SyncSnapshot | null> {
   }
 }
 
-export async function refreshBalance({ commit, state, dispatch }: ArkCtx) {
+export function refreshBalance(ctx: ArkCtx) {
+  return updateBalance(ctx)
+}
+
+async function updateBalance({ commit, state, dispatch }: ArkCtx, startupRead?: () => boolean) {
   const wallet = sdkWallet
   if (!wallet || state.status !== 'connected') return
 
   try {
     const balance = await wallet.getBalance()
-    if (wallet !== sdkWallet) return
+    if (wallet !== sdkWallet || (startupRead && !startupRead())) return
     const synced = isSyncConfirmed(await readSyncState(wallet))
-    if (wallet !== sdkWallet) return
+    if (wallet !== sdkWallet || (startupRead && !startupRead())) return
+    if (synced) {
+      clearTimeout(startupReadTimer)
+      startupReadTimer = undefined
+    }
     commit('SET_WALLET_BALANCE', balance)
     commit('SET_BALANCE_SYNCED', synced)
 
-    if (balance.boarding.confirmed > 0 && !settleOnce.active) {
+    if (!startupRead && balance.boarding.confirmed > 0 && !settleOnce.active) {
       settleOnce()
         .then(() => dispatch('refreshBalance'))
         .catch((e) => console.warn('boarding settle failed:', e))

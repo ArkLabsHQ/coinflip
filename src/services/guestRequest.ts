@@ -31,8 +31,9 @@ export function readRateLimit(error: unknown): PublicReadRateLimit | undefined {
 }
 
 export function guestRequest(url: string, signal?: AbortSignal): Promise<Response> {
-  const initial = window.coinflipInitial?.get(url)
-  window.coinflipInitial?.delete(url)
+  const prefetched = globalThis.window?.coinflipInitial
+  const initial = prefetched?.get(url)
+  prefetched?.delete(url)
   const fresh = () => fetch(url, {
     cache: 'no-store',
     signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(8000)]) : AbortSignal.timeout(8000),

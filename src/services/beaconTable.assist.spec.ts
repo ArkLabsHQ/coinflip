@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import type { Wallet } from '@arkade-os/sdk'
+import { ProviderUnavailableError, type Wallet } from '@arkade-os/sdk'
 import { futureRound } from '@arkade-os/spellbook/quicknet'
 import type { FlipReceipt } from 'arkade-coinflip/beacon-vault'
 import { resumeTable } from './beaconTable'
@@ -62,6 +62,36 @@ afterEach(() => {
 })
 
 describe('Browser wager recovery during stalled assistance', () => {
+  it('keeps the original observer and never spends on a failed index lookup', async () => {
+    const raw = localStorage.getItem(key)
+    mocks.recover.mockRejectedValueOnce(new ProviderUnavailableError('indexer request failed'))
+      .mockRejectedValueOnce(new ProviderUnavailableError('indexer request failed'))
+      .mockRejectedValueOnce(new ProviderUnavailableError('indexer unavailable: 429 Too Many Requests'))
+      .mockResolvedValueOnce(receipt)
+    const action = resumeTable(wallet, vi.fn(), orderTxid)
+    await vi.advanceTimersByTimeAsync(999)
+    expect(mocks.recover).toHaveBeenCalledOnce()
+    await vi.advanceTimersByTimeAsync(2_000)
+    expect(mocks.recover).toHaveBeenCalledTimes(2)
+    await vi.advanceTimersByTimeAsync(10_000)
+    expect(mocks.recover).toHaveBeenCalledTimes(3)
+    expect(localStorage.getItem(key)).toBe(raw)
+    await vi.advanceTimersByTimeAsync(1)
+    await expect(action).resolves.toEqual(receipt)
+    expect(mocks.connect).toHaveBeenCalledOnce()
+    expect(mocks.step).not.toHaveBeenCalled()
+    expect(mocks.refund).not.toHaveBeenCalled()
+    expect(mocks.verifyReceipt).toHaveBeenCalledExactlyOnceWith(receipt)
+    expect(localStorage.getItem(key)).toBeNull()
+  })
+
+  it('does not retry a rejected receipt as a transient indexer error', async () => {
+    mocks.recover.mockRejectedValueOnce(new Error('Invalid settlement proof'))
+    await expect(resumeTable(wallet, vi.fn(), orderTxid)).rejects.toThrow('Invalid settlement proof')
+    expect(mocks.recover).toHaveBeenCalledOnce()
+    expect(localStorage.getItem(key)).toBeTruthy()
+  })
+
   it('keeps polling for an indexed refund while the exact refund RPC is held', async () => {
     const request = Promise.withResolvers<{ action: 'waiting' }>()
     mocks.refund.mockReturnValue(request.promise)

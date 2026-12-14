@@ -670,6 +670,76 @@ describe('Beacon casino', () => {
     await vi.waitFor(() => expect(table.text()).toContain('Wager ticket'))
   })
 
+  it('opens a separate game only after durable funding, without sharing the order or unlocking it', async () => {
+    const main = guestPool('primary')
+    const open = guestPool('north')
+    const pools = shallowReactive<OtherPools>({ north: open })
+    api.readTable.mockResolvedValue(main)
+    const payout = Promise.withResolvers<unknown>()
+    const draw = { orderTxid: 'c'.repeat(64), round: 45, stakeSats: 500, code: 0, roll: 24, payoutSats: 990 }
+    api.playTable.mockReturnValue(payout.promise)
+    const table = await mount(BeaconTableView, true, '/?game=coin', pools)
+    const link = () => table.view.querySelector<HTMLAnchorElement>('.wager-tracking a')
+    await table.submit('Live')
+    await table.submit('Place wager')
+    try {
+      const report = api.playTable.mock.calls[0][3]
+      report('Submitting wager…')
+      await nextTick()
+      expect(link()).toBeNull()
+      report('Confirming ticket…', undefined, { orderTxid: draw.orderTxid, controlAssetId: main.receiptVault.controlAssetId })
+      await nextTick()
+      expect(link()?.getAttribute('href')).toBe('/lanes/north/?game=coin')
+      expect(link()?.target).toBe('_blank')
+      expect(link()?.rel).toContain('noopener')
+      expect(table.button('Copy wager ID')).toBeTruthy()
+      expect(table.button('Live · 500 sats')?.disabled).toBe(true)
+      for (const change of [{ busy: true }, { edgeBps: 200 }, { navSats: 100 }, { settlementDelayed: true }]) {
+        pools.north = { ...open, ...change }
+        await nextTick()
+        expect(link()).toBeNull()
+      }
+      pools.north = open
+      report('Confirming settlement…', { ...draw, orderTxid: 'b'.repeat(64) })
+      await nextTick()
+      expect(table.text()).not.toContain('990 sats pending')
+      report('Confirming settlement…', draw)
+      await nextTick()
+      expect(table.view.querySelector('.casino-result')?.textContent).toContain('990 sats pending')
+      expect(link()?.dataset.reviewPool).toBe('north')
+      await table.submit('Practice')
+      await table.submit('Dice')
+      expect(link()).toBeNull()
+      await table.submit('View live')
+      expect(link()?.getAttribute('href')).toBe('/lanes/north/?game=coin')
+      expect(api.playTable).toHaveBeenCalledOnce()
+    } finally {
+      payout.resolve({ ...draw, side: 'heads', result: 'heads', txid: 'settlement' })
+    }
+    await vi.waitFor(() => expect(table.text()).toContain('Won 990 sats'))
+    expect(table.view.querySelector('.wager-tracking')).toBeNull()
+  })
+
+  it('offers the same game before queuing only while another pool can cover it', async () => {
+    const tableState = { ...guestPool('primary', 400_000), busy: true }
+    api.readTable.mockResolvedValue(tableState)
+    const pools = shallowReactive<OtherPools>({ north: guestPool('north', 200_000) })
+    const table = await mount(BeaconTableView, true, '/?game=lottery', pools)
+    await table.submit('Live')
+    const link = () => table.view.querySelector('.wager-tracking a')
+    expect(link()?.getAttribute('href')).toBe('/lanes/north/?game=lottery')
+    table.amount('beacon-wager', '900')
+    await nextTick()
+    expect(link()).toBeNull()
+    table.amount('beacon-wager', '500')
+    await nextTick()
+    expect(link()).toBeTruthy()
+    pools.north = { ...pools.north, busy: true }
+    await nextTick()
+    expect(link()).toBeNull()
+    expect(api.playTable).not.toHaveBeenCalled()
+  })
+
   it('reveals an indexed live draw while keeping the wager locked until settlement', async () => {
     const settlement = Promise.withResolvers<unknown>()
     const draw = { orderTxid: 'a'.repeat(64), round: 45, stakeSats: 500, code: 0, roll: 24, payoutSats: 990 }
@@ -694,7 +764,7 @@ describe('Beacon casino', () => {
       expect(stage.classList.contains('is-drawing')).toBe(false)
       expect(stage.classList.contains('is-won')).toBe(false)
       expect(result()).toContain('Heads')
-      expect(result()).toContain('Settling wager')
+      expect(result()).toContain('990 sats pending')
       expect(result()).not.toContain('Won')
       expect(table.button('Live · 500 sats')?.disabled).toBe(true)
     } finally {

@@ -1,7 +1,7 @@
 import { arkade, type Wallet } from '@arkade-os/sdk'
 import { ownedPayoutScripts } from './payoutScripts'
 import { hex } from '@scure/base'
-import { waitForEvmnetRound } from '@arkade-os/spellbook/evmnet'
+import { EvmnetProofUnavailableError, waitForEvmnetRound } from '@arkade-os/spellbook/evmnet'
 import { isRecoveryOnlyVault } from 'arkade-coinflip'
 import { timeOfBeaconRound } from 'arkade-coinflip/beacon-market'
 import type { DrandChain } from './drandChain'
@@ -28,7 +28,8 @@ import { publicState, projectTable, readGuestTable, unavailable, type PublicStat
 
 export type { BeaconAdmission, FlipReceipt }
 export type VerifiedDraw = Pick<FlipReceipt, 'code' | 'roll' | 'round' | 'stakeSats' | 'orderTxid' | 'payoutSats'>
-type WagerProgress = (text: string, draw?: VerifiedDraw) => void
+export type FundedWager = { orderTxid: string; controlAssetId: string }
+type WagerProgress = (text: string, draw?: VerifiedDraw, funded?: FundedWager) => void
 export type { TableStatus } from './beaconMarket'
 interface SavedOrder { descriptor: PoolGameDescriptor; stage: PoolBootstrapStage }
 const RECEIPT_READ_TIMEOUT_MS = 8_000
@@ -317,7 +318,16 @@ async function assistUnadmitted(wallet: Wallet, descriptor: PoolGameDescriptor, 
 // A confirmed admission fixes the ticket, slot and round. Only the indexed receipt can confirm payment.
 async function previewDraw(admission: BeaconAdmission, ticketHex: string, edgeBps: number, signal: AbortSignal) {
   const { round, slot, orderTxid } = admission
-  const proof = await waitForEvmnetRound(round, { signal, timeoutMs: 6000 })
+  const proof = await waitForEvmnetRound(round, { signal, timeoutMs: 3000 }).catch(async error => {
+    if (!(error instanceof EvmnetProofUnavailableError) || signal.aborted) throw error
+    // Keep the original ticket and round. An indexed receipt cancels the retry.
+    await new Promise(resolve => setTimeout(resolve, 900))
+    signal.throwIfAborted()
+    return waitForEvmnetRound(round, {
+      signal, timeoutMs: 3000,
+      fetch: (url, options) => fetch(url, { ...options, cache: 'no-store' }),
+    })
+  })
   const { code, roll, stakeSats, payoutSats } = drawFlip(hex.decode(proof.signature), hex.decode(ticketHex), slot, edgeBps, 'evmnet')
   if (proof.round !== round || code !== admission.code || stakeSats !== admission.stakeSats) return
   return { code, roll, round, stakeSats, orderTxid, payoutSats }
@@ -338,7 +348,7 @@ async function observeOrder(wallet: Wallet, client: arkade.Arkade, key: string, 
   let previewing = false
   let round: number | undefined, assistedRound: number | undefined
   let rejected: BeaconSettlementAttempt | undefined
-  progress('Confirming ticket…')
+  progress('Confirming ticket…', undefined, { orderTxid: stage.arkTxid, controlAssetId: descriptor.controlAssetId })
   while (Date.now() < deadline) {
     // A racing keeper could still settle. Check the index *after* our own rejection.
     const failure = rejected
@@ -445,7 +455,7 @@ export async function playTable(wallet: Wallet, stake: number, side: Side | numb
       const record = guardJournal(key, null, changedWager)
       const persist = stageWriter(owner, stage => {
         record.save({ descriptor, stage })
-        progress(stage.confirmed ? 'Confirming ticket…' : 'Submitting wager…')
+        if (!stage.confirmed) progress('Submitting wager…')
       })
       let orderTxid: string
       try {

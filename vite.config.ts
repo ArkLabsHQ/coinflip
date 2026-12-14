@@ -53,8 +53,10 @@ export default defineConfig(({ mode }) => {
         'arkade-coinflip/beacon-market',
         'arkade-coinflip/beacon-vault',
         'arkade-coinflip/beacon-receipt',
+        'arkade-coinflip/liquidity-input',
+        'arkade-coinflip/liquidity-order',
         'arkade-coinflip/token-vault',
-        ...['pool-game-vault', 'pool-input-renewal', 'pool-activity']
+        ...['pool-game-vault', 'pool-input-renewal', 'pool-activity', 'pool-protocol', 'pool-batch-replay', 'pool-indexer', 'quicknet-check']
           .map(name => `arkade-coinflip/dist/${name}.js`),
       ],
     },

@@ -197,7 +197,9 @@ describe('saved wager receipt deadlines', () => {
       const readStart = phase === 'after admission' ? 450 : 0
       await vi.advanceTimersByTimeAsync(readStart + 7_999)
       expect(expired).not.toHaveBeenCalled()
-      expect(progress).toHaveBeenLastCalledWith(phase === 'after admission' ? 'Waiting for settlement…' : 'Confirming ticket…')
+      const funded = { orderTxid, controlAssetId: descriptor.controlAssetId }
+      expect(progress).toHaveBeenNthCalledWith(1, 'Confirming ticket…', undefined, funded)
+      if (phase === 'after admission') expect(progress).toHaveBeenLastCalledWith('Waiting for settlement…')
       const report = api.recoverBeaconReceipt.mock.calls.at(-1)?.[3]
       expect(report).toBeTypeOf('function')
 
@@ -215,7 +217,7 @@ describe('saved wager receipt deadlines', () => {
       held.resolve('refunded')
       await vi.advanceTimersByTimeAsync(0)
       expect(progress).toHaveBeenCalledTimes(progressUpdates)
-      expect(retryProgress.mock.calls).toEqual([['Confirming ticket…']])
+      expect(retryProgress.mock.calls).toEqual([['Confirming ticket…', undefined, funded]])
       expect(retryOutcome).not.toHaveBeenCalled()
       expect(localStorage.getItem(key)).toBe(raw)
       expect(readWagerHistory(key)).toEqual([])

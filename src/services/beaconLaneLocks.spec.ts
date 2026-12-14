@@ -135,6 +135,48 @@ it.each(['verified', 'signed', 'settling', 'wrong round', 'different stake'])('p
   expect(localStorage.getItem(main)).toBeNull()
 })
 
+it.each(['recovers', 'still offline', 'receipt first'])('retries a missed draw once without delaying the receipt (%s)', async mode => {
+  vi.useFakeTimers({ now: 1797196706000 })
+  const descriptor = { ...first.descriptor, minHouseEdgeBps: 100, beacon: { ...first.descriptor.beacon, drand: 'evmnet' } }
+  const raw = JSON.stringify({ descriptor, stage: first.stage })
+  const orderTxid = first.stage.arkTxid
+  const admission = { orderTxid, drand: 'evmnet', round: drawRound, slot: 0, code: 0, stakeSats: 500 }
+  localStorage.setItem(main, raw)
+  let online = false, paid = false
+  const fetcher = vi.fn<(url: string, options: RequestInit) => Promise<Response>>(async () =>
+    online ? Response.json({ round: drawRound, signature }) : new Response(null, { status: 503 }))
+  vi.stubGlobal('fetch', fetcher)
+  const report = vi.fn()
+  api.recoverBeaconReceipt.mockImplementation(async (_client, _descriptor, _order, notify) => {
+    if (paid) return { orderTxid, drand: 'evmnet' }
+    notify({ phase: 'admitted', round: drawRound, admission, ticketHex })
+  })
+  try {
+    const result = resumeTable(tab(), report, orderTxid)
+    await vi.advanceTimersByTimeAsync(0)
+    const firstRequests = fetcher.mock.calls.length
+    online = mode !== 'still offline'
+    paid = mode === 'receipt first'
+    await vi.advanceTimersByTimeAsync(3_000)
+    const journal = localStorage.getItem(main)
+    paid = true
+    await vi.advanceTimersByTimeAsync(1_000)
+    expect(await result).toEqual({ orderTxid, drand: 'evmnet' })
+    expect(firstRequests).toBeGreaterThan(0)
+    expect(fetcher).toHaveBeenCalledTimes(firstRequests * (mode === 'receipt first' ? 1 : 2))
+    for (const [url, options] of fetcher.mock.calls.slice(firstRequests)) {
+      expect(url.endsWith('/public/' + drawRound)).toBe(true)
+      expect(options.cache).toBe('no-store')
+    }
+    const revealed = report.mock.calls.flatMap(([, draw]) => draw ? [draw] : [])
+    expect(revealed).toEqual(mode === 'recovers'
+      ? [{ code: 0, roll: 0, orderTxid, round: drawRound, stakeSats: 500, payoutSats: 990 }] : [])
+    expect(journal).toBe(mode === 'receipt first' ? null : raw)
+    expect(readWagerHistory(main)).toEqual([orderTxid])
+    expect(api.submitPoolWalletStage).not.toHaveBeenCalled()
+  } finally { vi.useRealTimers() }
+})
+
 it('stays on an indexed spend while its payout is publishing and never attempts a second settlement', async () => {
   localStorage.setItem(main, JSON.stringify(first))
   const report = vi.fn(), orderTxid = first.stage.arkTxid
@@ -145,7 +187,10 @@ it('stays on an indexed spend while its payout is publishing and never attempts 
     notify({ phase: 'verifying', round: 34757129 })
   }).mockImplementationOnce(async () => ({ orderTxid }))
   expect(await resumeTable(tab(), report, orderTxid)).toEqual({ orderTxid })
-  expect(report.mock.calls).toEqual([['Confirming ticket…'], ['Verifying payout…']])
+  expect(report.mock.calls).toEqual([
+    ['Confirming ticket…', undefined, { orderTxid, controlAssetId: first.descriptor.controlAssetId }],
+    ['Verifying payout…'],
+  ])
   expect(api.recoverBeaconReceipt).toHaveBeenCalledTimes(2)
   expect(api.submitPoolWalletStage).not.toHaveBeenCalled()
   expect(arkade.Arkade.connect).toHaveBeenCalledTimes(1)

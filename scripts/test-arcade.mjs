@@ -144,6 +144,15 @@ async function fund(page) {
   const cli = fileURLToPath(new URL('./regtest.mjs', import.meta.url))
   const regtest = (...args) => execFileSync(process.execPath, [cli, ...args, '--env', stack.envFile],
     { env: { ...process.env, ...stack.env }, timeout: 60_000 })
+  // After a long idle period the confirmation block can advance median time
+  // by an entire boarding delay. Catch up before creating the test output.
+  const tip = JSON.parse(regtest('rpc', 'getblockchaininfo').toString())
+  assert.equal(tip.chain, 'regtest')
+  const delay = Number(info.boardingExitDelay)
+  if (delay >= 512 && Date.now() / 1000 - tip.mediantime >= delay - 120) {
+    regtest('mine', '6')
+    console.log('Advanced the idle regtest median time before boarding')
+  }
   const delayed = process.env.COINFLIP_TEST_UNCONFIRMED === '1'
   if (delayed) {
     regtest('faucet', uri.pathname, '0.001')
@@ -204,9 +213,10 @@ async function settledWager(page, orderTxid) {
   assert.match(id, /^[a-f0-9]{64}$/)
   return id
 }
-async function practiceDuringLiveWager(page, place) {
+async function holdMainWagerLookup(page) {
   // Stall one index read for the already funded order. Wallet submission and
   // settlement run normally, and we release the actual response before checking it.
+  const found = Promise.withResolvers()
   const path = operator + '/v1/indexer/vtxos?*'
   const gate = Promise.withResolvers()
   let heldOrder
@@ -218,14 +228,27 @@ async function practiceDuringLiveWager(page, place) {
         const stage = key && JSON.parse(localStorage.getItem(key)).stage
         return stage?.confirmed && stage.arkTxid
       })
-      if (confirmed && points[0] === confirmed + ':0') {
+      if (!heldOrder && confirmed && points[0] === confirmed + ':0') {
         heldOrder = confirmed
+        found.resolve(confirmed)
         await gate.promise
       }
     }
     await route.continue()
   }
   await page.route(path, pauseReceipt)
+  return {
+    found: found.promise,
+    get order() { return heldOrder },
+    async release() {
+      gate.resolve()
+      await page.unroute(path, pauseReceipt)
+    },
+  }
+}
+
+async function practiceDuringLiveWager(page, place) {
+  const lookup = await holdMainWagerLookup(page)
   await page.emulateMedia({ reducedMotion: 'no-preference' })
   try {
     await place.click()
@@ -242,15 +265,14 @@ async function practiceDuringLiveWager(page, place) {
     assert.match(await page.locator('.live-ticket').innerText(), /Live Slots · 1,000 sats/)
     assert.equal(await page.locator('.live-ticket .round-clock').count(), 1)
     assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth))
-    assert.match(heldOrder, /^[a-f0-9]{64}$/)
+    assert.match(lookup.order, /^[a-f0-9]{64}$/)
     await page.evaluate(() => window.scrollTo({ top: 0, behavior: 'instant' }))
     const bottom = await button(page, 'Roll dice').evaluate(el => el.getBoundingClientRect().bottom)
     assert(bottom <= 844, 'Practice action below mobile viewport at ' + bottom)
     if (process.env.ARCADE_CAPTURE) await page.screenshot({ path: process.env.ARCADE_CAPTURE + '-practice.png' })
     console.log('Verified mobile Practice Dice with the Slots receipt read held.')
   } finally {
-    gate.resolve()
-    await page.unroute(path, pauseReceipt)
+    await lookup.release()
   }
   const demo = await page.locator('.casino-result').innerText()
   await button(page, 'View result').waitFor({ timeout: 90_000 })
@@ -261,7 +283,7 @@ async function practiceDuringLiveWager(page, place) {
   assert.equal(await page.getByLabel('Stake', { exact: true }).inputValue(), '1000')
   await page.setViewportSize({ width: 1440, height: 900 })
   await page.emulateMedia({ reducedMotion: 'reduce' })
-  return heldOrder
+  return lookup.order
 }
 async function play(page) {
   const orders = new Set()
@@ -302,7 +324,7 @@ async function liquidity(page) {
     const deadline = Date.now() + 15_000
     do {
       try {
-        const { snapshot } = await api('beacon')
+        const { snapshot, renewalWatch } = await api('beacon')
         assert.equal(BigInt(snapshot.navSats), BigInt(equity))
         assert.notEqual(snapshot.outpoint.txid, previousHead)
         const activity = await api('beacon/activity')
@@ -314,7 +336,7 @@ async function liquidity(page) {
         assert.equal(BigInt(activity.initialSats) + BigInt(activity.depositsSats) - BigInt(activity.withdrawalsSats) +
           BigInt(activity.gamePnlSats), BigInt(equity))
         assert.equal(activity.lockedStakeSats, '0')
-        return { activity, snapshot }
+        return { activity, snapshot, renewalWatch }
       } catch (error) {
         failure = error
         await wait(500)
@@ -430,8 +452,11 @@ async function liquidity(page) {
     assert.equal(await renewal.locator('code').innerText(), latest.snapshot.outpoint.txid + ':0')
     const expiry = latest.snapshot.expiresAt
     const opens = expiry - Math.max(7200, latest.snapshot.recoveryMarginSeconds + 4800) * 1000
+    const times = [expiry, opens, opens + 600_000]
+    // Executor gets a second ten-minute handoff window before the keeper takes priority.
+    if (latest.renewalWatch?.status !== 'keeper-only') times.push(opens + 1_200_000)
     assert.deepEqual(await renewal.locator('time').evaluateAll(nodes => nodes.map(node => node.dateTime)),
-      [expiry, opens, opens + 600000].map(ms => new Date(ms).toISOString()))
+      times.map(ms => new Date(ms).toISOString()))
     await region.getByRole('button', { name: 'Check with Arkade', exact: true }).click()
     await region.getByText('Matches the Arkade index', { exact: true }).waitFor({ timeout: 35000 })
     assert(await guest.evaluate(() => document.documentElement.scrollWidth <= innerWidth), 'Guest pool view overflows')
@@ -634,12 +659,19 @@ async function guestSettlement(orderTxid) {
       json: { status: 'settled', receipt: changed },
     }))
     await button(form, 'Find receipt').click()
+    await form.getByText('The report conflicts with the earlier receipt. Showing the saved receipt.', { exact: true }).waitFor()
+    assert.equal(await timeline.getAttribute('data-settlement-txid'), receipt.txid)
+    assert.equal(await card.getByText(changed.txid, { exact: true }).count(), 0)
+
+    await guest.reload()
+    await form.getByText('Draw verified.', { exact: false }).waitFor()
+    await button(form, 'View receipt').click()
     await card.getByText(changed.txid, { exact: true }).waitFor()
     await button(card, 'Verify settlement').click()
     await card.getByText('The receipt does not match an indexed settlement.', { exact: true }).waitFor()
     assert.equal(await timeline.count(), 0)
     assert.equal(await guest.evaluate(() => localStorage.getItem('wallet_privkey')), null)
-    console.log('Mobile guest verified a historical payout without a pool snapshot and rejected a changed settlement ID')
+    console.log('Mobile guest verified a historical settlement without a pool snapshot and rejected a conflicting report before and after reload')
   } finally { await guest.close() }
 }
 
@@ -702,6 +734,89 @@ async function independentPool() {
     } finally { await guest.close() }
     console.log('Verified funded play, share view and guest receipt in a separate pool with the main state and network endpoints offline')
   } finally { await page.close() }
+  if (other.descriptor.beacon.admissionProof === 1) await continueInAnotherPool(id, read)
+}
+
+async function continueInAnotherPool(id, read) {
+  const page = await openTable(390)
+  let next
+  const journal = () => page.evaluate(() => Object.keys(localStorage)
+    .filter(key => /^coinflip:beacon-order:v1:regtest:[a-f0-9]{64}(:lane:[a-z][a-z0-9-]*)?$/.test(key))
+    .map(key => JSON.parse(localStorage.getItem(key)).stage.arkTxid))
+  const action = 'Spin reels · 1,000 sats'
+  try {
+    await fund(page)
+    await page.locator('[data-pool="' + id + '"]').filter({ hasText: 'Ready' }).waitFor()
+    const review = page.locator('.wager-tracking a[data-review-pool]')
+    assert.equal(await review.count(), 0)
+    const lookup = await holdMainWagerLookup(page)
+    let heldOrder
+    try {
+      const start = performance.now()
+      await wagerButton(page, action).click()
+      await review.waitFor({ timeout: 15_000 })
+      const ready = performance.now()
+      heldOrder = await Promise.race([lookup.found, wait(2_000)])
+      assert.match(heldOrder, /^[a-f0-9]{64}$/)
+      assert.equal(await review.getAttribute('href'), '/lanes/' + id + '/?game=slots')
+      assert.equal(await review.getAttribute('target'), '_blank')
+      assert(await page.locator('.game-wager .casino-primary').isDisabled())
+      assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth))
+      if (process.env.ARCADE_CAPTURE) await page.screenshot({ path: process.env.ARCADE_CAPTURE + '-tracking.png' })
+      await page.setViewportSize({ width: 320, height: 760 })
+      assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth))
+      const [opened] = await Promise.all([
+        page.context().waitForEvent('page', { timeout: 4_000 }),
+        review.click({ timeout: 4_000 }),
+      ])
+      next = opened
+      next.on('pageerror', error => errors.push(error.message))
+      assert.deepEqual(await journal(), [heldOrder])
+      assert.equal(new URL(page.url()).pathname, '/')
+      await next.waitForURL(app + '/lanes/' + id + '/?game=slots')
+      await next.getByRole('heading', { name: 'Triple Spin', exact: true }).waitFor()
+      await button(next, 'Live').click()
+      await prepareWager(next, action)
+      assert.equal(await next.locator('.arcade-stage.is-drawing').count(), 0)
+      assert.deepEqual(await journal(), [heldOrder])
+      assert(await next.evaluate(() => document.documentElement.scrollWidth <= innerWidth))
+
+      await wagerButton(next, action).click()
+      await button(next.locator('.wager-tracking'), 'Copy wager ID').waitFor({ timeout: 5000 })
+      assert(await button(page.locator('.wager-tracking'), 'Copy wager ID').isVisible())
+      const orders = await journal()
+      assert(orders.includes(heldOrder))
+      assert.equal(new Set(orders).size, 2)
+      console.log('Both pools have distinct funded wagers while the Main receipt read is held',
+        { reviewLinkMs: Math.round(ready - start), bothFundedMs: Math.round(performance.now() - start) })
+    } finally {
+      await lookup.release()
+    }
+    const [mainOrder, nextOrder] = await Promise.all([settledWager(page, heldOrder), settledWager(next)])
+    assert.equal(mainOrder, heldOrder)
+    assert.notEqual(nextOrder, mainOrder)
+    const [mainReceipt, nextReceipt] = await Promise.all([
+      api('beacon/receipts/' + mainOrder), read('beacon/receipts/' + nextOrder),
+    ])
+    assert.equal(mainReceipt.receipt.orderTxid, mainOrder)
+    assert.equal(nextReceipt.receipt.orderTxid, nextOrder)
+    assert.equal(mainReceipt.receipt.stakeSats, 1000)
+    assert.equal(nextReceipt.receipt.stakeSats, 1000)
+    assert.deepEqual(await journal(), [])
+    const histories = await page.evaluate(() => Object.fromEntries(Object.keys(localStorage)
+      .filter(key => key.startsWith('coinflip:wager-history:v1:'))
+      .map(key => [key, JSON.parse(localStorage.getItem(key))])))
+    const keys = Object.keys(histories)
+    const mainHistory = keys.find(key => !key.includes(':lane:'))
+    const nextHistory = keys.find(key => key.endsWith(':lane:' + id))
+    assert.equal(keys.length, 2)
+    assert.deepEqual(histories[mainHistory], [mainOrder])
+    assert.deepEqual(histories[nextHistory], [nextOrder])
+    console.log('Verified mobile play in another pool while the original tab kept its wager, with distinct settlements and histories')
+  } finally {
+    await next?.close()
+    await page.close()
+  }
 }
 
 async function fullArcade() {

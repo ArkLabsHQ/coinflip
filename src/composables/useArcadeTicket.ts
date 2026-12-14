@@ -1,5 +1,5 @@
 import { computed, ref, shallowRef, watch } from 'vue'
-import type { BeaconAdmission, FlipReceipt, VerifiedDraw } from '@/services/beaconTable'
+import type { BeaconAdmission, FlipReceipt, FundedWager, VerifiedDraw } from '@/services/beaconTable'
 import { walletTable } from '@/store/modules/ark/walletRuntime'
 import type { useBeaconTable } from './useBeaconTable'
 
@@ -8,6 +8,7 @@ type Ticket = {
   owner: string | null
   started: number
   selection?: Selection
+  funded?: FundedWager
   draw?: VerifiedDraw
   result?: { receipt?: FlipReceipt; error: string }
 }
@@ -94,10 +95,14 @@ export function useArcadeTicket(table: ReturnType<typeof useBeaconTable>) {
     const connectedWallet = wallet.value
     let active: Ticket = { owner: owner.value, started: performance.now(), selection }
     current.value = active
-    const report = (text: string, draw?: VerifiedDraw) => {
+    const report = (text: string, draw?: VerifiedDraw, funded?: FundedWager) => {
       if (current.value !== active || owner.value !== active.owner || wallet.value !== connectedWallet) return
       progress.value = text
-      const matches = draw && (selection
+      if (funded && !active.funded && (selection || savedOrder === funded.orderTxid)) {
+        active = { ...active, funded }
+        current.value = active
+      }
+      const matches = draw && (!active.funded || active.funded.orderTxid === draw.orderTxid) && (selection
         ? draw.code === selection.code && draw.stakeSats === selection.stake
         : draw.orderTxid === savedOrder)
       if (matches && !active.draw) {

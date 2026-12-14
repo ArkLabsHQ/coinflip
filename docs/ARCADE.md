@@ -14,6 +14,12 @@ Before funding a ticket, the table checks the pool’s exposure limit and remain
 
 ## Playing during a live draw
 
+Once funding is confirmed and the order is saved, **Copy wager ID** is available while the game is still running. A locally verified draw can show the expected payout as pending. The game reports a win only after verifying the indexed settlement.
+
+If this pool is busy or a funded wager is still in progress, a link such as **Review North pool** opens the same game in a new tab when a separate idle pool has a matching house edge and enough capacity. The original tab keeps tracking its own receipt. The link carries only the game choice. Check the new pool’s limits, pick and stake before placing a separate wager. Each pool has its own history, and both tabs use the same wallet.
+
+If the evmnet relays miss the first proof request, the browser retries the same round once after 900 ms. Receipt checks keep running throughout. A verified settlement cancels any outstanding proof request.
+
 When the index confirms your wager entered a draw, the saved wager shows its game, stake and round. A pending Coinflip also shows which side you picked. You can play in Practice while the wallet checks for settlement. Keep the saved wager in this browser. Resuming the same order will check for its result without charging another stake.
 
 Use **Find a receipt by transaction ID** to check an order without opening a wallet. A pending order with a round has been admitted according to the pool. A pending order without those details might still be waiting for admission or for the index to catch up. Neither status tells you whether you won.

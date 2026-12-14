@@ -63,6 +63,10 @@ To exercise the confirmation delay, set `COINFLIP_TEST_UNCONFIRMED=1` before run
 
 To run just the funded liquidity walkthrough, set `COINFLIP_BEACON_LIQUIDITY_ONLY=1` before running `npm run test:arcade`.
 
+To check parallel play, start the preview with `BEACON_LANES=north` and run `npm run test:arcade -- --independent-pool` against that preview. The test first plays in North with Main's public endpoints blocked in the browser. With a fresh wallet, it then holds a confirmed Main wager's index read and opens North in a second tab. The test explicitly places a separate wager, checks that both orders are saved at the same time and verifies the two receipts and their separate histories. This delays the browser's observation of Main. The keeper remains free to settle it.
+
+On an idle regtest chain the test may mine six blocks before sending faucet funds. This advances the median block time before the deposit's confirmation so the confirmation itself does not consume the boarding delay.
+
 ## Funded checks
 
 With the standard Quicknet preview running, use PowerShell in a separate terminal. These tests fund independent wallets and vaults on the same local operator.

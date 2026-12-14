@@ -54,7 +54,7 @@
         <div class="casino-result" role="status" aria-live="polite" :data-practice-round="practice && drawingPractice ? practiceDraw?.round : undefined">
           <template v-if="pendingDraw">
             <strong>{{ outcomeLabel(pendingDraw.code, pendingDraw.roll) }}</strong>
-            <span>Settling wager…</span>
+            <span>{{ pendingDraw.payoutSats ? formatAmount(pendingDraw.payoutSats) + ' sats pending' : 'No payout expected' }}</span>
           </template>
           <template v-else-if="flipping">
             <i class="draw-pulse" aria-hidden="true"></i>
@@ -187,7 +187,24 @@
 
         <WalletRenewal v-if="wallet && !practice" :wallet="wallet" :needed="needsRenewal" :minimum-sats="renewalMinimum"
           :disabled="flipping || pending || !!status?.pending || !!status?.liquidityPending" @busy="renewing = $event" @renewed="afterRenewal" />
-        <p v-if="!practice && running" class="casino-muted casino-form-note">You can play in Practice while you wait.</p>
+        <div v-if="fundedTicket || nextPool" class="wager-tracking">
+          <div class="tracking-line">
+            <span v-if="!fundedTicket">This pool is settling</span>
+            <button v-else type="button" class="casino-text-button" aria-label="Copy wager ID"
+              @click="copy(fundedTicket.orderTxid, 'Wager ID')">{{ copied === 'Wager ID copied.' ? 'Copied' : 'Copy wager ID' }}</button>
+            <a v-if="nextPool" class="casino-link" :data-review-pool="nextPool.id" :href="poolLink(nextPool.id, '/', game)"
+              target="_blank" rel="noopener noreferrer" aria-describedby="pool-tab-note">
+              Review {{ nextPool.id === 'primary' ? 'Main' : nextPool.id[0].toUpperCase() + nextPool.id.slice(1) }} pool ↗
+            </a>
+            <span v-else>Practice is still available</span>
+          </div>
+          <code v-if="fundedTicket && copied.startsWith('Copy unavailable')">{{ fundedTicket.orderTxid }}</code>
+          <p id="pool-tab-note" role="status">
+            <template v-if="fundedTicket">{{ pendingDraw ? 'Settling wager.' : 'Wager saved.' }} {{ nextPool ? 'The other pool opens in a new tab.' : 'Your receipt will appear here.' }}</template>
+            <template v-else>Opens a new tab. Unfilled wagers here are refundable after 45 seconds.</template>
+          </p>
+        </div>
+        <p v-else-if="!practice && running" class="casino-muted casino-form-note">You can play in Practice while you wait.</p>
         <p v-else-if="!practice && actionError" class="casino-message is-error" role="alert">{{ actionError }}</p>
         <p v-else-if="!practice && statusError" class="casino-message is-error" role="status">
           {{ statusError }}
@@ -196,7 +213,7 @@
 
         <p v-else-if="!practice && button.label === 'Adjust stake'" class="casino-message" role="status">Your wallet can’t fund this amount. Use Max or choose a different stake.</p>
         <p v-else-if="!practice && !livePaused && status?.reason" class="casino-message" role="status">{{ status.reason }}</p>
-        <p v-else-if="!practice && !livePaused && status?.busy" class="casino-message" role="status">A batch is settling. Unfilled stakes can be refunded after 45 seconds.</p>
+        <p v-else-if="!practice && !livePaused && status?.busy" class="casino-message" role="status">This pool is settling. Unfilled wagers are refundable after 45 seconds.</p>
         <p v-else-if="!capacityNotice" class="casino-muted casino-form-note">{{ practice ? 'Live evmnet draws. Practice spends no sats.' : 'Gross payout includes your stake.' }}</p>
         <p v-if="practice && statusError && !recoveryReview" class="casino-message" role="status">
           Live table unavailable.
@@ -507,6 +524,22 @@ const capacityNotice = computed<{ message: string; wins?: number; poolLink?: boo
 const pendingDraw = computed(() => {
   const draw = ticket.value?.draw
   return !practice.value && running.value && draw?.code === code.value ? draw : undefined
+})
+const fundedTicket = computed(() => !practice.value && running.value ? ticket.value?.funded : undefined)
+watch(() => ticket.value?.funded?.orderTxid ?? status.value?.pending, () => { copied.value = '' })
+const nextPool = computed(() => {
+  const market = status.value
+  if (practice.value || !liveReady.value || !market?.receiptVault || market.savedVault ||
+      market.liquidityPending || renewing.value || showDuel.value || lookupBusy.value) return
+  const funded = fundedTicket.value
+  if (funded) {
+    const pick = ticket.value?.selection
+    if (!wallet.value || !pick || pick.code !== code.value || funded.controlAssetId !== market.receiptVault.controlAssetId ||
+        (market.pending && market.pending !== funded.orderTxid)) return
+    return reviewPool(pick)
+  }
+  if (!market.busy || reviewConflict.value || !gross.value) return
+  return reviewPool({ code: code.value, stake: validStake.value })
 })
 const outcome = computed(() => {
   if (flipping.value) return undefined
@@ -963,6 +996,11 @@ async function submit() {
 }
 .live-pause p { margin: .25rem 0 0; color: var(--muted); }
 .pool-alternative { padding: .65rem 0 .25rem; margin-top: .6rem; border-top: 1px solid var(--line); overflow-wrap: anywhere; }
+.wager-tracking { color: var(--muted); font-size: .83rem; overflow-wrap: anywhere; }
+.wager-tracking p { margin: 0; text-align: center; }
+.tracking-line { display: flex; align-items: center; justify-content: space-between; gap: .5rem; }
+.tracking-line button { min-height: 44px; flex-shrink: 0; }
+.tracking-line a { display: inline-flex; align-items: center; min-height: 44px; text-align: right; }
 .live-pause-actions { display: flex; flex-wrap: wrap; align-items: center; gap: .75rem; }
 .live-pause-actions > :is(a, button) { display: inline-flex; align-items: center; min-height: 36px; }
 .table-actions { display: flex; align-items: center; gap: 12px; }

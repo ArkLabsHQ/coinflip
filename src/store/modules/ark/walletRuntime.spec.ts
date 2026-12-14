@@ -14,6 +14,7 @@ vi.mock('@arkade-os/sdk', () => {
     RestArkProvider: class {},
     RestIndexerProvider: class {},
     EsploraProvider: class {},
+    ESPLORA_URL: { mutinynet: 'https://mempool.mutinynet.arkade.sh/api' },
   }
 })
 vi.mock('@/services/fundedPoolJournal', () => ({ restorePoolHolds: mocks.restore, reconcilePoolHolds: mocks.sync }))

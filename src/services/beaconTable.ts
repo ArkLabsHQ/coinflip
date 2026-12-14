@@ -4,6 +4,7 @@ import { hex } from '@scure/base'
 import { EvmnetProofUnavailableError, waitForEvmnetRound } from '@arkade-os/spellbook/evmnet'
 import { isRecoveryOnlyVault } from 'arkade-coinflip'
 import { ticketVariant, timeOfBeaconRound, type ArcadeVariant } from 'arkade-coinflip/beacon-market'
+import { decodeArcadeTicket } from 'arkade-coinflip/beacon-receipt'
 import type { DrandChain } from './drandChain'
 import { TimeoutError, withTimeout } from '@/utils/withTimeout'
 import {
@@ -288,7 +289,7 @@ function verifySavedVault(wallet: Wallet, client: arkade.Arkade, descriptor: Poo
 }
 
 async function observeFunded(wallet: Wallet, client: arkade.Arkade, key: string, descriptor: PoolGameDescriptor,
-  orderTxid: string, progress: WagerProgress) {
+  orderTxid: string, progress: WagerProgress, directPreview?: Promise<VerifiedDraw | undefined>) {
   const raw = localStorage.getItem(key)
   const order = saved(key, raw)
   if (!raw || order?.stage.confirmed !== true || order.stage.arkTxid !== orderTxid ||
@@ -297,7 +298,7 @@ async function observeFunded(wallet: Wallet, client: arkade.Arkade, key: string,
   }
   releaseFundedPoolInput(wallet, stageId(key, order.stage))
   const assist = new AbortController()
-  try { return await observeOrder(wallet, client, key, order, raw, progress, assist.signal) }
+  try { return await observeOrder(wallet, client, key, order, raw, progress, assist.signal, directPreview) }
   finally { assist.abort() }
 }
 
@@ -353,8 +354,17 @@ async function previewDraw(admission: BeaconAdmission, ticketHex: string, edgeBp
   return { code, roll, round, stakeSats, orderTxid, payoutSats, ...(variant && { variant }) }
 }
 
+// Only called with the in-memory ticket we just signed. Never trust a restored
+// journal to pick the draw. Recovery always replays the indexed admission.
+async function prepareDirectDraw(stage: DirectStage, edgeBps: number, signal: AbortSignal) {
+  const { round, ticketHex } = stage.direct
+  const { code, stakeSats } = decodeArcadeTicket(hex.decode(ticketHex))
+  return previewDraw({ round, code, stakeSats, orderTxid: stage.arkTxid, slot: 0, drand: 'evmnet' },
+    ticketHex, edgeBps, signal)
+}
+
 async function observeOrder(wallet: Wallet, client: arkade.Arkade, key: string, order: SavedOrder, raw: string,
-  progress: WagerProgress, signal: AbortSignal) {
+  progress: WagerProgress, signal: AbortSignal, directPreview?: Promise<VerifiedDraw | undefined>) {
   const { descriptor, stage } = order
   const { drand } = descriptor.beacon
   const start = Date.now()
@@ -378,6 +388,19 @@ async function observeOrder(wallet: Wallet, client: arkade.Arkade, key: string, 
   let rejected: BeaconSettlementAttempt | undefined
   progress(isDirectStage(stage) ? 'Verifying draw…' : 'Confirming ticket…', undefined,
     { orderTxid: stage.arkTxid, controlAssetId: descriptor.controlAssetId })
+  // The exact signed transaction's inputs and vault successor are now indexed.
+  // The full receipt below still gates settlement and wallet history.
+  if (directPreview && isDirectStage(stage)) {
+    previewing = true
+    void directPreview.then(draw => {
+      if (!draw || draw.orderTxid !== stage.arkTxid || draw.round !== stage.direct.round) {
+        previewing = false
+        wake.notify()
+        return
+      }
+      if (!signal.aborted && localStorage.getItem(key) === raw) progress('Confirming settlement…', draw)
+    }).catch(() => { previewing = false })
+  }
   while (!signal.aborted && Date.now() < deadline) {
     // A racing keeper could still settle. Check the index *after* our own rejection.
     const failure = rejected
@@ -489,6 +512,8 @@ export async function playTable(wallet: Wallet, stake: number, side: Side | numb
   return exclusive(journalLock(key), async () => {
     if (saved(key)) throw new Error('Resume your previous wager first.')
     const descriptor = selected(wallet), client = await fundingClient(wallet, descriptor)
+    const previewLife = new AbortController()
+    let directPreview: Promise<VerifiedDraw | undefined> | undefined
     try {
       // Only serialize the journal for this vault. A different vault or LP
       // request can proceed while the first submission waits for its reply.
@@ -513,6 +538,9 @@ export async function playTable(wallet: Wallet, stake: number, side: Side | numb
         orderTxid = await stageWithWalletHold(wallet, key, async () => {
           if (!direct) return stageBeaconOrder(wallet, client, descriptor, stake, side, persist, undefined, record.assertCurrent, available)
           const stage = await stageDirectWager(wallet, client, descriptor, stake, side, persist, available)
+          // Start waiting for the fixed round in parallel with the relay. The
+          // promise has no UI side effects until submitDirect confirms the spend.
+          directPreview = prepareDirectDraw(stage, descriptor.minHouseEdgeBps, previewLife.signal).catch(() => undefined)
           return submitDirect(wallet, key, descriptor, stage, record, progress, true)
         })
       } catch (error) {
@@ -520,10 +548,10 @@ export async function playTable(wallet: Wallet, stake: number, side: Side | numb
         if (order && order.stage.confirmed !== true) holdSavedStage(wallet, key, order.stage)
         throw error
       }
-      const receipt = await observeFunded(wallet, client, key, descriptor, orderTxid, progress)
+      const receipt = await observeFunded(wallet, client, key, descriptor, orderTxid, progress, directPreview)
       if (!receipt) throw new Error('No batch accepted this wager. Your stake was returned.')
       return receipt
-    } finally { client.dispose() }
+    } finally { previewLife.abort(); client.dispose() }
   })
 }
 async function connectSaved(wallet: Wallet) {

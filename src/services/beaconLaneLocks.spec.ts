@@ -7,7 +7,14 @@ import { readWagerHistory } from './wagerHistory'
 
 const api = vi.hoisted(() => ({
   lane: 'primary', stageBeaconOrder: vi.fn(), recoverBeaconReceipt: vi.fn(), verifyFlipReceipt: vi.fn(),
-  submitPoolWalletStage: vi.fn(),
+  submitPoolWalletStage: vi.fn(), stageDirectWager: vi.fn(), confirmDirectAdmission: vi.fn(),
+}))
+vi.mock('./directAdmission', async original => ({
+  ...await original<object>(), confirmDirectAdmission: api.confirmDirectAdmission,
+}))
+vi.mock('arkade-coinflip/dist/direct-wager.js', async original => ({
+  ...await original<object>(), stageDirectWager: api.stageDirectWager,
+  directWalletScript: () => ({ pkScript: new Uint8Array(34) }),
 }))
 vi.mock('./arcadeLane', async original => ({
   ...await original<object>(), get poolId() { return api.lane },
@@ -18,6 +25,7 @@ vi.mock('arkade-coinflip/beacon-vault', async original => ({
 }))
 vi.mock('arkade-coinflip/dist/pool-game-vault.js', async original => ({
   ...await original<object>(), ...api, createPoolGameVault: vi.fn(), verifyPoolBootstrap: vi.fn(), readPoolSnapshot: vi.fn(),
+  poolInputPolicy: () => ({ minTTL: 6000 }),
 }))
 vi.mock('./beaconLiquidity', () => ({
   readLiquidityRequest: vi.fn(), pendingVaultLiquidity: vi.fn(), vaultLiquidityCoins: async () => ({ shareCoins: [], agingShareCoins: [], plainCoins: [], renewable: [] }),
@@ -111,6 +119,45 @@ it('shows saved wagers before public reads, bounds stalled reads and ignores lat
 const drawRound = 23225211
 const signature = '02b338055e58aa37fb4e36798dde01c2d662e711f9461b64c6d83384b377ad1d1ef32a8d559294e0983b0d9a0a7f912aa3d5c970d41310c7010f14a1ba4639e4'
 const ticketHex = '4d3f020effb61cf7f8eedbdddb9c04df5bece03e19974c30d6624e771b3435f9f401000000c70b1f6b007805d34ddd326157958eec3fc817b601'
+
+it.each(['confirmed', 'declined'])('overlaps a Direct proof with submission and only reveals after indexed admission (%s)', async mode => {
+  const descriptor = { ...first.descriptor, minHouseEdgeBps: 100,
+    beacon: { ...first.descriptor.beacon, drand: 'evmnet', atomicLiquidity: 1, directAdmission: 1 } }
+  const wallet = Object.assign(tab(), { getArkadeInfo: async () => ({ unilateralExitDelay: 512n }) })
+  const admitted = Promise.withResolvers<string>(), payout = Promise.withResolvers<object>()
+  const drawRequest = vi.fn(() => Response.json({ round: drawRound, signature }))
+  vi.spyOn(Date, 'now').mockReturnValue(1797196706000)
+  vi.stubGlobal('fetch', async (url: string) => String(url).includes('/api/beacon')
+    ? Response.json({ descriptor, snapshot: {}, recent: [] }) : drawRequest())
+  api.stageDirectWager.mockImplementation(async (_wallet, _client, _descriptor, _stake, _code, save) => {
+    const stage = { ...first.stage, confirmed: false, submitted: false, direct: { round: drawRound, ticketHex } }
+    await save(stage)
+    return stage
+  })
+  api.confirmDirectAdmission.mockReturnValue(admitted.promise)
+  api.recoverBeaconReceipt.mockReturnValue(payout.promise)
+  await readTable(wallet)
+  const report = vi.fn()
+  const result = playTable(wallet, 500, 'heads', report)
+  const previews = () => report.mock.calls.flatMap(([, draw]) => draw ? [draw] : [])
+  await vi.waitFor(() => expect(drawRequest).toHaveBeenCalled())
+  expect(previews()).toEqual([])
+  expect(api.recoverBeaconReceipt).not.toHaveBeenCalled()
+  admitted.resolve(mode)
+  if (mode === 'declined') {
+    await expect(result).rejects.toThrow('not admitted')
+    expect(previews()).toEqual([])
+    expect(localStorage.getItem(main)).toBeNull()
+    return
+  }
+  await vi.waitFor(() => expect(previews()).toEqual([{
+    orderTxid: first.stage.arkTxid, code: 0, stakeSats: 500, round: drawRound, roll: 0, payoutSats: 990,
+  }]))
+  expect(readWagerHistory(main)).toEqual([])
+  payout.resolve({ orderTxid: first.stage.arkTxid, drand: 'evmnet' })
+  await result
+  expect(localStorage.getItem(main)).toBeNull()
+})
 
 it.each(['verified', 'signed', 'settling', 'wrong round', 'different stake'])('previews only the indexed ticket with a valid evmnet proof (%s)', async mode => {
   const descriptor = { ...first.descriptor, minHouseEdgeBps: 100, beacon: { ...first.descriptor.beacon, drand: 'evmnet' } }

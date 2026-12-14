@@ -17,6 +17,19 @@ export interface PoolStorage {
   close(): void
 }
 
+// Archive queries cannot create a database, migrate it or initialize its wallet.
+export function archivedPool(id: 'primary' | 'north'): Pick<SQLExecutor, 'get'> {
+  const filename = id === 'primary' ? DB_PATH : path.join(LANES_DIR, LANE_PREFIX + id, 'coinflip.db')
+  return {
+    async get<T>(sql: string, params?: unknown[]) {
+      if (!fs.lstatSync(filename).isFile()) throw new Error('Pool archive unavailable')
+      const archive = new Database(filename, { readonly: true, fileMustExist: true, timeout: 0 })
+      try { return archive.prepare(sql).get(...bindParams(params)) as T | undefined }
+      finally { archive.close() }
+    },
+  }
+}
+
 export class PrimaryDatabaseMissing extends Error {
   readonly code = 'SQLITE_CANTOPEN'
 }

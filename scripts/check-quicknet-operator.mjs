@@ -1,16 +1,15 @@
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
 import { arkade, networks, RestIndexerProvider, RestOperatorProvider } from '@arkade-os/sdk'
 import { quicknetCheck } from 'arkade-coinflip/dist/quicknet-check.js'
 import { createPoolGameVault, verifyPoolBootstrap } from 'arkade-coinflip/dist/pool-game-vault.js'
+import { mutinynet as policy, mutinynetApp, mutinynetBeaconPath } from './mutinynet-pools.mjs'
 
-const policy = JSON.parse(readFileSync(new URL('../src/services/mutinynet.json', import.meta.url), 'utf8'))
 const operator = policy.operator
 const [mode = 'inspect', raw, ...extra] = process.argv.slice(2)
 assert(['inspect', 'check', 'refund'].includes(mode) && !extra.length)
 assert((mode === 'inspect' && raw === undefined) || /^[a-f0-9]{64}:(?:0|[1-9][0-9]{0,9})$/.test(raw),
   'Use inspect, check or refund with the exact funding transaction ID and output number separated by a colon')
-const response = await fetch('https://' + policy.site + '/api/beacon', {
+const response = await fetch(mutinynetApp + mutinynetBeaconPath('primary'), {
   signal: AbortSignal.timeout(10000), redirect: 'error',
 })
 assert(response.ok, 'Pool unavailable')

@@ -1,0 +1,37 @@
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import policy from './mutinynet.json'
+
+afterEach(() => {
+  vi.unstubAllGlobals()
+  vi.resetModules()
+})
+
+describe('hosted vault selection', () => {
+  it.each([
+    ['/', 'direct', '', false],
+    ['/pool', 'direct', '', false],
+    ['/lanes/direct/pool', 'direct', '/lanes/direct', false],
+    ['/lanes/primary/pool', 'primary', '/lanes/primary', true],
+    ['/lanes/north/', 'north', '/lanes/north', true],
+  ] as const)('binds %s to the correct journal and requests', async (pathname, id, prefix, archive) => {
+    vi.stubGlobal('location', { hostname: policy.site, pathname })
+    const lane = await import('./arcadeLane')
+    expect(lane.poolId).toBe(id)
+    expect(lane.arcadeApi).toBe(prefix)
+    expect(lane.arcadeBase).toBe(prefix + '/')
+    expect(lane.archivedPool).toBe(archive)
+    expect(lane.poolLink('direct', '/pool')).toBe('/pool')
+    expect(lane.poolLink('primary', '/pool')).toBe('/lanes/primary/pool')
+    expect(() => lane.poolFromPath('/lanes/unpinned/')).toThrow()
+    const { discoverWalletPools } = await import('./walletPools')
+    expect((await discoverWalletPools()).ids).toEqual(['direct', 'primary', 'north'])
+  })
+
+  it('leaves other hosts multi-pool', async () => {
+    vi.stubGlobal('location', { hostname: 'localhost', pathname: '/pool' })
+    const lane = await import('./arcadeLane')
+    expect(lane.poolId).toBe('primary')
+    expect(lane.directOnly).toBe(false)
+    expect(lane.poolLink('direct', '/pool')).toBe('/lanes/direct/pool')
+  })
+})

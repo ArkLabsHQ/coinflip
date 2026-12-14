@@ -4,7 +4,8 @@
       <div class="casino-nav-inner">
         <RouterLink class="casino-logo" to="/" aria-label="CoinFlip home"><svg viewBox="0 0 42 38" fill="none" aria-hidden="true"><path d="M37 9a15 15 0 1 0-5 24l-4-7a8 8 0 1 1 3-12z" fill="#ffb331"/><path d="M36 5a15 15 0 1 0-5 24l-4-7a8 8 0 1 1 3-12z" fill="#ffe59a"/><path d="M26 3 14 21h8l-3 15 15-22h-9l7-11z" fill="#ffbc42" stroke="#13172b" stroke-width="1.8" stroke-linejoin="round"/></svg>CoinFlip</RouterLink>
         <nav class="casino-nav-links" aria-label="Casino">
-          <RouterLink to="/">Games</RouterLink>
+          <a v-if="archivedPool" href="/">Games</a>
+          <RouterLink v-else to="/">Games</RouterLink>
           <RouterLink to="/pool">Liquidity pool</RouterLink>
           <RouterLink to="/how-it-works">How it works</RouterLink>
         </nav>
@@ -17,7 +18,7 @@
       </div>
     </header>
 
-    <PoolSwitcher v-if="route.path === '/' || route.path === '/pool'" />
+    <PoolSwitcher v-if="!directOnly && (route.path === '/' || route.path === '/pool')" />
     <router-view v-slot="{ Component }">
       <transition name="fade" @leave="leaveImmediately">
         <component :is="Component" @open-wallet="walletOpen = true" />
@@ -40,6 +41,7 @@ import { computed, defineAsyncComponent, provide, ref, shallowReactive, watch } 
 import { useStore } from 'vuex'
 import { useRoute, useRouter } from 'vue-router'
 import { otherPoolsKey, type OtherPools } from '@/services/otherPools'
+import { archivedPool, directOnly } from '@/services/arcadeLane'
 import PoolSwitcher from '@/components/arcade/PoolSwitcher.vue'
 import '@fontsource-variable/outfit'
 import '@fontsource/barlow-condensed/latin-800-italic.css'

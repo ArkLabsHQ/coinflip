@@ -1,4 +1,4 @@
-import { arcadeApi } from './arcadeLane'
+import { apiRoot, arcadeApi, archivedPool } from './arcadeLane'
 import { MUTINYNET_OPERATOR, MUTINYNET_SITE } from '@/services/mutinynet'
 
 export interface WalletNetwork {
@@ -42,7 +42,7 @@ function storageKey(publicKey: string, operatorUrl: string): string {
 
 export async function getWalletNetwork(publicKey: string, operatorUrl: string): Promise<WalletNetwork> {
   try {
-    const response = await fetch(arcadeApi + '/api/network', {
+    const response = await fetch((archivedPool ? apiRoot : arcadeApi) + '/api/network', {
       signal: AbortSignal.timeout(8000), cache: 'no-store',
     })
     if (!response.ok) throw new Error('Arcade network configuration is unavailable')

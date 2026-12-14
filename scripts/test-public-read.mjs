@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
 import { test } from 'node:test'
 import { observePublicReads, readPublicJson } from './public-read.mjs'
-import { auditProofHistory, poolAuditRegistry } from './pool-audit-history.mjs'
+import { auditPoolSelection, auditProofHistory, poolAuditRegistry } from './pool-audit-history.mjs'
 
 const url = 'https://coinflip.example/api/beacon/receipts/order?ignore=private#fragment'
 const wallNow = () => Date.UTC(2026, 11, 13, 10)
@@ -17,6 +17,31 @@ function auditRegistry({ lanes = ['primary', 'east'], complete = true, rejectedB
   if (instance !== null) headers.set('x-coinflip-instance', instance)
   return poolAuditRegistry({ lanes, proofHistory: { complete, rejectedBatches, lastRejectedAtMs, drand } }, headers, expectedDrand)
 }
+
+test('requires a ready Direct pool without depending on historical vaults', () => {
+  const summary = {
+    checkedIdle: ['direct'], coverage: [{ game: 'coin', pools: ['direct'] }],
+  }
+  const selected = new Set(['direct'])
+  const deployment = { defaultPool: 'direct', registeredPools: ['direct'], publicPools: ['direct'] }
+  assert.deepEqual(auditPoolSelection(summary, selected, deployment), {
+    checkedIdle: ['direct'], coverage: summary.coverage, blockers: [],
+  })
+  assert.deepEqual(auditPoolSelection(summary, selected).blockers, ['fewer-than-two-independent-checked-vaults'])
+  assert.deepEqual(auditPoolSelection(summary, selected, { ...deployment, publicPools: ['direct', 'north'] }).blockers,
+    ['unexpected-public-pools'])
+  assert.deepEqual(auditPoolSelection(summary, selected, { ...deployment, registeredPools: ['primary', 'direct'] }).blockers,
+    ['unexpected-public-pools'])
+  assert.deepEqual(auditPoolSelection(summary, new Set(['primary']), deployment).blockers,
+    ['default-pool-not-ready', 'missing-game-coverage'])
+})
+
+test('accepts a stable single-pool proof registry', () => {
+  const registry = auditRegistry({ lanes: ['direct'], drand: 'evmnet', expectedDrand: 'evmnet' })
+  assert.deepEqual(registry.lanes, ['direct'])
+  assert.deepEqual(auditProofHistory(registry, registry, 101).blockers, [])
+  assert.equal(auditRegistry({ lanes: [] }).lanes, null)
+})
 
 test('requires a completed history and a single application instance around the index reads', () => {
   const first = auditRegistry()

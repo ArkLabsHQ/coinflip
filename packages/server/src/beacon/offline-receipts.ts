@@ -55,6 +55,20 @@ export class OfflineReceipts {
 
   constructor(private readonly operatorUrl: string) {}
 
+  async descriptor(db: Pick<SQLExecutor, 'get'>) {
+    const row = await db.get<{ descriptor_json: string }>("SELECT descriptor_json FROM arcade_bootstrap WHERE id = 1 AND status = 'ready'")
+    if (!row) throw new Error('Vault history unavailable')
+    return publicVault(row.descriptor_json)
+  }
+
+  async saved(db: Pick<SQLExecutor, 'get'>, orderTxid: string): Promise<BeaconReceiptState | undefined> {
+    const row = await db.get<RecordRow>(`SELECT b.descriptor_json AS descriptor, r.receipt_json AS receipt, r.txid, r.round, r.slot
+      FROM beacon_receipts r JOIN arcade_bootstrap b ON b.id = 1 AND b.status = 'ready' WHERE r.order_txid = ?`, [orderTxid])
+    if (!row) return
+    const receiptVault = publicVault(row.descriptor)
+    return { status: 'settled', receipt: savedReceipt(row, orderTxid, receiptVault), receiptVault }
+  }
+
   async lookup(db: Pick<SQLExecutor, 'get'>, orderTxid: string): Promise<BeaconReceiptState> {
     // One SQLite snapshot. No store access after the wallet takes over or the next retry closes it.
     const row = await db.get<RecordRow>(`SELECT b.descriptor_json AS descriptor, r.receipt_json AS receipt, r.txid, r.round, r.slot,

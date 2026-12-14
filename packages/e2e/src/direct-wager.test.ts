@@ -1,5 +1,7 @@
 import { ArkAddress, arkade, isVtxoSpent, SingleKey, type Wallet } from '@arkade-os/sdk'
 import { hex } from '@scure/base'
+import { EvmnetProofUnavailableError } from '@arkade-os/spellbook/evmnet'
+import { readArcadeRound } from 'arkade-coinflip/dist/beacon-receipt.js'
 import {
   discoverBeaconOrders, executeBeaconStep, recoverBeaconReceipt, timeOfBeaconRound,
   verifyFlipReceipt, verifyIndexedBeaconReceipt,
@@ -13,7 +15,7 @@ import {
 import { createTestWallet, fundWallet, regtest, sleep } from './helpers'
 import { waitForIndexedResult, waitForVaultHead } from './test-helpers/await-beacon-index'
 
-it('admits and settles a direct wager when another player leaves before submission', async () => {
+it('survives an abandoned wager and funds two independent Direct games before either settles', async () => {
   const wallets: Wallet[] = []
   const clients: arkade.Arkade[] = []
   try {
@@ -38,19 +40,24 @@ it('admits and settles a direct wager when another player leaves before submissi
       const { available } = await wallet.getBalance()
       return available === 30_000 ? true : undefined
     })))
-    let journal: PoolBootstrapJournal | undefined
-    const { descriptor, snapshot } = await bootstrapPool(founder, {
-      name: 'Direct wager regtest', network: 'regtest', operatorUrl: regtest.ark, initialNavSats: '50000',
-      minHouseEdgeBps: 100, maxStakeBps: 2000,
-      beacon: {
-        games: 2, admissionProof: 1, atomicLiquidity: 1, directAdmission: 1, drand: 'evmnet',
-        depositFeeBps: 50, withdrawalFeeBps: 75,
-      },
-    }, { load: async () => journal, save: async saved => { journal = structuredClone(saved) } })
-    const vault = createPoolGameVault(keeper, descriptor)
-    const readHead = () => readPoolGamePosition(vault, descriptor, indexer)
-    const idle = await waitForVaultHead(readHead, snapshot.outpoint)
-    expect(idle.state).toMatchObject({ phase: 'idle', navSats: 50_000n })
+    async function openDirect(name: string) {
+      let journal: PoolBootstrapJournal | undefined
+      const { descriptor, snapshot } = await bootstrapPool(founder, {
+        name, network: 'regtest', operatorUrl: regtest.ark, initialNavSats: '50000',
+        minHouseEdgeBps: 100, maxStakeBps: 2000,
+        beacon: {
+          games: 2, admissionProof: 1, atomicLiquidity: 1, directAdmission: 1, drand: 'evmnet',
+          depositFeeBps: 50, withdrawalFeeBps: 75,
+        },
+      }, { load: async () => journal, save: async saved => { journal = structuredClone(saved) } })
+      const vault = createPoolGameVault(keeper, descriptor)
+      const readHead = () => readPoolGamePosition(vault, descriptor, indexer)
+      const idle = await waitForVaultHead(readHead, snapshot.outpoint)
+      expect(idle.state).toMatchObject({ phase: 'idle', navSats: 50_000n })
+      return { descriptor, readHead, idle }
+    }
+    const lane = await openDirect('Direct wager regtest')
+    const { descriptor, readHead, idle } = lane
 
     const balance = async (wallet: Wallet) => {
       const address = ArkAddress.decode(await wallet.getAddress())
@@ -79,7 +86,8 @@ it('admits and settles a direct wager when another player leaves before submissi
     expect((await waitForVaultHead(readHead, idle.coin)).state).toEqual(idle.state)
     expect(await balance(disconnected)).toBe(disconnectedBalance)
 
-    const play = async (stage: DirectStage, preWagerBalance: number) => {
+    const admit = async ({ descriptor, readHead, idle }: typeof lane, stage: DirectStage,
+      player: Wallet, playerClient: arkade.Arkade, preWagerBalance: number) => {
       expect(await relayDirectWager(founder, keeper, descriptor, directRequest(stage))).toBe(stage.arkTxid)
       const funded = await waitForVaultHead(readHead, { txid: stage.arkTxid, vout: 0 })
       expect(funded.state).toMatchObject({
@@ -93,9 +101,20 @@ it('admits and settles a direct wager when another player leaves before submissi
       expect(await balance(player)).toBe(preWagerBalance - stake)
       const pending = await readPoolActivity(keeper, descriptor, poolGameSnapshot(funded), { requireCurrent: true })
       expect(pending.lockedStakeSats).toBe(String(stake))
+      return { descriptor, readHead, idle, stage, funded, player, playerClient, preWagerBalance }
+    }
 
+    const settle = async ({ descriptor, readHead, idle, stage, funded, player, playerClient, preWagerBalance }:
+      Awaited<ReturnType<typeof admit>>) => {
       const drawAt = timeOfBeaconRound(stage.direct.round, 'evmnet') * 1_000
       await sleep(Math.max(0, drawAt - Date.now()))
+      await waitForIndexedResult('committed evmnet proof', async () => {
+        try { return await readArcadeRound(stage.direct.round, { retryNotFound: true }, 'evmnet') }
+        catch (error) {
+          if (error instanceof EvmnetProofUnavailableError && error.round === stage.direct.round) return
+          throw error
+        }
+      })
       const settled = await waitForIndexedResult('direct wager settlement', async () => {
         const step = await executeBeaconStep(keeper, descriptor, { expectedRound: stage.direct.round, refundOrders: false })
         return step.action === 'settled' ? step : undefined
@@ -120,18 +139,29 @@ it('admits and settles a direct wager when another player leaves before submissi
       return { final, expectedBalance, payoutSats: replay.payoutSats }
     }
 
-    const first = await play(
+    const first = await settle(await admit(lane,
       await stageDirectWager(player, playerClient, descriptor, stake, 'tails', async () => {}),
-      playerBalance,
-    )
+      player, playerClient, playerBalance,
+    ))
     await expect(relayDirectWager(founder, keeper, descriptor, directRequest(abandoned))).rejects.toThrow()
     expect((await waitForVaultHead(readHead, first.final.coin)).state).toEqual(first.final.state)
     expect(await balance(disconnected)).toBe(disconnectedBalance)
 
-    const second = await play(
-      await stageDirectWager(player, playerClient, descriptor, stake, 'heads', async () => {}),
-      first.expectedBalance,
-    )
+    const other = await openDirect('Direct parallel regtest')
+    expect(other.descriptor.controlAssetId).not.toBe(descriptor.controlAssetId)
+    expect(other.descriptor.shareAssetId).not.toBe(descriptor.shareAssetId)
+    const [heads, tails] = await Promise.all([
+      stageDirectWager(player, playerClient, descriptor, stake, 'heads', async () => {}),
+      stageDirectWager(disconnected, disconnectedClient, other.descriptor, stake, 'tails', async () => {}),
+    ])
+    const [a, b] = await Promise.all([
+      admit(lane, heads, player, playerClient, first.expectedBalance),
+      admit(other, tails, disconnected, disconnectedClient, disconnectedBalance),
+    ])
+    expect(a.funded.coin.txid).not.toBe(b.funded.coin.txid)
+    const [second, parallel] = await Promise.all([settle(a), settle(b)])
+    const otherHistory = await readPoolActivity(keeper, other.descriptor, poolGameSnapshot(parallel.final), { requireCurrent: true })
+    expect(otherHistory).toMatchObject({ lockedStakeSats: '0', stakedSats: String(stake), paidSats: String(parallel.payoutSats) })
     const history = await readPoolActivity(keeper, descriptor, poolGameSnapshot(second.final), { requireCurrent: true })
     expect(history).toMatchObject({
       lockedStakeSats: '0',

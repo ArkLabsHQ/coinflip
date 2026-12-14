@@ -10,7 +10,7 @@ function readIdentity(headers, name, pattern, length) {
 
 export function poolAuditRegistry(body, headers, expectedDrand) {
   const { lanes, proofHistory } = body ?? {}
-  const validLanes = Array.isArray(lanes) && lanes.includes('primary') && new Set(lanes).size === lanes.length &&
+  const validLanes = Array.isArray(lanes) && lanes.length > 0 && new Set(lanes).size === lanes.length &&
     lanes.every(id => typeof id === 'string' && lanePattern.exec(id)?.[0] === id)
   const { complete, rejectedBatches, lastRejectedAtMs, drand } = proofHistory ?? {}
   const validHistory = typeof complete === 'boolean' && nonnegative(rejectedBatches) && nonnegative(lastRejectedAtMs) &&
@@ -47,4 +47,21 @@ export function auditProofHistory(initial, final, proofFundedAt) {
     blockers,
     rejected,
   }
+}
+
+export function auditPoolSelection(summary, selected, deployment) {
+  const keep = id => selected.has(id) && (!deployment || id === deployment.defaultPool)
+  const checkedIdle = summary.checkedIdle.filter(keep)
+  const coverage = summary.coverage.map(game => ({ ...game, pools: game.pools.filter(keep) }))
+  const blockers = []
+  if (deployment) {
+    const { defaultPool, registeredPools, publicPools } = deployment
+    const directOnly = lanes => Array.isArray(lanes) && lanes.length === 1 && lanes[0] === defaultPool
+    if (!directOnly(publicPools) || !directOnly(registeredPools)) blockers.push('unexpected-public-pools')
+    if (!checkedIdle.length) blockers.push('default-pool-not-ready')
+  } else if (checkedIdle.length < 2) {
+    blockers.push('fewer-than-two-independent-checked-vaults')
+  }
+  if (coverage.some(item => !item.pools.length)) blockers.push('missing-game-coverage')
+  return { checkedIdle, coverage, blockers }
 }

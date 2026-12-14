@@ -2,8 +2,9 @@
   <main class="casino-content">
     <header class="casino-page-heading">
       <div>
-        <h1>{{ viewingSaved ? 'Saved vault' : 'Liquidity pool' }}</h1>
+        <h1>{{ archivedPool ? (poolId === 'primary' ? 'Main' : 'North') + ' archive' : viewingSaved ? 'Saved vault' : 'Liquidity pool' }}</h1>
         <p v-if="retirement">All shares have been redeemed. You can still check receipts and recover saved transfers.</p>
+        <p v-else-if="archivedPool">This pool has closed. You can redeem spendable shares with the original wallet. <a class="casino-link" href="/pool">Open Direct →</a></p>
         <p v-else-if="viewingSaved">Your wallet found this vault on Arkade using its saved details. New deposits and wagers are closed.</p>
         <p v-else-if="setupPending">The current pool has no funding yet.</p>
         <p v-else>Provide Bitcoin for live wagers and own a share of the pool.</p>
@@ -169,7 +170,7 @@
     </div>
 
     <LiveDrawStatus v-if="status?.draw && !poolNotice" :saved="viewingSaved" :draw="status.draw" :snapshot="status.poolEvidence?.snapshot" />
-    <PoolActivity v-if="!status?.savedVault && (retirement || !status || status.poolHead)" :retired="retirement" :head="status?.poolHead" :evidence="status?.poolEvidence" :nav-sats="status?.navSats" :supply="status?.supply" />
+    <PoolActivity v-if="!archivedPool && !status?.savedVault && (retirement || !status || status.poolHead)" :retired="retirement" :head="status?.poolHead" :evidence="status?.poolEvidence" :nav-sats="status?.navSats" :supply="status?.supply" />
 
     <section v-if="!retirement" class="casino-ledger" aria-labelledby="pool-rules-heading">
       <div class="casino-section-heading">
@@ -200,7 +201,7 @@ import { formatShares, shareDecimal } from '@/utils/formatShares'
 import { totalShareLotSats } from '@/utils/shareLotSats'
 import type { QueuedLiquidity, ShareLotOutpoint } from '@/services/beaconLiquidity'
 import { requestRetiredPoolCheck, type RetiredPoolActivity } from '@/services/poolCheck'
-import { poolLink } from '@/services/arcadeLane'
+import { archivedPool, poolId, poolLink } from '@/services/arcadeLane'
 import { canReviewRecovery, otherPoolsKey, usePoolReview } from '@/services/otherPools'
 import { quoteVaultDeposit, quoteVaultWithdrawal } from 'arkade-coinflip/token-vault'
 import { POOL_SHARE_UNITS_PER_SAT } from 'arkade-coinflip'
@@ -215,7 +216,7 @@ const {
   refresh, afterRenewal, perform, copied, copy, connect,
 } = useBeaconTable()
 const renewing = ref(false)
-const withdrawing = ref(false)
+const withdrawing = ref(archivedPool)
 const amount = ref('')
 const review = ref<string>()
 const quoteChanged = ref(false)
@@ -354,6 +355,9 @@ const poolNotice = computed(() => {
     const payout = formatAmount(BigInt(retirement.value.finalWithdrawalSats))
     return { label: 'Pool closed', title: 'Final withdrawal verified',
       detail: `The last provider redeemed ${shares} shares for ${payout} sats. The pool has no remaining equity or outstanding shares.` }
+  }
+  if (archivedPool && !wallet.value) {
+    return { label: 'Closed', title: 'Archived pool', detail: 'Open the wallet that holds the shares to check for a redemption.' }
   }
   if (market.missingSnapshot === 'indexing') {
     return { label: 'Sync pending', title: 'Syncing pool state', detail: market.reason, retry: true }

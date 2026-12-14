@@ -69,7 +69,7 @@ export function createReceiptRoute(lookup: BeaconService['receipt']): RequestHan
 }
 
 export function createBeaconAdminRoutes(pool: Pick<PoolService, 'bootstrap' | 'bootstrapStatus'> & Partial<Pick<PoolService, 'bootstrapReview'>>, beacon: Pick<BeaconService, 'state' | 'executorStatus' | 'proofRecovery' | 'settlementAttempts' | 'resumeAdmissions'>,
-  work = new AdminWork()): Router {
+  work = new AdminWork(), directOnly = false): Router {
   const router = Router()
   router.get('/api/admin/beacon', work.handle(async (_req, res) => {
     res.set('Cache-Control', 'no-store')
@@ -99,6 +99,11 @@ export function createBeaconAdminRoutes(pool: Pick<PoolService, 'bootstrap' | 'b
   }))
   router.post('/api/admin/beacon/bootstrap', work.handle(async (req, res) => {
     try {
+      if (directOnly && req.body?.beacon?.directAdmission !== 1 &&
+          await pool.bootstrapStatus() === 'unconfigured') {
+        res.status(409).json({ error: 'Open the Direct pool to create a direct-admission vault.' })
+        return
+      }
       await pool.bootstrap(req.body)
       res.json(await beacon.state(true))
     } catch (error) {

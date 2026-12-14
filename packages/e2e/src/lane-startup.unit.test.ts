@@ -31,7 +31,7 @@ let sdk: typeof import('@arkade-os/sdk')
 beforeEach(() => {
   directory = mkdtempSync(join(tmpdir(), 'arcade-startup-'))
   process.env = { ...originalEnv, DATA_DIR: directory, BEACON_LANES: '', REQUIRE_EXISTING_WALLET: '1',
-    ARK_SERVER_PUBLIC_URL: network.operatorUrl, ESPLORA_PUBLIC_URL: '', ESPLORA_URL: '',
+    ARK_SERVER_URL: network.operatorUrl, ARK_SERVER_PUBLIC_URL: network.operatorUrl, ESPLORA_PUBLIC_URL: '', ESPLORA_URL: '',
     ADMIN_HOST: '0.0.0.0', ADMIN_BASIC_AUTH_B64: Buffer.from(adminUser + ':' + hashSync(adminPassword, 4)).toString('base64') }
   jest.isolateModules(() => {
     server = require('arkade-coinflip-server') as ServerModule

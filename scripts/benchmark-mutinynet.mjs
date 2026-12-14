@@ -5,9 +5,10 @@ import { QUICKNET, QUICKNET_RELAYS } from '@arkade-os/spellbook/quicknet-clock'
 import { EVMNET, EVMNET_RELAYS } from '@arkade-os/spellbook/evmnet-clock'
 import { inspectLiveWager } from './inspect-live-wager.mjs'
 import { observePublicReads } from './public-read.mjs'
+import { mutinynet, mutinynetApp as app, mutinynetBeaconPath } from './mutinynet-pools.mjs'
 
-const app = 'https://coinflip.mutinynet.arkade.sh'
-const stateUrl = app + '/api/beacon'
+const statePath = mutinynetBeaconPath(mutinynet.defaultPool)
+const stateUrl = app + statePath
 const activityUrl = stateUrl + '/activity'
 const order = process.env.COINFLIP_BENCH_ORDER?.trim()
 assert(!order || /^[a-f0-9]{64}$/i.test(order), 'COINFLIP_BENCH_ORDER must be a wager transaction ID')
@@ -322,7 +323,7 @@ async function benchmark(browser, wager, mobile) {
   const readFailures = observePublicReads(context, {
     sample: mobile ? 'mobile' : 'desktop',
     track: (url, request) => url.origin === app && (
-      url.pathname === '/api/beacon' || url.pathname.startsWith('/api/beacon/') ||
+      url.pathname === statePath || url.pathname.startsWith(statePath + '/') ||
       request.isNavigationRequest()
     ),
   })
@@ -342,6 +343,7 @@ async function benchmark(browser, wager, mobile) {
     assert.equal(new URL(page.url()).origin, app)
     assert(stateResponse.ok(), 'Public Beacon API failed')
     const state = await stateResponse.json()
+    assert.equal(state.descriptor?.bootstrapTxid, mutinynet.activations[mutinynet.defaultPool], 'Deployed vault changed')
     await page.waitForFunction(() => performance.getEntriesByName('first-contentful-paint').length > 0, null, { timeout })
     let liveBlocked
     if (state.status === 'delayed') {
@@ -353,13 +355,13 @@ async function benchmark(browser, wager, mobile) {
       assert(liveBlocked, 'Delayed settlement exposed live wagering')
       await page.getByRole('button', { name: 'Practice', exact: true }).click()
     }
-    const load = await page.evaluate(() => {
+    const load = await page.evaluate(statePath => {
       const nav = performance.getEntriesByType('navigation')[0]
       const resources = performance.getEntriesByType('resource').filter(entry => new URL(entry.name).origin === location.origin)
       const appBundle = [...document.scripts].find(script => script.type === 'module' && script.src)?.src
       const scripts = resources.filter(r => new URL(r.name).pathname.endsWith('.js') && r.initiatorType !== 'worker')
       const telemetry = performance.getEntriesByType('resource').find(r => new URL(r.name).hostname === 'plausible.io' && r.initiatorType === 'script')
-      const beacon = resources.find(r => new URL(r.name).pathname === '/api/beacon')
+      const beacon = resources.find(r => new URL(r.name).pathname === statePath)
       return {
         initialScripts: scripts.map(r => ({
           path: new URL(r.name).pathname,
@@ -379,7 +381,7 @@ async function benchmark(browser, wager, mobile) {
         sameOriginTransferBytes: nav.transferSize + resources.reduce((total, entry) => total + entry.transferSize, 0),
         sameOriginEncodedBodyBytes: nav.encodedBodySize + resources.reduce((total, entry) => total + entry.encodedBodySize, 0),
       }
-    })
+    }, statePath)
     const pageTiming = {
       ...load, beaconMs: await resourceMs(page, stateUrl), poolState: state.status,
       settlementIssue: state.settlementIssue, settlementIssueAt: state.settlementIssueAt, guestLiveBlocked: liveBlocked,
@@ -430,7 +432,7 @@ async function benchmark(browser, wager, mobile) {
   } finally { await context.close() }
 }
 
-const wager = await inspectLiveWager(order)
+const wager = await inspectLiveWager(order, { lane: mutinynet.defaultPool })
 if (wager) {
   console.log(JSON.stringify({ liveWager: wager }))
   const browser = await chromium.launch(process.env.CHROME_PATH

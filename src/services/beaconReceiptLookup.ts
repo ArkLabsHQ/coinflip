@@ -1,8 +1,8 @@
-import { arcadeApi, poolId } from './arcadeLane'
+import { arcadeApi, directOnly, poolId } from './arcadeLane'
 import { drawProofFor } from './drawProof'
 import type { DrandChain } from './drandChain'
 import { guestRequest } from './guestRequest'
-import { acceptsDeployment, approvedHistoricalActivation } from './mutinynet'
+import { acceptsDeployment, approvedActivation, approvedHistoricalActivation } from './mutinynet'
 import { poolIndexTarget } from './poolIndexTarget'
 import type { Wallet } from '@arkade-os/sdk'
 import type { BeaconAdmission, BeaconReceiptEvidence } from 'arkade-coinflip/beacon-vault'
@@ -74,7 +74,8 @@ function receiptVaultFor(vault: PoolGameDescriptor | undefined, receipt: FlipRec
       !vault.checkpointPsbts.every(psbt => typeof psbt === 'string' && psbt.startsWith('cHNidP') && psbt.length <= 65_536) ||
       vault.minHouseEdgeBps !== receipt.edgeBps) return
   try {
-    if ((acceptsDeployment(vault, poolId) || approvedHistoricalActivation(vault)) &&
+    if ((acceptsDeployment(vault, poolId) || approvedHistoricalActivation(vault) ||
+        (directOnly && poolId === 'direct' && approvedActivation(vault, 'primary'))) &&
         poolIndexTarget(vault, globalThis.location?.hostname ?? '')) return vault
   } catch { return }
 }

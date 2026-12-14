@@ -1,6 +1,13 @@
 <template>
   <main class="casino-content arcade-content">
-    <nav class="game-strip" aria-label="Choose a game">
+    <header v-if="archivedPool" class="casino-page-heading">
+      <div>
+        <h1>{{ poolId === 'primary' ? 'Main' : 'North' }} archive</h1>
+        <p>This pool has closed. You can still check an old wager here.</p>
+      </div>
+      <a class="casino-link" href="/">Play on Direct →</a>
+    </header>
+    <nav v-else class="game-strip" aria-label="Choose a game">
       <button v-for="key in menu" :key="key" type="button" :aria-pressed="game === key" :disabled="renewing"
         :title="running && !practice && key !== game ? 'Practice ' + games[key].label : undefined"
         :style="{ '--game-color': games[key].color }" @click="chooseGame(key)">
@@ -40,7 +47,7 @@
       <button type="button" class="casino-text-button" @click="viewTicket">{{ ticket.result?.receipt ? 'View result' : 'View live' }}</button>
     </aside>
 
-    <div class="game-desk" :data-table="game" :style="{ '--accent': current.color }">
+    <div v-if="!archivedPool || ticket" class="game-desk" :data-table="game" :style="{ '--accent': current.color }">
       <section class="game-theatre" aria-labelledby="game-title">
         <header class="theatre-top">
           <h1 id="game-title">{{ current.title }}</h1>
@@ -319,7 +326,7 @@
 import { computed, defineAsyncComponent, inject, nextTick, onBeforeUnmount, onMounted, watch, ref, shallowRef } from 'vue'
 import { useRouter } from 'vue-router'
 import { canReviewRecovery, otherPoolsKey, openPoolFor, usePoolReview } from '@/services/otherPools'
-import { poolLink } from '@/services/arcadeLane'
+import { archivedPool, poolId, poolLink } from '@/services/arcadeLane'
 import { formatAmount, needsCoinRenewal, parseSats, useBeaconTable } from '@/composables/useBeaconTable'
 import { useRecentPlays } from '@/composables/useRecentPlays'
 import { useWagerHistory } from '@/composables/useWagerHistory'

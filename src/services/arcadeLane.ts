@@ -1,19 +1,23 @@
+import policy from './mutinynet.json'
+
 const root = (process.env.BASE_URL || '/').replace(/\/$/, '')
+export const directOnly = globalThis.location?.hostname === policy.site
+const defaultPool = directOnly ? policy.defaultPool : 'primary'
 export const apiRoot = (process.env.VUE_APP_API_URL || '').replace(/\/$/, '')
 export function validPool(id: unknown): id is string {
   return typeof id === 'string' && /^[a-z][a-z0-9-]{0,23}$/.exec(id)?.[0] === id
 }
 
 export function poolFromPath(path: string) {
-  if (!path.startsWith(root + '/lanes/')) return 'primary'
+  if (!path.startsWith(root + '/lanes/')) return defaultPool
   const id = path.slice(root.length + 7).split('/')[0]
-  if (!validPool(id) || id === 'primary') throw new Error('Invalid pool address')
+  if (!validPool(id) || (directOnly ? !Object.hasOwn(policy.activations, id) : id === 'primary')) throw new Error('Invalid pool address')
   return id
 }
 
 export function poolPrefix(id: string) {
   if (!validPool(id)) throw new Error('Invalid pool address')
-  return id === 'primary' ? '' : '/lanes/' + id
+  return id === defaultPool ? '' : '/lanes/' + id
 }
 
 export function poolLink(id: string, page: string, game?: unknown) {
@@ -23,6 +27,9 @@ export function poolLink(id: string, page: string, game?: unknown) {
 }
 
 // A full navigation selects a different vault. Never retarget an open transaction.
-export const poolId = poolFromPath(typeof location === 'undefined' ? '/' : location.pathname)
-export const arcadeBase = root + poolPrefix(poolId) + '/'
-export const arcadeApi = apiRoot + poolPrefix(poolId)
+const path = globalThis.location?.pathname ?? '/'
+export const poolId = poolFromPath(path)
+export const archivedPool = directOnly && poolId !== defaultPool
+const prefix = path.startsWith(root + '/lanes/') ? '/lanes/' + poolId : ''
+export const arcadeBase = root + prefix + '/'
+export const arcadeApi = apiRoot + prefix

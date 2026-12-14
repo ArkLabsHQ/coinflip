@@ -10,9 +10,8 @@ import { poolRenewalSchedule } from 'arkade-coinflip'
 import { createPoolGameVault, verifyPoolBootstrap, readPoolGamePosition, poolGameSnapshot } from 'arkade-coinflip/dist/pool-game-vault.js'
 import { readPublicJson } from './public-read.mjs'
 import { describeSpend } from './signer-input.mjs'
+import { mutinynet as policy, mutinynetApp as app, mutinynetBeaconPath } from './mutinynet-pools.mjs'
 
-const policy = JSON.parse(readFileSync(new URL('../src/services/mutinynet.json', import.meta.url), 'utf8'))
-const app = 'https://' + policy.site
 const operator = policy.operator
 export const originalWager = '16c317b3ad1e2a27c5927a7353aa24338572c2eb1c834da0648861d7fd67ae1f'
 const validId = id => typeof id === 'string' && id.length === 64 && /^[a-f0-9]{64}$/.test(id)
@@ -52,6 +51,7 @@ async function chooseOrder(state, indexer, publicData) {
   const round = state.snapshot.batch.round
   const admitted = activity.events.find(e => e.kind === 'admission' && e.round === round)
   if (!admitted) return
+  if (state.descriptor.beacon.directAdmission === 1) return admitted.txid
   const tx = await transaction(indexer, admitted.txid)
   const first = tx.getInput(1)
   assert.equal(first.index, 0)
@@ -161,8 +161,7 @@ export async function inspectLiveWager(requested, { traceRejection = false, arch
     assert.equal(requested, originalWager, 'Archived inspection requires the original MutinyNet order')
     assertPinnedVault(archivedPrimary, lane, true)
   }
-  const prefix = lane === 'primary' ? '' : '/lanes/' + lane
-  const publicData = path => readPublicJson(app + prefix + '/api/beacon' + path)
+  const publicData = path => readPublicJson(app + mutinynetBeaconPath(lane) + path)
   let state = await publicData('').catch(error => {
     if (archivedPrimary === undefined) throw error
   })

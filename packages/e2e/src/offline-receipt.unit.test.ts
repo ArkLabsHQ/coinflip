@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from 'node:fs'
+import { existsSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
@@ -110,6 +110,66 @@ async function waitForHealth(api: Runtime['api'], offline?: string) {
     await delay(10)
   }
 }
+
+it('starts only Direct on MutinyNet and leaves old wallets closed when reading archived receipts', async () => {
+  process.env.BEACON_LANES = 'north,green'
+  Object.assign(wallets, { operatorUrl: 'https://mutinynet.arkade.sh/' })
+  await seedMain()
+  await seedGreen()
+  const direct = storage.openLaneDb('direct')
+  try {
+    await direct.executor.run('INSERT INTO house_wallet(id,private_key_hex,public_key_hex) VALUES(1,?,?)', ['fake', 'direct'])
+  } finally { direct.close() }
+  process.env.REQUIRE_EXISTING_WALLET = '1'
+  const opened = jest.spyOn(wallets, 'openWallet').mockImplementation(async db => {
+    expect(await db.get('SELECT public_key_hex FROM house_wallet')).toEqual({ public_key_hex: 'direct' })
+    return fakeWallet()
+  })
+  const runtime = await server.bootstrap()
+  try {
+    expect((await waitForHealth(runtime.api)).status).toBe(200)
+    const { api, admin } = runtime
+    for (const suffix of ['', '?proofHistory=true&drand=evmnet']) {
+      expect((await request(api).get('/api/lanes' + suffix).expect(200)).body.lanes).toEqual(['direct'])
+    }
+    await request(admin).get('/').auth(adminUser, adminPassword).expect(302).expect('location', '/lanes/direct/')
+    await request(admin).get('/api/lanes').auth(adminUser, adminPassword).expect({ lanes: ['direct'] })
+    await request(admin).get('/lanes/north/').auth(adminUser, adminPassword).expect(404)
+    for (const base of ['', '/lanes/direct']) {
+      await request(api).get(base + '/api/beacon').expect(200).expect({ status: 'unconfigured', descriptor: null, snapshot: null, recent: [] })
+      await request(api).post(base + '/api/beacon/direct').send({}).expect(409)
+    }
+    for (const id of ['primary', 'green', 'north']) {
+      await request(api).post('/lanes/' + id + '/api/beacon/direct').send({}).expect(404)
+    }
+    const archived = await request(api).get('/lanes/primary/api/beacon').expect(200)
+    expect(archived.body).toEqual({ descriptor, snapshot: null, status: 'paused', recent: [], admissionPause: 'recovery-only' })
+    for (const base of ['', '/lanes/primary']) {
+      await request(api).get(base + receiptPath + receipt.orderTxid).expect(200)
+        .expect({ receipt, receiptVault: descriptor, status: 'settled' })
+    }
+    await request(api).get('/lanes/north/api/beacon').expect(503)
+    expect(existsSync(join(directory, 'lanes', 'lane-north'))).toBe(false)
+    expect(opened).toHaveBeenCalledTimes(1)
+  } finally { await runtime.stop() }
+})
+
+it('never creates a replacement Direct wallet or falls back to Main when Direct is missing', async () => {
+  Object.assign(wallets, { operatorUrl: 'https://mutinynet.arkade.sh' })
+  await seedMain()
+  process.env.REQUIRE_EXISTING_WALLET = '1'
+  const opened = jest.spyOn(wallets, 'openWallet').mockResolvedValue(fakeWallet())
+  const log = jest.spyOn(console, 'error').mockImplementation(() => {})
+  const runtime = await server.bootstrap()
+  try {
+    await request(runtime.api).get('/api/beacon').expect(503)
+    await request(runtime.api).get('/health').expect(503)
+    await request(runtime.api).get(receiptPath + receipt.orderTxid).expect(200)
+    expect(existsSync(join(directory, 'lanes', 'lane-direct'))).toBe(false)
+    expect(opened).not.toHaveBeenCalled()
+    expect(log).toHaveBeenCalled()
+  } finally { await runtime.stop() }
+})
 
 it('serves a saved receipt while the Main wallet is stalled and keeps funding routes offline', async () => {
   expect(verifyTableReceipt(receipt, descriptor.minHouseEdgeBps)).toBe(true)

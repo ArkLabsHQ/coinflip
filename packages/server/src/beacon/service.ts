@@ -102,6 +102,7 @@ export class BeaconService {
     private readonly maintain: (canStart?: PoolRenewalGate) => Promise<void>,
     private readonly executor?: BeaconExecutorConfig & { fetch?: typeof globalThis.fetch },
     private readonly proofGate?: OperatorProofGate,
+    private readonly directOnly = false,
   ) {
     if (receipts.keeperFinalizations) this.finalizer = new KeeperFinalizer(
       wallet.arkProvider, wallet.indexerProvider, receipts.keeperFinalizations, error => this.logError(error))
@@ -171,7 +172,8 @@ export class BeaconService {
         return 'recovery-only'
       }
     }
-    if (isRecoveryOnlyVault(descriptor, this.wallet.network?.name)) return 'recovery-only'
+    if ((this.directOnly && descriptor.beacon.directAdmission !== 1) ||
+        isRecoveryOnlyVault(descriptor, this.wallet.network?.name)) return 'recovery-only'
     if (this.admissionHold.held) return descriptor.beacon.admissionProof === 1 ? 'unsupported-proof' : 'recovery-only'
     if (!this.stopped && Date.now() - this.lastProgressAt >= 8000) return 'keeper-delayed'
   }

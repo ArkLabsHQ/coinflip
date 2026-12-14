@@ -1,6 +1,6 @@
 # CoinFlip Arcade
 
-Play slots, coinflip, dice, wheel, rocket or lottery against a shared Bitcoin vault. Slots offers three ways to match symbols, Wheel lets you cover up to four pockets, and Lottery lets you pick a single ball or a group. Start in **Practice** while the table connects. Each practice play uses a [live drand proof](docs/ARCADE.md#practice-with-live-draws) and spends no sats. Switch to **Live** to submit a ticket that fixes the stake, game and selection before the draw. Up to six funded orders share one future drand round and settle with one verified BLS proof. You can try another game while waiting and return to the original ticket with **View live** or **View result**. Open the wallet from the drawer when you need it.
+Play slots, coinflip, dice, wheel, rocket or lottery against a shared Bitcoin vault. Slots offers three ways to match symbols, Wheel lets you cover up to four pockets, and Lottery lets you pick a single ball or a group. Start in **Practice** while the table connects. Each practice play uses a [live drand proof](docs/ARCADE.md#practice-with-live-draws) and spends no sats. Switch to **Live** to submit a ticket that fixes the stake, game and selection before the draw. The Direct pool funds and admits one wager per transaction. You can try another game while waiting and return to the original ticket with **View live** or **View result**. Open the wallet from the drawer when you need it.
 
 New MutinyNet vaults and single-player practice use the live [drand evmnet mainnet](https://docs.drand.love/developer/API-v2/drand-http-api/). Bitcoin stays on MutinyNet. The [BN254 security warning](https://blog.ethereum.org/en/2026/12/06/bn254-security-warning) makes this a test-funds-only configuration. Existing Quicknet vaults retain their original contract and proof requirements.
 
@@ -92,7 +92,13 @@ The public API serves network configuration at `GET /api/network`, vault state a
 | `GET /api/wallet` | Read the seed wallet's addresses and balance |
 | `POST /api/wallet/settle` | Settle a confirmed seed wallet deposit |
 
-### Independent pools
+### Direct and recovery on MutinyNet
+
+Direct is the only running pool on the [deployed Arcade](https://coinflip.mutinynet.arkade.sh/). The home page, `/pool` and `/api/beacon` use Direct. Links under `/lanes/direct/` still work. The public registry, proof history query and authenticated admin console list Direct alone.
+
+Main and North have read-only archives for vault descriptors and receipts. Their server wallets and keepers are offline, so CoinFlip no longer renews those vaults. Connect the original wallet to check existing shares or orders. Client-side redemption requires the original vault and share outputs to remain spendable. [Main archive](https://coinflip.mutinynet.arkade.sh/lanes/primary/pool) · [North archive](https://coinflip.mutinynet.arkade.sh/lanes/north/pool)
+
+### Independent pools on regtest and other deployments
 
 A vault can fund one batch of up to six tickets at a time. A late draw holds that vault until settlement. To serve games independently, set `BEACON_LANES=north,south` to provision two additional pools. Each name must start with a lowercase letter and contain up to 24 lowercase letters, digits or hyphens. The original pool keeps its existing URLs, wallet and receipts. Its reserved ID is `primary`.
 
@@ -108,6 +114,8 @@ A vault can fund one batch of up to six tickets at a time. A late draw holds tha
 For a local test set `BEACON_LANES=north` when running `scripts/beacon-local.mjs`. The isolated regtest launcher funds both pools. Run `node scripts/test-arcade.mjs --independent-pool` against that preview to test a new wallet, wager, receipt and share view with Main’s game and network endpoints offline. The full browser suite includes the same scenario.
 
 ### Open a new pool
+
+On the MutinyNet admin host, the home page opens the Direct console at `/lanes/direct/`.
 
 1. In the private operator console, check the network and choose the initial equity. Keep at least 660 additional sats for the vault and share outputs. Starting with 155,900 to 999,500 sats of equity allows a 500-sat ticket in all six games at the fixed 20% exposure cap. The default 600,000 sats leaves room for 1,000-sat tickets.
 2. Send fresh, asset-free coins to the operator wallet. On MutinyNet, **Request test sats** sends only the wallet’s receive address and the shortfall to the test faucet. Refresh the balance before retrying a request. If you used the boarding address, wait for confirmation and select **Settle confirmed deposit**.

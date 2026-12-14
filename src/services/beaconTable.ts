@@ -26,7 +26,7 @@ import { confirmDirectAdmission, isDirectStage } from './directAdmission'
 import { directFundingWindow, directWalletScript, stageDirectWager, type DirectStage } from 'arkade-coinflip/dist/direct-wager.js'
 import { readWagerHistory, rememberWager, wagerHistoryKey } from './wagerHistory'
 import { holdSavedStage, refreshPoolHolds, releaseFundedPoolInput, stageId, stageWithWalletHold, type FundedPoolContext, type SavedStage } from './fundedPoolJournal'
-import { poolId, validPool } from './arcadeLane'
+import { archivedPool, directOnly, poolId, validPool } from './arcadeLane'
 import { acceptsDeployment } from './mutinynet'
 import { publicState, projectTable, readGuestTable, unavailable, type PublicState, type TableStatus } from './beaconMarket'
 
@@ -239,7 +239,7 @@ function selected(wallet: Wallet) {
 }
 async function fundingClient(wallet: Wallet, descriptor: PoolGameDescriptor) {
   if (!acceptsDeployment(descriptor, poolId)) throw new Error('This vault does not match the approved pool.')
-  if (isRecoveryOnlyVault(descriptor, wallet.network?.name)) {
+  if (archivedPool || isRecoveryOnlyVault(descriptor, wallet.network?.name)) {
     throw new Error('New wagers and deposits are paused for this pool.')
   }
   const [connected, market] = await Promise.allSettled([connect(wallet), publicState()])
@@ -655,6 +655,11 @@ function receiptVaultResolver(wallet: Wallet, client: arkade.Arkade, key: string
       await readTable(wallet)
       const activeVault = table.get(wallet)
       if (matchesOrder(activeVault)) descriptor = activeVault
+    }
+    if (!descriptor && !localOnly && directOnly && !archivedPool) {
+      const { readWalletPools } = await import('./walletPools')
+      const history = await readWalletPools(wallet.network.name)
+      descriptor = history.map(row => row.descriptor).find(matchesOrder)
     }
     if (!descriptor) throw new Error('This browser has no saved vault for that wager.')
     if (descriptor !== table.get(wallet)) {

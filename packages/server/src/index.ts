@@ -3,7 +3,7 @@ import express from 'express'
 import cors from 'cors'
 import path from 'node:path'
 import { randomUUID } from 'node:crypto'
-import { openPrimaryDb, PrimaryDatabaseMissing, type PoolStorage, isLaneId, listLaneIds, openLaneDb, type SQLExecutor } from './db.js'
+import { archivedPool, openPrimaryDb, PrimaryDatabaseMissing, type PoolStorage, isLaneId, listLaneIds, openLaneDb, type SQLExecutor } from './db.js'
 import { openWallet, operatorUrl } from './wallet.js'
 import { createQuicknetRoutes, restoreCheckHold } from './admin/quicknet.js'
 import { adminAccess } from './admin/access.js'
@@ -28,7 +28,8 @@ export { SQLitePoolRepository, POOL_SCHEMA } from './pool/repository.js'
 
 const adminHost = process.env.ADMIN_HOST || '127.0.0.1'
 
-async function openPool(db: SQLExecutor, close: () => void, id: string, proofs: OperatorProofGate, lifetime: AbortSignal) {
+async function openPool(db: SQLExecutor, close: () => void, id: string, proofs: OperatorProofGate, lifetime: AbortSignal,
+  directOnly: boolean) {
   const repo = new SQLitePoolRepository(db)
   const receipts = new SQLiteBeaconReceipts(db)
   let retry: NodeJS.Timeout | undefined
@@ -66,7 +67,7 @@ async function openPool(db: SQLExecutor, close: () => void, id: string, proofs: 
     const adminUrl = process.env.BEACON_EXECUTOR_ADMIN_URL?.trim()
     if (!!publicUrl !== !!adminUrl) console.warn('Configure both Executor endpoints to delegate renewals.')
     const beacon = new BeaconService(wallet, repo, adapter, receipts,
-      canStart => pool.maintain(canStart), publicUrl && adminUrl ? { publicUrl, adminUrl } : undefined, proofs)
+      canStart => pool.maintain(canStart), publicUrl && adminUrl ? { publicUrl, adminUrl } : undefined, proofs, directOnly)
     return { wallet, pool, beacon, adminWork: new AdminWork(), close: () => { stopHistory(); close() } }
   } catch (error) {
     stopHistory()
@@ -80,7 +81,8 @@ type Lane = Awaited<ReturnType<typeof openPool>>
 export async function bootstrap() {
   const protect = adminAccess(adminHost, process.env.ADMIN_BASIC_AUTH_B64)
   Object.assign(globalThis, { EventSource })
-  const requested = process.env.BEACON_LANES?.trim().split(',').map(id => id.trim()).filter(Boolean) ?? []
+  const directOnly = operatorUrl.replace(/\/$/, '') === 'https://mutinynet.arkade.sh'
+  const requested = directOnly ? [] : process.env.BEACON_LANES?.trim().split(',').map(id => id.trim()).filter(Boolean) ?? []
   if (!requested.every(isLaneId)) throw new Error('Invalid pool ID in BEACON_LANES')
   let discovered: string[] = []
   let discoveryFailed = false
@@ -90,9 +92,7 @@ export async function bootstrap() {
     console.error('Cannot list independent pools', error)
   }
   const lanes = new Set([...discovered, ...requested])
-  // Give the direct-admission pilot a separate wallet and keeper on MutinyNet.
-  if (operatorUrl.replace(/\/$/, '') === 'https://mutinynet.arkade.sh' && lanes.has('north')) lanes.add('direct')
-  const ids = ['primary', ...[...lanes].sort()]
+  const ids = directOnly ? ['direct'] : ['primary', ...[...lanes].sort()]
   const proofs = new OperatorProofGate(ids, discoveryFailed)
   const running = new Map<string, Lane>()
   const opening = new Map<string, PoolStorage>()
@@ -138,6 +138,32 @@ export async function bootstrap() {
     })
   }
   const offline = (res: express.Response) => res.status(503).set('Cache-Control', 'no-store').json({ error: 'Pool is offline' })
+  if (directOnly) {
+    admin.get('/', (_req, res) => res.redirect(302, '/lanes/direct/'))
+    const history = new OfflineReceipts(operatorUrl)
+    for (const id of ['primary', 'north'] as const) {
+      const archive = archivedPool(id)
+      const endpoint = '/lanes/' + id + '/api/beacon'
+      api.get(endpoint, async (_req, res) => {
+        try {
+          const descriptor = await history.descriptor(archive)
+          res.set('Cache-Control', 'no-store').json({ status: 'paused', admissionPause: 'recovery-only', descriptor,
+            snapshot: null, recent: [] })
+        } catch { offline(res) }
+      })
+      api.get(endpoint + '/receipts/:orderTxid', createReceiptRoute(txid => history.lookup(archive, txid)))
+    }
+    // Older shared Main links used the bare site root. Resolve saved receipts
+    // without starting a second keeper or forwarding any signed requests.
+    const main = archivedPool('primary')
+    api.get('/api/beacon/receipts/:orderTxid', async (req, res, next) => {
+      const txid = req.params.orderTxid.toLowerCase()
+      if (!/^[a-f0-9]{64}$/.test(txid)) return next()
+      const saved = await history.saved(main, txid).catch(() => undefined)
+      if (!saved) return next()
+      res.set('Cache-Control', 'no-store').json(saved)
+    })
+  }
   const network = (lane: Lane) => ({
     network: lane.wallet.network.name,
     operatorUrl: process.env.ARK_SERVER_PUBLIC_URL || operatorUrl,
@@ -157,6 +183,7 @@ export async function bootstrap() {
   for (const id of ids) {
     const primary = id === 'primary'
     const base = primary ? '' : '/lanes/' + id
+    const publicPaths = directOnly ? [base, ''] : [base]
     const web = express.Router(), ops = express.Router()
     let startupError: PrimaryDatabaseMissing | undefined
     const ready: express.RequestHandler = (_req, res, next) => {
@@ -169,13 +196,13 @@ export async function bootstrap() {
       if (!storage) throw new Error('Pool is offline')
       return history.lookup(storage.executor, orderTxid)
     })
-    api.get<{ orderTxid: string }>(base + '/api/beacon/receipts/:orderTxid', (req, res, next) => {
+    api.get<{ orderTxid: string }>(publicPaths.map(prefix => prefix + '/api/beacon/receipts/:orderTxid'), (req, res, next) => {
       if (lifetime.signal.aborted) return offline(res)
       if (running.has(id)) return next()
       return lookup(req, res, next)
     })
-    api.use(base + '/api', ready)
-    api.use(base || '/', web)
+    api.use(publicPaths.map(prefix => prefix + '/api'), ready)
+    api.use(publicPaths.map(prefix => prefix || '/'), web)
     admin.get(base + '/', dashboard)
     admin.use(base + '/api', (req, res, next) => {
       if (startupError && !lifetime.signal.aborted) {
@@ -183,7 +210,7 @@ export async function bootstrap() {
       } else ready(req, res, next)
     })
     admin.use(base || '/', ops)
-    let allowNew = !discoveryFailed && !discovered.includes(id)
+    let allowNew = !discoveryFailed && !discovered.includes(id) && (!directOnly || process.env.REQUIRE_EXISTING_WALLET !== '1')
     let delay = 5000
     const begin = () => {
       const job = initialize()
@@ -198,7 +225,7 @@ export async function bootstrap() {
         startupError = undefined
         opening.set(id, storage)
         allowNew = false
-        const lane = await openPool(storage.executor, storage.close, id, proofs, lifetime.signal)
+        const lane = await openPool(storage.executor, storage.close, id, proofs, lifetime.signal, directOnly)
         opening.delete(id)
         if (lifetime.signal.aborted) {
           await dispose(lane)
@@ -208,7 +235,7 @@ export async function bootstrap() {
         web.use(createBeaconRoutes(lane.beacon))
         ops.use(createAdminRoutes(lane.wallet, lane.adminWork))
         ops.use(createQuicknetRoutes(lane.wallet, storage.executor, lane.adminWork, lane.beacon))
-        ops.use(createBeaconAdminRoutes(lane.pool, lane.beacon, lane.adminWork))
+        ops.use(createBeaconAdminRoutes(lane.pool, lane.beacon, lane.adminWork, directOnly))
         running.set(id, lane)
         if (started) lane.beacon.start()
         console.log('Pool online', id, lane.wallet.network.name)
@@ -225,7 +252,7 @@ export async function bootstrap() {
       }
     }
     // Known pools recover independently. Only provision new wallets on a working volume.
-    if (primary || !allowNew) begin()
+    if (primary || directOnly || !allowNew) begin()
     else newPools.push(begin)
   }
   api.use(['/api', '/lanes/:id/api'], (_req, res) => { res.sendStatus(404) })

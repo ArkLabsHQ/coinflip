@@ -10,7 +10,7 @@
       <p v-else-if="status === 'loading'" role="status">Checking your shares…</p>
       <p v-else-if="positions.length && positions.every(p => p.state === 'empty')">You don’t hold any shares yet. Open a pool to review its terms and deposit.</p>
       <p v-else>Pool shares are separate from your available balance.</p>
-      <article v-for="row in positions" :key="row.id" :data-position="row.id">
+      <article v-for="row in visible" :key="row.id" :data-position="row.id">
         <div class="position-head">
           <h3>{{ row.name }} pool</h3>
           <a :href="row.href" target="_blank" rel="noopener noreferrer">{{ row.state === 'held' ? 'Manage' : 'View pool' }} ↗</a>
@@ -45,10 +45,13 @@
 import { computed } from 'vue'
 import type { Wallet } from '@arkade-os/sdk'
 import { useWalletPositions } from '@/composables/useWalletPositions'
+import { directOnly } from '@/services/arcadeLane'
+import policy from '@/services/mutinynet.json'
 import { formatShares } from '@/utils/formatShares'
 
 const props = defineProps<{ wallet: Wallet | null }>()
 const { positions, status, refresh } = useWalletPositions(computed(() => props.wallet), computed(() => !!props.wallet))
+const visible = computed(() => positions.value.filter(row => !directOnly || row.id === policy.defaultPool || row.state === 'held'))
 function sats(amount?: bigint, signed = false) {
   return amount === undefined ? '—' : (signed && amount > 0n ? '+' : '') + amount.toLocaleString() + ' sats'
 }

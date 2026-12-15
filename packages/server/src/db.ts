@@ -3,175 +3,105 @@ import fs from 'fs'
 import path from 'path'
 import type { SQLExecutor } from '@arkade-os/sdk/repositories/sqlite'
 export type { SQLExecutor } from '@arkade-os/sdk/repositories/sqlite'
-import { migrateArcadePool, POOL_SCHEMA } from './pool/repository.js'
+import { POOL_SCHEMA } from './pool/repository.js'
 import { BEACON_SCHEMA } from './beacon/repository.js'
-import { FINALIZATION_SCOPE_COLUMN } from './beacon/finalization-store.js'
 
-const DATA_DIR = process.env.DATA_DIR || './data'
-const DB_PATH = path.join(DATA_DIR, 'coinflip.db')
-const LANES_DIR = path.join(DATA_DIR, 'lanes')
-const LANE_PREFIX = 'lane-'
+const LANES_DIR = path.join(process.env.DATA_DIR || './data', 'lanes')
+const ELASTIC_DIR = path.join(LANES_DIR, 'lane-elastic')
+const MARKER = path.join(LANES_DIR, 'elastic-provisioned')
+const BANK = path.join(ELASTIC_DIR, 'coinflip.db')
+const GAMES = Array.from({ length: 4 }, (_, i) => path.join(ELASTIC_DIR, 'game-' + i + '.db'))
+let claimed = false
 
 export interface PoolStorage {
   executor: SQLExecutor
   close(): void
 }
 
-// Archive queries cannot create a database, migrate it or initialize its wallet.
-export function archivedPool(lifetime: AbortSignal, id: 'primary' | 'north' | 'direct' | 'paired',
-  journal: 'coinflip' | 'peer' | 'replacement' | 'replacement-peer' = 'coinflip'): Pick<SQLExecutor, 'get'> {
-  const filename = id === 'primary' ? DB_PATH : path.join(LANES_DIR, LANE_PREFIX + id, journal + '.db')
-  let archive: Database.Database | undefined
-  lifetime.addEventListener('abort', () => archive?.close(), { once: true })
-  return {
-    async get<T>(sql: string, params?: unknown[]) {
-      lifetime.throwIfAborted()
-      if (!archive) {
-        if (!fs.lstatSync(filename).isFile()) throw new Error('Pool archive unavailable')
-        archive = new Database(filename, { readonly: true, fileMustExist: true, timeout: 0 })
-      }
-      return archive.prepare(sql).get(...bindParams(params)) as T | undefined
-    },
-  }
-}
-
 export class PrimaryDatabaseMissing extends Error {
   readonly code = 'SQLITE_CANTOPEN'
 }
 
-export async function openPrimaryDb(previousPools = false): Promise<PoolStorage> {
-  fs.mkdirSync(DATA_DIR, { recursive: true })
-  const info = fs.lstatSync(DB_PATH, { throwIfNoEntry: false })
-  if (info && (!info.isFile() || !info.size)) throw new Error('Existing operator database required')
-  if (!info) {
-    if (['-wal', '-shm', '-journal'].some(suffix => fs.lstatSync(DB_PATH + suffix, { throwIfNoEntry: false }))) {
-      throw new PrimaryDatabaseMissing('coinflip.db is missing but SQLite sidecar files remain. Restore the original database from backup or use a separate empty volume.')
-    }
-    if (previousPools) {
-      throw new PrimaryDatabaseMissing('coinflip.db is required because existing pool data may be present. Check the volume and restore the original primary database.')
-    }
-    if (process.env.REQUIRE_EXISTING_WALLET === '1') {
-      throw new PrimaryDatabaseMissing('coinflip.db is missing and REQUIRE_EXISTING_WALLET=1. Restore the data volume. For an intentional fresh setup, use an empty volume with REQUIRE_EXISTING_WALLET=0 for the first boot.')
-    }
-  }
-  const storage = openDatabase(DB_PATH, !!info, 'Existing operator wallet required. Check the data volume before starting.')
-  try {
-    await migrateArcadePool(storage.executor)
-    return storage
-  } catch (error) {
-    storage.close()
-    throw error
-  }
+function stat(filename: string) {
+  return fs.lstatSync(filename, { throwIfNoEntry: false })
 }
 
-function initializeSchema(connection: Database.Database): void {
-  connection.pragma('journal_mode = WAL')
-  connection.pragma('foreign_keys = ON')
-  connection.exec(`
-    CREATE TABLE IF NOT EXISTS house_wallet (
-      id INTEGER PRIMARY KEY CHECK (id = 1),
-      private_key_hex TEXT NOT NULL,
-      public_key_hex TEXT NOT NULL,
-      created_at TEXT NOT NULL DEFAULT (datetime('now'))
-    )
-  `)
-
-  connection.exec(POOL_SCHEMA)
-  const columns = connection.pragma('table_info(beacon_admission_holds)') as { name: string }[]
-  connection.transaction(() => {
-    if (columns.length) {
-      const fields = { rejected_at_ms: 'INTEGER', resumed_json: 'TEXT', rejected_txid: 'TEXT', rejected_round: 'INTEGER', observed_at_ms: 'INTEGER' }
-      for (const [name, type] of Object.entries(fields)) {
-        if (!columns.some(column => column.name === name)) connection.exec(`ALTER TABLE beacon_admission_holds ADD COLUMN ${name} ${type}`)
-      }
-    }
-    const finalizationColumns = connection.pragma('table_info(beacon_finalizations)') as { name: string }[]
-    if (finalizationColumns.length && !finalizationColumns.some(column => column.name === 'scope')) {
-      connection.exec(`ALTER TABLE beacon_finalizations ADD COLUMN ${FINALIZATION_SCOPE_COLUMN}`)
-    }
-    const rejectionColumns = connection.pragma('table_info(beacon_rejection_history)') as { name: string }[]
-    if (rejectionColumns.length && !rejectionColumns.some(column => column.name === 'ray_id')) {
-      connection.exec('ALTER TABLE beacon_rejection_history ADD COLUMN ray_id TEXT')
-    }
-    connection.exec(BEACON_SCHEMA)
-  })()
-}
-
-export function isLaneId(id: string): boolean {
-  return id !== 'primary' && /^[a-z][a-z0-9-]{0,23}$/.exec(id)?.[0] === id
-}
-
-function assertDirectory(directory: string): void {
-  if (!fs.lstatSync(directory).isDirectory()) throw new Error('Arcade lane path must be a directory')
-}
-
-export function listLaneIds(): string[] {
-  if (!fs.lstatSync(LANES_DIR, { throwIfNoEntry: false })) return []
-  assertDirectory(LANES_DIR)
-  return fs.readdirSync(LANES_DIR)
-    .filter(name => name.startsWith(LANE_PREFIX))
-    .map(name => name.slice(LANE_PREFIX.length))
-    .filter(isLaneId)
-    .sort()
-}
-
-export function openLaneDb(id: string, allowNew = true): PoolStorage {
-  if (!isLaneId(id)) throw new Error('Invalid Arcade lane ID')
-  fs.mkdirSync(LANES_DIR, { recursive: true })
-  assertDirectory(LANES_DIR)
-  const directory = path.join(LANES_DIR, LANE_PREFIX + id)
-  const fresh = allowNew && fs.mkdirSync(directory, { recursive: true }) !== undefined
-  assertDirectory(directory)
-  const filename = path.join(directory, 'coinflip.db')
-  if (!fresh) {
-    const info = fs.lstatSync(filename, { throwIfNoEntry: false })
-    if (!info?.isFile() || info.size === 0) throw new Error('Existing Arcade lane database required for ' + id)
-  }
-  return openDatabase(filename, !fresh, 'Existing Arcade lane wallet required for ' + id)
-}
-
-// Outside lane-elastic so a missing directory cannot silently start a new wallet.
-const ELASTIC_MARKER = path.join(LANES_DIR, 'elastic-provisioned')
 export function canProvisionElastic(): boolean {
-  return !fs.lstatSync(ELASTIC_MARKER, { throwIfNoEntry: false }) &&
-    !fs.lstatSync(path.join(LANES_DIR, LANE_PREFIX + 'elastic'), { throwIfNoEntry: false })
+  if (process.env.REQUIRE_EXISTING_WALLET === '1') return false
+  const parent = stat(LANES_DIR)
+  return (!parent || parent.isDirectory()) && !stat(MARKER) && !stat(ELASTIC_DIR)
 }
 
 export function claimElasticProvision(): void {
+  if (!canProvisionElastic()) throw new Error('Elastic storage already exists or wallet creation is disabled')
   fs.mkdirSync(LANES_DIR, { recursive: true })
-  assertDirectory(LANES_DIR)
-  if (!canProvisionElastic()) throw new Error('Elastic storage already exists')
-  fs.writeFileSync(ELASTIC_MARKER, 'elastic\n', { flag: 'wx' })
+  if (!stat(LANES_DIR)?.isDirectory()) throw new Error('Invalid Elastic storage directory')
+  // Keep the marker outside the wallet directory so losing that directory cannot trigger a new wallet.
+  fs.writeFileSync(MARKER, 'elastic\n', { flag: 'wx' })
+  claimed = true
 }
 
-// Each control has its own finalization, receipt and renewal journals, but
-// shares the operator identity of its pool.
-export function openPeerJournals(name: 'peer' | 'replacement' | 'replacement-peer' = 'peer'): PoolStorage {
-  return openJournals('paired', name, name !== 'peer')
+function requireDirectory() {
+  if (!stat(LANES_DIR)?.isDirectory() || !stat(ELASTIC_DIR)?.isDirectory()) {
+    const reason = process.env.REQUIRE_EXISTING_WALLET === '1' ? ' REQUIRE_EXISTING_WALLET=1.' : ''
+    throw new PrimaryDatabaseMissing('Elastic database directory is missing or invalid.' + reason + ' Restore the original volume.')
+  }
+}
+
+function requireDatabase(file: string) {
+  const info = stat(file)
+  if (!info?.isFile() || !info.size) {
+    throw new PrimaryDatabaseMissing('Missing or invalid ' + path.basename(file) + '. Restore the original Elastic wallet and game journals.')
+  }
+}
+
+export function openElasticDb(allowNew = false): PoolStorage {
+  if (allowNew && claimed && process.env.REQUIRE_EXISTING_WALLET !== '1') {
+    claimed = false
+    if (!stat(LANES_DIR)?.isDirectory() || !stat(MARKER)?.isFile()) throw new PrimaryDatabaseMissing('Elastic provisioning marker missing')
+    fs.mkdirSync(ELASTIC_DIR)
+    for (const file of GAMES) openDatabase(file, true).close()
+    return openDatabase(BANK, true)
+  }
+  requireDirectory()
+  for (const file of [BANK, ...GAMES]) requireDatabase(file)
+  return openDatabase(BANK)
 }
 
 export function openGameJournals(index: number): PoolStorage {
-  if (!Number.isInteger(index) || index < 0 || index > 3) throw new RangeError('Invalid Elastic game index')
-  return openJournals('elastic', 'game-' + index)
+  if (!Number.isInteger(index) || index < 0 || index >= GAMES.length) throw new RangeError('Invalid Elastic game index')
+  requireDirectory()
+  requireDatabase(GAMES[index])
+  return openDatabase(GAMES[index])
 }
 
-function openJournals(id: string, name: string, required = false): PoolStorage {
-  const directory = path.join(LANES_DIR, LANE_PREFIX + id)
-  assertDirectory(directory)
-  const file = path.join(directory, name + '.db')
-  const info = fs.lstatSync(file, { throwIfNoEntry: false })
-  if ((required && !info?.size) || (info && !info.isFile())) throw new Error('Missing or invalid vault journal file')
-  return openDatabase(file, !!info, undefined)
-}
-
-function openDatabase(filename: string, existing: boolean, missingWallet: string | undefined): PoolStorage {
-  // A contended lane retries independently. Never block every keeper on SQLite's synchronous busy wait.
-  const connection = new Database(filename, { fileMustExist: existing, timeout: 0 })
+function openDatabase(filename: string, fresh = false): PoolStorage {
+  const connection = new Database(filename, { fileMustExist: !fresh, timeout: 0 })
   try {
-    if (existing && missingWallet && !connection.prepare('SELECT 1 FROM house_wallet WHERE id = 1').get()) {
-      throw new Error(missingWallet)
+    connection.pragma('journal_mode = WAL')
+    connection.pragma('foreign_keys = ON')
+    if (fresh) {
+      connection.transaction(() => {
+        if (filename === BANK) connection.exec(`
+          CREATE TABLE house_wallet (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            private_key_hex TEXT NOT NULL,
+            public_key_hex TEXT NOT NULL,
+            created_at TEXT NOT NULL DEFAULT (datetime('now'))
+          )
+        `)
+        connection.exec(POOL_SCHEMA)
+        connection.exec(BEACON_SCHEMA)
+      })()
+    } else {
+      if (filename === BANK && !connection.prepare('SELECT 1 FROM house_wallet WHERE id = 1').get()) {
+        throw new PrimaryDatabaseMissing('Existing Elastic wallet required. Restore the original volume.')
+      }
+      // Never replace a missing settlement journal with an empty table on restart.
+      connection.prepare('SELECT scope FROM beacon_finalizations LIMIT 0')
+      connection.prepare('SELECT receipt_json FROM beacon_receipts LIMIT 0')
+      connection.prepare('SELECT renewal_journal_json FROM arcade_renewals LIMIT 0')
     }
-    initializeSchema(connection)
     return { executor: executorFor(connection), close: () => { if (connection.open) connection.close() } }
   } catch (error) {
     connection.close()

@@ -1,6 +1,6 @@
 # CoinFlip pool safety and progress
 
-A player can go offline after staging an order. No second signature from that player is needed to admit, settle or refund the order. A funded batch still consumes the only control output of its vault. If the settlement verifier remains unavailable forever, that vault cannot progress safely. A keeper must retain its round, renew the output and retry. A separate checked vault can proceed when its verifier works. Multiple vaults still share that external dependency.
+Elastic has a treasury and four game controls. A player can disconnect after submitting a complete wager. Only the committed round can settle that wager. A missing proof holds the affected game control and delays standard liquidity operations. The other eligible game controls can continue while the shared operator, indexer and beacon serve them. See the [Elastic model](#elastic-vaults) for the exact progress assumptions. The other models isolate specific protocol steps and failure cases. The bounds and actors apply to each model. Mixed-batch and queue models explore separate scheduling problems. Elastic admits a single wager per game and queues only LP orders.
 
 ## Reproduce the checks
 
@@ -11,7 +11,6 @@ Run `npm run test:models` with Node 22+ and Java 21. It runs the same checks as 
 | [CasinoProgress](CasinoProgress.tla) | 6,786 | Two workers, one outstanding round and a separate vault. Refuse an incompatible scheme before admission, skip a rejected input, refresh stale heads, keep draws fixed, verify before opening. |
 | [OrderRecovery](OrderRecovery.md) | 305,008 | Wallet crash and resume, delayed acknowledgments, stale and incomplete index results, refund or fill, explicit withdrawal collection. |
 | [LiquidityBatch](LiquidityBatch.md) | 56 | One LP and up to two wagers. Check minimum returns, fees, share supply, owner, exposure after the LP change and conservation across settlement. |
-| [PairedDirect](PairedDirect.tla) | 137,097 | Two independent wagers with one share supply. Check exact-head signatures, deposits and withdrawals against combined equity, fee-free final redemption, and progress on the healthy lane when its peer is delayed. |
 | [ElasticDirect](ElasticDirect.tla) | 90,623 | A treasury and four game vaults share one LP token. Check cash-only withdrawals during a stalled draw, idle merges, split limits, fees and final redemption. |
 | [MixedScheduling](MixedScheduling.tla) | 10,860 | Two busy vaults or one paused vault. Protect an LP transfer and a displaced wager when a full mixed admission would exceed capacity or exposure. |
 | [RefundScheduling](RefundScheduling.tla) | 35,016 | Either refund queue can keep working when the other stalls in discovery or submission. Restart preserves indexed priority for a manual turn. |
@@ -25,7 +24,6 @@ Run `npm run test:models` with Node 22+ and Java 21. It runs the same checks as 
 | [RenewalEvidence](RenewalEvidence.tla) | 28 | Preserve committed renewals across index failure, expiry and delayed storage writes. |
 | [RenewalTransport](RenewalTransport.tla) | 29 | Resume inspection despite a lost registration reply, event or iterator close. Protect the original reservation. |
 | [RenewalGeneration](RenewalGeneration.tla) | 11 | A stale confirmation cannot release a newer renewal of the same coins. |
-| [SignerWarning](SignerWarning.tla) | 20 | Report a single matching warning without treating it as proof of the serving peer. |
 | [RenewalWindow](RenewalWindow.tla) | 345 | Executor handoff, unresolved registration, keeper priority and a conflicting renewal under a time-based expiry. |
 | [PoolRenewal](PoolRenewal.tla) | 70 | Journal persistence, sponsor hold and competing claims on the same head. |
 | [ReceiptRead](ReceiptRead.tla) | 532 | Preserve verified guest receipt evidence across failed and superseded reads. Return within the retry budget and keep a healthy lookup independent of one stalled order. |
@@ -41,7 +39,7 @@ Run `npm run test:models` with Node 22+ and Java 21. It runs the same checks as 
 
 These are separate abstractions. The counts measure each model independently. TLC checks every reachable state at these bounds. It does not execute the VM, a relay, browser storage, the enclave or real-time scheduling. Cryptography, the authoritative index, valid signatures, the funding inputs and the approved bootstrap identity are inputs to these models. The six games share the same admission and settlement machinery. The accounting fixture uses coin and dice tickets, with all subsets of winners. Separate [game tests](../../packages/e2e/src/beacon-games.unit.test.ts) exercise the payout rules.
 
-## Elastic Direct vaults
+## Elastic vaults
 
 Run `npm run test:models -- ElasticDirect` to check this model and its eleven guard mutations. The treasury starts with 25,000 sats of equity and control 0. Asset 1 is the shared LP token. Each of the four parked game outputs holds one control (2–5) and a 330-sat reserve. Four 5,000-sat splits leave 5,000 sats in the treasury. Opening and closing capacity move equity without minting shares.
 
@@ -71,52 +69,9 @@ The check allows four wagers in any order, including simultaneous pending draws,
 
 Progress assumes eventual valid proofs on the three healthy vaults, fresh spendable outputs, a responsive operator and fair service for eligible requests. During a drain the model excludes sustained competing splits. Removing that priority or requiring the stuck vault to merge breaks cash progress. The check lets an order expire and refund independently, but never forces expiry to make progress pass. A higher minimum, a full-value exit or a final redemption can still require the missing draw. The wider simulation uses 16 wagers and checks safety only.
 
-## Paired Direct vaults
-
-Each vault can accept a wager, settle and renew independently. The router suggests an available vault without reserving it. Only a signed spend of a current head funds a wager. A shared LP transfer prices the share against both vaults' equity and spends both idle heads together. Without two idle heads, an unfilled transfer can be refunded after its deadline.
-
-~~~mermaid
-stateDiagram-v2
-  state "Game on either vault" as Game {
-    [*] --> Idle
-    Idle --> Idle: hint leaves head available
-    Idle --> Funded: signed spend of the current head
-    Funded --> Funded: preserve round at renewal
-    Funded --> Idle: keeper settles using the committed proof
-  }
-  state "One shared LP order" as LP {
-    [*] --> Pending: fund request
-    Pending --> Filled: current idle pair and live deadline
-    Filled --> [*]: partial withdrawal or deposit updates both vaults
-    Filled --> Closed: last LP redeems all combined equity
-    Pending --> Refunded: deadline reached, independent of both heads
-  }
-~~~
-
-The bounded check assumes that the operator and index eventually process valid operations on the healthy vault, and that its draw proofs arrive. The other vault may wait forever. The checked progress property allows final redemption to close the pool. LP fill availability still depends on both vaults becoming idle before the deadline. The [paired regtest](../../packages/e2e/src/paired-direct.test.ts) executes the actual contracts, including both concurrent admissions, proof settlement and LP transactions.
-
-```mermaid
-stateDiagram-v2
-  [*] --> Staged: wallet saves exact funding
-  Staged --> Refunded: unfilled after deadline
-  Staged --> Deferred: participant refused
-  Deferred --> Refunded: deadline
-  Deferred --> Staged: retry same order
-  Staged --> Checked: current indexed head
-  Checked --> Staged: conflicting spend or unsupported proof
-  Checked --> Funded: atomic LP change and wager admission
-  Funded --> Funded: renewal preserves round and tickets
-  Funded --> Held: proof rejected
-  Held --> Held: renewal or retry same round
-  Held --> Paid: verified settlement
-  Funded --> Paid: verified settlement
-  Paid --> Recorded: indexed receipts and reconciliation
-  Refunded --> Recorded: exact indexed return
-```
-
 ## What can still stall
 
-**The original incident.** A verified Quicknet signature can meet an incompatible verifier. The `Outage` configuration leaves repair unavailable and violates eventual payment. A checked admission also cannot promise future verifier behavior. In `Regress`, TLC reached the following trace with all normal guards enabled.
+**Verifier outage.** A verified drand signature can meet an incompatible verifier. The `Outage` configuration leaves repair unavailable and violates eventual payment. A checked admission also cannot promise future verifier behavior. In `Regress`, TLC reached the following trace with all normal guards enabled.
 
 | Step | Event |
 | ---: | --- |
@@ -181,11 +136,11 @@ This guarantee concerns discovery alone. Admission and refunds still need their 
 
 ### Following a refusal through restart and renewal
 
-[ProofHistory](ProofHistory.tla) covers one funded round, one possible renewal and a process restart. The prior keeper lost the submission hashes and time interval on restart or any later transient failure. The [repository](../../packages/server/src/beacon/rejection-history.ts) now holds one compact trace per lane. [The service](../../packages/server/src/beacon/service.ts) only asks for it on the current funded outpoint and round.
+[ProofHistory](ProofHistory.tla) covers one funded round, one possible renewal and a process restart. The prior keeper lost the submission hashes and time interval on restart or any later transient failure. The [repository](../../packages/server/src/beacon/rejection-history.ts) now holds one compact trace per game vault. [The service](../../packages/server/src/beacon/service.ts) only asks for it on the current funded outpoint and round.
 
 | Model | Evidence in the implementation |
 | --- | --- |
-| `Reject`, `Transient`, `Restart` | [Lane storage](../../packages/e2e/src/lane-storage.unit.test.ts) checks matched attempts, duplicate windows, changed bytes and invalid rows. [The API](../../packages/e2e/src/beacon-api.unit.test.ts) checks restart, a later transport failure and missing diagnostic storage. `CurrentIssue` models the volatile detailed rejection on the latest attempt. The separate persisted attempt summary can restore a UI status without a live trace. |
+| `Reject`, `Transient`, `Restart` | [Journal storage](../../packages/e2e/src/lane-storage.unit.test.ts) checks matched attempts, duplicate windows, changed bytes and invalid rows. [The API](../../packages/e2e/src/beacon-api.unit.test.ts) checks restart, a later transport failure and missing diagnostic storage. `CurrentIssue` models the volatile detailed rejection on the latest attempt. The separate persisted attempt summary can restore a UI status without a live trace. |
 | `Renew`, `VisibleAt` | The same round can move to a new transaction. A history lookup must match the queried outpoint and round. The original batch hold survives. The [operator console](../../scripts/test-pool-setup.mjs) tests that moving to a different outpoint or going idle hides the trace. |
 | `Settle`, `IndexReceipt`, `IndexSuccessor`, `Release` | The [funded six-game test](../../packages/e2e/src/beacon-arcade.test.ts) checks a captured refusal against the provider arguments, restores the stored trace on a new keeper and continues on an independent vault. Only verified indexed recovery may clear the failed batch. |
 
@@ -303,9 +258,9 @@ stateDiagram-v2
   Cooldown --> Due: interval elapses
 ~~~
 
-The two-lane check assumes slow scans eventually return, durable renewals eventually reconcile, and a healthy keeper runs in a recurring interval with no journal. The successful completion transition alternates opening and recovering a journal to model repeated renewals under those assumptions. The scheduler cannot guarantee progress if the operator refuses settlement or the index never reveals the required state. The model covers recurring keeper turns with at most one recovery inspection per lane in flight. Manual ticks may wait for inspection. Transaction validity, recovery publication and already submitted spends are covered separately.
+The two-keeper check assumes slow scans eventually return, durable renewals eventually reconcile, and a healthy keeper runs in a recurring interval with no journal. The successful completion transition alternates opening and recovering a journal to model repeated renewals under those assumptions. The scheduler cannot guarantee progress if the operator refuses settlement or the index never reveals the required state. The model covers recurring keeper turns with at most one recovery inspection per keeper in flight. Manual ticks may wait for inspection. Transaction validity, recovery publication and already submitted spends are covered separately.
 
-Starting the clock at the beginning of each slow scan makes every completion immediately due for another scan. Even with the completion-based clock, waiting for the recovery inspection can consume the whole interval in which the journal is clear. TLC found recurring starvation under either mutation. Three other mutations drop the unresolved-scan fence, drop the active-journal fence or prevent the supervisor from starting when the keeper is stalled. The four-lane simulation with a five-step interval checked 4,468,364 states over 20,000 traces at depth 100 with seed 34757129.
+Starting the clock at the beginning of each slow scan makes every completion immediately due for another scan. Even with the completion-based clock, waiting for the recovery inspection can consume the whole interval in which the journal is clear. TLC found recurring starvation under either mutation. Three other mutations drop the unresolved-scan fence, drop the active-journal fence or prevent the supervisor from starting when the keeper is stalled. The four-keeper simulation with a five-step interval checked 4,468,364 states over 20,000 traces at depth 100 with seed 34757129.
 
 ## Wider checks
 
@@ -346,13 +301,7 @@ node <tla-model>/scripts/tla.mjs sim spec/tla/PoolRenewal --cfg PoolRenewal_Sim.
 
 ## Container liveness and pool startup
 
-`PoolAvailability.tla` models a listener with separate startup for each vault.
-Docker samples `/live` to determine whether the listener can answer. A successful
-probe admits routing in the model. `/health` and `/api/network` can answer with
-any ready lane. A lane can accept new writes after its wallet is open and its
-startup holds are restored. An already saved receipt can be read locally as soon
-as that lane's storage opens. Shutdown prevents new requests while existing work
-drains.
+`PoolAvailability.tla` models the HTTP listener separately from wallet startup. Docker samples `/live` to determine whether the listener can answer. In the deployed application, `/health` checks the Elastic wallet. New writes require restored holds. The model allows a local saved receipt read after storage opens. The deployed HTTP API requires the wallet to be online, including for receipt lookups. Shutdown prevents new requests while existing work drains.
 
 ```mermaid
 stateDiagram-v2
@@ -361,7 +310,7 @@ stateDiagram-v2
   Listening --> Stopped: stop accepting requests
   Stopped --> Starting: begin replacement
 
-  state "Lane startup" as Lane {
+  state "Wallet startup" as WalletStartup {
     [*] --> Storage
     Storage --> Wallet: create wallet
     Wallet --> Ready: restore saved holds
@@ -377,19 +326,19 @@ stateDiagram-v2
   end note
 ```
 
-The exhaustive instance has two lanes with one wallet that never opens, one
+The exhaustive instance has two startup tasks with one wallet that never opens, one
 possible stop, and 86 reachable states with all actions covered. Liveness assumes
 that a final listener binds, Docker continues sampling it, local storage opens,
-and the healthy lane completes wallet creation and restores its holds. This covers
+and the healthy task completes wallet creation and restores its holds. This covers
 a routing layer modeled as honoring the probe. Proxy configuration, replacement
 duration, route availability while both listeners are stopped, and upstream
 network or proof acceptance are outside this model.
 
 Six deliberate faults reproduce readiness-dependent Docker probes, missing saved
-receipt access, requiring all lanes to restore, writes before hold restoration,
+receipt access, requiring all tasks to restore, writes before hold restoration,
 new writes after shutdown, and startup starvation when hold restoration is never
 scheduled. With the old probe, TLC reaches failure by binding the listener and
-immediately probing before either wallet opens. The four-lane simulation with
+immediately probing before either wallet opens. The four-task simulation with
 three possible stops examined 2,000,001 states at depth 100 over 20,000 traces
 using seed 34757129.
 
@@ -398,7 +347,7 @@ using seed 34757129.
 | Listen / Stop / Restart | `packages/server/src/index.ts` `main` and `bootstrap.stop`, `packages/server/src/shutdown.ts` `createProcessShutdown`, container lifecycle |
 | OpenStorage / CreateWallet / RestoreHolds | `packages/server/src/index.ts` `initialize` and `openPool`, `packages/server/src/pool/service.ts` `restoreStartupHolds` |
 | Probe / ReadyLaneSuppliesNetwork | `Dockerfile` health check, `packages/server/src/index.ts` `/live`, `/health`, and `/api/network` |
-| SavedReceipt / Write | `packages/server/src/index.ts` receipt route and `ready`, `packages/server/src/beacon/offline-receipts.ts` `OfflineReceipts.lookup` |
+| SavedReceipt / Write | The model distinguishes stored reads from writes. The HTTP readiness gate lives in `packages/server/src/index.ts`. |
 
 ```text
 node <tla-model>/scripts/tla.mjs check spec/tla/PoolAvailability --coverage
@@ -522,41 +471,14 @@ The initial check covered 29 states with up to two events. All ten mutations fai
 
 The progress claim ends when another local attempt can inspect the journal. It assumes fair local scheduling, a working timeout, exclusive ownership, intact persistence and completion of storage, signing callbacks and index operations. It does not imply that a lost ID can be recovered after restart, that missed batch events will be replayed, or that a rejecting operator will renew a vault. Existing expiry and indexed-successor checks remain separate. The [wallet](../../packages/e2e/src/beacon-input-renewal.test.ts) and [mixed vault](../../packages/e2e/src/beacon-mixed.test.ts) funded tests delay a real acknowledgement, revisit the unresolved marker, deliver the original response and require a single registration. [Provider regressions](../../packages/e2e/src/pool-input-renewal.unit.test.ts) exercise silent first and subsequent reads. [Browser tests](../../src/services/fundedPoolInputRenewal.spec.ts) cover recovery after disposal and refusal to rejoin after expiry.
 
-## Distinguish signer warnings from serving evidence
-
-[SignerWarning](SignerWarning.tla) scans up to three records. Each **Observe**
-classifies an exact warning, a different source, a different transaction,
-a different script failure or a different attempt. **Finish** can report
-one candidate only when exactly one record matches.
-
-```mermaid
-stateDiagram-v2
-  [*] --> Scan: Verified pending audit
-  Scan --> Scan: Inspect a warning
-  Scan --> None: No match
-  Scan --> Candidate: Exactly one match
-  Scan --> Ambiguous: Repeated matches
-```
-
-[The offline comparison](../../scripts/signer-warning.mjs) implements this
-decision. The model assumes a finite parsed export and fair completion of
-the scan. It makes no claim about completeness, clock synchronization,
-authenticity of logs, measurement of a process or admission. Seven mutations
-ignore one of the four match dimensions, accept duplicates, treat a match as
-proof of the serving peer or remove the finish step's fairness.
-[The parser and CLI tests](../../scripts/test-signer-input.mjs) also cover
-malformed records, endpoint timestamps, output privacy and bounded input.
-
 ## Check a consistent restart window
 
-[AuditWindow](AuditWindow.tla) puts two reads of the public pool registry around
-the index checks. It holds the independent vault, original ticket, game coverage
-and proof age checks true so that a mistake in the registry check is visible.
+[AuditWindow](AuditWindow.tla) puts two proof history reads around the index checks. It holds the independent vault, original ticket, game coverage and proof age checks true so that a mistake in the consistency check is visible.
 
 ```mermaid
 stateDiagram-v2
   [*] --> Initial: Read registry and proof history
-  Initial --> Final: Inspect lanes and read registry again
+  Initial --> Final: Inspect Elastic and read history again
   Final --> Blocked: Registry changed or history incomplete
   Final --> Blocked: Rejected batch or outdated check
   Final --> Eligible: Same process and fresh compatible proof
@@ -569,7 +491,7 @@ stateDiagram-v2
 - **Decide** maps to [auditProofHistory](../../scripts/pool-audit-history.mjs).
   The compatibility funding time is 2 in a clock bounded at 3. Either active
   rejection, a decrease in the last rejection time, or a check no newer than
-  that time blocks readiness. The real check also compares the lane lists.
+  that time blocks readiness.
 - Fair completion of both reads and the decision gives a verdict. Seven
   model mutations exercise process, build, initial history, timestamp,
   active rejection, proof cutoff and scheduling assumptions. The
@@ -603,8 +525,7 @@ stateDiagram-v2
   a new scan. The [wallet runtime](../../src/store/modules/ark/walletRuntime.ts)
   watches storage and visibility until disconnect. A table read or funding
   attempt repairs missed events. The [funded regression](../../src/services/beaconQueuedLiquidity.live.spec.ts)
-  restores a real signed LP request in a second wallet and reuses the same
-  input after the owner clears it without submitting.
+  checks an Elastic deposit and redemption after reconnect.
 - With a finite number of changes, an available wallet and fair successful
   scans, the local hold eventually matches the durable stage. The six
   mutations use stale notifications, clear the wrong generation, discard an
@@ -652,7 +573,7 @@ stateDiagram-v2
   or settlement. Six mutations remove the recheck, retain partial inputs,
   send before saving, release on a lost reply, lock the whole wallet or
   remove fair claim scheduling. See the [concurrent claim tests](../../src/services/poolInputClaims.spec.ts)
-  and [funded wager and deposit test](../../src/services/beaconQueuedLiquidity.live.spec.ts).
+  and [funded Elastic liquidity test](../../src/services/beaconQueuedLiquidity.live.spec.ts).
 
 ## Recover only the displayed transfer
 
@@ -697,10 +618,9 @@ failed verification. The model treats each guarded commit as atomic. Web Locks
 serialize cooperating tabs. Without Web Locks the byte comparisons detect
 observed changes but cannot make separate browser storage operations atomic.
 The model abstracts cryptography and transaction contents. The
-[funded browser tests](../../src/services/beaconQueuedLiquidity.live.spec.ts)
-change a real journal before recovery, during the ownership check and during
-the input index check before finalization. The saved wager path separately
-checks the order ID shown by the player before opening a client.
+[funded wallet test](../../src/services/beaconQueuedLiquidity.live.spec.ts)
+checks the staged LP transfer through confirmation and reconnect. The saved
+wager path separately checks the order ID shown by the player before opening a client.
 
 ```text
 node <tla-model>/scripts/tla.mjs check spec/tla/TransferRevision --coverage
@@ -730,7 +650,7 @@ stateDiagram-v2
 ```
 
 The exhaustive check covered 536 states and all nine actions. The model
-groups wallet, network and lane into one identity and treats a successful
+groups wallet, network and vault into one identity and treats a successful
 remote read as a verified result. An expired request or one older than the
 published generation cannot update the view. A failure keeps the locally
 published order visible. The view and recovery verification reset on a context

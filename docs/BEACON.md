@@ -1,46 +1,40 @@
 # Beacon table
 
-CoinFlip uses the public [drand evmnet mainnet](https://docs.drand.love/developer/API-v2/drand-http-api/) for new MutinyNet vaults. Bitcoin funds remain on MutinyNet. The group key, three-second period and genesis time (1727521075) match the [Arkade Heroes beacon](https://github.com/Kukks/Arkade-Heroes/tree/2085b0491125616b007b511ddabd83534e138f88/packages/beacon). The [BN254 advisory](https://blog.ethereum.org/en/2026/12/06/bn254-security-warning) advises treating this curve as insecure. Only use test funds.
+CoinFlip uses the public [drand evmnet mainnet](https://docs.drand.love/developer/API-v2/drand-http-api/) for Elastic wagers. Bitcoin funds remain on MutinyNet. The group key, three-second period and genesis time (1727521075) match the [Arkade Heroes beacon](https://github.com/Kukks/Arkade-Heroes/tree/2085b0491125616b007b511ddabd83534e138f88/packages/beacon). The [BN254 advisory](https://blog.ethereum.org/en/2026/12/06/bn254-security-warning) advises treating this curve as insecure. Only use test funds.
 
-A vault with `beacon.drand = "evmnet"` uses the program selected by its opening descriptor. The game programs are [evmnet batch](../contracts/beacon_arcade_evmnet.ark), [single-vault Direct](../contracts/beacon_arcade_direct.ark), [paired Direct](../contracts/beacon_arcade_paired.ark), [fast paired Direct](../contracts/beacon_arcade_fast.ark) and [Elastic](../contracts/beacon_elastic_game.ark). All hash the committed round to a BN254 point and verify a pairing on the signer. Each verified admission and settlement uses a single proof irrespective of the number of tickets. Descriptors without a chain field keep their original Quicknet program. Changing the descriptor changes the script and fails the indexed address check. Rejections and proof records are tracked separately for each chain.
+The [Arcade](ARCADE.md) has six games, one [treasury](../contracts/beacon_elastic_bank.ark), four [game vaults](../contracts/beacon_elastic_game.ark) and one transferable LP token. Each wager spends one eligible game output together with the player’s inputs. No separate player order awaits admission.
 
-The [Arcade](ARCADE.md) offers the same six games on Direct and mixed-batch vaults.
+The contract verifies the published evmnet signature for round 22,936,000 on each admission using the same verifier required at settlement. If the operator rejects that proof, the player’s inputs and the idle game output remain unspent. The fixed signature never determines a payout. The signed transaction commits to a future round. Only the proof for that round can settle the game.
 
-For Quicknet vaults, the Arkade script VM must support BLS12-381 in `OP_CHECKSIGFROMSTACK`. For a separate arkd signer, check the signer's compiled `github.com/arkade-os/emulator/pkg/arkade` dependency. Version v0.2.2 supports the Quicknet key. Both v0.2.0 and v0.2.1 reject it. A healthy operator and successful admission alone do not prove settlement works. Verify an entire funded round on regtest.
-
-New server-created vaults pin `beacon.admissionProof = 1`. Every admission verifies the published signature for evmnet round 22,936,000 (Quicknet round 34,757,129 on earlier checked vaults) using the settlement verifier. An operator that cannot verify this key rejects the spend while the vault is still idle. A rejected Elastic admission leaves the player’s inputs unspent. On mixed-batch contracts, an unfilled order can be refunded after its deadline. This fixed test vector never determines a payout. The contract still commits to a future round and requires its own valid signature to settle.
-
-A successful check covers the operator that accepted that batch. A subsequent operator change or outage can still delay settlement. Existing descriptors without this field use the original compiled contract, including during recovery and renewal. Changing a descriptor or clearing storage cannot release a funded output.
-
-CoinFlip treats a MutinyNet vault without checked admission as recovery only, even when its local rejection record is missing. The website, keeper and library share `isRecoveryOnlyVault`. If either the descriptor or connected network says MutinyNet, `assertVaultFundingAllowed` blocks new wagers, admissions and LP deposits to that vault. Setting `recoveryOnly: false` cannot override this rule. The keeper can still settle an existing batch, refund expired orders and renew outputs. LPs can redeem shares when the original vault returns to idle. This application rule cannot change the script on an existing output or bind an independent implementation.
+A successful check covers the operator at the time of admission. A later change or outage can still delay settlement. The [compatibility check](#mutinynet-compatibility-check) tests the operator before funding the pool.
 
 `GET /api/beacon` reports a vault as `busy` during a batch and `delayed` if it is still funded 12 seconds after the scheduled draw. Elastic returns the treasury at the top level and the independent games in `games`. Check each game’s own status. Each keeper continues to retry its own committed proof. Keep the existing vault, order journals and Executor watches during recovery. Confirm the original round and ticket against the indexed settlement before reporting a payout.
 
-To check which CoinFlip build is serving a request, compare the `X-CoinFlip-Build` header from `GET /health` or `GET /live` with `node packages/server/scripts/build-fingerprint.cjs --print` after building the repository. The digest covers compiled server and library code, the operator dashboard and contract artifacts. It identifies the application build only. The operator’s signer requires separate evidence.
+To check which CoinFlip build is serving a request, compare the `X-CoinFlip-Build` header from `GET /health` or `GET /live` with `node packages/server/scripts/build-fingerprint.cjs --print` after building the repository. The digest covers compiled server and library code, the operator dashboard and contract artifacts. It identifies the application build only.
 
 ## Pool safety checks
 
-Run `npm run test:models` to check the [TLA+ models, failure cases and progress assumptions](../spec/tla/README.md). Expired player and LP requests have independent cleanup on mixed vaults, including during recovery or retirement. Losing verifier support after admission can still keep an already funded round locked.
+Run `npm run test:models` to check the [TLA+ models, failure cases and progress assumptions](../spec/tla/README.md). An expired LP order can be refunded independently of a game settlement. Losing verifier support after admission can still keep an already funded round locked.
 
 ### When a keeper loses an operator reply
 
-Admission, settlement, LP fills and both refund queues use the vault’s SQLite finalization journal. Keep the database and its write-ahead log together. An accepted transaction can temporarily leave its inputs spent and its successor missing. The keeper checks the journal at startup and every two seconds independently of new games. It can finish the original transaction with the saved operator signatures or signatures verified from the index. It never uses a recovery record to submit another wager. A matching indexed successor or confirmed competing spend resolves the pending record. A refusal before acceptance, including an unsupported proof, still needs its own recovery path.
+The keeper uses SQLite to journal finalization. The browser saves the signed wager before contacting the relay. Keep the database and its write-ahead log together. An accepted transaction can temporarily leave its inputs spent and its successor missing. The keeper checks the journal at startup and every two seconds independently of new games. It can finish the original transaction with the saved operator signatures or signatures verified from the index. It never uses a recovery record to submit another wager. A matching indexed successor or confirmed competing spend resolves the pending record. A refusal before acceptance, including an unsupported proof, still needs its own recovery path.
 
-Each vault reserves four recovery jobs for the main keeper and two each for scheduled wager and LP refunds. New arrivals wait for the next recovery sweep. Existing jobs can still submit and finalize through their normal paths immediately. Migrated rows retain their IDs and use the main keeper. Retrying an identical request from another queue keeps the original owner. When recovery slots fill with unanswered finalization requests, a separate observation pass can recognize indexed successors. No slot or spending permission is released on a timer.
+When recovery slots fill with unanswered finalization requests, a separate observation pass can recognize indexed successors. No slot or spending permission is released on a timer.
 
-The public pending query cannot distinguish an accepted spend from a finalized spend whose successor is still being indexed. Automatic finalization retries require the operator to report a checked version, currently arkd v0.9.27, v0.9.28 or the v0.9.27 Quicknet regtest build. A version string is a compatibility check and does not attest the running process. If the version is unknown or neither source has valid signatures, preserve the journal and check the operator's offchain transaction stage and failure status for the original ID. Never reset a vault to clear a missing output. See the [recovery model and funded checks](../spec/tla/README.md#keeper-finalization-after-a-lost-reply).
+The public pending query cannot distinguish an accepted spend from a finalized spend whose successor is still being indexed. Automatic finalization retries require the operator to report a checked version. A version string is a compatibility check and does not attest the running process. If the version is unknown or neither source has valid signatures, preserve the journal and check the operator's offchain transaction stage and failure status for the original ID. Never reset a vault to clear a missing output. See the [recovery model and funded checks](../spec/tla/README.md#keeper-finalization-after-a-lost-reply).
 
-## Direct wager admission
+## Wager admission
 
-[Elastic](https://coinflip.mutinynet.arkade.sh/) is the only MutinyNet pool accepting wagers and deposits. Direct admission names the single transaction that funds and admits an Elastic wager. Earlier Direct shares can still be [redeemed from their original pool](TOKEN_VAULT.md#paired-direct-transactions). The public registry lists only Elastic.
+[Elastic](https://coinflip.mutinynet.arkade.sh/) funds and admits one wager in one offchain transaction. It does not register for an Arkade settlement round to open a game.
 
 The game browser sends the stake and game code to `POST /api/beacon/route` before signing. An eligible vault must be open, idle and have enough remaining lifetime and equity to cover that ticket. The server rotates its suggestions among eligible vaults. The wallet verifies the suggested vault against the pinned Elastic activation and Arkade before it signs. A hint spends and reserves nothing. Two requests can still race for a single output. Once signed, the exact vault and ticket remain fixed during submission and recovery.
 
-Elastic sets `beacon.directAdmission = 1`. The wallet verifies the pool and signs its own inputs and all of their checkpoints. The relay takes the ticket, exact vault outpoint, player outpoints and signatures. It reads the indexed inputs, reconstructs the transaction, verifies each player signature, then signs the vault input and its checkpoint with the pool wallet’s intake key. It submits the transaction and all signed checkpoints together. The relay keeps its signatures server-side so a wallet cannot take them and submit a spend that still needs a player signature.
+Elastic sets `beacon.directAdmission = 1`. The wallet verifies the pool and signs its own inputs and all of their checkpoints. The relay at `POST /api/beacon/direct` takes the ticket, exact vault outpoint, player outpoints and signatures. It reads the indexed inputs, reconstructs the transaction, verifies each player signature, then signs the vault input and its checkpoint with the pool wallet’s intake key. It submits the transaction and all signed checkpoints together. The relay keeps its signatures server-side so a wallet cannot take them and submit a spend that still needs a player signature.
 
-Input 0 spends the idle vault. Inputs 1 through 4 can spend fresh, asset-free outputs from the player's wallet. Output 0 carries the funded vault with the original supply, equity plus the stake and reserve, and the committed ticket and round. Wallet change, when needed, returns to the same player script. Packets 36 and 44 contain the same 58-byte ticket. Packet 37 records the round. The contract still checks the published evmnet compatibility proof, vault expiry, round timing, payout and exposure limits. The admission ID is also the wager ID used for lookup and wallet activity. The later settlement remains a separate transaction verified against the committed round.
+Input 0 spends the idle vault. The remaining one to four inputs spend fresh, asset-free outputs from the player's wallet. Output 0 carries the funded vault with the same control token, equity plus the stake and reserve, and the committed ticket and round. Wallet change, when needed, returns to the same player script. Packets 36 and 44 contain the same 58-byte ticket. Packet 37 records the round. The contract still checks the published evmnet compatibility proof, vault expiry, round timing, payout and exposure limits. The admission ID is also the wager ID used for lookup and wallet activity. The later settlement remains a separate transaction verified against the committed round.
 
-Preparing or abandoning a signed wager leaves both the vault and the wallet outputs unspent. The relay only reserves a vault outpoint for submission after it has verified all required player signatures. A stale request fails if another spend advances that outpoint. Until the indexed settlement reopens the vault, it can hold one Direct ticket at a time. A player cannot hold the vault open by withholding a signature. The intake service can delay or decline new Direct wagers. Settlement, renewal and the existing staged and liquidity paths do not depend on its key. Arkade availability and valid evmnet proofs still determine whether the keeper can finish an admitted draw.
+Preparing or abandoning a signed wager leaves both the vault and the wallet outputs unspent. The relay only reserves a vault outpoint for submission after it has verified all required player signatures. A stale request fails if another spend advances that outpoint. Until the indexed settlement reopens the vault, it can hold one ticket at a time. A player cannot hold the vault open by withholding a signature. The intake service can delay or decline new wagers. Public settlement, renewal and liquidity fills do not depend on its key. Arkade availability and valid evmnet proofs still determine whether the keeper can finish an admitted draw.
 
 The browser and keeper use Arkade indexer notifications to wake their index reads. A missed relay response is resolved by reading the original transaction and matching successor output. The browser does not submit a replacement while checking that receipt. Indexer events trigger verification and carry no authority on their own. Periodic reads cover delayed or missing notifications. See the [relay](../packages/lib/src/direct-relay.ts), [browser confirmation](../src/services/directAdmission.ts) and [funded Elastic regression test](../packages/e2e/src/elastic-direct.test.ts).
 
@@ -50,15 +44,15 @@ The browser and keeper use Arkade indexer notifications to wake their index read
 
 **Browser reads.** Idle Elastic tables poll every 12 seconds. Active or recovering tables use six seconds, and a pending wager has its own event-driven watch. Display reads can share requests. A receipt watch reuses the verified inputs of the same unspent admission, reads the current output on every poll and rechecks the inputs on spend or renewal. An indexer rate limit preserves the original deadline and wager. Signing still requires current wallet and vault checks.
 
-## Elastic Direct
+## Elastic
 
-The public routes `/` and `/lanes/elastic/` address the same activation. The authenticated admin home opens `/lanes/elastic/`. On an intentionally empty volume set `REQUIRE_EXISTING_WALLET=0`, choose **Create Elastic wallet**, fund it, run the evmnet compatibility check and review the terms. No other wallet or pool is required. Initial funding needs the starting equity plus 1,980 sats for six 330-sat outputs. Set `REQUIRE_EXISTING_WALLET=1` after provisioning. If files go missing, restore the original wallet, journals and [provisioning marker](../packages/server/src/db.ts) together.
+The public site serves games at `/` and liquidity at `/pool`. On an intentionally empty MutinyNet volume, set `REQUIRE_EXISTING_WALLET=0` and open the [authenticated admin console](https://admin-coinflip.mutinynet.arkade.sh/). Choose **Create Elastic wallet**. Fund the wallet with fresh MutinyNet test sats. In **Create Elastic pool**, run the [evmnet check](#mutinynet-compatibility-check), review the fixed terms and select **Fund pool**. After provisioning, set `REQUIRE_EXISTING_WALLET=1`. Restore missing data from the original backup if the pool was already funded. See the [setup guide](../README.md#open-a-new-pool).
 
-The [activation](../packages/lib/src/pool-game-vault.ts) sets `beacon.elasticDirect = 1`. Output 0 holds the treasury, output 1 carries the initial LP shares and outputs 2–5 hold four parked game controls. Check the activation transaction against the admin receipt and Arkade before pinning its ID as `activations.elastic` in [mutinynet.json](../src/services/mutinynet.json). Public funding requires a client build with the matching activation. Check the treasury and all four game outputs, including renewal watches, after restart. The lane’s `GET /api/beacon` returns the bank at the top level and the four vaults in `games`.
+The [activation](../packages/lib/src/pool-game-vault.ts) sets `beacon.elasticDirect = 1`. Output 0 holds the treasury, output 1 carries the initial LP shares and outputs 2–5 hold four parked game controls. Check the activation transaction against the admin receipt and Arkade before pinning its ID and LP asset as `activations.elastic` and `shareAssets.elastic` in [mutinynet.json](../src/services/mutinynet.json). Public funding requires a client build with the matching activation. Check the treasury and all four game outputs, including renewal watches, after restart. `GET /api/beacon` returns the bank at the top level and the four vaults in `games`.
 
-The [bank](../contracts/beacon_elastic_bank.ark) holds the authoritative share supply and counts open slots, including idle ones with equity. Each split opens one parked slot with 2,500–1,000,000 sats, capped at half the bank’s cash. Only idle slots can merge, returning all their equity. The [automatic policy](../packages/server/src/beacon/elastic-control.ts) targets four open slots while active and two after ten quiet minutes, subject to available funds. A [game](../contracts/beacon_elastic_game.ark) admits one Direct wager using its own output. A missing proof holds that slot. It never penalizes the player for disconnecting or permits a different draw. Other eligible slots can keep playing, though all depend on the same operator, indexer and beacon.
+The [bank](../contracts/beacon_elastic_bank.ark) holds the authoritative share supply and counts open slots, including idle ones with equity. Each split opens one parked slot with 2,500–1,000,000 sats, capped at half the bank’s cash. Only idle slots can merge, returning all their equity. The [automatic policy](../packages/server/src/beacon/elastic-control.ts) targets four open slots while active and two after ten quiet minutes, subject to available funds. A [game](../contracts/beacon_elastic_game.ark) admits one wager using its own output. A missing proof holds that slot. It never penalizes the player for disconnecting or permits a different draw. Other eligible slots can keep playing, though all depend on the same operator, indexer and beacon.
 
-The authenticated console uses `POST /lanes/elastic/api/admin/beacon/scale` to request `open` or `close` for a game numbered 0–3. Manual targets persist across restarts. Closing waits for the current wager to settle and returns equity to the treasury. It preserves the game control for later reopening. Use **Resume automatic scaling** to restore `auto` mode.
+The authenticated console uses `POST /api/admin/beacon/scale` to request `open` or `close` for a game numbered 0–3. Manual targets persist across restarts. Closing waits for the current wager to settle and returns equity to the treasury. It preserves the game control for later reopening. Use **Resume automatic scaling** to restore `auto` mode.
 
 One LP token covers the treasury and all four games. The [keeper](../packages/lib/src/beacon-vault.ts) collects available idle equity before filling an eligible [LP order](../contracts/beacon_elastic_liquidity.ark). Every order fixes its minimum, recipient and deadline.
 
@@ -67,54 +61,17 @@ One LP token covers the treasury and all four games. The [keeper](../packages/li
 
 ## Atomic liquidity and wager admission
 
-Elastic uses separate transactions for a wager and a treasury [liquidity fill](TOKEN_VAULT.md#elastic-transactions). A signed player request funds and admits one wager atomically. An LP fill changes cash, share supply and the LP’s output atomically. Neither transaction can spend assets from a different pool.
+Elastic uses separate transactions for a wager and a treasury [liquidity fill](TOKEN_VAULT.md#elastic-transactions). A signed player request funds and admits one wager atomically. An LP fill changes cash, share supply and the LP’s output atomically. A funded LP order has a 120-second window for the keeper to merge idle equity and fill it. An expired unfilled order can return its original assets to the signed destination without spending any game vault.
 
-### Mixed-batch vaults
+## Checking a receipt during startup
 
-The mixed-batch contracts with `beacon.admissionProof = 1` and `beacon.atomicLiquidity = 1` accept liquidity orders. On those vaults the browser queues deposits and partial withdrawals even while a healthy batch settles. A paused or archived vault still allows a direct redemption when idle. The last LP uses a separate retirement transaction. Keep the original descriptor for any existing vault, since it determines the contract address.
-
-An LP signs the funding transaction once. The request belongs to one pool and commits to a destination, amount, minimum return and deadline. It does not depend on a particular vault head. The keeper can execute it without another signature. The order and its funding transaction must be persisted before submission.
-
-| Input or output | Mixed admission |
-| --- | --- |
-| Input 0 | Idle vault with the control asset |
-| Inputs 1 through N | One to six independent wagers in draw order |
-| Input N + 1 | One funded LP order |
-| Output 0 | Same vault with adjusted equity, outstanding supply, locked stakes, tickets and future round |
-| Output 1 | LP change and new shares, or withdrawal proceeds and unburned shares |
-| Final two outputs | Zero-value extension and anchor |
-
-The LP fill and wager admission either both execute or neither executes. The draw settles later. The LP price uses the idle equity and supply. Fees round up and stay in the pool. Exposure is then checked against the revised equity. Stakes do not count as LP profit when admitted. For example, a 10,000-sat deposit into 100,000 sats of equity with a 0.5% entry fee mints shares for 9,950 sats and raises equity to 110,000 sats. If 1,750 sats in wagers join that transaction, the vault holds 112,080 sats including the 330-sat reserve. Game profit and loss changes only when the draw settles.
-
-Packet 46 is 66 bytes. It contains the operation byte (1 deposit, 2 withdrawal), the 32-byte destination program, two six-byte little-endian amounts, five-byte Unix expiry and a 16-byte nonce. A deposit specifies sats and minimum new share units. A withdrawal specifies share units to burn and minimum sats after fees. A complete retirement requires the separate final redemption path.
-
-Use `arkade-coinflip/liquidity-order` to encode, decode and quote requests, and `arkade-coinflip/liquidity-input` to stage, discover, follow renewal or refund them. The keeper skips transfers whose signed minimum no longer holds. It prices the first eligible LP transfer against the idle vault, then selects wagers using the exposure limit and remaining capacity **after** that transfer. A deposit can raise the exposure limit and reduce remaining capacity. A withdrawal can have the opposite effect.
-
-For example, two 10,000-sat coin flips fit a 100,000-sat vault with a 20% limit. A withdrawal taking equity to 75,000 sats leaves 15,000 sats of exposure. If the withdrawal was funded before the second flip, the keeper can include it with the first flip. The second ticket stays unspent and eligible for a later batch or refund. If both flips are older than the withdrawal, the keeper admits both and reprices the withdrawal after settlement.
-
-The keeper compares the LP request only with wagers that would lose their place in the batch. If any of those wagers was funded first, the wager batch goes ahead without the transfer. Otherwise the transfer can execute with all fitting wagers or on its own. Both queues use the current output’s indexed creation time, then transaction ID and output index to break ties. Missing or invalid times sort last. This keeps the same priority across retries, restarts and cooperating keepers looking at the same inputs. Renewal can replace an output and change its position. Queue order is a scheduling policy. The script enforces the amounts and limits.
-
-Discovery of each queue waits up to 750 ms on a mixed vault. A slow read remains available to a later keeper turn. A ready transfer can therefore execute even if the player index is unavailable. The keeper checks the current limits, time and input reservations before submitting. A rejection identifying only the LP input defers that request so the player queue can continue. Executor preserves packet 46 across renewal. Once the deadline passes, a refund returns the original sats and any shares to the committed script without consuming the vault. Keep watching the original outpoint until the indexed spend is known.
-
-The browser saves the exact signed request before sending it. A queued receipt confirms funding only. Elastic allows 120 seconds for up to four successive vault merges and the LP fill. Other pools allow 30 seconds. If the pool moves and the quote no longer meets the signed minimum, the LP can recover the original input after the deadline. The keeper can also return it independently.
-
-On reconnect, `recoverLiquidityOutcome` follows the original request through renewals and checks the spent checkpoints, vault accounting, exposure, destination, amount and shares against the index. Missing or partial evidence leaves the request pending. Automatic checks never sign or submit. Use **Resume funding** after an interrupted submission. When a partial withdrawal returns spendable cash alongside shares, **Collect sats** separates the cash from the 330-sat share carrier with a wallet-only transaction. This step never consumes the vault.
-
-See the [browser wallet regtest](../src/services/beaconQueuedLiquidity.live.spec.ts), [funded transaction tests](../packages/e2e/src/beacon-mixed.test.ts) and [Executor coverage](../packages/e2e/src/beacon-executor.test.ts). History uses the opt-in mixed transition in [Spellbook PR 1379](https://github.com/arkade-os/ts-sdk/pull/1379). The build uses a pinned local archive.
-
-## Checking a receipt while the pool wallet is offline
-
-Use the original pool’s `GET /api/beacon/receipts/:orderTxid` link during startup or between wallet retries. Once that pool’s database opens, the server can check a saved receipt against the order ID, settlement ID, round, slot, house edge, drand signature and payout rules. A saved receipt includes the public vault descriptor in `receiptVault`. A guest can select **Verify settlement** to check the indexed transaction and its outputs. The displayed draw payout alone does not establish payment.
-
-For a missing receipt the server can read the configured Arkade index without a wallet. It verifies the vault activation and replays the original order, including any renewals. A pending response requires indexed admission evidence. The server attaches a saved draw proof only when it verifies for that round. If the record is invalid or the index cannot establish a result, the lookup returns HTTP 503. Keep the original order ID and retry.
-
-The fallback cannot fund, sign, settle, refund or update the database. It leaves the pool offline for play, liquidity and administration. During shutdown the fallback also closes.
+The HTTP listener can answer `GET /live` before the Elastic wallet is ready. During startup `GET /health` and the public receipt endpoint can return HTTP 503. Keep the admission ID and retry `GET /api/beacon/receipts/:orderTxid` once the wallet is online. A connected browser with a saved descriptor can [replay the indexed receipt](#replaying-completed-receipts) when the Arkade index is reachable. A verified draw alone does not establish payment.
 
 ## Keeping a draw through a restart
 
 During a planned shutdown the server stops accepting new work. Each keeper has up to five seconds to finish work already in progress, including a submitted settlement, its indexed result and pending receipt or rejection writes. Keepers do this in parallel. The server waits for HTTP shutdown and tracks operator requests through completion even if the browser disconnects.
 
-The server process allows eight seconds total for shutdown. Repeat signals do not restart that clock. If a wallet, connection or other task is still stuck, the process exits with code 1. Treat that exit as incomplete cleanup. Confirm outstanding transactions through the index and the saved journals before retrying them. For embedded use, `runtime.stop()` continues waiting for all wallet tasks. Never start a second writer on the same volume while they are pending.
+A shutdown has a bounded grace period. Repeat signals do not restart that clock. If a wallet, connection or other task is still stuck, the process exits with code 1. Treat that exit as incomplete cleanup. Confirm outstanding transactions through the index and the saved journals before retrying them. For embedded use, `runtime.stop()` continues waiting for all wallet tasks. Never start a second writer on the same volume while they are pending.
 
 If the process is killed or a reply arrives too late, the last result may be missing locally. Keep the data volume and run one writer per vault. On restart check the original output and its indexed history before treating a wager as paid or reopening admissions. A shutdown timeout says nothing about whether Arkade accepted a transaction.
 
@@ -122,7 +79,7 @@ Each keeper saves the rejected batch and advances the operator’s last rejectio
 
 When another keeper settles a batch, the browser checks the admission, intervening renewals and settlement against the index. Only after verifying every receipt can it disregard an older refusal for one of those exact funded outputs. Another transaction with the same draw number still needs its own verification.
 
-Before a keeper submits a settlement, it saves the verified public drand signature for that pool in SQLite. The store holds one versioned record per pool. On restart, the keeper reads the funded output from Arkade again. Spellbook checks the stored signature against that exact round and the pinned chain, verifies BLS and derives randomness again. A missing or damaged record sends the reader back to the relays. A slow or unavailable store does not prevent normal settlement. The record contains no wallet keys or proposed payout.
+Before a keeper submits a settlement, it saves the verified public drand signature for that game vault in SQLite. The store holds one versioned record per game vault. On restart, the keeper reads the funded output from Arkade again. Spellbook checks the stored signature against that exact round and the pinned chain, verifies BLS and derives randomness again. A missing or damaged record sends the reader back to the relays. A slow or unavailable store does not prevent normal settlement. The record contains no wallet keys or proposed payout.
 
 For a funded round, the protected operator console checks the copy on disk independently of the in-memory verifier. `GET /api/admin/beacon` returns the following `proofRecovery` values.
 
@@ -135,7 +92,7 @@ For a funded round, the protected operator console checks the copy on disk indep
 
 The field disappears when the current snapshot has no funded batch. A saved proof cannot fix a rejected signature scheme. Check the operator's execution error and keep the original funded output and renewal watches intact. Only an indexed settlement can confirm payment.
 
-The protected response also includes `settlementAttempts` after the keeper tries to settle the exact funded output. It records `txid`, `vout`, `round`, `count`, Unix seconds `firstAt` and `lastAt`, and the latest `outcome`. Each pool retains one row across restarts. A new outpoint starts a new count, including after a renewal of the same round. The report excludes browser attempts and polls that never reached the draw. Public readers can see the last classified issue and time for this output, including during a restart. They never receive this record or raw operator messages.
+The protected response also includes `settlementAttempts` after the keeper tries to settle the exact funded output. It records `txid`, `vout`, `round`, `count`, Unix seconds `firstAt` and `lastAt`, and the latest `outcome`. Each game vault retains one row across restarts. A new outpoint starts a new count, including after a renewal of the same round. The report excludes browser attempts and polls that never reached the draw. Public readers can see the last classified issue and time for this output, including during a restart. They never receive this record or raw operator messages.
 
 When the operator reports an unsupported signature scheme, the keeper tries to rebuild the unsigned settlement from the same head and verified draw. `GET /api/beacon` can then include `rejectedSettlement.candidateTxid` and `rejectedSettlement.operatorEvidence`. The ID belongs to an attempted settlement. Continue using the order ID for receipts and the vault outpoint for renewal.
 
@@ -144,14 +101,6 @@ When the operator reports an unsupported signature scheme, the keeper tries to r
 | `matched` | The transaction ID in the operator’s structured rejection matches the local candidate. |
 | `mismatch` | The returned transaction ID differs. Check the outpoint, time and operator logs before drawing conclusions. |
 | `unavailable` | The operator response lacks a usable transaction. A local reconstruction alone cannot identify the rejected transaction. |
-
-The unsigned transaction commits to the emulator packet in its outputs, including the Arkade script and its initial witness. The same transaction also carries the draw signature in packet 45. The read-only restart audit reconstructs the candidate from the indexed head and a verified relay signature. It compares the compiled settlement program, its single proof argument and packet 45 before reporting the program hash.
-
-When the transaction IDs match, `rejectedSettlement.emulationContext` compares the additional input data in the returned PSBT. A value of `matched` means the previous transaction ID, witness output script and amount, first tapleaf script and version, and control block agree. A conflict gives `mismatch`. Missing or unreadable context gives `unavailable`. The keeper never publishes the raw PSBT. These comparisons expire with the current attempt, funded output or process. They cannot establish the contents of the separate checkpoint PSBT, the serving verifier build or a completed settlement.
-
-For a matched refusal, the restart audit can include `logLookup.rayId`. This is the 16-digit hexadecimal part of the CF-Ray response header from a single failed keeper POST to `/v1/tx/submit`. It can help the operator locate an ingress request. A missing or ambiguous header leaves this field absent. A new attempt replaces the previous observation. The audit includes the ID only when the submitted Ark transaction and checkpoint match its reconstruction and the echoed Ark transaction is identical.
-
-Use the UTC window and the opcode error to correlate `/ark.v1.ArkService/SubmitTx` with `/signer.v1.SignerService/SignOffchainTx` on the configured signer. Stock warning logs can omit the transaction ID. An existing outbound trace may identify the destination. Verify the running image or enclave measurement on that destination separately. The Ray ID alone cannot establish which process verified the proof.
 
 | Latest outcome | What to check |
 | --- | --- |
@@ -163,9 +112,9 @@ Use the UTC window and the opcode error to correlate `/ark.v1.ArkService/SubmitT
 
 ### If the last LP withdraws after settlement
 
-A keeper may restart after someone else has already settled the draw and the final LP has redeemed all shares. In that case there is no current vault output. Recovery traces every control output from activation to the last idle balance, checks the original draw and all payouts, then verifies that the final transaction burned the control asset and every remaining share. Both indexed checkpoints, the LP’s signed destination, the full balance plus its share carrier and the separate reserve return must agree.
+A keeper may restart after someone else has already settled the draw and the final LP has redeemed all shares. In that case there is no current vault output. Recovery traces every control output from activation to the last idle balance, checks the original draw and all payouts, then verifies that the final transaction burned all five controls and every remaining share. The indexed checkpoints, the LP’s signed destination, the full balance plus its share carrier and the separate reserve return must agree.
 
-The keeper saves every ticket before it clears that exact rejection. The check can run during a pending renewal without changing the renewal journal. Missing transactions, a missing checkpoint or an ambiguous history leave the hold in place. An open browser tab checks retirement independently before removing a warning from other pools. No recovery path turns a redeemed vault back into available liquidity.
+The keeper saves every ticket before it clears that exact rejection. The check can run during a pending renewal without changing the renewal journal. Missing transactions, a missing checkpoint or an ambiguous history leave the hold in place. No recovery path turns a redeemed vault back into available liquidity.
 
 ## Why a delayed draw holds its vault
 
@@ -173,11 +122,9 @@ An accepted ticket no longer has a separate order output. Admission combines the
 
 A game awaiting its proof does not consume any other game control. The other eligible Elastic vaults can keep taking wagers. Standard liquidity orders wait for all four games to park and can expire unfilled. An explicitly approved [cash-only exit](TOKEN_VAULT.md#elastic-transactions) can proceed against available treasury cash. The common operator, indexer and evmnet beacon can still affect all four games.
 
-[Independent pools](../README.md#independent-pools-on-regtest-and-other-deployments) each have a separate control asset, share issuance, order script, keeper and renewal state. The browser keeps receipts and recovery journals with the chosen pool and restores any unconfirmed input reservations across all pools for the same wallet. It never redirects a signed wager or an LP transfer. A confirmed wager awaiting a draw can stay in its original pool while the wallet plays elsewhere. A different pool can absorb new traffic only if it has independent funding and its operator accepts the draw proof.
+Wagers, LP transfers and wallet renewals reserve the exact coins they use. Tabs recheck every selected input together before saving a new signed request. If another tab claimed any input while the wallet was signing, nothing is submitted. A lost reply keeps the original coins reserved for recovery. Keep the browser data and resume the original request. When another tab finishes or replaces a request, the wallet rechecks the current journals. On returning to the site, the wallet can reuse an input after an expired, unsubmitted LP request has been cleared. A delayed cleanup for an older transaction cannot release a replacement's reservation. [The wallet input model](../spec/tla/README.md#reserve-wallet-inputs-across-tabs) explains the storage and progress assumptions.
 
-Wagers, LP transfers and wallet renewals reserve the exact coins they use. A second tab in the same browser profile can use separate funds in another pool while the first waits for a reply. Each pool still has one wager journal per wallet. Tabs recheck every selected input together before saving a new signed request. If another tab claimed any input while the wallet was signing, nothing is submitted. A lost reply keeps the original coins reserved for recovery. Keep the browser data and resume the original request. When another tab finishes or replaces a request, the wallet rechecks the current journals. On returning to the site, the wallet can reuse an input after an expired, unsubmitted LP request has been cleared. A delayed cleanup for an older transaction cannot release a replacement's reservation. [The wallet input model](../spec/tla/README.md#reserve-wallet-inputs-across-tabs) explains the storage and progress assumptions.
-
-When settlement stalls or the selected stake exceeds a pool’s capacity, the game can link to an idle pool on the same network with checked admission, distinct assets, the same edge and enough capacity for the current pick and stake. A reported signature scheme rejection excludes suggestions that use the same Ark server origin. The link carries only the game choice. Review the settings and select Live separately in the new pool. The original pool retains its wagers, shares and pending transfers.
+Isolation applies to game outputs. All four games still use the same Arkade operator, indexer and drand beacon. An outage at a shared dependency can stop several games or prevent a treasury spend. A routing hint cannot unstick a funded wager or change the player’s committed odds.
 
 Both the keeper and the independent browser check use Spellbook’s `txid-reader` for the indexed vault history. A cold replay fetches the asset genesis, activation and current head in one request alongside the vault output list. The wallet verifies the same genesis and activation together before placing a wager or changing liquidity. The reader’s `requireAll` method fetches the remaining history in windows of up to four groups of 24 distinct IDs. It matches results by ID, checks the canonical control output at each step and verifies the links to the previous vault through the checkpoints. Missing, duplicate or unrequested transactions prevent publication. Only a fully validated prefix can be reused. Checking the current head and its renewal policy still needs a fresh index read.
 
@@ -195,37 +142,36 @@ The beacon depends on drand’s threshold assumptions and the unpredictability o
 
 ## Transactions
 
-Elastic follows the [game flow](#direct-wager-admission) and [treasury transitions](TOKEN_VAULT.md#elastic-transactions) above. The following table covers the mixed-batch contracts used on regtest and earlier deployments.
-
 | Transition | Inputs | Value outputs | Authorization |
 | --- | --- | --- | --- |
-| Bootstrap | Founder coins, then newly issued control and share outputs | Vault with one control unit, founder with all initial shares | Founder wallet signs both transactions |
-| Queue | One to eight fresh plain wallet coins | Exact stake at order output 0, optional change to the same wallet | Wallet signs a ticket with a fixed return script and deadline |
-| Admit | Idle control output at 0, then one to six orders | Same control script at 0 holding previous balance plus every stake | Anyone, before the chosen round and each order deadline |
-| Settle | One funded vault | Same idle vault at 0, then one output per winning ticket in slot order | Anyone with the proof for the committed drand chain and round |
-| Refund | One unfilled order after its deadline | Entire stake at the recorded payout script | Anyone |
-| Subscribe or redeem | Idle head and an authenticated member stage | New control head with the updated balance and a member carrier with the exact asset change | Wallet signs the transaction and its bounds |
+| Activate | Issued control and share assets | Treasury, founder’s shares and four parked controls | Founder signs the issuance and activation |
+| Open game | Treasury and parked control | Reduced treasury and idle game with allocated equity | Intake key approves the split |
+| [Admit](#wager-admission) | Idle game control and one to four player inputs | Funded game with one stake, optional wallet change | Player and intake key sign the exact spend |
+| Settle | One funded game | Same game with remaining equity, winner payment if due | Anyone with proof for the committed round, or the fast path with the intake signature |
+| Close game | Treasury and idle game | Treasury with returned equity and parked game control | Anyone can submit a valid merge |
+| [Fill LP order](TOKEN_VAULT.md#elastic-transactions) | Treasury and LP order, plus all parked controls for final withdrawal | Updated treasury and LP proceeds, or final payout and reserve return | Signed order fixes terms, including any cash-only discount |
+| Refund | Expired unfilled LP order | Full original assets to the fixed recipient | Anyone after deadline |
 | Renew | Registration proof for the expiring output | Same script, value, assets and state in a new batch | Executor or another keeper, within the renewal window |
 
-Offchain transactions also carry a zero-value extension and anchor. The last LP can retire the vault, burning the control unit and all remaining shares. They receive the remaining NAV, and the original 330-sat carrier goes to its pinned destination. See [LP accounting](TOKEN_VAULT.md) for fee rounding, units, examples and the last burn.
+Offchain transactions also carry a zero-value extension and anchor. The last LP can retire the pool once all games are parked. They receive the entire remaining equity and share carrier. The five 330-sat control reserves return to their fixed destination.
 
-The constructor fixes the asset IDs, reserve destination, deposit and withdrawal fees, recovery margin, edge and maximum aggregate exposure. The default application sets a 100-basis-point edge and 2,000-basis-point exposure limit. Neither the casino nor an LP can switch a head to different rules. Changing terms means issuing a separate vault. Activation verification checks the original issuance, direct checkpoint spends and starting supply.
+The constructor fixes the asset IDs, reserve destination, deposit and withdrawal fees, recovery margin, edge and maximum exposure per game vault. The default application sets a 100-basis-point edge and 2,000-basis-point exposure limit. Neither the casino nor an LP can switch a head to different rules. Changing terms means issuing a separate vault. Activation verification checks the original issuance, direct checkpoint spends and starting supply.
 
 ### When the player sees a result
 
-Playing a game requires no Arkade round registration. In the staged flow, the wallet funds a ticket offchain. The keeper watches the order and liquidity scripts and rechecks the index on notification, with a one-second idle poll as a fallback. It can admit one to six tickets and one compatible liquidity order together. A solo player can be the only ticket in that transaction. The same vault must settle before admitting the next group.
+The wallet submits a complete wager to the relay. The next steps are indexed admission, publication of the committed draw and indexed settlement. These can take different amounts of time. A late HTTP reply does not authorize another wager.
 
 Arkade can publish the spent inputs before the new vault output. During that gap, the player's browser can check the signed admission, every checkpoint, the indexed spent inputs, the vault control asset and the exact ticket slot. The browser derives the expected signing keys and leaves from the local contracts. Missing evidence leaves the ticket pending. Once it verifies the committed evmnet draw, the browser can show the result while the payout is still pending. Only a verified indexed settlement completes the ticket.
 
-The operator's transaction timestamps measure when processing started. To measure latency, time the wallet submit, first verifiable admission, draw reveal and complete receipt from the same click. Each lane's `GET /api/beacon` can include `keeperTimings` for the four most recent successful keeper submissions since startup. Match by transaction ID. `submitMs` and `finalizeMs` time the two operator requests, `betweenMs` covers the intervening checks and journal write, and `totalMs` covers all three. These durations exclude discovery, index propagation and the browser. The client never uses them to verify a wager.
+The operator's transaction timestamps measure when processing started. To measure latency, time the wallet submit, first verifiable admission, draw reveal and complete receipt from the same click. `GET /api/beacon` can include `keeperTimings` for the four most recent successful keeper submissions since startup. Match by transaction ID. `submitMs` and `finalizeMs` time the two operator requests, `betweenMs` covers the intervening checks and journal write, and `totalMs` covers all three. These durations exclude discovery, index propagation and the browser. The client never uses them to verify a wager.
 
 ## Reproducing a draw
 
-The order extension’s packet 44 has 58 bytes. The SDK places the payout witness program in bytes 0–31, stake in 32–35, selection in 36 and the Unix order deadline in 37–41. Bytes 42–57 distinguish tickets. Integer fields are little-endian. The ID is committed before the draw and needs no reveal.
+The order extension’s packet 44 has 58 bytes. The SDK places the payout witness program in bytes 0–31, stake in 32–35, selection in 36 and the scheduled Unix draw time in 37–41. Bytes 42–57 distinguish tickets. Integer fields are little-endian. The ID is committed before the draw and needs no reveal.
 
-Admission records the ordered tickets in packet 36 and the four-byte round in 37. Packet 32 is outstanding supply, 33 and 34 remain zero, and 35 is the idle or funded flag. The operator’s clock must be inside the twelve seconds preceding the round and more than one second before its scheduled time. The keeper selects the first scheduled round strictly after the current whole Unix second plus two seconds. On both chains this is three to five whole seconds ahead. A late submission still has to pass the operator’s time check. The SDK places an order for 45 seconds. Unaccepted orders can be refunded after that time. A funded order cannot be cancelled.
+Admission records the one ticket in packets 36 and 44 and the four-byte round in 37. Packet 35 is the idle or funded flag. The operator’s clock must be inside the twelve seconds preceding the round and more than one second before its scheduled time. The ticket time must match that round exactly. A late submission still has to pass the operator’s time check. A funded wager cannot be cancelled.
 
-The evmnet contract checks a 64-byte G1 signature using Keccak-256 and the pinned 128-byte G2 group key. Earlier Quicknet vaults check a compressed 48-byte BLS12-381 signature over the SHA-256 digest of the eight-byte big-endian round. Their draw domain remains `coinflip/quicknet/v1`. Packet 45 on settlement publishes the same signature. The round randomness is SHA-256 of the signature. Each ticket gets its own draw. For coinflip, the result uses the low bit of the first digest byte.
+The evmnet contract checks a 64-byte G1 signature using Keccak-256 and the pinned 128-byte G2 group key. Packet 45 on settlement publishes the same signature. The round randomness is SHA-256 of the signature. Each ticket gets its own draw. For coinflip, the result uses the low bit of the first digest byte.
 
 ```text
 digest = SHA256(UTF8("coinflip/evmnet/v1") || signature || ticket || uint8(slot))
@@ -234,7 +180,7 @@ payout = result == side ? floor(stake * 2 * (10000 - edgeBps) / 10000) : 0
 nextVault = priorVault + sum(stakes) - sum(payouts)
 ```
 
-Batch positions start at zero. Other Arcade games use the low six bits of the same byte and the [payout table](ARCADE.md). The first hash byte yields an unbiased bit under the hash assumption. The gross payout includes the stake. At a 1% edge a 1,000-sat winner receives 1,980 sats. Rounding down can reduce the return on small wagers. Each stake counts against the batch exposure cap. Arcade charges the higher of the stake and the potential net win against this cap. The sum of stakes must also fit the space left below 1,000,000 sats of NAV. A single control output serializes batches. Wallet funding and submission of orders can run in parallel while the previous batch settles. Routine reads request spendable outputs for the control script. Historical lookup is reserved for missing heads, renewals and receipt reconstruction.
+Elastic uses slot zero. Other Arcade games use the low six bits of the same byte and the [payout table](ARCADE.md). The first hash byte yields an unbiased bit under the hash assumption. The gross payout includes the stake. At a 1% edge a 1,000-sat winner receives 1,980 sats. Rounding down can reduce the return on small wagers. The selected game vault must cover the greater of the stake and the potential net win under its exposure cap. Its balance excluding the reserve, plus the stake, cannot exceed 1,000,000 sats. Other open game vaults can process their own wagers concurrently.
 
 ### Arcade variants
 
@@ -253,7 +199,7 @@ The extra Slots, Wheel and Lottery selections use threshold code `64 + wins` and
 
 Clients decode supported selections with `ticketVariant(code, ticketHex)` from `arkade-coinflip/beacon-market`. The raw roll stays in the receipt. For the display, `variantRoll` maps each roll to a unique result so that `roll < wins` still decides the payout. Slots puts the winning reel combinations first in the mapping. Wheel groups eight rolls per pocket and rotates them by the starting pocket. Lottery rotates the 64 ball numbers by the starting number. `variantCovers` checks whether a displayed pocket or ball belongs to the group.
 
-Indexed verification still checks the exact ticket, admission and payment. Earlier clients can display a tagged wager as Dice and verify the same payout. The deployed vaults need no contract change for these variants.
+Indexed verification still checks the exact ticket, admission and payment.
 
 ## SDK and verification
 
@@ -261,19 +207,19 @@ Applications can use the `@arkade-os/spellbook` subpaths below without importing
 
 | Subpath | Purpose |
 | --- | --- |
-| `/evmnet-clock` or `/quicknet-clock` | The pinned network, relay URLs, round schedule and indexed order timing without BLS dependencies |
-| `/evmnet` or `/quicknet` | The same clock plus signature verification, proof retrieval and draw hashing |
+| `/evmnet-clock` | The pinned network, relay URLs, round schedule and indexed order timing without BLS dependencies |
+| `/evmnet` | The same clock plus signature verification, proof retrieval and draw hashing |
 | `/beacon-order` | Ticket and batch encoding |
 | `/token-vault` | Integer deposit and redemption quotes |
 | `/odds` | Integer payouts and maximum stakes for fixed odds |
 | `/funding` | Bounded funding input selection with a minimum change amount |
 | `/renewal` | Executor templates for a matching contract's renewal leaf |
 
-CoinFlip supplies the game code mappings, draw domain, funding and exposure limits, transaction builders, indexed receipt lookup and operator registration. The program commits the funded tickets and round before settlement.
+CoinFlip supplies the game code mappings, draw domain, funding and exposure limits, transaction builders, indexed receipt lookup and operator registration. The program commits the funded ticket and round before settlement. In the example below, pass the game descriptor associated with the wager. The treasury descriptor describes liquidity operations.
 
 ```ts
 import { arkade } from '@arkade-os/sdk'
-import { executeBeaconStep, recoverBeaconReceipt, verifyFlipReceipt } from 'arkade-coinflip/beacon-vault'
+import { recoverBeaconReceipt, verifyFlipReceipt } from 'arkade-coinflip/beacon-vault'
 import { createPoolGameVault, verifyPoolBootstrap } from 'arkade-coinflip/dist/pool-game-vault.js'
 
 const client = await arkade.Arkade.connect({
@@ -284,38 +230,36 @@ try {
   await verifyPoolBootstrap(vault, descriptor, wallet.indexerProvider)
   const receipt = await recoverBeaconReceipt(client, descriptor, orderTxid)
   if (receipt && receipt !== 'refunded' && !verifyFlipReceipt(receipt)) throw Error('Invalid draw')
-  // An optional keeper may also advance the public queue.
-  await executeBeaconStep(client, descriptor)
 } finally {
   client.dispose()
 }
 ```
 
-The public API serves the descriptor and recent results at `GET /api/beacon` and individual outcomes at `GET /api/beacon/receipts/:orderTxid`. A standalone receipt verifies the beacon and arithmetic. Use the indexed recovery function to connect those fields to the funded ticket, the actual slot and payout outputs. A missing result is pending. Recheck the same ID before submitting anything else.
+The public API serves the treasury descriptor, its four games and recent results at `GET /api/beacon` and individual outcomes at `GET /api/beacon/receipts/:orderTxid`. A standalone receipt verifies the beacon and arithmetic. Use the indexed recovery function to connect those fields to the funded ticket, the actual slot and payout outputs. A missing result is pending. Recheck the same ID before submitting anything else.
 
 ### Checking a pending wager
 
-Open `/#receipt/<order-txid>` or choose **Check draw proof** on a saved wager. The link opens a read-only lookup. Guests see admission and index times reported by the pool. Connected wallets replay the indexed transactions. The browser independently checks the exact round against the pinned Quicknet key in a worker. A valid signature confirms the draw only. The scheduled time does not establish when the proof appeared. The panel rechecks a pending receipt when the pool head changes.
+Open `/#receipt/<order-txid>` or choose **Check draw proof** on a saved wager. The link opens a read-only lookup. Guests see admission and index times reported by the pool. Connected wallets replay the indexed transactions. The browser independently checks the exact round against the pinned evmnet key in a worker. A valid signature confirms the draw only. The scheduled time does not establish when the proof appeared. The panel rechecks a pending receipt when the pool head changes.
 
-Use `recoverBeaconReceipt(client, descriptor, orderTxid, undefined, observe)` to read indexed evidence in the same pass as recovery. The observer retains the original admission across renewals. The public pending response exposes only the head transaction ID and available order and admission times alongside the admission. Spellbook's `quicknetOrderTiming` keeps missing timestamps unknown. Settlement requires a matching checked receipt.
+Use `recoverBeaconReceipt(client, descriptor, orderTxid, undefined, observe)` to read indexed evidence in the same pass as recovery. The observer retains the original admission across renewals. The public pending response exposes only the head transaction ID and available order and admission times alongside the admission. Missing timestamps stay unknown. Settlement requires a matching checked receipt.
 
 ### Using the same proof across retries
 
 The keeper asks Spellbook's `readRound` for the committed round. On the first attempt it contacts the relays and verifies the signature. If the submission fails, the same process can retry with that proof even during a relay outage. Each retry reads the current funded output, checks the round and constructs the settlement again. After a restart the keeper rechecks the persisted proof before contacting relays. A valid signature cannot make an operator accept an unsupported scheme.
 
-Once the keeper has verified a funded draw, the public table can include `drawProof` for the current vault output. A matching pending receipt can carry the same record in `timeline.drawProof`. The version 1 record contains only the chain hash, round and signature. It comes from the active verifier, so it can be absent while the keeper restarts. The browser passes the committed round separately to Spellbook. Its worker verifies the BLS signature locally and derives randomness without a relay request on a match. Missing or invalid records use the original Quicknet relays. A valid draw never changes the receipt to settled.
+Once the keeper has verified a funded draw, the public table can include `drawProof` for the current vault output. A matching pending receipt can carry the same record in `timeline.drawProof`. The version 1 record contains only the chain hash, round and signature. It comes from the active verifier, so it can be absent while the keeper restarts. The browser passes the committed round separately to Spellbook. Its worker verifies the BLS signature locally and derives randomness without a relay request on a match. Missing or invalid records use the original evmnet relays. A valid draw never changes the receipt to settled.
 
-The receipt and pool views in one tab can share a verification worker for the same round. Closing one view leaves the worker running for any other listeners. The tab keeps the randomness of up to 32 successful rounds in memory. Failed checks can retry, and a different round needs its own proof. Wallet, ticket and settlement checks remain independent. Practice still fixes a future Quicknet round before showing a result.
+The receipt and pool views in one tab can share a verification worker for the same round. Closing one view leaves the worker running for any other listeners. The tab keeps the randomness of up to 32 successful rounds in memory. Failed checks can retry, and a different round needs its own proof. Wallet, ticket and settlement checks remain independent. Practice still fixes a future evmnet round before showing a result.
 
 ### Measuring a live wager
 
-The public pool page shows the current funded round and its scheduled UTC time. It shows the indexed admission time only on the original funded output. A renewal carries the same tickets forward, so its timestamp cannot date their admission. The keeper reports proof availability and operator rejection separately. A verified Quicknet signature alone cannot establish that the vault paid anyone.
+The public pool page shows the current funded round and its scheduled UTC time. It shows the indexed admission time only on the original funded output. A renewal carries the same tickets forward, so its timestamp cannot date their admission. The keeper reports proof availability and operator rejection separately. A verified evmnet signature alone cannot establish that the vault paid anyone.
 
 ### Checking the ticket and vault with Arkade
 
 The browser batches the pending order and current vault output with fresh index reads. It shares those rows only within one verification using Spellbook's `withTxidPrefetch`. The indexed order spend identifies the actual admission. If the vault renewed, the verifier follows that separate transaction and checks the replacement chain.
 
-Open the receipt link and choose **Check wager with Arkade**. A browser worker checks the vault bootstrap and history, finds the original order in the admission inputs, follows renewals, then compares the batch slot, stake, game selection and timestamps with the report. It also checks the unspent vault output, expiry and recovery policy. An indexer outage or a moving vault can leave the result unconfirmed. The independent Quicknet check verifies the round signature. Neither check reports winnings before a verified settlement.
+Open the receipt link and choose **Check wager with Arkade**. A browser worker checks the vault bootstrap and history, matches the admission transaction and its committed ticket, follows renewals, then compares the batch slot, stake, game selection and timestamps with the report. It also checks the unspent vault output, expiry and recovery policy. An indexer outage or a moving vault can leave the result unconfirmed. The independent evmnet check verifies the round signature. Neither check reports winnings before a verified settlement.
 
 **Vault output and renewal** shows the current outpoint and UTC dates. The contract permits renewal starting `max(7200, recoveryMarginSeconds + 4800)` seconds before expiry. When Executor is configured, it gets the first ten minutes. The keeper can then try if the attempts endpoint reports no pending renewal for the output. If registration stalls, the attempt status stays pending or the endpoint is unavailable, the keeper takes priority ten minutes after that. The public schedule and the audit field `keeperPriorityAt` use the same cutoff, derived from the output expiry. Restarting the keeper cannot reset that deadline.
 
@@ -335,7 +279,7 @@ The wallet always fetches fresh state and checks the vault through the indexer b
 
 If an order lookup hangs, a guest can enter another transaction ID immediately. The old response cannot update the new order. A refresh of the same order keeps the last checked receipt visible during an outage and flags conflicting reports. A verified draw alone only establishes the game result. **Verify settlement** independently checks the indexed transaction. The server checks its receipt store again when an index read finishes, so an earlier pending response cannot hide a payout saved during the read.
 
-The keeper, guest API, wager refund worker and liquidity refund worker each reserve two connection attempts per vault. Calls within one role share the current connection attempt. An unanswered operator handshake still occupies one slot after the eight-second deadline, leaving a separate retry for that role. Two indefinitely stalled attempts can still exhaust that role. The other roles retain their own capacity. Neither deadlines nor guest retries authorize a spend. See the [failure models and assumptions](../spec/tla/README.md).
+The keeper, guest API and liquidity refund worker each reserve two connection attempts per vault. Calls within one role share the current connection attempt. An unanswered operator handshake still occupies one slot after the eight-second deadline, leaving a separate retry for that role. Two indefinitely stalled attempts can still exhaust that role. The other roles retain their own capacity. Neither deadlines nor guest retries authorize a spend. See the [failure models and assumptions](../spec/tla/README.md).
 
 ### Browser measurements
 
@@ -352,63 +296,25 @@ For a pending ticket with a verified draw, `receipt.proofReadyMs` and `pool.proo
 
 For a pending ticket, `receipt.ticketCheckMs` measures the time from choosing **Check wager with Arkade** until the browser displays the result. The corresponding pool replay appears as `pool.indexCheckMs`. Each includes worker startup and index reads. Check `ticketCheck` and `indexCheck` for the result. A changed or unavailable result does not verify the report. These durations are separate from API reads, proof availability and settlement.
 
-Use `npm run benchmark:mutinynet -- --direct` for two additional pages per viewport in the same read-only browser session. `direct.receipt` and `direct.pool` report the first visible receipt message, equity and history relative to navigation. Each page records first contentful paint separately. The `state` and `target` arrays record the start and end of each request, including retries. The direct pages follow the same live order and vault as the manual lookup.
-
 ### Replaying completed receipts
 
 Guests can open **View receipt** and select **Verify settlement**. A worker checks the vault bootstrap and replays the original ticket and payout from the Arkade indexer. The check needs the original vault descriptor and the receipt. It still works when the current snapshot is unavailable or the vault has moved on to another batch. A verified receipt shows the indexed order, admission and settlement times alongside the scheduled draw in UTC. Missing timestamps display as unavailable.
 
-For a connected wallet, the table replays receipts automatically during lookup. The browser keeps the verified public descriptors it has used for that wallet and network. In **Recent plays**, open **Find a receipt by transaction ID** and enter the wager transaction ID. The table looks up the original order script and uses the matching saved vault to verify the draw and indexed settlement. This works after the casino switches to another vault and during a casino API outage while the Arkade indexer is reachable.
+For a connected wallet, the table replays receipts automatically during lookup. The browser keeps the verified public descriptors it has used for that wallet and network. In **Recent plays**, open **Find a receipt by transaction ID** and enter the wager transaction ID. The table looks up the admission and uses the matching saved vault to verify the draw and indexed settlement. This works during a casino API outage while the Arkade indexer is reachable.
 
 A pending wager keeps its original descriptor and can be resumed from the same browser profile. Keep the original application data and a copy of the descriptor for independent recovery. A fresh profile that has never seen the original vault needs its descriptor to recover a historical receipt.
 
-On the Games page, a confirmed saved order triggers a read-only check when its wallet reconnects. The browser retries while the page is visible. It reuses the indexed admission transaction and control output to check the ticket, follows renewal history and verifies the settlement or refund. A missing transaction, a changed journal or an inactive wallet leaves the saved entry intact. The browser takes the wager lock only for the final journal comparison and removal, so a slow lookup cannot block manual recovery. Unconfirmed stages still require an explicit resume.
+On the Games page, a confirmed saved order triggers a read-only check when its wallet reconnects. The browser retries while the page is visible. It reuses the indexed admission transaction and control output to check the ticket, follows renewal history and verifies the settlement. A missing transaction, a changed journal or an inactive wallet leaves the saved entry intact. The browser takes the wager lock only for the final journal comparison and removal, so a slow lookup cannot block manual recovery. Unconfirmed stages still require an explicit resume.
 
-Both construction and replay use `@arkade-os/spellbook/beacon-order`. After verifying the Quicknet proof, CoinFlip derives each slot’s gross payout. `planBeaconSettlement` builds the vault continuation and the winning tickets’ outputs in order. `assertBeaconSettlement` compares these amounts and scripts against the indexed transaction, excluding the two trailing Arkade outputs. CoinFlip separately checks the original orders, checkpoints and ticket bytes.
+Both construction and replay use `@arkade-os/spellbook/beacon-order`. After verifying the evmnet proof, CoinFlip derives each slot’s gross payout. `planBeaconSettlement` builds the vault continuation and the winning tickets’ outputs in order. `assertBeaconSettlement` compares these amounts and scripts against the indexed transaction, excluding the two trailing Arkade outputs. CoinFlip separately checks the admission inputs, checkpoints and ticket bytes.
 
 The keeper shortens its next scan to wake at the scheduled draw. During the first three seconds after publication, it enables Spellbook's `retryNotFound` option. A relay returning HTTP 404 gets up to three more attempts for the same round within the original timeout. The first verified proof cancels the other reads. Signing failures still use the keeper's three-second backoff.
 
-The public and admin state can include `settlementIssue` and `settlementIssueAt` for the current funded outpoint and round. The timestamp gives the latest classified failed attempt in Unix seconds. A new head, a successful attempt or an unclassified error clears it. The keeper reports `proof-unavailable` when Spellbook raises `QuicknetProofUnavailableError`. It reports `unsupported-proof` when a locally verified settlement receives an unsupported signature scheme rejection from the operator. This pauses new table activity immediately. Neither code establishes a wager outcome or identifies the operator's software version. Raw provider errors stay in server logs.
+The public and admin state can include `settlementIssue` and `settlementIssueAt` for the current funded outpoint and round. The timestamp gives the latest classified failed attempt in Unix seconds. A new head, a successful attempt or an unclassified error clears it. The keeper reports `proof-unavailable` when Spellbook raises `EvmnetProofUnavailableError`. It reports `unsupported-proof` when a locally verified settlement receives an unsupported signature scheme rejection from the operator. Check the affected vault’s admission status before signing. Neither code establishes a wager outcome or identifies the operator's software version. Raw provider errors stay in server logs.
 
-The running keeper can refund expired, unadmitted requests while admitting a batch, waiting for a draw or retrying settlement. A one-shot keeper turn on a ready vault tries eligible admissions first.
-
-After admission, the browser checks the index independently of settlement assistance. It passes `expectedRound` to `executeBeaconStep` so this helper can only settle that draw. The helper exits if the keeper has already advanced the vault. On the ordinary path without renewals, receipt verification reads the order, then reads admission data and its indexed output together, then reads the settlement output alongside the settlement transaction and admission checkpoints. A missing proof leaves the ticket pending.
-
-During active play or a manual resume, the browser can advance the queue directly through Arkade. Tabs on the same origin use a Web Lock for each vault and share a 3.5-second scan interval when browser storage is available. Each pending wager continues checking its own indexed outcome and can request its own refund. The original vault in the saved wager determines which queue to advance, including during a casino API outage. Separate browser profiles and the server keeper can still scan independently.
+After admission, the browser checks the index independently of settlement assistance. It passes `expectedRound` to `executeBeaconStep` so this helper can only settle that draw. The helper exits if the keeper has already advanced the vault. On the ordinary path without renewals, receipt verification reads admission data and its indexed output together, then reads the settlement output alongside the settlement transaction and admission checkpoints. A missing proof leaves the ticket pending.
 
 A guest checking a pending receipt keeps the verified draw in view during a brief gateway outage. For a visible receipt, the browser retries after 0.5, 1.5, 4 and 10 seconds, for up to four retries over 16 seconds when errors return promptly. Hiding the tab pauses recovery. Returning to the same open receipt starts one new read if a request was interrupted or the vault moved while the tab was hidden. Closing the receipt, changing the ticket, switching wallets or leaving the page cancels that recovery. Late replies cannot update a different ticket or pool. The draw alone cannot establish settlement or authorize another wager.
-
-An unfilled ticket can also be returned directly with `refundExpiredBeaconOrder(client, descriptor, orderTxid)` after its deadline. This returns the full stake to the ticket's original payout script without spending the vault.
-
-### When a pool cannot verify Quicknet
-
-A batch spends one shared vault output. Until that batch settles, its vault cannot accept another batch or change LP ownership. A renewal preserves the same obligation. Deleting the database or skipping the draw cannot release this output. Other vaults have independent control assets and can continue if their own operator accepts the proof.
-
-The keeper records `admissionPause` by control asset in SQLite across restarts. On an original vault without an admission check, an unsupported proof puts it in `recovery-only` even after settlement. Keep its descriptor, keys, receipts, data volume, executor and keeper available. The app stops new wagers and deposits. The keeper retries the original settlement and returns expired, unadmitted orders. LPs can withdraw once the vault is idle and eligible. The pause cannot rewrite a deployed contract.
-
-The vault is input zero. A rejection that identifies one of the selected ticket inputs defers just that order, even when the error also mentions an unsupported signature scheme. The player retains the refund path. The keeper ignores ambiguous input numbers and checks the transaction ID against the admission it built whenever the operator returns a PSBT. A proof failure during checked admission must identify the Quicknet instruction in the vault program before it can pause the pool.
-
-The keeper classifies a settlement as `unsupported-proof` only when the returned transaction ID and emulation context match and a single failing check points to the compiled Quicknet instruction. A missing or malformed PSBT, a conflicting transaction or witness context, or an ambiguous or wrong instruction leaves a `submission-failed` attempt. The funded vault keeps retrying the original proof. That attempt alone cannot mark the operator incompatible or clear an earlier refusal.
-
-A confirmed proof rejection records `rejectedBatch` with the funded transaction ID and draw round in the same SQLite row as the admission hold. This persists through a restart, renewal or later network error. The latest attempt can change while the rejected batch remains unresolved. The restart audit counts the unresolved batch even if the latest error was a timeout.
-
-If another keeper or a player settles the batch, the vault may already be funding a later draw by the next poll. The keeper and browser can check an exact rejected transaction and round against an idle output or a different output with a strictly later round. They follow the indexed history from activation, locate the original batch and its renewals, and verify its tickets, Quicknet proof, payouts and idle continuation. A newer draw alone proves nothing. Renewal of the same round keeps the hold.
-
-For a refusal before admission, the keeper needs an idle output and a verified settlement from a checked admission after the rejection. Both recovery checks start independently of the order scan. A stalled or failed refund lookup cannot delay saving a verified receipt. A new rejection during verification keeps its own hold.
-
-The keeper saves the receipts and clears only the matching control asset, rejected transaction and round in SQLite. A failed write leaves the operator hold in place for another attempt. If a newer rejection arrived during verification, the keeper switches to that batch and keeps the operator hold. For an original vault, removing the rejected batch always preserves the recovery-only restriction. Only a vault with checked admission can resume games. A standalone compatibility check cannot clear a rejected batch. Missing history, a changed head or an invalid signature leaves recovery pending.
-
-A browser that saw the rejection independently repeats the history check before recommending a pool on the same operator and network. Each affected vault must recover separately. Disappearing from the pool list or returning a different error cannot lift the warning.
-
-On a checked vault, an unsupported proof during admission leaves the tickets outside the vault. New funding pauses. The keeper can retry existing eligible tickets and process expired refunds even when a full batch fails. The keeper persists the time of the rejection, so it can also recognize a later batch completed by another keeper while it was offline.
-
-To reopen automatically, the keeper must see the vault idle and verify the latest settled batch from indexed history. The original checked admission must be strictly later than the rejection. A renewal of an older batch, a timestamp equal to the rejection or an admission without a settlement cannot reopen the pool. The keeper verifies the admission program, ticket checkpoints, Quicknet proof, payouts and vault continuation. It saves the receipts before clearing only the matching hold. An open browser tab checks the same history before recommending the vault again. A hold without a recorded rejection time needs a manual check.
-
-When no eligible tickets remain, the admin console can verify a fresh check and resume that pool. When the rejection time was saved, fund the check strictly after the most recent rejection and the start of this keeper instance. A delayed first database read does not invalidate a check made during that interval. When the rejection time is unknown, fund the check after the keeper first observes the hold. The server rechecks the idle vault, remaining lifetime, pending renewals and hold before resuming. This cannot reopen an original recovery-only vault.
-
-For a manual resumption, the server replaces the admission hold with an `admissionRecovery` record in the same SQLite row. It includes the public compatibility check outpoint, the rejection cutoff, the indexed funding time and the resumption time in milliseconds. A new rejection replaces this record. The update cannot clear a row that identifies a rejected batch.
-
-An open browser that saw `admissionRejectedAt` can verify this recovery without reloading. Its worker checks the same guarded vault's idle head and reads the exact check, checkpoint, return script, verification program, witness and signature from the pinned indexer. A refund or an older check cannot lift the warning. The 15-minute window applies at resumption, so a returning tab can verify a completed resumption later. Rejected batches still need their own verified settlements.
 
 ### MutinyNet compatibility check
 
@@ -416,13 +322,11 @@ Use **drand evmnet (BN254) compatibility** in the authenticated operator console
 
 If the browser closes or a response is lost, reopen the same console and select **Refresh check**. It reads the saved transaction and index without moving funds. A pending spend stays pending until the exact return output is indexed. If the check is funded and its output is available after a proof failure, select **Retry check** to use the original funding or **Refund check** to return the same amount to the operator wallet. A refund leaves the compatibility requirement in place.
 
-When checking an older Quicknet vault, if MutinyNet rejects the Quicknet signature scheme, expand **Check transactions** to see the attempted return transaction ID, script position and time. The console reports this only when the operator echoed the same submitted transaction and identified the Quicknet verification instruction. The funding output remains separate. A failed check cannot open a vault.
-
-Once verified, the console uses the check automatically when you select **Review terms** or **Verify and resume wagers**. A check must be funded within the last 15 minutes. If you already have a compatible indexed check, use **Use an existing check** to enter its funding outpoint. The server verifies the indexed funding, checkpoint, return transaction and signature packet using the current operator key. The same check can cover separately funded vaults on this operator within that window if they use the same chain. A refund or proof from another chain never qualifies.
+Once verified, the console uses the check automatically when you select **Review terms** or **Verify and resume wagers**. A check must be funded within the last 15 minutes. If you already have a compatible indexed check, use **Use an existing check** to enter its funding outpoint. The server verifies the indexed funding, checkpoint, return transaction and signature packet using the current operator key. A refund or proof from another chain never qualifies.
 
 The check stays outside the immutable game plan. The journal saves the original signed transaction and its send intent before calling the operator. If vault setup was interrupted, use the console to reconcile the saved transaction. An indexed issuance, saved finalization checkpoints or activation can continue without another check. If the original genesis must be resubmitted, the keeper requires a current check and validates it again after saving the intent and before sending. Preserve the journal and wallet reservations.
 
-The server checks the active pool’s proof journals before accepting a new genesis or manually reopening an idle pool. A rejected settlement must first clear through verified settlement of that batch. A failed admission proof invalidates checks funded at or before that rejection. SQLite keeps the latest rejection time across restarts, including after the hold clears. One operator backs every lane in this deployment. This rule does not stop another pool's regular checked admissions, settlement, renewal, refunds or withdrawals. Missing history prevents new setup and manual resumption until the operator can load it.
+The server checks the active pool’s proof journals before accepting a new genesis or manually reopening an idle pool. A rejected settlement must first clear through verified settlement of that batch. A failed admission proof invalidates checks funded at or before that rejection. SQLite keeps the latest rejection time across restarts, including after the hold clears. Missing proof history blocks new activation and manual reopening.
 
 A proof accepted now cannot establish future availability or settle an existing wager. On a paused checked vault, **Verify and resume wagers** checks the completed proof before lifting the hold.
 
@@ -437,101 +341,15 @@ npm run audit:mutinynet --silent -- --check TXID:VOUT
 
 The optional outpoint is the funding output of an existing compatibility check. Both commands use GET requests only. Neither can fund a vault, submit a proof, clear a hold or move a ticket.
 
-The JSON report lists the indexed equity, pending exposure, settled game profit or loss, deposits, withdrawals, fees, expiry and default stake limits for each verified pool. The audit reconstructs the vault script and checks the public snapshot and activity against the indexed output and transaction history. The keeper reports renewal registration. The audit checks its age, outpoint and phase. Registration alone cannot prove a future renewal will succeed.
+The JSON report lists the indexed equity, pending exposure, settled game profit or loss, deposits, withdrawals, fees, expiry and default stake limits for Elastic. The audit reconstructs the vault script and checks the public snapshot and activity against the indexed output and transaction history. The keeper reports renewal registration. The audit checks its age, outpoint and phase. Registration alone cannot prove a future renewal will succeed.
 
 Check the top-level treasury and all four entries in `games` against the indexed outputs, including parked controls. Confirm each renewal watch names its current outpoint and all five descriptors share the pinned activation and LP asset. Use **Check with Arkade** on the Pool page to verify the combined report. Stake limits apply to each game’s own equity. The restart audit is a supplemental read-only check.
 
-The site, wallet, receipt worker and audit share `src/services/mutinynet.json`. Compare the independently indexed activation with its saved operator setup receipt before pinning Elastic. Keep earlier IDs for receipt verification and withdrawal recovery. The client blocks funding until the activation matches.
+The site, wallet, receipt worker and audit share `src/services/mutinynet.json`. Compare the independently indexed activation with its saved operator setup receipt before pinning Elastic. Verify the LP share asset against the same indexed issuance. The client blocks funding until the activation matches.
 
-The MutinyNet audit reads `/api/lanes?proofHistory=true&drand=evmnet` before and after checking Elastic. The public lane list must be `["elastic"]`. Inspect `proofHistoryObservations.initial` and `.final` in the report. The lane list, `X-CoinFlip-Build` and `X-CoinFlip-Instance` must match across both reads. Each CoinFlip startup generates a fresh instance ID. This identifies the CoinFlip service answering each registry request. The operator’s signer requires separate evidence. A changed instance, malformed or incomplete history, decreasing rejection timestamp or changing rejection count yields `operator-history-unconfirmed`. Wait for a stable deployment and run the audit again. A rejection present at either read blocks readiness. The compatibility check must be newer than both recorded rejection times. A reported rejection can block readiness even if the index is unavailable, but only indexed evidence can establish a pool's readiness.
-
-For the original Quicknet ticket only, `node scripts/audit-pools.mjs --archive descriptor.json` takes the saved descriptor with both bootstrap checkpoints and its historical activation ID. The audit can compare the original activation, wager and draw with the index. This optional history check cannot establish current Elastic readiness.
-
-An observed proof rejection or a missing, invalid or stale compatibility check blocks readiness. A verified relay signature can coexist with a pending ticket. On an archived vault, `snapshot: null` describes the service state. Only the indexed final redemption establishes that all shares were redeemed and the vault closed.
+The audit checks proof history before and after the index reads. A changed server instance, incomplete history, observed proof rejection or a missing, invalid or stale compatibility check blocks readiness. A verified relay signature can coexist with a pending ticket. Only indexed final redemption establishes that all shares were redeemed and the pool closed.
 
 Exit code 0 means the observed conditions passed at the time of the audit. Exit code 2 includes the outstanding blockers. A failed command without a report gives no readiness verdict. For the isolated regtest preview, set `REGTEST_ENV` and `COINFLIP_BEACON_PORT` and run `node scripts/audit-pools.mjs --regtest`. That mode skips the requirement for a separate compatibility check.
-
-## Correlating a rejected settlement
-
-The following diagnostics apply to saved Quicknet audits. The current Elastic readiness audit does not reconstruct rejected Quicknet submissions or produce signer traces.
-
-When the returned transaction and input context match, `rejectedSettlement.failedCheck` can identify the vault input, script, byte offset and opcode. The keeper compares the offset to the compiled Quicknet key and instructions. Earlier Quicknet audits repeated the comparison against the independently rebuilt settlement. For the original pending round this is input zero, script one, byte 425. The admin console shows the matching transaction and UTC time window under **Trace the operator rejection**. These details identify an attempted verification. The signer build still needs separate confirmation.
-
-For a matching rejected settlement, the keeper also records the SHA-256 digests of the decoded Ark and checkpoint PSBTs at the SDK’s `submitTx` boundary. The operator console displays the live trace or explicitly labels the last captured rejection for this funded output. The observer retains no PSBT bytes, never resends, and forwards the original result or error. If the checkpoint does not match the Ark input or an error object is reused, the comparison is unavailable.
-
-Saved Quicknet reports may include reconstructed PSBT comparisons. In `originalTicket.rejection.submission`, `ark.identical` and `checkpoint.identical` compare the reconstructed bytes with those outbound digests. `operatorEcho` compares the Ark PSBT returned in the operator error with the submitted one. The operator does not return the checkpoint in this error. Different PSBT encodings can have the same transaction ID. A difference calls for field comparison. An exact match does not attest the signer build or prove which bytes the enclave received. Missing evidence is never a successful check.
-
-The optional `rejectionHistory` field on `GET /api/beacon` retains one compact record per lane, keyed to the exact funded txid, output index and round. It survives a restart and an unrelated network failure. An idle vault or a renewal moving the same batch to another output hides the old trace. The hold on the original round remains until the indexed settlement, payouts and successor have been verified. This diagnostic can never authorize a spend or a restart.
-
-- `count` counts captured rejections with a matching transaction, emulator context, Quicknet instruction, both outgoing hashes and a valid time window. It excludes partial, duplicate and out-of-order observations. It starts when this version first records a match on this output.
-- `firstStartMs` marks the first captured send. `latest` contains the last captured trace. `payloadChanges` counts transitions where either outgoing digest or the candidate transaction ID changed. `echoDifferences` counts operator replies with different Ark PSBT bytes.
-- Archived reports compare `originalTicket.rejectionHistory.latest` against the indexed output and verified draw. These counters come from the keeper. The audit cannot reconstruct attempts the keeper never recorded. A later error changes the current issue independently of the saved trace.
-
-On a fresh rejection, `rejectedSettlement.attemptWindow` brackets the SDK send call on the keeper's clock, in Unix milliseconds. It includes local transaction assembly and network transit. A matched ID lets the audit print `originalTicket.rejection.logLookup` with that interval in UTC. Allow for clock skew. Search the servicing signer's logs for `emulator rejected the request` and the exact `ark_txid=…` from the audit. The same candidate can be retried many times, so match the interval too. Use the matched process's build metadata and enclave measurement to identify the running verifier.
-
-### Compare a signer request offline
-
-The public response identifies the attempted Ark transaction. The signer may receive a rebuilt checkpoint and an expiry supplied by arkd. Use the UTC window and the Cloudflare request ID in **Trace the operator rejection** to locate the backend and its signer connection. The request ID identifies ingress only. Check the warning text and candidate transaction ID in signer logs. With arkd error metadata, hash the decoded `tx` PSBT to compare the Ark bytes. A warning without a transaction ID needs request correlation from that backend.
-
-If the operator has captured the corresponding `SignOffchainTxRequest`, check it locally against the corresponding archived audit. Keep the capture on the operator's machine. The comparison reads one protobuf JSON request from standard input with `arkTx`, one `checkpointTxs` entry and one `vtxos` entry containing `txid`, `vout` and `expiresAt` in seconds. Protobuf may omit output index zero. Use the original fields from one request. Filling missing fields from the audit would invalidate the comparison.
-
-```sh
-node scripts/compare-signer-input.mjs archived-audit.json < signer-request.json
-```
-
-The second command makes no network requests and emits only digests and comparison results. It requires a pending, verified draw with a matched current rejection. Historical or incomplete evidence cannot substitute for that rejection.
-
-- Exit 0 means both PSBTs match the keeper's submitted bytes and the supplied outpoint and expiry match the indexed vault. This cannot identify the serving binary, prove signature acceptance or open admissions.
-- Exit 2 reports a difference. `sameTxid` compares the unsigned transaction. `sameSource` checks the previous output at index zero. `sameSpendPath` compares the witness amount and script, Taproot leaf with its version, and control block. These checks omit other PSBT metadata. Investigate byte differences even if these fields agree. A reordered map or different tap tree encoding can change the PSBT hash without changing the unsigned transaction.
-- Exit 1 means the input could not be compared. A partial PSBT, missing expiry record or incompatible audit needs a new capture or audit. No request is signed or resubmitted.
-
-When the signer exports OpenTelemetry logs, inspect the matching warning’s `error` attribute for the transaction ID and the resource attribute `service.version` for the signer’s reported build. This label cannot attest to the running image. Compare the serving enclave measurement with the expected release.
-
-The inspected arkd implementation attaches its own forwarded transaction to a rejection. The signer sends back only the inner error message. The configured v0.9.28 signer logged the outer error with the transaction ID in an isolated replay. Other builds can log less detail. A matching transaction in the response establishes which candidate arkd sent. It cannot identify a signer process or establish what binary it ran.
-
-### Compare a signer warning offline
-
-If you have the operator's private JSON export from `enclave log --json`,
-run the comparison locally. Use a single export covering the audit interval.
-The signer request comparison reports whether the non-tree Ark input fields match independently of map ordering. It checks the ordered TapTree leaf versions and scripts separately from their encoded depths. Missing evidence or an unrecognized tree encoding gives a null result. These diagnostics cannot establish equal tree shapes or identify the serving signer. A byte difference still fails the exact request check.
-
-Keep raw logs and signer requests on the operator's machine. Limit the input
-to 10,000 entries and 8 MiB.
-
-```sh
-node scripts/compare-signer-warning.mjs archived-audit.json < signer-log.json
-```
-
-The check requires a matched rejection in the audit. It compares
-the v0.9.28 signer’s exact application warning, candidate transaction ID,
-input, script, instruction, byte position and failure reason. It reads UTC
-RFC3339Nano timestamps and includes both endpoint milliseconds of
-`originalTicket.rejection.logLookup`. It applies no clock adjustment.
-
-| Exit | Interpretation |
-| --- | --- |
-| 0 | One candidate in this export. The result can include the timestamp and a reported version label. |
-| 2 | No matching warning or multiple matches. `outsideWindow` counts exact warnings for this transaction outside the interval. |
-| 1 | Invalid audit, malformed export or input outside the bounds. |
-
-Retries reuse the same transaction. An incomplete export, clock skew, a
-different log format or a signer without that warning can prevent a match.
-The command neither infers a serving peer nor authorizes restart. Even one
-candidate requires independent request correlation and measurement checks.
-The [bounded model](../spec/tla/README.md#distinguish-signer-warnings-from-serving-evidence)
-covers ambiguous, unrelated and delayed warnings.
-
-### Correlate the serving verifier
-
-In arkd v0.9.28 the [signer configuration](https://github.com/arkade-os/arkd/blob/v0.9.28/pkg/arkd-signer/config/config.go#L77) creates an in-process emulator. [Offchain signing](https://github.com/arkade-os/arkd/blob/v0.9.28/pkg/arkd-signer/core/application/service.go#L138-L148) runs that emulator before signing the transaction or checkpoints. On that path a scheme rejection precedes signing. Check the linked verifier for the exact Quicknet min-signature scheme, with a 0x13 tag, 96-byte G2 public key and 48-byte G1 signature. Generic BLS support is insufficient. The [public version field](https://github.com/arkade-os/arkd/blob/v0.9.28/internal/interface/grpc/handlers/arkservice.go#L75) comes from arkd and cannot identify the serving signer.
-
-For arkd v0.9.28 the [outgoing signer client](https://github.com/arkade-os/arkd/blob/v0.9.28/internal/infrastructure/signer/client.go#L195-L200) installs its tracing handler only with a configured telemetry collector. The [signer warning](https://github.com/arkade-os/arkd/blob/v0.9.28/pkg/arkd-signer/interface/grpc/handlers/signerservice.go#L229) does not attach the request context. The [logging hook](https://github.com/arkade-os/arkd/blob/v0.9.28/pkg/arkd-signer/telemetry/logrus_hook.go#L47-L60) needs a valid span in that context to add trace IDs. Use the existing outbound connection evidence when the warning lacks a trace ID. These details describe the tagged source. The build serving MutinyNet still needs independent verification.
-
-1. Use the audit's UTC interval and Cloudflare Ray ID, when present, to locate the arkd instance that handled `/ark.v1.ArkService/SubmitTx`. Follow its outgoing `/signer.v1.SignerService/SignOffchainTx` call to the actual peer. Match the signer warning by candidate transaction ID and time, or correlate the signer call through a shared trace. The same candidate can be retried, so retain the request window and destination.
-2. With existing operator access, check the matched instance's logs or traces. Where supported, the enclave supervisor's `enclave log` and `enclave trace` commands can read recent telemetry over AWS Systems Manager. The `--history` option requires CloudWatch export. Verify command availability and log fields on the installed versions. A warning can omit the transaction ID, and a `service.version` field reports the service label.
-3. If the correlated signer uses enclave TLS, verify a fresh Nitro quote from that peer against the AWS certificate chain, challenge nonce and expected release PCR0. Match the attested leaf certificate to the outbound connection. The inspected enclave framework hashes the full DER leaf certificate. Arkd v0.9.28's optional `SIGNER_TLS_KEY_PIN` hashes the leaf's SubjectPublicKeyInfo. Compare each digest to its own evidence from the same certificate.
-
-A Ray ID identifies ingress. A quote verified against the connection's certificate identifies the measured TLS peer. Without the matching outbound request, a quote from a configured hostname leaves the serving verifier unconfirmed. Readiness, public signer keys and service version labels also leave the build unconfirmed. This procedure never submits a transaction or clears a recovery hold.
 
 ## Reconciling an interrupted submission
 
@@ -541,35 +359,27 @@ If the first index lookup itself hangs, a second read can start at six seconds. 
 
 The SDK joins identical VTXO lookups while it waits for the response body. The [pool indexer](../packages/lib/src/pool-indexer.ts) uses one SDK reader per one-second window for those lookups. Simultaneous callers can share a request. A later recovery probe can reach the same endpoint even when the previous response has stopped midway through the JSON. This applies to the server wallet, player wallet and public verification worker. The SDK still handles rate limits, retries, pagination and coin decoding. A new read never repeats a submission.
 
-Public snapshots, activity, receipt lookups and keeper reads have separate limits in each pool. A late read loses its place in the shared response cache but still counts against its work limit until it finishes. One ticket can occupy at most two of the 24 receipt slots. A saturated reader returns an error. It cannot consume the keeper’s own read slots.
+Public snapshots, activity, receipt lookups and keeper reads have separate limits. A late read loses its place in the shared response cache but still counts against its work limit until it finishes. One ticket can occupy at most two of the 24 receipt slots. A saturated reader returns an error. It cannot consume the keeper’s own read slots.
 
-No timeout releases a reserved input. A confirmed competing spend or renewal makes the old attempt obsolete. The keeper reads fresh state before acting again. Missing inputs, inconsistent source data, or an unreachable index leave the attempt unresolved. The browser continues to look for an indexed result during a slow helper submission. Its refund lock covers just the specific order across tabs, independently of the vault queue.
+No timeout releases a reserved input. A confirmed competing spend or renewal makes the old attempt obsolete. The keeper reads fresh state before acting again. Missing inputs, inconsistent source data, or an unreachable index leave the attempt unresolved. The browser continues to look for an indexed result during a slow helper submission.
 
 ## Pending orders
 
-The keeper treats a failed order separately from a failed draw. If the operator identifies a specific order input that failed script execution before signing, the keeper skips that order for six seconds and scans the remaining queue after 250 ms. Input zero belongs to the vault. A vault error, a rejected proof or an ambiguous network response never identifies an individual player for this purpose. The next scan reads the indexed state again.
+An indexed admission already commits the player’s stake to the scheduled draw. There is no separate wager deposit to refund. A pending LP transfer is different. If the keeper cannot fill it before its deadline, the order can be refunded independently of the treasury and game vaults.
 
 A failed refund defers only that order’s refund for 15 seconds. The retry queue holds up to 1,024 entries per keeper and resets on restart. The signed expiry, payout script and amount stay fixed. A malformed indexed transaction is skipped individually so valid orders on the same page can still progress.
 
-If the operator has yet to answer a refund submission, the keeper stops waiting after one second. The pending send keeps its slot and input reservation. Each keeper allows four unresolved refunds. On mixed vaults two slots belong to wagers and two to LP transfers. Even if both slots in one queue remain occupied, the other queue can submit. A shared operator outage can still delay both. A slow admission reserves every order in that proposed batch. After a successful submission the keeper ignores those inputs for another 15 seconds to avoid acting on a stale scan.
-
-The running keeper checks each refund queue on its own timer, with a separate client and index read budget. The first check starts after two seconds. A successful refund schedules the next check after 100 ms. Otherwise the next check starts two seconds after the last one finished. Finishing a game or filling an LP order cannot cancel that timer. Only one scan per queue runs at a time. Stopping and restarting the same service preserves input reservations and outstanding scans. Shutdown stops new submissions.
-
-Mixed vaults allow 750 ms for discovery per queue. A late read remains available for five seconds after it completes. A one-shot cleanup checks both queues in parallel and chooses the older eligible candidate by indexed funding time, then transaction ID and output index. A fresh keeper makes the same choice from the same observations. If only one queue responds, its candidate can proceed.
-
-During discovery, if the index rejects a page of up to 32 transaction IDs, the keeper reads both halves and follows a single failing half. When both halves fail, it checks up to four unresolved sources individually, two at a time. Each queue rotates its own window across successive scans. An unreadable source stays queued. A stable position on a full page gets an individual check within eight complete scans if the provider continues rejecting both halves. Short pages wrap earlier. An incomplete scan cannot establish that a payment or refund happened. Receipt, renewal and settlement checks still require exact indexed evidence.
-
 A separate two-second timer keeps Executor registrations and due renewal checks active even when settlement or a refund stalls. Only one local maintenance call may run at a time. The watcher can attempt a state-preserving renewal through the normal handoff checks. It never submits a second settlement, changes the draw or releases an order reservation. The original observer continues checking for a spend or a replacement output in the index.
 
-After eight seconds without a completed game scan, the server reports `admissionPause: "keeper-delayed"` unless a proof or recovery hold already applies. The game and pool pages pause new wagers and deposits for that pool. Receipt lookup and otherwise eligible withdrawals remain available. A successful scan clears the temporary pause. Only the original recovery rules can clear a proof hold.
+After eight seconds without a completed game scan, the server reports `admissionPause: "keeper-delayed"` unless a proof or recovery hold already applies. Check each game’s availability independently before routing a new wager. Receipt lookup and otherwise eligible withdrawals remain available. A successful scan clears the temporary pause. Only the original recovery rules can clear a proof hold.
 
 The public state endpoint returns HTTP 503 after four seconds without a result. Activity and receipt requests have six seconds. The underlying shared read can still finish, so a client can retry without resubmitting its wager.
 
-During a vault renewal the keeper continues checking for expired, unadmitted orders to refund. A slow maintenance call keeps the vault reserved until that call finishes and any pending renewal is reconciled. The refund path spends only the separate order output. An admitted player’s stake remains part of the funded batch until settlement.
+During a vault renewal the keeper continues checking for expired LP orders to refund. A slow maintenance call keeps the vault reserved until that call finishes and any pending renewal is reconciled. The refund path spends only the separate order output. An admitted player’s stake remains part of the funded batch until settlement.
 
-The receipt endpoint retains `status: "pending"` until it finds a settlement or refund. A pending response may also contain `admission` with `orderTxid`, `round`, zero-based `slot`, `stakeSats` and selection `code`. An unknown ID or lagging index can return pending without an admission. No pending record enters the settled receipt database.
+The receipt endpoint retains `status: "pending"` until it finds a settlement. A pending response may also contain `admission` with `orderTxid`, `round`, zero-based `slot`, `stakeSats` and selection `code`. An unknown ID or lagging index can return pending without an admission. No pending record enters the settled receipt database.
 
-The reader follows order and vault renewals. For a funded batch, it fetches all referenced checkpoints in one request. Spellbook's `identifyBeaconAdmission` checks each input's script, stake and outpoint before matching the original ticket bytes at the corresponding slot. This distinguishes identical ticket bytes funded by separate orders. A guest sees the pool's report. A connected browser reads the index directly and checks the vault. The settlement path still checks the signed draw and payout outputs.
+The receipt reader checks the player inputs against the admission transaction, matches the committed ticket and round, and follows any game vault renewals. The settlement path still checks the signed draw and payout outputs.
 
 If the wallet observes a rejected signature scheme while helping settlement, it rechecks the index. A matching rejection for the same funded output and round releases the player from the foreground wait. The signed journal stays in place and the background watcher keeps checking. A competing settlement, a renewed output or a missing relay proof follows the ordinary recovery path.
 
@@ -587,13 +397,13 @@ The activity report covers the treasury and games through their current outputs.
 
 When the current output disappears, the pool page checks the approved vault directly against the Arkade index in a browser worker. It marks the pool closed only after the history, final share burn, payout and reserve reconcile. The page shows the withdrawal transaction and lifetime totals. The final payout is already included in withdrawals. Remaining equity and outstanding shares are both zero. The final payout excludes the share carrier and reserve.
 
-A missing output or incomplete proof leaves the pool syncing. The browser cancels obsolete checks when a live head returns. Saved transfers stay recoverable, and recent wagers remain available for receipt verification. Opening Elastic does not move earlier tickets or shares.
+A missing output or incomplete proof leaves the pool syncing. The browser cancels obsolete checks when a live head returns. Saved transfers stay recoverable, and recent wagers remain available for receipt verification.
 
-For automated readers, request `GET /api/beacon/retirement` on the pool’s own path. It returns the verified closing report, HTTP 404 for an active or unconfigured pool, or HTTP 503 when verification cannot finish. The server coalesces concurrent reads and waits 30 seconds before repeating a failed index replay. The browser verifies the withdrawal independently. Neither read clears a settlement hold or opens a new pool.
+For automated readers, request `GET /api/beacon/retirement`. It returns the verified closing report, HTTP 404 for an active or unconfigured pool, or HTTP 503 when verification cannot finish. The server coalesces concurrent reads and waits 30 seconds before repeating a failed index replay. The browser verifies the withdrawal independently. Neither read clears a settlement hold or opens a new pool.
 
 ## Receipt recovery across renewals
 
-A proof renewal replaces an outpoint while retaining its value and contract state. For a wager lookup, CoinFlip follows the funded vault forward from the original admission with Spellbook's `traceRenewalChain`. It keeps that admission to verify the order checkpoints against the settlement. A keeper starting from a renewed vault instead uses `traceRenewalOrigin` to find the original admission. Both paths check the control asset, supply, funding phase, round and ordered ticket bytes. Every renewal must carry a proof input.
+A proof renewal replaces an outpoint while retaining its value and contract state. For a wager lookup, CoinFlip follows the funded vault forward from the original admission with Spellbook's `traceRenewalChain`. It keeps that admission to verify the order checkpoints against the settlement. A keeper starting from a renewed vault instead uses `traceRenewalOrigin` to find the original admission. Both paths check the game control asset, funding phase, round and exact ticket bytes. Every renewal must carry a proof input.
 
 An incomplete index leaves the receipt pending and the signed order in the wallet journal. Retry the lookup after the indexer publishes the successor. An ambiguous chain or a cycle stops verification. Receipt recovery does not submit a replacement wager.
 
@@ -605,7 +415,7 @@ A batch can start before its registration reply arrives. If the observer stops e
 
 If the delayed response arrives while the wallet is still open, recovery can use its ID for the same reservation, signed proof and registration message. The keeper retries automatically. Wallet recovery requires an explicit retry. The response alone cannot update a journal or sign. A restart loses a response that has not been saved. An expired registration cannot start another signing session. Keep the saved records for reconciliation. The [renewal model and tests](../spec/tla/README.md#renewal-after-a-delayed-operator-response) describe what can still prevent progress.
 
-Set `BEACON_EXECUTOR_URL` and `BEACON_EXECUTOR_ADMIN_URL` to an Executor for the same operator and network. Keep the admin listener private. Registration checks the derived contract addresses and installs separate idle, funded, order and member watches. The vault’s renewal window is the larger of 7,200 seconds and the recovery margin plus 4,800 seconds. New activity requires a separate lifetime margin. The test stack charges zero for proof renewals. Fee-charging operators need working sponsorship. Wallet-owned coins and LP share carriers still depend on wallet management.
+Set `BEACON_EXECUTOR_URL` and `BEACON_EXECUTOR_ADMIN_URL` to an Executor for the same operator and network. Keep the admin listener private. Registration checks the derived contract addresses and installs the appropriate treasury, game and liquidity order watches. The vault’s renewal window is the larger of 7,200 seconds and the recovery margin plus 4,800 seconds. New activity requires a separate lifetime margin. The test stack charges zero for proof renewals. Fee-charging operators need working sponsorship. Wallet-owned coins and LP share carriers still depend on wallet management.
 
 A finalization event can precede both the operator's broadcast and the last reply to the wallet. CoinFlip records the event before running the forfeit handler. When the transaction might have been sent, a timeout or even a later batch failure cannot release the vault, fee sponsor, or wallet inputs. The proposed commitment ID constrains recovery. Only matching indexed consumption and exact renewed outputs establish success. When no such evidence arrives the affected inputs remain reserved. Unrelated requests can still progress on independent inputs. The [finalization model](../spec/tla/README.md#finalization-before-commitment-acknowledgement) describes the assumptions.
 
@@ -615,7 +425,7 @@ After a renewal returns a commitment ID, CoinFlip saves it and switches to index
 
 Each renewal provider read has an eight-second response budget. A scan checks a two-minute deadline before starting further reads. There are two slots per request scope and method, up to 16 per wallet for each role. Vault and wallet lookups have separate limits. A timed-out call may keep running inside the provider, so its slot stays occupied until it finishes. If both slots fill, further attempts wait for available capacity by returning an error for later retry. The [index recovery model](../spec/tla/README.md#a-commitment-survives-an-unavailable-index) lists the progress assumptions. A delayed or missing index result is never a payment receipt.
 
-On the public pool and pending ticket, **Vault output and renewal** shows the last registration result for the displayed output. The public `renewalWatch` record contains a version, outpoint, phase, status and optional last successful registration time in Unix milliseconds. The service reports registration only after all four delegations match the configured contracts. It refreshes every ten minutes. A failed refresh shows a retry. After the refresh deadline, a previous check cannot count as current. When the Executor endpoints are absent the keeper alone handles vault renewal. Watch IDs, admin URLs, private error messages and the retry timetable stay on the operator side.
+On the public pool and pending ticket, **Vault output and renewal** shows the last registration result for the displayed output. The public `renewalWatch` record contains a version, outpoint, phase, status and optional last successful registration time in Unix milliseconds. Check the treasury and LP order watches and each game’s idle and funded paths against the configured contracts. It refreshes every ten minutes. A failed refresh shows a retry. After the refresh deadline, a previous check cannot count as current. When the Executor endpoints are absent the keeper alone handles vault renewal. Watch IDs, admin URLs, private error messages and the retry timetable stay on the operator side.
 
 The registration budget is 45 seconds for the set and ten seconds per request, including the endpoint identity checks. An interrupted attempt can leave successful watches in place. The service retries the idempotent set and retains the previous IDs to check for an active renewal before local fallback. Only an indexed replacement confirms renewal. A renewed funded batch carries the original round and stakes forward until settlement.
 
@@ -623,4 +433,4 @@ Use **Refresh status** in the operator console to check whether Executor is disa
 
 A stopped operator, a delayed Executor, a lost journal, or a fee change can interrupt recovery. The SDK tracks a funded head across renewal before matching its settlement with the admitting checkpoints. Keep the original application data and wallet backup until every claim is resolved.
 
-For a reproducible installation and funded walk-through, see [local regtest](REGTEST_BEACON.md). The [funded batch test](../packages/e2e/src/beacon-vault.test.ts) exercises six tickets, a rejected past round, all winner outputs, independent receipt recovery, and a timed refund. Set `BEACON_TEST_RENEWAL=1` on a short-lifetime stack with 7,168-second expiry to renew the funded vault before settlement. The [Executor test](../packages/e2e/src/beacon-executor.test.ts) uses that short profile to check actual renewals.
+For a reproducible installation and funded walk-through, see [local regtest](REGTEST_BEACON.md). The [funded Elastic test](../packages/e2e/src/elastic-direct.test.ts) admits four simultaneous wagers, checks a partial cash-only withdrawal while one game is held, and verifies the final redemption.

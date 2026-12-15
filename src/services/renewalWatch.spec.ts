@@ -1,15 +1,16 @@
+import { elasticState } from './elastic.fixture'
 import { describe, expect, it } from 'vitest'
 import { projectTable, type PublicState } from './beaconMarket'
 import { WATCH_REFRESH_MS, type PoolRenewalWatch } from 'arkade-coinflip'
 
 const txid = 'a'.repeat(64)
-const descriptor = { beacon: { games: 2 }, maxStakeBps: 2000, minHouseEdgeBps: 100 } as NonNullable<PublicState['descriptor']>
+const { descriptor, games } = elasticState()
 const snapshot = {
-  outpoint: { txid, vout: 0 }, phase: 'idle', navSats: '100000', supply: '100000000000',
+  outpoint: { txid, vout: 0 }, activeCount: 3, phase: 'idle', navSats: '100000', supply: '100000000000',
   expiresAt: 1797556616000, expiresAtHeight: null, recoveryMarginSeconds: 2400, readyForOperations: true,
 } as NonNullable<PublicState['snapshot']>
 function report(change: Partial<PoolRenewalWatch> = {}): PublicState {
-  return { descriptor, snapshot, recent: [], renewalWatch: {
+  return { descriptor, snapshot, games, recent: [], renewalWatch: {
     version: 1, txid, vout: 0, phase: 'idle', status: 'registered', checkedAt: Date.now(), ...change,
   } }
 }

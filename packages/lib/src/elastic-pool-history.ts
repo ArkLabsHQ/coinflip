@@ -9,7 +9,7 @@ import { decodeLiquidityOrder, LIQUIDITY_ORDER_PACKET, quoteElasticLiquidityOrde
 import {
   checkCheckpoint, checkGroup, currentHead, event, finalHead, independent, PoolHeadChanged, PoolReportMismatch,
   sameBytes, sameSnapshot, type PoolHistoryPoint, type ReportEvent,
-} from './paired-pool-history'
+} from './shared-pool-history'
 import {
   createPoolGameVault, createPoolSourceInspector, elasticDescriptors, POOL_RESERVE_SATS, readPoolBootstrapSources,
   type PoolGameDescriptor, type PoolGameSnapshot,
@@ -185,7 +185,7 @@ function checkGame(vault: Vault, descriptor: PoolGameDescriptor, tx: Transaction
         (change && (!change.amount || !sameBytes(change.script, script))) || !sameBytes(ext.getPacketByType(44)?.serialize(), ticket) ||
         expires !== timeOfBeaconRound(batch.round, drand) ||
         BigInt(stakeSats) !== after.point.lockedStakeSats) {
-      throw new PoolReportMismatch('Invalid Direct wager admission')
+      throw new PoolReportMismatch('Invalid atomic wager admission')
     }
     quoteBeaconBatch(descriptor, Number(before.point.navSats), [ticket])
   } else {
@@ -261,7 +261,8 @@ export async function readElasticPoolHistory(client: arkade.Arkade, descriptor: 
     first.deposit = { shares: initialSupply, costSats: initial, script: hex.encode(founder.script), value: founder.amount }
   }
   const steps = orderedMoves(lanes)
-  await Promise.all(steps.map(async step => {
+  // Finish the index reads already in flight before a failed replay can be retried.
+  const checks = await Promise.allSettled(steps.map(async step => {
     const [move, other] = step
     const { lane, before, after } = move
     const tx = sources.get(after.coin.txid)
@@ -275,6 +276,8 @@ export async function readElasticPoolHistory(client: arkade.Arkade, descriptor: 
     if (row.kind !== 'renewal') checkGame(vaults[lane], descriptors[lane], tx, move, row)
     after.event = row
   }))
+  const failed = checks.find(result => result.status === 'rejected')
+  if (failed) throw failed.reason
   const locked = end.reduce((sum, entry) => sum + entry.point.lockedStakeSats, 0n)
   const equity = end.reduce((sum, entry) => sum + entry.point.navSats, 0n)
   if (retired) {

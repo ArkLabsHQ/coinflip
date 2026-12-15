@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { nextReceiptCheckMs, scanBeaconQueue, scanBeaconRefund, shouldAssistQueue } from './beaconQueue'
+import { nextReceiptCheckMs, scanBeaconQueue, shouldAssistQueue } from './beaconQueue'
 
 const originalVault = { network: 'regtest', controlAssetId: '11'.repeat(34) } as const
 const arcadeVault = { ...originalVault, controlAssetId: '22'.repeat(34) }
@@ -46,29 +46,6 @@ describe('Receipt polling', () => {
 })
 
 describe('Beacon browser queue scans', () => {
-  it('holds one refund across tabs while allowing a different refund and the same vault to advance', async () => {
-    installLocks()
-    vi.resetModules()
-    const otherTab = await import('./beaconQueue')
-    const held = Promise.withResolvers<string>()
-    const first = vi.fn(() => held.promise)
-    const other = vi.fn(async () => 'second')
-    const batch = vi.fn(async () => undefined)
-    const firstOrder = '11'.repeat(32), secondOrder = '22'.repeat(32)
-    const pending = scanBeaconRefund(arcadeVault, firstOrder, first)
-
-    await expect(otherTab.scanBeaconRefund(arcadeVault, firstOrder, other)).resolves.toBeUndefined()
-    expect(other).not.toHaveBeenCalled()
-    await expect(otherTab.scanBeaconRefund(arcadeVault, secondOrder, other)).resolves.toBe('second')
-    await otherTab.scanBeaconQueue(arcadeVault, batch)
-    expect(batch).toHaveBeenCalledOnce()
-
-    held.resolve('first')
-    await expect(pending).resolves.toBe('first')
-    await expect(otherTab.scanBeaconRefund(arcadeVault, firstOrder, other)).resolves.toBe('second')
-    expect(first).toHaveBeenCalledOnce()
-  })
-
   it('coalesces overlapping and staggered scans across tabs while allowing a different vault to advance', async () => {
     installLocks()
     const clock = vi.spyOn(Date, 'now').mockReturnValue(start)

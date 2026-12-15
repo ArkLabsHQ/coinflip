@@ -3,25 +3,17 @@ import type { PoolGameDescriptor } from 'arkade-coinflip/dist/pool-game-vault.js
 
 export const MUTINYNET_SITE = policy.site
 export const MUTINYNET_OPERATOR = policy.operator
-const activations = new Map(Object.entries(policy.activations))
-const historical = new Set(policy.historical)
 
-function isMutinyNetVault(vault: PoolGameDescriptor) {
+export function approvedActivation(vault: PoolGameDescriptor): boolean {
   return vault.network === 'mutinynet' && typeof vault.operatorUrl === 'string' &&
-    vault.operatorUrl.replace(/\/$/, '') === MUTINYNET_OPERATOR
+    vault.operatorUrl.replace(/\/$/, '') === MUTINYNET_OPERATOR &&
+    vault.beacon?.elasticDirect === 1 && vault.shareAssetId === policy.shareAssets.elastic &&
+    ['0000', '0200', '0300', '0400', '0500'].some(id => vault.controlAssetId === policy.shareAssets.elastic.slice(0, 64) + id) &&
+    !!policy.activations.elastic &&
+    vault.bootstrapTxid === policy.activations.elastic
 }
 
-export function approvedActivation(vault: PoolGameDescriptor, lane?: string): boolean {
-  if (!isMutinyNetVault(vault)) return false
-  if (lane === undefined) return [...activations.keys()].some(id => approvedActivation(vault, id))
-  if ((lane === 'elastic') !== (vault.beacon?.elasticDirect === 1)) return false
-  return activations.has(lane) && activations.get(lane) === vault.bootstrapTxid
-}
-
-export function approvedHistoricalActivation(vault: PoolGameDescriptor) {
-  return isMutinyNetVault(vault) && historical.has(vault.bootstrapTxid)
-}
-
-export function acceptsDeployment(vault: PoolGameDescriptor, lane: string, host = globalThis.location?.hostname) {
-  return host !== MUTINYNET_SITE && vault.network !== 'mutinynet' || approvedActivation(vault, lane)
+export function acceptsDeployment(vault: PoolGameDescriptor, host = globalThis.location?.hostname) {
+  return vault.beacon?.games === 2 && vault.beacon.elasticDirect === 1 &&
+    (host !== MUTINYNET_SITE && vault.network === 'regtest' || approvedActivation(vault))
 }

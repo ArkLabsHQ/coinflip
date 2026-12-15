@@ -44,7 +44,7 @@ A shared settlement outage can keep an already-admitted wager pending. The refun
 | Journal comparison | Both readers observe the same verified payout. The first records it and clears the journal. The second applies its stale observation after the journal changed. |
 | Refund independence | The vault is blocked when the unfilled request expires. The refund is disabled forever even though time and refund scheduling meet their fairness conditions. |
 
-Matching integration coverage is in [the funded wallet scenario](../../src/services/beaconQueuedLiquidity.live.spec.ts) and [the mixed batch scenario](../../packages/e2e/src/beacon-mixed.test.ts). Those tests check real checkpoint replay, an inconsistent payout observation, and refunds while a wager still holds the vault. The model also checks interleavings beyond the integration scenarios.
+The [funded Elastic wallet scenario](../../src/services/beaconQueuedLiquidity.live.spec.ts) follows an LP order through a deposit, reconnect and redemption. The [mixed batch scenario](../../packages/e2e/src/beacon-mixed.test.ts) exercises refunds in the separate queue model. Elastic wagers have no unfilled wager order. Funding and admission share the same transaction. The model also checks interleavings beyond the integration scenarios.
 
 
 TLC 2.19 exhausted 305,008 distinct states in the two-order, two-observer configuration. All five single-guard variations produced their expected counterexamples. A wider run with three orders, four observers and seed 41 completed 20,000 random walks of depth 100 and checked 2,000,206 states.

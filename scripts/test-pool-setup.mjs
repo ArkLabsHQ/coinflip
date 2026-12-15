@@ -9,36 +9,26 @@ const browser = await chromium.launch(process.env.CHROME_PATH ? { executablePath
 try {
   const page = await browser.newPage({ viewport: { width: 390, height: 844 }, locale: 'en-US' })
   page.setDefaultTimeout(5000)
+  const evmnetApi = origin + '/api/admin/quicknet?drand=evmnet'
   const faucetUrl = 'https://faucet.mutinynet.com/'
   const faucetCalls = []
-  const northCalls = []
-  let lanes = ['primary', 'north']
-  const elasticCalls = []
-  let elasticBalance = 100000
-  let elasticState = { status: 'unprovisioned', canCreate: true }
-  const retirementCalls = []
-  const retirement = { status: 'unavailable', reason: 'The founder wallet must hold all shares in one fresh output.' }
-  const setupCalls = []
-  const resumeCalls = []
-  const quicknetCalls = []
-  const checkedChains = []
+  const writes = []
+  const evmnetCalls = []
   const errors = []
   const wallet = { network: 'regtest', address: 'operator-test-address', balance: { available: 0, boarding: { total: 0 } } }
-  const state = { status: 'unconfigured' }
+  let state = { status: 'unprovisioned', canCreate: false }
+  const terms = {
+    depositFeeBps: 50, withdrawalFeeBps: 75, games: 2, admissionProof: 1, atomicLiquidity: 1, drand: 'evmnet',
+    directAdmission: 1, pairedDirect: 1, fastSettlement: 1, elasticDirect: 1,
+  }
+  const controlAssetId = 'c0'.repeat(34)
   const refundedOutpoint = 'bb'.repeat(32) + ':0'
   const checkedOutpoint = 'cc'.repeat(32) + ':0'
-  const proofRejection = {
-    kind: 'unsupported-proof', candidateTxid: 'ee'.repeat(32), position: 229,
-    observedAt: Date.now(), rayId: '0123456789abcdef',
-  }
   const retryIssue = 'The operator did not confirm the proof. Retry this check or refund the same 1,000 sats.'
-  let quicknet = { status: 'ready', drand: 'evmnet', address: 'beacon-address', round: 22936000, amount: 1000, revision: '1'.repeat(64) }
-  function reportQuicknet(status, revision, fields = {}) {
-    quicknet = { status, drand: quicknet.drand, address: quicknet.address, round: quicknet.round, amount: quicknet.amount, revision: revision.repeat(64), ...fields }
+  let evmnet = { status: 'ready', drand: 'evmnet', address: 'beacon-address', round: 22936000, amount: 1000, revision: '1'.repeat(64) }
+  function reportEvmnet(status, revision, fields = {}) {
+    evmnet = { status, drand: evmnet.drand, address: evmnet.address, round: evmnet.round, amount: evmnet.amount, revision: revision.repeat(64), ...fields }
   }
-  const northWallet = { network: 'regtest', address: 'operator-north-address', balance: { available: 200660, boarding: { confirmed: 500, total: 500 } } }
-  const elasticWallet = { network: 'mutinynet', address: 'operator-elastic-address' }
-  const elasticCheck = { ...quicknet, status: 'verified', outpoint: 'df'.repeat(32) + ':0', fundedAt: Date.now(), expiresAt: Date.now() + 900_000 }
   page.on('pageerror', error => errors.push(error.message))
   await page.addInitScript(() => {
     Object.defineProperty(navigator, 'clipboard', { value: { writeText: async value => { window.lastCopied = value } } })
@@ -46,86 +36,60 @@ try {
   // Context routing also intercepts the first request from the faucet tab.
   await page.context().route('**/*', route => {
     const request = route.request()
-    if ([origin + '/', origin + '/lanes/north/', origin + '/lanes/paired/', origin + '/lanes/elastic/'].includes(request.url())) return route.fulfill({ contentType: 'text/html', body: dashboard })
-    if (request.method() === 'GET' && request.url() === origin + '/api/lanes') return route.fulfill({ json: { lanes } })
-    if (request.url().startsWith(origin + '/lanes/elastic/api/')) {
-      const path = new URL(request.url()).pathname.slice('/lanes/elastic'.length)
-      if (request.method() === 'GET') {
-        if (path === '/api/wallet') return elasticState.status === 'unprovisioned' ? route.fulfill({ status: 503, json: {} })
-          : route.fulfill({ json: { ...elasticWallet, balance: { available: elasticBalance, boarding: { total: 0 } } } })
-        if (path === '/api/admin/beacon') return route.fulfill({ json: elasticState })
-        if (path === '/api/admin/quicknet' && new URL(request.url()).searchParams.get('drand') === 'evmnet') {
-          return route.fulfill({ json: elasticCheck })
-        }
-      } else {
+    if (request.url() === origin + '/') return route.fulfill({ contentType: 'text/html', body: dashboard })
+    if (request.method() === 'GET' && request.url() === origin + '/api/wallet') {
+      return state.status === 'unprovisioned' ? route.fulfill({ status: 503, json: {} }) : route.fulfill({ json: wallet })
+    }
+    if (request.method() === 'GET' && request.url() === origin + '/api/admin/beacon') return route.fulfill({ json: state })
+    if (request.url() === evmnetApi) {
+      if (request.method() === 'GET') return route.fulfill({ json: evmnet })
+      if (request.method() === 'POST') {
         const body = request.postDataJSON()
-        elasticCalls.push([path, body])
-        if (path === '/api/admin/provision') elasticState = { status: 'unconfigured' }
-        if (path === '/api/admin/beacon/bootstrap') elasticState = {
-          status: 'ready', descriptor: body, snapshot: { phase: 'idle', navSats: '20000', activeCount: 4, supply: '100000000000' },
-          games: Array.from({ length: 4 }, () => ({ status: 'ready', snapshot: { phase: 'idle', navSats: '20000' } })),
+        evmnetCalls.push(body)
+        if (body.revision !== evmnet.revision) return route.fulfill({ status: 409, json: { error: 'Check state changed' } })
+        if (body.action === 'run' && evmnet.status === 'ready') {
+          reportEvmnet('funded', '2', { outpoint: refundedOutpoint, issue: retryIssue })
+        } else if (body.action === 'retry' && evmnet.status === 'funded') {
+          reportEvmnet('funded', '3', { outpoint: refundedOutpoint, issue: retryIssue })
+        } else if (body.action === 'refund' && evmnet.status === 'funded') {
+          reportEvmnet('refunded', '4', { outpoint: refundedOutpoint })
+        } else if (body.action === 'run' && evmnet.status === 'refunded') {
+          reportEvmnet('pending', '5', { outpoint: checkedOutpoint, txid: 'dd'.repeat(32) })
+        } else {
+          errors.push('Unexpected Evmnet action ' + body.action + ' in ' + evmnet.status)
+          return route.fulfill({ status: 409, json: { error: 'Unexpected Evmnet action' } })
+        }
+        return route.fulfill({ json: evmnet })
+      }
+    }
+    if (request.method() === 'POST' && request.url().startsWith(origin + '/api/')) {
+      const path = new URL(request.url()).pathname
+      const body = request.postDataJSON()
+      writes.push([path, body])
+      if (path === '/api/admin/provision') {
+        state = { status: 'unconfigured' }
+        return route.fulfill({ json: { provisioned: true } })
+      }
+      if (path === '/api/wallet/settle') return route.fulfill({ json: { txid: 'operator-settlement' } })
+      if (path === '/api/admin/beacon/bootstrap') {
+        state = {
+          status: 'ready', descriptor: { ...body, minHouseEdgeBps: 100, maxStakeBps: 2000, bootstrapTxid: 'ab'.repeat(32) },
+          snapshot: { phase: 'idle', navSats: '40000', activeCount: 4, supply: '200000000000' },
+          games: Array.from({ length: 4 }, () => ({ status: 'ready', snapshot: { phase: 'idle', navSats: '40000' } })),
           scale: { auto: true, desired: [true, true, true, true] },
         }
-        if (path === '/api/admin/beacon/scale') {
-          elasticState.scale.auto = body.mode === 'auto'
-          if (!elasticState.scale.auto) elasticState.scale.desired[body.lane] = body.mode === 'open'
-        }
-        if (path === '/api/admin/beacon/resume') elasticState.games[2].status = 'ready'
-        return route.fulfill({ json: elasticState })
+        return route.fulfill({ json: state })
       }
-    }
-    if (request.url() === origin + '/lanes/paired/api/admin/beacon/retirement') {
-      if (request.method() === 'POST') {
-        retirementCalls.push(request.postDataJSON())
-        Object.assign(retirement, { status: 'retired', recorded: retirementCalls.length > 1, txid: 'bc'.repeat(32) })
+      if (path === '/api/admin/beacon/scale') {
+        state.scale.auto = body.mode === 'auto'
+        if (!state.scale.auto) state.scale.desired[body.lane] = body.mode === 'open'
+        return route.fulfill({ json: state.scale })
       }
-      return route.fulfill({ json: retirement })
-    }
-    if (request.method() === 'GET' && request.url() === origin + '/api/wallet') return route.fulfill({ json: wallet })
-    if (request.method() === 'GET' && request.url() === origin + '/api/admin/beacon') return route.fulfill({ json: state })
-    if (request.url().startsWith(origin + '/api/admin/quicknet?drand=')) {
-      const chain = new URL(request.url()).searchParams.get('drand')
-      checkedChains.push(chain)
-      if (request.method() === 'GET') return route.fulfill({ json: quicknet })
-      if (request.method() === 'POST') {
-        const body = request.postDataJSON()
-        quicknetCalls.push(body)
-        if (body.revision !== quicknet.revision) return route.fulfill({ status: 409, json: { error: 'Check state changed' } })
-        if (body.action === 'run' && quicknet.status === 'ready') {
-          reportQuicknet('funded', '2', { outpoint: refundedOutpoint, issue: retryIssue })
-        } else if (body.action === 'retry' && quicknet.status === 'funded') {
-          reportQuicknet('funded', '3', { outpoint: refundedOutpoint, issue: retryIssue })
-        } else if (body.action === 'refund' && quicknet.status === 'funded') {
-          reportQuicknet('refunded', '4', { outpoint: refundedOutpoint })
-        } else if (body.action === 'run' && quicknet.status === 'refunded') {
-          reportQuicknet('pending', '5', { outpoint: checkedOutpoint, txid: 'dd'.repeat(32) })
-        } else {
-          errors.push('Unexpected Quicknet action ' + body.action + ' in ' + quicknet.status)
-          return route.fulfill({ status: 409, json: { error: 'Unexpected Quicknet action' } })
-        }
-        return route.fulfill({ json: quicknet })
+      if (path === '/api/admin/beacon/resume') {
+        state.games[2].status = 'ready'
+        delete state.games[2].admissionPause
+        return route.fulfill({ json: { resumed: true } })
       }
-    }
-    if (request.method() === 'POST' && request.url() === origin + '/api/admin/beacon/bootstrap') {
-      setupCalls.push(request.postDataJSON())
-      return route.fulfill({ json: { snapshot: {} } })
-    }
-    if (request.method() === 'POST' && request.url() === origin + '/api/admin/beacon/resume') {
-      resumeCalls.push(request.postDataJSON())
-      return route.fulfill({ json: { resumed: true } })
-    }
-    if (request.method() === 'GET' && request.url() === origin + '/lanes/north/api/admin/quicknet') {
-      return route.fulfill({ json: { ...quicknet, status: 'ready', address: 'quicknet-north-address' } })
-    }
-    if (request.method() === 'GET' && request.url() === origin + '/lanes/north/api/wallet') return route.fulfill({ json: northWallet })
-    if (request.method() === 'GET' && request.url() === origin + '/lanes/north/api/admin/beacon') return route.fulfill({ json: { status: 'unconfigured' } })
-    if (request.method() === 'POST' && request.url() === origin + '/lanes/north/api/wallet/settle') {
-      northCalls.push({ action: 'settle', body: request.postDataJSON() })
-      return route.fulfill({ json: { txid: 'north-settlement' } })
-    }
-    if (request.method() === 'POST' && request.url() === origin + '/lanes/north/api/admin/beacon/bootstrap') {
-      northCalls.push({ action: 'bootstrap', body: request.postDataJSON() })
-      return route.fulfill({ json: { snapshot: {} } })
     }
     if (request.method() === 'GET' && request.url() === faucetUrl) {
       faucetCalls.push({ body: request.postData(), referer: request.headers().referer })
@@ -138,25 +102,24 @@ try {
   const faucetAmount = page.locator('#faucet-amount')
   const review = page.locator('#review')
   const reviewDialog = page.locator('#confirm')
-  const check = page.locator('#quicknet-check')
-  const checkPanel = page.locator('#quicknet-check-field')
-  const checkStatus = page.locator('#quicknet-status')
-  const advanced = page.locator('#quicknet-advanced summary')
-  const runCheck = page.locator('#quicknet-run')
-  const retryCheck = page.locator('#quicknet-retry')
-  const refundCheck = page.locator('#quicknet-refund')
-  const refreshCheck = page.locator('#quicknet-refresh')
-  const checkDialog = page.locator('#quicknet-confirm')
-  const refundDialog = page.locator('#quicknet-refund-confirm')
-  const quicknetApi = origin + '/api/admin/quicknet?drand='
+  const check = page.locator('#evmnet-check')
+  const checkPanel = page.locator('#evmnet-check-field')
+  const checkStatus = page.locator('#evmnet-status')
+  const advanced = page.locator('#evmnet-advanced summary')
+  const runCheck = page.locator('#evmnet-run')
+  const retryCheck = page.locator('#evmnet-retry')
+  const refundCheck = page.locator('#evmnet-refund')
+  const refreshCheck = page.locator('#evmnet-refresh')
+  const checkDialog = page.locator('#evmnet-confirm')
+  const refundDialog = page.locator('#evmnet-refund-confirm')
   const actionResult = async (control, action) => {
     const response = page.waitForResponse(item =>
-      item.url().startsWith(quicknetApi) && item.request().method() === 'POST' && item.request().postDataJSON().action === action)
+      item.url() === evmnetApi && item.request().method() === 'POST' && item.request().postDataJSON().action === action)
     await control.click()
     return response
   }
-  const refreshQuicknet = async () => {
-    const response = page.waitForResponse(item => item.url().startsWith(quicknetApi) && item.request().method() === 'GET')
+  const refreshEvmnet = async () => {
+    const response = page.waitForResponse(item => item.url() === evmnetApi && item.request().method() === 'GET')
     await refreshCheck.click()
     assert((await response).ok())
   }
@@ -165,11 +128,41 @@ try {
     await page.locator('#setup').waitFor()
     await page.locator('#equity').fill('200000')
   }
-  await refresh()
+  await page.goto(origin)
+  const createWallet = page.getByRole('button', { name: 'Create Elastic wallet' })
+  await createWallet.waitFor()
+  assert.equal(await createWallet.isEnabled(), false)
+  state.canCreate = true
+  await page.locator('#refresh').click()
+  assert.equal(await page.locator('#overview').isVisible(), false)
+  assert.equal(await faucet.isVisible(), false)
+  assert.deepEqual(writes, [])
+  await createWallet.click()
+  await page.getByText('101,980 sats required', { exact: false }).waitFor()
   assert.equal(await faucet.isVisible(), false)
   assert.equal(await review.isEnabled(), false)
+  assert.equal(await checkPanel.isVisible(), false)
+  assert.equal(await page.getByRole('checkbox').count(), 0)
+  assert.equal(await page.getByRole('navigation').count(), 0)
+  wallet.balance.available = 201980
+  wallet.balance.boarding = { total: 500, confirmed: 500 }
+  await refresh()
+  await page.locator('#settle').click()
+  await page.getByText('Deposit settled. Transaction operator-settlement').waitFor()
+  await review.click()
+  assert.match(await page.locator('#review-summary').innerText(), /Four game vaults.*1,980 sats.*funded and admitted in one transaction/)
+  assert.equal(await page.locator('#review-evmnet').isVisible(), false)
+  await reviewDialog.getByRole('button', { name: 'Fund pool' }).click()
+  await page.getByText('200,000 sats combined equity', { exact: false }).waitFor()
+  assert.deepEqual(writes, [
+    ['/api/admin/provision', { confirm: 'elastic' }],
+    ['/api/wallet/settle', {}],
+    ['/api/admin/beacon/bootstrap', { name: 'Elastic', initialNavSats: '200000', beacon: terms }],
+  ])
+  writes.length = 0
   wallet.network = 'mutinynet'
-  wallet.balance.boarding.total = 200660
+  wallet.balance = { available: 0, boarding: { total: 201980 } }
+  state = { status: 'unconfigured' }
   await refresh()
   await runCheck.waitFor()
   assert.equal(await runCheck.isEnabled(), false)
@@ -178,16 +171,17 @@ try {
   wallet.balance.available = 10000
   await refresh()
   await faucet.waitFor()
-  assert.equal(await faucetAmount.innerText(), '190,660 sats')
+  assert.equal(await faucetAmount.innerText(), '191,980 sats')
   assert.equal(await page.locator('#faucet-address').innerText(), wallet.address)
   await page.getByRole('button', { name: 'Copy Arkade address' }).click()
   assert.equal(await page.evaluate(() => window.lastCopied), wallet.address)
   assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth))
   await page.locator('#equity').fill('100000')
-  assert.equal(await faucetAmount.innerText(), '90,660 sats')
-  assert.match(await page.locator('#capacity').innerText(), /155,900/)
+  assert.equal(await faucetAmount.innerText(), '91,980 sats')
+  assert.match(await page.locator('#capacity').innerText(), /12,500/)
+  await page.locator('#equity').fill('12499')
+  assert.equal(await review.isEnabled(), false)
   await page.locator('#equity').fill('200000')
-  assert.equal(await page.locator('#capacity').innerText(), '')
   assert.deepEqual(faucetCalls, [])
   const [popup] = await Promise.all([page.waitForEvent('popup'), faucet.click()])
   await popup.waitForLoadState()
@@ -195,27 +189,24 @@ try {
   assert.equal(await popup.evaluate(() => window.opener === null), true)
   await popup.close()
   assert.deepEqual(faucetCalls, [{ body: null, referer: undefined }])
-  assert.deepEqual(setupCalls, [])
+  assert.deepEqual(writes, [])
   wallet.balance.available = 110000
   await page.locator('#refresh').click()
-  await faucetAmount.filter({ hasText: /^90,660 sats$/ }).waitFor()
-  wallet.balance.available = 200660
+  await faucetAmount.filter({ hasText: /^91,980 sats$/ }).waitFor()
+  wallet.balance.available = 201980
   await page.locator('#refresh').click()
-  await page.locator('#available').filter({ hasText: /^200,660 sats$/ }).waitFor()
-  await page.locator('#quicknet-run:enabled').waitFor()
+  await page.locator('#available').filter({ hasText: /^201,980 sats$/ }).waitFor()
+  await page.locator('#evmnet-run:enabled').waitFor()
   assert.equal(await faucet.isVisible(), false)
   assert.equal(await check.isVisible(), false)
-  assert.deepEqual(quicknetCalls, [])
-  const atomic = page.getByLabel('Batch liquidity transfers with wagers')
-  assert.equal(await atomic.isChecked(), true)
-  assert.equal(await atomic.isDisabled(), true)
+  assert.deepEqual(evmnetCalls, [])
   assert.equal(await review.isEnabled(), false)
   await runCheck.click()
   await checkDialog.waitFor()
   assert.match(await checkDialog.innerText(), /1,000 sats/)
-  assert.deepEqual(quicknetCalls, [])
+  assert.deepEqual(evmnetCalls, [])
   await checkDialog.getByRole('button', { name: 'Go back' }).click()
-  assert.deepEqual(quicknetCalls, [])
+  assert.deepEqual(evmnetCalls, [])
   await runCheck.click()
   const approvedRun = checkDialog.getByRole('button', { name: 'Send 1,000 sats for check' })
   assert((await actionResult(approvedRun, 'run')).ok())
@@ -231,21 +222,20 @@ try {
   assert.equal(await review.isEnabled(), false)
   await refresh()
   await retryCheck.waitFor()
-  assert.equal(quicknetCalls.length, 1)
-  await refreshQuicknet()
-  assert.equal(quicknetCalls.length, 1)
+  assert.equal(evmnetCalls.length, 1)
+  await refreshEvmnet()
+  assert.equal(evmnetCalls.length, 1)
   await rejectionMessage.waitFor()
-  reportQuicknet('funded', '2', {
+  reportEvmnet('funded', '2', {
     outpoint: refundedOutpoint, issue: 'raw provider error should stay hidden',
-    rejection: { ...proofRejection, candidateTxid: '<invalid>' },
   })
-  await refreshQuicknet()
+  await refreshEvmnet()
   assert.equal(await checkPanel.getByText('raw provider error should stay hidden').count(), 0)
   assert((await actionResult(retryCheck, 'retry')).ok())
   await rejectionMessage.waitFor()
   await refundCheck.click()
   await refundDialog.waitFor()
-  assert.equal(quicknetCalls.length, 2)
+  assert.equal(evmnetCalls.length, 2)
   assert((await actionResult(refundDialog.getByRole('button', { name: 'Return sats to wallet' }), 'refund')).ok())
   await runCheck.waitFor()
   assert.equal(await review.isEnabled(), false)
@@ -254,32 +244,35 @@ try {
   await checkStatus.getByText(/index(ed|er|ing)?/i).waitFor()
   assert.equal(await review.isEnabled(), false)
   const fundedAt = Date.now()
-  reportQuicknet('verified', '6', {
+  reportEvmnet('verified', '6', {
     outpoint: checkedOutpoint, txid: 'dd'.repeat(32), fundedAt, expiresAt: fundedAt + 900_000,
   })
-  await refreshQuicknet()
+  await refreshEvmnet()
   await checkStatus.getByText('drand evmnet (BN254) verified.', { exact: false }).waitFor()
-  assert.match(await page.locator('#quicknet-detail').innerText(), /1,000 sats returned.*local time/)
-  await page.locator('#quicknet-receipt summary').click()
-  assert.equal(await page.locator('#quicknet-funding').innerText(), checkedOutpoint)
-  assert.equal(await page.locator('#quicknet-return').innerText(), 'dd'.repeat(32))
+  assert.match(await page.locator('#evmnet-detail').innerText(), /1,000 sats returned.*local time/)
+  await page.locator('#evmnet-receipt summary').click()
+  assert.equal(await page.locator('#evmnet-funding').innerText(), checkedOutpoint)
+  assert.equal(await page.locator('#evmnet-return').innerText(), 'dd'.repeat(32))
   await review.click()
-  assert.equal(await page.locator('#review-quicknet').isVisible(), true)
-  await reviewDialog.getByRole('button', { name: 'Fund vault' }).click()
-  await page.getByText('Vault setup confirmed.').waitFor()
-  assert.deepEqual(setupCalls, [{
-    name: 'Beacon Arcade', initialNavSats: '200000', quicknetCheck: checkedOutpoint,
-    beacon: { depositFeeBps: 50, withdrawalFeeBps: 75, games: 2, admissionProof: 1, atomicLiquidity: 1, drand: 'evmnet' },
-  }])
-  assert.deepEqual(quicknetCalls, [
+  assert.equal(await page.locator('#review-evmnet').isVisible(), true)
+  await page.clock.setFixedTime(new Date(fundedAt + 910_000))
+  await reviewDialog.getByRole('button', { name: 'Fund pool' }).click()
+  await page.getByText('The beacon check changed.', { exact: false }).waitFor()
+  assert.deepEqual(writes, [])
+  await page.clock.setFixedTime(new Date())
+  assert.deepEqual(evmnetCalls, [
     { action: 'run', revision: '1'.repeat(64) }, { action: 'retry', revision: '2'.repeat(64) },
     { action: 'refund', revision: '3'.repeat(64) }, { action: 'run', revision: '4'.repeat(64) },
   ])
-  assert(checkedChains.every(chain => chain === 'evmnet'))
-  reportQuicknet('verified', '7', { drand: undefined, outpoint: checkedOutpoint, fundedAt, expiresAt: fundedAt + 900_000 })
+  reportEvmnet('verified', '7', { drand: undefined, outpoint: checkedOutpoint, fundedAt, expiresAt: fundedAt + 900_000 })
   await refresh()
-  assert.equal(await review.isEnabled(), false, 'A verified historical Quicknet proof does not unlock EVMNET creation')
-  reportQuicknet('ready', '7', { drand: 'evmnet' })
+  await checkPanel.getByText('The server returned an invalid beacon check status.').waitFor()
+  assert.equal(await review.isEnabled(), false, 'A proof without a chain cannot unlock creation')
+  reportEvmnet('verified', '7', { drand: 'evmnet', outpoint: checkedOutpoint, fundedAt, expiresAt: fundedAt - 1 })
+  await refresh()
+  await checkPanel.getByText('This proof is too old', { exact: false }).waitFor()
+  assert.equal(await review.isEnabled(), false)
+  reportEvmnet('ready', '7', { drand: 'evmnet' })
   await refresh()
   await advanced.click()
   await check.waitFor()
@@ -287,365 +280,164 @@ try {
   assert.equal(await review.isEnabled(), false)
   await check.fill('aa'.repeat(32) + ':0')
   await review.click()
-  assert.equal(await page.locator('#review-quicknet').isVisible(), true)
+  assert.equal(await page.locator('#review-evmnet').isVisible(), true)
   assert.match(await reviewDialog.innerText(), /200,000 sats in equity/)
-  assert.match(await page.locator('#review-summary').innerText(), /join wager batches/)
+  assert.match(await page.locator('#review-summary').innerText(), /Four game vaults/)
   await page.getByRole('button', { name: 'Go back' }).click()
   state.status = 'initializing'
   wallet.balance.available = 0
   await refresh()
   assert.equal(await faucet.isVisible(), false)
   assert.equal(await review.isEnabled(), true, 'An interrupted setup may already have spent its initial input')
-  assert.equal(await page.locator('#quicknet-check').isVisible(), false)
+  assert.equal(await page.locator('#evmnet-check').isVisible(), false)
   state.awaitingGenesisCheck = true
   await refresh()
   await checkPanel.waitFor()
   assert.equal(await review.isEnabled(), false)
   await advanced.click()
-  await page.locator('#quicknet-check:enabled').waitFor()
+  await page.locator('#evmnet-check:enabled').waitFor()
   assert.equal(await check.evaluate(input => input.required), true)
   delete state.awaitingGenesisCheck
   state.reconcilingGenesis = true
-  state.batchedLiquidity = false
   await refresh()
-  assert.equal(await atomic.isChecked(), false)
-  assert.equal(await atomic.isDisabled(), true)
   assert.equal(await checkPanel.isVisible(), true)
   assert.equal(await page.locator('#reconcile-genesis').isVisible(), true)
   await review.click()
-  assert.match(await page.locator('#review-summary').innerText(), /require an idle vault/)
-  assert.equal(await page.locator('#review-quicknet').isVisible(), false)
+  assert.match(await page.locator('#review-summary').innerText(), /Four game vaults/)
+  assert.equal(await page.locator('#review-evmnet').isVisible(), false)
   await page.getByRole('button', { name: 'Go back' }).click()
-  state.batchedLiquidity = true
   await refresh()
-  assert.equal(await atomic.isChecked(), true)
   await advanced.click()
   await check.fill('bb'.repeat(32) + ':1')
   await review.click()
-  assert.match(await page.locator('#review-summary').innerText(), /join wager batches/)
-  assert.equal(await page.locator('#review-quicknet').isVisible(), true)
+  assert.match(await page.locator('#review-summary').innerText(), /Four game vaults/)
+  assert.equal(await page.locator('#review-evmnet').isVisible(), true)
   await page.getByRole('button', { name: 'Go back' }).click()
   delete state.reconcilingGenesis
-  delete state.batchedLiquidity
+  state.status = 'unconfigured'
+  wallet.balance.available = 201980
+  reportEvmnet('verified', '7', {
+    outpoint: checkedOutpoint, txid: 'dd'.repeat(32), fundedAt, expiresAt: fundedAt + 900_000,
+  })
+  await refresh()
+  await review.click()
+  await reviewDialog.getByRole('button', { name: 'Fund pool' }).click()
+  await page.getByText('200,000 sats combined equity', { exact: false }).waitFor()
+  assert.equal(await page.locator('#activation-tx').textContent(), state.descriptor.bootstrapTxid)
+  assert.equal(await page.locator('#games article').count(), 4)
+  assert.equal(await page.locator('#fees').innerText(), '0.5% / 0.75%')
+  assert.equal(await page.locator('#terms').innerText(), '1% / 20%')
+  assert.equal(await page.locator('#address').innerText(), wallet.address)
+  await page.getByRole('button', { name: 'Close vault D' }).click()
+  await page.getByText('Manual', { exact: true }).waitFor()
+  await page.getByText('Closing requested', { exact: false }).waitFor()
+  await page.getByRole('button', { name: 'Open vault D' }).click()
+  await page.getByRole('button', { name: 'Resume automatic scaling' }).click()
+  await page.getByText('Automatic', { exact: true }).waitFor()
   const refreshStatus = async () => {
     const received = page.waitForResponse(origin + '/api/admin/beacon')
     await page.locator('#refresh').click()
     await received
     await page.getByRole('button', { name: 'Refresh status', exact: true }).waitFor()
   }
-  state.status = 'delayed'
-  state.snapshot = {
-    phase: 'funded', navSats: '200000', supply: '200000000000',
-    outpoint: { txid: 'a'.repeat(64), vout: 0 },
+  const fourth = state.games[3]
+  state.games[3] = { status: 'unavailable', snapshot: null }
+  await refreshStatus()
+  assert.equal(await page.locator('#scale-detail').innerText(), 'Waiting for matching vault snapshots.')
+  assert.match(await page.locator('#games article').last().innerText(), /Unavailable/)
+  assert.equal(await page.locator('#nav').innerText(), '40,000 sats')
+  state.games[3] = fourth
+
+  const game = state.games[2]
+  game.descriptor = { controlAssetId }
+  game.status = 'delayed'
+  game.snapshot = {
+    phase: 'funded', navSats: '40000', outpoint: { txid: 'a'.repeat(64), vout: 0 },
     batch: { round: 34757129 }, recoveryReason: 'The vault head is still indexed.',
   }
-  state.settlementIssue = 'unsupported-proof'
+  game.settlementIssue = 'proof-unavailable'
   await refreshStatus()
-  const issue = page.locator('#settlement-issue')
-  const proofRecovery = page.locator('#proof-recovery')
-  const attempts = page.locator('#settlement-attempts')
-  assert.equal(await issue.innerText(), 'Round 34,757,129 is pending. The operator rejected the Quicknet signature scheme.')
-  assert.equal(await page.locator('#vault-status').innerText(), 'Settlement delayed')
-  assert.equal(await page.locator('#vault-detail').innerText(), state.snapshot.recoveryReason)
+  const card = page.locator('#games article').nth(2)
+  const issue = card.locator('.issue')
+  const proofRecovery = card.locator('.proof')
+  const attempts = card.locator('.attempts')
+  assert.equal(await issue.innerText(), 'No relay supplied a verified evmnet proof yet.')
+  assert.equal(await page.locator('#vault-status').innerText(), 'Idle')
+  assert.match(await card.innerText(), /Settlement delayed.*Round 34,757,129/)
   assert.equal(await proofRecovery.innerText(), '')
   assert.equal(await attempts.innerText(), '')
-  const trace = page.locator('#verification-trace')
-  const rejection = {
-    candidateTxid: 'c'.repeat(64), operatorEvidence: 'matched', emulationContext: 'matched',
-    failedCheck: { input: 0, script: 1, position: 425, opcode: 'OP_CHECKSIGFROMSTACK' },
-    attemptWindow: { startMs: 1797127729247, endMs: 1797127733084 },
-  }
-  assert.equal(await trace.isVisible(), false)
-  state.rejectedSettlement = rejection
-  await refreshStatus()
-  await trace.locator('summary').click()
-  assert.match(await trace.innerText(), /OP_CHECKSIGFROMSTACK, byte 425/)
-  assert.match(await trace.innerText(), /2026-12-13T02:08:49.247Z/)
-  assert.match(await trace.innerText(), /“emulator rejected the request” within this time window/)
-  assert.equal(await trace.locator('code').innerText(), 'ark_txid=' + rejection.candidateTxid)
-  const digests = trace.locator('#submitted-psbts')
-  assert.equal(await digests.isVisible(), false)
-  const requestId = trace.locator('#verification-request')
-  const ray = trace.locator('#verification-ray')
-  assert.equal(await requestId.isVisible(), false)
-  const submission = { arkPsbtSha256: 'a'.repeat(64), checkpointPsbtSha256: 'b'.repeat(64), operatorEcho: 'identical', rayId: '0123456789abcdef' }
-  state.rejectedSettlement = { ...rejection, submission }
-  await refreshStatus()
-  assert.match(await digests.innerText(), /identical Ark PSBT/)
-  assert.match(await digests.innerText(), /Hash the decoded Ark PSBT from the arkd error/)
-  assert.equal(await requestId.isVisible(), true)
-  assert.equal(await ray.innerText(), submission.rayId)
-  assert.equal(await trace.locator('#ark-digest').innerText(), submission.arkPsbtSha256)
-  assert.equal(await trace.locator('#checkpoint-digest').innerText(), submission.checkpointPsbtSha256)
+  assert.equal(await page.getByRole('button', { name: 'Close vault D' }).isEnabled(), true)
   assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth))
-  state.rejectedSettlement.submission = { ...submission, operatorEcho: 'different' }
-  await refreshStatus()
-  assert.match(await digests.innerText(), /different Ark PSBT/)
-  assert.equal(await requestId.isVisible(), false)
-  assert.equal(await ray.textContent(), '')
-  for (const rayId of [undefined, '0123456789ABCDEF', submission.rayId + '\n', submission.rayId + '-IAD', ['0123456789abcdef']]) {
-    state.rejectedSettlement.submission = { ...submission, rayId }
-    await refreshStatus()
-    assert.equal(await digests.isVisible(), true)
-    assert.equal(await requestId.isVisible(), false)
-    assert.equal(await ray.textContent(), '')
-  }
-  for (const change of [{ operatorEcho: 'na' }, { arkPsbtSha256: 'untrusted' }, { checkpointPsbtSha256: null }]) {
-    state.rejectedSettlement.submission = { ...submission, ...change }
-    await refreshStatus()
-    assert.equal(await digests.isVisible(), false)
-    assert.equal(await requestId.isVisible(), false)
-    assert.equal(await ray.textContent(), '')
-    assert.equal(await trace.locator('#ark-digest').textContent(), '')
-    assert.equal(await trace.locator('#checkpoint-digest').textContent(), '')
-  }
-  for (const change of [{ operatorEvidence: 'mismatch' }, { emulationContext: 'unavailable' },
-    { failedCheck: { ...rejection.failedCheck, input: 1 } }, { attemptWindow: { startMs: 10, endMs: 3 } }]) {
-    state.rejectedSettlement = { ...rejection, submission, ...change }
-    await refreshStatus()
-    assert.equal(await trace.isVisible(), false)
-    assert.equal(await trace.locator('code').textContent(), '')
-  }
-  state.rejectedSettlement = rejection
-  state.settlementIssue = 'proof-unavailable'
-  await refreshStatus()
-  assert.equal(await trace.isVisible(), false)
-  assert.equal(await issue.innerText(), 'Round 34,757,129 is pending. No relay supplied a verified Quicknet proof yet.')
-  const historySummary = trace.locator('#rejection-history')
-  const savedRejection = {
-    ...rejection, candidateTxid: 'd'.repeat(64), submission: { ...submission, rayId: 'abcdef0123456789' },
-    rawPsbt: 'private settlement PSBT',
-  }
-  const history = {
-    ...state.snapshot.outpoint, round: state.snapshot.batch.round, count: 3,
-    firstStartMs: 1797127720000, payloadChanges: 1, echoDifferences: 2, latest: savedRejection,
-    checkpoint: 'private checkpoint PSBT',
-  }
-  delete state.rejectedSettlement
-  state.rejectionHistory = history
-  await refreshStatus()
-  await trace.waitFor()
-  if (!await trace.evaluate(details => details.open)) await trace.locator('summary').click()
-  assert.match(await historySummary.innerText(), /Captured matched rejections · 3 since 2026-12-13T02:08:40.000Z/)
-  assert.match(await historySummary.innerText(), /Outgoing payload changes · 1\. Different operator echoes · 2/)
-  assert.match(await trace.locator('#verification-step').innerText(), /^Last captured rejection\./)
-  assert.equal(await trace.locator('code').innerText(), 'ark_txid=' + savedRejection.candidateTxid)
-  assert.match(await digests.innerText(), /identical Ark PSBT/)
-  assert.equal(await requestId.isVisible(), true)
-  assert.equal(await ray.innerText(), savedRejection.submission.rayId)
-  assert.match(await issue.innerText(), /No relay supplied a verified Quicknet proof/)
-  assert.doesNotMatch(await page.locator('main').textContent(), /private (settlement|checkpoint) PSBT/)
-  assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth))
-
-  delete state.settlementIssue
-  await refreshStatus()
-  assert.equal(await issue.innerText(), '')
-  assert.match(await trace.locator('#verification-step').innerText(), /^Last captured rejection\./)
-  for (const change of [
-    { txid: 'b'.repeat(64) }, { vout: 1 }, { round: history.round + 1 },
-    { count: 0 }, { payloadChanges: history.count }, { echoDifferences: history.count + 1 },
-    { firstStartMs: savedRejection.attemptWindow.endMs },
-    { latest: { ...savedRejection, candidateTxid: savedRejection.candidateTxid + '\n' } },
-    { latest: { ...savedRejection, submission: { ...submission, checkpointPsbtSha256: 'private checkpoint PSBT' } } },
-  ]) {
-    state.rejectionHistory = { ...history, ...change }
-    await refreshStatus()
-    assert.equal(await trace.isVisible(), false)
-    assert.equal(await historySummary.textContent(), '')
-    assert.equal(await trace.locator('code').textContent(), '')
-    assert.equal(await trace.locator('#checkpoint-digest').textContent(), '')
-    assert.equal(await requestId.isVisible(), false)
-    assert.equal(await ray.textContent(), '')
-  }
-
-  state.settlementIssue = 'unsupported-proof'
-  state.rejectedSettlement = { ...rejection, submission }
-  await refreshStatus()
-  assert.equal(await historySummary.textContent(), '', 'Invalid stored history leaves the live trace available')
-  assert.equal(await trace.locator('code').innerText(), 'ark_txid=' + rejection.candidateTxid)
-  state.rejectionHistory = history
-  await refreshStatus()
-  assert.match(await historySummary.innerText(), /Captured matched rejections/)
-  assert.doesNotMatch(await trace.locator('#verification-step').innerText(), /Last captured rejection/)
-  assert.equal(await trace.locator('code').innerText(), 'ark_txid=' + rejection.candidateTxid)
-  assert.match(await digests.innerText(), /identical Ark PSBT/)
-  assert.equal(await ray.innerText(), submission.rayId, 'The live trace uses only its own request ID')
-  state.rejectedSettlement = { ...rejection, submission: { ...submission, rayId: undefined } }
-  await refreshStatus()
-  assert.equal(await requestId.isVisible(), false, 'A live attempt cannot inherit the saved request ID')
-  assert.equal(await ray.textContent(), '')
-  delete state.rejectedSettlement
-  delete state.settlementIssue
-
+  delete game.settlementIssue
   for (const [status, message] of [
-    ['saved', 'A rechecked local copy of this round’s Quicknet proof is available. The operator still needs to execute settlement.'],
-    ['missing', 'No local Quicknet proof is saved for this round.'],
-    ['invalid', 'The saved Quicknet proof for this round failed verification.'],
-    ['unavailable', 'The console could not check for a local Quicknet proof for this round.'],
+    ['saved', 'A rechecked local copy of this round’s evmnet proof is available. The operator still needs to execute settlement.'],
+    ['missing', 'No local evmnet proof is saved for this round.'],
+    ['invalid', 'The saved evmnet proof for this round failed verification.'],
+    ['unavailable', 'The console could not check for a local evmnet proof for this round.'],
   ]) {
-    state.proofRecovery = status
+    game.proofRecovery = status
     await refreshStatus()
     assert.equal(await proofRecovery.innerText(), message)
   }
-  state.proofRecovery = 'saved'
+  game.proofRecovery = 'saved'
   const submittedAttempt = {
-    ...state.snapshot.outpoint, round: state.snapshot.batch.round, count: 2,
+    ...game.snapshot.outpoint, round: game.snapshot.batch.round, count: 2,
     firstAt: 1797100000, lastAt: 1797100020, outcome: 'submitted',
   }
-  state.settlementAttempts = { ...submittedAttempt, outcome: 'build-failed' }
+  game.settlementAttempts = { ...submittedAttempt, outcome: 'build-failed' }
   await refreshStatus()
   assert.match(await attempts.innerText(), /^2 attempts · Transaction build failed · First .+ · Last .+/)
   for (const mismatch of [{ txid: 'b'.repeat(64) }, { vout: 1 }, { round: 34757130 }]) {
-    state.settlementAttempts = { ...submittedAttempt, ...mismatch }
+    game.settlementAttempts = { ...submittedAttempt, ...mismatch }
     await refreshStatus()
     assert.equal(await attempts.innerText(), '')
   }
-  state.settlementAttempts = submittedAttempt
+  game.settlementAttempts = submittedAttempt
   await refreshStatus()
   assert.match(await proofRecovery.innerText(), /still needs to execute settlement/)
   assert.match(await attempts.innerText(), /^2 attempts · Submitted, awaiting indexed settlement/)
-  state.snapshot.phase = 'idle'
+  game.snapshot = { phase: 'idle', navSats: '40000' }
   await refreshStatus()
   assert.equal(await issue.innerText(), '')
-  assert.equal(await trace.isVisible(), false)
-  assert.equal(await historySummary.textContent(), '')
-  assert.equal(await trace.locator('code').textContent(), '')
   assert.equal(await proofRecovery.innerText(), '')
   assert.equal(await attempts.innerText(), '')
 
-  state.status = 'paused'
-  state.admissionPause = 'unsupported-proof'
-  state.snapshot.readyForOperations = true
-  state.rejectedBatch = { txid: 'b'.repeat(64), round: state.snapshot.batch.round }
+  game.status = 'paused'
+  game.admissionPause = 'unsupported-proof'
+  game.snapshot.readyForOperations = true
+  game.rejectedBatch = { txid: 'b'.repeat(64), round: 34757129 }
   await refreshStatus()
   const resume = page.locator('#resume-admissions')
-  assert.match(await page.locator('#admission-issue').innerText(), /Checking the indexed settlement for round 34,757,129/)
+  assert.match(await issue.innerText(), /Checking the indexed settlement for round 34,757,129/)
   assert.equal(await resume.isVisible(), false)
-  state.admissionPause = 'recovery-only'
-  await refreshStatus()
-  assert.match(await page.locator('#admission-issue').innerText(), /remains recovery only/)
-  assert.equal(await resume.isVisible(), false)
-  delete state.rejectedBatch
-  state.admissionPause = 'unsupported-proof'
+  reportEvmnet('funded', '8', { outpoint: refundedOutpoint, issue: retryIssue })
+  delete game.rejectedBatch
   await refreshStatus()
   assert.equal(await resume.isVisible(), true)
   assert.equal(await checkPanel.evaluate(node => node.closest('form')?.id), 'resume-admissions')
   assert.equal(await page.locator('#resume-button').isEnabled(), false)
-  assert.equal(checkedChains.at(-1), 'quicknet')
-  reportQuicknet('funded', '8', { drand: undefined, outpoint: refundedOutpoint, rejection: proofRejection })
-  await refreshQuicknet()
-  await checkPanel.getByText('The operator rejected the Quicknet signature scheme.', { exact: false }).waitFor()
-  await page.locator('#quicknet-receipt summary').click()
-  assert.equal(await page.locator('#quicknet-candidate').innerText(), proofRejection.candidateTxid)
-  assert.match(await page.locator('#quicknet-rejection-detail').innerText(), /OP_CHECKSIGFROMSTACK at byte 229/)
-  assert.match(await page.locator('#quicknet-ray').innerText(), new RegExp(proofRejection.rayId))
+  await retryCheck.waitFor()
+  assert.equal(await refundCheck.isVisible(), true)
   const resumeProofAt = Date.now()
   const resumeOutpoint = 'ee'.repeat(32) + ':1'
-  reportQuicknet('verified', '8', { outpoint: resumeOutpoint, fundedAt: resumeProofAt, expiresAt: resumeProofAt + 900_000 })
-  await refreshQuicknet()
+  reportEvmnet('verified', '8', { outpoint: resumeOutpoint, fundedAt: resumeProofAt, expiresAt: resumeProofAt + 900_000 })
+  await refreshEvmnet()
   const resumed = page.waitForResponse(item => item.url() === origin + '/api/admin/beacon/resume' && item.request().method() === 'POST')
-  await page.locator('#resume-button').click()
-  assert((await resumed).ok())
-  assert.deepEqual(resumeCalls, [{ quicknetCheck: resumeOutpoint }])
-
-  const primaryLink = page.getByRole('link', { name: 'Main pool' })
-  const northLink = page.getByRole('link', { name: 'Pool north' })
-  await primaryLink.waitFor()
-  assert.equal(await primaryLink.getAttribute('aria-current'), 'page')
-  assert.equal(await page.locator('#address').innerText(), wallet.address)
-  await northLink.click()
-  await page.waitForURL(origin + '/lanes/north/')
-  await page.locator('#setup').waitFor()
-  await northLink.waitFor()
-  assert.equal(await northLink.getAttribute('aria-current'), 'page')
-  assert.equal(await page.locator('#pool-label').innerText(), 'Pool north')
-  assert.equal(await page.locator('#address').innerText(), northWallet.address)
-  await page.locator('#settle').click()
-  await page.getByText('Deposit settled. Transaction north-settlement').waitFor()
-  await page.locator('#equity').fill('200000')
-  assert.equal(await page.getByLabel('Batch liquidity transfers with wagers').isDisabled(), true)
-  await review.click()
-  assert.match(await page.locator('#review-summary').innerText(), /join wager batches/)
-  await page.getByRole('button', { name: 'Fund vault' }).click()
-  await page.getByText('Vault setup confirmed.').waitFor()
-  assert.deepEqual(northCalls, [
-    { action: 'settle', body: {} },
-    { action: 'bootstrap', body: {
-      name: 'Beacon Arcade', initialNavSats: '200000',
-      beacon: { depositFeeBps: 50, withdrawalFeeBps: 75, games: 2, admissionProof: 1, atomicLiquidity: 1, drand: 'evmnet' },
-    } },
-  ])
-
-  lanes = ['elastic']
-  await page.goto(origin + '/lanes/elastic/')
-  assert.equal(await page.locator('#pools a').count(), 0)
-  await page.getByRole('button', { name: 'Create Elastic wallet' }).waitFor()
-  assert.equal(await page.locator('#overview').isVisible(), false)
-  assert.equal(await faucet.isVisible(), false)
-  assert.deepEqual(elasticCalls, [])
-  await page.getByRole('button', { name: 'Create Elastic wallet' }).click()
-  await page.getByText('101,980 sats required', { exact: false }).waitFor()
-  await faucet.waitFor()
-  assert.equal(await faucetAmount.innerText(), '1,980 sats')
-  assert.equal(await review.isEnabled(), false)
-  elasticBalance = 101980
-  await page.locator('#refresh').click()
-  await review.click()
-  assert.match(await page.locator('#review-summary').innerText(), /Four game vaults.*1,980 sats.*funded and admitted in one transaction/)
-  await page.getByRole('button', { name: 'Fund vault' }).click()
-  await page.getByText('100,000 sats combined equity', { exact: false }).waitFor()
-  await page.getByRole('button', { name: 'Close vault D' }).click()
-  await page.getByRole('button', { name: 'Open vault D' }).click()
-  await page.getByRole('button', { name: 'Resume automatic scaling' }).click()
-  await page.getByText('Automatic', { exact: true }).waitFor()
-  const controlAssetId = 'c0'.repeat(34)
-  Object.assign(elasticState.games[2], {
-    status: 'paused', admissionPause: 'unsupported-proof', descriptor: { controlAssetId },
-    snapshot: { phase: 'idle', navSats: '20000', readyForOperations: true },
-  })
-  await page.locator('#refresh').click()
   await page.getByRole('button', { name: 'Verify and resume vault C' }).click()
+  assert((await resumed).ok())
   await page.getByText('Proof verified. This vault can accept wagers again.').waitFor()
-  assert.deepEqual(elasticCalls, [
-    ['/api/admin/provision', { confirm: 'elastic' }],
-    ['/api/admin/beacon/bootstrap', { name: 'Elastic', initialNavSats: '100000', quicknetCheck: elasticCheck.outpoint,
-      beacon: { depositFeeBps: 50, withdrawalFeeBps: 75, games: 2, admissionProof: 1, atomicLiquidity: 1,
-        drand: 'evmnet', directAdmission: 1, pairedDirect: 1, fastSettlement: 1, elasticDirect: 1 } }],
+  await resume.waitFor({ state: 'hidden' })
+  assert.deepEqual(writes, [
+    ['/api/admin/beacon/bootstrap', { name: 'Elastic', initialNavSats: '200000', quicknetCheck: checkedOutpoint, beacon: terms }],
     ['/api/admin/beacon/scale', { mode: 'close', lane: 3 }],
     ['/api/admin/beacon/scale', { mode: 'open', lane: 3 }],
     ['/api/admin/beacon/scale', { mode: 'auto' }],
-    ['/api/admin/beacon/resume', { quicknetCheck: elasticCheck.outpoint, controlAssetId }],
+    ['/api/admin/beacon/resume', { quicknetCheck: resumeOutpoint, controlAssetId }],
   ])
   assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth))
-  assert.equal(await page.locator('#pools a').count(), 0)
-  assert.equal(await page.locator('#address').innerText(), elasticWallet.address)
-
-  lanes = ['elastic', 'paired']
-  await page.reload()
-  await page.getByRole('link', { name: 'Finish Direct withdrawals' }).click()
-  await page.getByText(retirement.reason).waitFor()
-  assert.equal(await page.getByRole('button', { name: 'Review retirement' }).isVisible(), false)
-  assert.deepEqual(await page.locator('section:visible').evaluateAll(nodes => nodes.map(node => node.id)), ['retirement'])
-  assert.deepEqual(await page.locator('button:visible').allInnerTexts(), ['Refresh status'])
-  Object.assign(retirement, { status: 'ready', supply: '20000000000', equity: '20010', address: 'operator-direct-address', revision: 'ab'.repeat(32) })
-  await page.locator('#refresh').click()
-  await page.getByRole('button', { name: 'Review retirement' }).click()
-  await page.getByRole('dialog', { name: 'Confirm full withdrawal' }).waitFor()
-  assert.match(await page.locator('#retirement-review').innerText(), /20,010 sats.*operator-direct-address.*20,000,000,000/)
-  await page.getByRole('button', { name: 'Go back' }).click()
-  assert.deepEqual(retirementCalls, [])
-  await page.getByRole('button', { name: 'Review retirement' }).click()
-  await page.getByRole('button', { name: 'Withdraw and retire' }).click()
-  await page.getByRole('button', { name: 'Check saved withdrawal' }).click()
-  await page.getByText('Both withdrawal outputs are confirmed.', { exact: false }).waitFor()
-  assert.deepEqual(retirementCalls, ['retire', 'resume'].map(action => ({ action, revision: retirement.revision })))
-  assert.deepEqual(await page.locator('button:visible').allInnerTexts(), ['Refresh status'])
-  await page.getByRole('link', { name: 'Back to Elastic' }).click()
-  await page.waitForURL(origin + '/lanes/elastic/')
-  await page.getByText(elasticWallet.address, { exact: true }).waitFor()
   assert.equal(faucetCalls.length, 1)
   assert.deepEqual(errors, [])
-  console.log('Verified Elastic setup, scaling, isolated final withdrawal, proof selection by chain, retries, refunds and historical Quicknet resumption with intercepted requests.')
+  console.log('Verified Elastic wallet setup, funding, evmnet proof retries and refunds, interrupted creation, four-vault scaling, isolated settlement and targeted resumption with intercepted requests.')
 } finally {
   await browser.close()
 }

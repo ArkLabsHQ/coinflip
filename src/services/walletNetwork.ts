@@ -1,4 +1,4 @@
-import { apiRoot, arcadeApi, archivedPool } from './arcadeLane'
+import { arcadeApi } from './arcadeLane'
 import { MUTINYNET_OPERATOR, MUTINYNET_SITE } from '@/services/mutinynet'
 import { guestRequest, PublicReadRateLimit } from './guestRequest'
 
@@ -50,7 +50,7 @@ function checkStatus(response: Response, message: string) {
 
 export async function getWalletNetwork(publicKey: string, operatorUrl: string): Promise<WalletNetwork> {
   try {
-    const response = await guestRequest((archivedPool ? apiRoot : arcadeApi) + '/api/network')
+    const response = await guestRequest(arcadeApi + '/api/network')
     checkStatus(response, 'Arcade network configuration is unavailable')
     return parseNetwork(await response.json(), true)
   } catch (failure) {

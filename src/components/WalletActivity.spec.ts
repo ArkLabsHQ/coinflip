@@ -43,19 +43,6 @@ async function setStatus(view: ReturnType<typeof mountActivity>, status: string)
   await nextTick()
 }
 
-it('distinguishes Direct from the standalone archive in wallet history', async () => {
-  const view = mountActivity('ready')
-  const poolIds = ['paired', 'direct', 'primary', 'north']
-  readActivity.mockResolvedValue(new Map(poolIds.map(poolId => [poolId, {
-    poolId, kind: 'wager', label: 'Coinflip wager',
-  }])))
-  view.history.value = poolIds.map(id => ({ id, amount: -500, txs: [], createdAt: 0, settled: true }))
-  await vi.waitFor(() => {
-    const names = [...view.host.querySelectorAll('.meta span')].map(row => row.textContent?.split(' · ')[0])
-    expect(names).toEqual(['Direct', 'Direct archive', 'Main', 'North'])
-  })
-})
-
 describe('Wallet Activity history retry', () => {
   it('retries once through the loading and error cycle and resets after a successful read', async () => {
     const view = mountActivity()

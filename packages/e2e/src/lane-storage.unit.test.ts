@@ -3,13 +3,22 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, w
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-const directory = mkdtempSync(join(tmpdir(), 'arcade-lanes-'))
+const directory = mkdtempSync(join(tmpdir(), 'arcade-elastic-'))
+const lanes = join(directory, 'lanes')
+const root = join(lanes, 'lane-elastic')
+const marker = join(lanes, 'elastic-provisioned')
 const oldDirectory = process.env.DATA_DIR
 const oldRequirement = process.env.REQUIRE_EXISTING_WALLET
 process.env.DATA_DIR = directory
-process.env.REQUIRE_EXISTING_WALLET = '1'
-const { openPrimaryDb, listLaneIds, openLaneDb } = require('arkade-coinflip-server/dist/db.js') as typeof import('arkade-coinflip-server/dist/db.js')
+process.env.REQUIRE_EXISTING_WALLET = '0'
+const { canProvisionElastic, claimElasticProvision, openElasticDb, openGameJournals, PrimaryDatabaseMissing } =
+  require('arkade-coinflip-server/dist/db.js') as typeof import('arkade-coinflip-server/dist/db.js')
 const { SQLiteBeaconReceipts } = require('arkade-coinflip-server/dist/beacon/repository.js') as typeof import('arkade-coinflip-server/dist/beacon/repository.js')
+
+afterEach(() => {
+  process.env.REQUIRE_EXISTING_WALLET = '0'
+  rmSync(lanes, { recursive: true, force: true })
+})
 
 afterAll(() => {
   if (oldDirectory === undefined) delete process.env.DATA_DIR
@@ -19,52 +28,112 @@ afterAll(() => {
   rmSync(directory, { recursive: true, force: true })
 })
 
-it('preserves independent lane wallet and receipt data across reopen', async () => {
-  await expect(openPrimaryDb()).rejects.toMatchObject({
-    code: 'SQLITE_CANTOPEN', message: expect.stringContaining('REQUIRE_EXISTING_WALLET=1'),
-  })
-  expect(existsSync(join(directory, 'coinflip.db'))).toBe(false)
-  expect(listLaneIds()).toEqual([])
-  const first = openLaneDb('first')
-  const second = openLaneDb('second')
+async function provision() {
+  claimElasticProvision()
+  const bank = openElasticDb(true)
   try {
-    for (const [lane, id] of [[first, 'first'], [second, 'second']] as const) {
-      await lane.executor.run('INSERT INTO house_wallet(id,private_key_hex,public_key_hex) VALUES(1,?,?)', [id, id])
-      await lane.executor.run("INSERT INTO beacon_receipts VALUES('order','settlement',0,1,?)", [JSON.stringify({ id })])
-    }
-    expect(listLaneIds()).toEqual(['first', 'second'])
-  } finally {
-    first.close()
-    second.close()
-  }
-  const reopened = openLaneDb('second')
-  try {
-    expect(await reopened.executor.get('SELECT public_key_hex FROM house_wallet')).toEqual({ public_key_hex: 'second' })
-    expect(await reopened.executor.get('SELECT receipt_json FROM beacon_receipts')).toEqual({ receipt_json: '{"id":"second"}' })
-  } finally {
-    reopened.close()
-  }
+    await bank.executor.run("INSERT INTO house_wallet(id,private_key_hex,public_key_hex) VALUES(1,'saved','saved')")
+  } finally { bank.close() }
+}
+
+it('only provisions on explicit first use and never recreates a deleted wallet directory', async () => {
+  process.env.REQUIRE_EXISTING_WALLET = '1'
+  expect(canProvisionElastic()).toBe(false)
+  expect(claimElasticProvision).toThrow()
+  expect(openElasticDb).toThrow(PrimaryDatabaseMissing)
+  process.env.REQUIRE_EXISTING_WALLET = '0'
+  expect(canProvisionElastic()).toBe(true)
+  expect(() => openElasticDb(true)).toThrow(PrimaryDatabaseMissing)
+  expect(existsSync(lanes)).toBe(false)
+  await provision()
+  expect(canProvisionElastic()).toBe(false)
+  expect(claimElasticProvision).toThrow()
+  rmSync(root, { recursive: true })
+  expect(existsSync(marker)).toBe(true)
+  expect(canProvisionElastic()).toBe(false)
+  expect(claimElasticProvision).toThrow()
+  expect(() => openElasticDb(true)).toThrow(PrimaryDatabaseMissing)
+  expect(existsSync(root)).toBe(false)
 })
 
-it('preserves holds predating batch evidence and persists new evidence atomically', async () => {
-  const lane = openLaneDb('hold-upgrade')
-  const id = 'ab'.repeat(32) + ':0'
+it('recovers the same wallet and four independent journals even if the outer marker is lost', async () => {
+  await provision()
+  unlinkSync(marker)
+  expect(canProvisionElastic()).toBe(false)
+  expect(claimElasticProvision).toThrow()
+  process.env.REQUIRE_EXISTING_WALLET = '1'
+  const bank = openElasticDb()
   try {
-    await lane.executor.run("INSERT INTO house_wallet(id,private_key_hex,public_key_hex) VALUES(1,'old','old')")
-    await lane.executor.run('ALTER TABLE beacon_admission_holds RENAME TO fresh_holds')
-    await lane.executor.run('CREATE TABLE beacon_admission_holds (control_asset TEXT PRIMARY KEY)')
-    await lane.executor.run('INSERT INTO beacon_admission_holds VALUES (?)', [id])
-  } finally { lane.close() }
-  const upgraded = openLaneDb('hold-upgrade')
+    expect(await bank.executor.get('SELECT public_key_hex FROM house_wallet')).toEqual({ public_key_hex: 'saved' })
+    for (let i = 0; i < 4; i++) {
+      const journal = openGameJournals(i)
+      try {
+        await journal.executor.run("INSERT INTO beacon_receipts VALUES('order','settlement',0,1,?)", [JSON.stringify({ i })])
+      } finally { journal.close() }
+    }
+    expect(await bank.executor.all('SELECT * FROM beacon_receipts')).toEqual([])
+    for (let i = 0; i < 4; i++) {
+      const journal = openGameJournals(i)
+      try {
+        expect(await journal.executor.get('SELECT receipt_json FROM beacon_receipts')).toEqual({ receipt_json: JSON.stringify({ i }) })
+      } finally { journal.close() }
+    }
+    for (const i of [-1, 0.5, 4, NaN]) expect(() => openGameJournals(i)).toThrow(RangeError)
+  } finally { bank.close() }
+})
+
+it('refuses to open an existing database without a wallet', () => {
+  claimElasticProvision()
+  openElasticDb(true).close()
+  expect(openElasticDb).toThrow(PrimaryDatabaseMissing)
+  expect(() => openElasticDb(true)).toThrow(PrimaryDatabaseMissing)
+})
+
+it.each(['coinflip.db', 'game-0.db', 'game-1.db', 'game-2.db', 'game-3.db'])('never recreates missing or empty %s', async name => {
+  await provision()
+  const file = join(root, name)
+  unlinkSync(file)
+  expect(openElasticDb).toThrow(PrimaryDatabaseMissing)
+  expect(() => openElasticDb(true)).toThrow(PrimaryDatabaseMissing)
+  if (name.startsWith('game-')) expect(() => openGameJournals(Number(name[5]))).toThrow(PrimaryDatabaseMissing)
+  expect(existsSync(file)).toBe(false)
+  writeFileSync(file, '')
+  expect(openElasticDb).toThrow(PrimaryDatabaseMissing)
+  expect(readFileSync(file)).toHaveLength(0)
+})
+
+it('keeps orphaned database sidecars untouched on a partial volume', () => {
+  mkdirSync(root, { recursive: true })
+  const orphan = join(root, 'coinflip.db-wal')
+  writeFileSync(orphan, 'prior wallet data')
+  expect(canProvisionElastic()).toBe(false)
+  expect(claimElasticProvision).toThrow()
+  expect(() => openElasticDb(true)).toThrow(PrimaryDatabaseMissing)
+  expect(existsSync(join(root, 'coinflip.db'))).toBe(false)
+  expect(readFileSync(orphan, 'utf8')).toBe('prior wallet data')
+})
+
+it('does not silently replace a lost finalization table', async () => {
+  await provision()
+  const game = openGameJournals(2)
+  try { await game.executor.run('DROP TABLE beacon_finalizations') } finally { game.close() }
+  expect(() => openGameJournals(2)).toThrow('beacon_finalizations')
+})
+
+it('persists admission holds and updates rejected batch evidence atomically', async () => {
+  await provision()
+  const id = 'ab'.repeat(32) + ':0'
+  const journal = openGameJournals(0)
   const failed = { txid: 'cc'.repeat(32), round: 99 }
   try {
-    const store = new SQLiteBeaconReceipts(upgraded.executor)
+    const store = new SQLiteBeaconReceipts(journal.executor)
+    await store.setAdmissionHeld(id, true)
     expect(await store.admissionHeld(id)).toBe(true)
     expect(await store.rejectedBatch(id)).toBeUndefined()
     await store.setAdmissionHeld(id, true, failed)
     await expect(store.setAdmissionHeld(id, true, { ...failed, round: 0 })).rejects.toThrow('Invalid rejected batch')
-  } finally { upgraded.close() }
-  const restarted = openLaneDb('hold-upgrade')
+  } finally { journal.close() }
+  const restarted = openGameJournals(0)
   try {
     const store = new SQLiteBeaconReceipts(restarted.executor)
     expect(await store.admissionHeld(id)).toBe(true)
@@ -94,137 +163,55 @@ it('preserves holds predating batch evidence and persists new evidence atomicall
   } finally { restarted.close() }
 })
 
-it('preserves both stages of finalization records from before the scope migration', async () => {
-  const lane = openLaneDb('finalization-upgrade')
+it('preserves pending and signed finalizations separately from wagers across restarts', async () => {
+  await provision()
+  const journal = openGameJournals(1)
   const pending = { txid: 'ab'.repeat(32), arkTx: 'YXJr', checkpoints: ['Y2hlY2tB'] }
   const signed = { ...pending, txid: 'cd'.repeat(32), signed: ['c2lnbmVkQQ=='] }
   const wager = { ...pending, txid: 'ef'.repeat(32) }
   try {
-    await lane.executor.run("INSERT INTO house_wallet(id,private_key_hex,public_key_hex) VALUES(1,'old','old')")
-    await lane.executor.run('ALTER TABLE beacon_finalizations RENAME TO fresh_finalizations')
-    await lane.executor.run('DROP INDEX beacon_finalizations_scope_sequence')
-    await lane.executor.run(`CREATE TABLE beacon_finalizations (
-      sequence INTEGER PRIMARY KEY AUTOINCREMENT, txid TEXT NOT NULL UNIQUE,
-      ark_tx TEXT NOT NULL, checkpoints_json TEXT NOT NULL, signed_json TEXT)`)
-    for (const [sequence, row, signedJson] of [[5, pending, null], [12, signed, JSON.stringify(signed.signed)]] as const) {
-      await lane.executor.run('INSERT INTO beacon_finalizations VALUES (?, ?, ?, ?, ?)',
-        [sequence, row.txid, row.arkTx, JSON.stringify(row.checkpoints), signedJson])
-    }
-  } finally { lane.close() }
-
-  const upgraded = openLaneDb('finalization-upgrade')
-  try {
-    const store = new SQLiteBeaconReceipts(upgraded.executor).keeperFinalizations
-    await expect(store.horizon()).resolves.toBe(12)
-    await expect(store.page(0, 8)).resolves.toEqual([{ sequence: 5, intent: pending }, { sequence: 12, intent: signed }])
-    await expect(store.scoped('wager').page(0, 8)).resolves.toEqual([])
+    const store = new SQLiteBeaconReceipts(journal.executor).keeperFinalizations
+    await store.prepare(pending)
+    await store.prepare(signed)
+    await store.accept(signed, signed.signed)
     await store.scoped('wager').prepare(wager)
-  } finally { upgraded.close() }
-
-  const reopened = openLaneDb('finalization-upgrade')
+  } finally { journal.close() }
+  const reopened = openGameJournals(1)
   try {
     const store = new SQLiteBeaconReceipts(reopened.executor).keeperFinalizations
-    await expect(store.page(0, 8)).resolves.toEqual([{ sequence: 5, intent: pending }, { sequence: 12, intent: signed }])
-    await expect(store.scoped('wager').page(0, 8)).resolves.toEqual([{ sequence: 13, intent: wager }])
+    await expect(store.horizon()).resolves.toBe(2)
+    await expect(store.page(0, 8)).resolves.toEqual([{ sequence: 1, intent: pending }, { sequence: 2, intent: signed }])
+    await expect(store.scoped('wager').page(0, 8)).resolves.toEqual([{ sequence: 3, intent: wager }])
   } finally { reopened.close() }
 })
 
-it('will not replace a missing primary wallet or create a missing discovered lane on restart', async () => {
-  delete process.env.REQUIRE_EXISTING_WALLET
+it('fails immediately on a locked game while another game keeps writing receipts', async () => {
+  await provision()
+  const locked = openGameJournals(0), sibling = openGameJournals(1)
+  const owner = new Database(join(root, 'game-0.db'), { fileMustExist: true })
+  const insert = "INSERT INTO beacon_receipts VALUES('order','settlement',0,1,'{}')"
   try {
-    await expect(openPrimaryDb(true)).rejects.toMatchObject({
-      code: 'SQLITE_CANTOPEN', message: expect.stringContaining('existing pool data'),
-    })
-    expect(existsSync(join(directory, 'coinflip.db'))).toBe(false)
-    expect(() => openLaneDb('missing', false)).toThrow()
-    expect(existsSync(join(directory, 'lanes', 'lane-missing'))).toBe(false)
-    const primary = await openPrimaryDb()
-    primary.close()
-    await expect(openPrimaryDb()).rejects.toThrow('Existing operator wallet required')
-  } finally { process.env.REQUIRE_EXISTING_WALLET = '1' }
-})
-
-it.each(['-wal', '-shm', '-journal'])('preserves an orphan SQLite %s file on first boot', async suffix => {
-  const testDir = mkdtempSync(join(tmpdir(), 'arcade-sidecar-'))
-  try {
-    process.env.DATA_DIR = testDir
-    process.env.REQUIRE_EXISTING_WALLET = '0'
-    let reopen!: typeof openPrimaryDb
-    jest.isolateModules(() => {
-      reopen = (require('arkade-coinflip-server/dist/db.js') as typeof import('arkade-coinflip-server/dist/db.js')).openPrimaryDb
-    })
-    const orphan = join(testDir, 'coinflip.db' + suffix)
-    writeFileSync(orphan, 'prior wallet data')
-    await expect(reopen()).rejects.toMatchObject({
-      code: 'SQLITE_CANTOPEN', message: expect.stringContaining('SQLite sidecar files remain'),
-    })
-    expect(existsSync(join(testDir, 'coinflip.db'))).toBe(false)
-    expect(readFileSync(orphan, 'utf8')).toBe('prior wallet data')
+    owner.exec('BEGIN IMMEDIATE')
+    expect(await locked.executor.get('PRAGMA busy_timeout')).toEqual({ timeout: 0 })
+    await expect(locked.executor.run(insert)).rejects.toMatchObject({ code: 'SQLITE_BUSY' })
+    await sibling.executor.run(insert)
+    expect(await sibling.executor.get('SELECT order_txid FROM beacon_receipts')).toEqual({ order_txid: 'order' })
   } finally {
-    process.env.DATA_DIR = directory
-    process.env.REQUIRE_EXISTING_WALLET = '1'
-    rmSync(testDir, { recursive: true, force: true })
+    owner.close()
+    locked.close()
+    sibling.close()
   }
 })
 
-it('discovers but refuses an existing lane whose database or wallet is missing', () => {
-  mkdirSync(join(directory, 'lanes', 'lane-incomplete'), { recursive: true })
-  expect(listLaneIds()).toContain('incomplete')
-  expect(() => openLaneDb('incomplete')).toThrow('Existing Arcade lane database required')
-  const lane = openLaneDb('uninitialized')
-  lane.close()
-  expect(() => openLaneDb('uninitialized')).toThrow('Existing Arcade lane wallet required')
-  unlinkSync(join(directory, 'lanes', 'lane-uninitialized', 'coinflip.db'))
-  expect(() => openLaneDb('uninitialized')).toThrow('Existing Arcade lane database required')
-  for (const id of ['primary', '../escape', 'UPPER', 'bad/id', 'newline\n', 'x'.repeat(25)]) {
-    expect(() => openLaneDb(id)).toThrow('Invalid Arcade lane ID')
-  }
-})
-
-it('fails immediately on a locked lane migration while a sibling keeps writing receipts', async () => {
-  const locked = openLaneDb('locked')
-  const insertWallet = "INSERT INTO house_wallet(id,private_key_hex,public_key_hex) VALUES(1,'saved','saved')"
-  const insertReceipt = "INSERT INTO beacon_receipts VALUES(?,?,0,1,?)"
-  try {
-    await locked.executor.run(insertWallet)
-    await locked.executor.run(insertReceipt, ['locked-order', 'locked-settlement', '{"lane":"locked"}'])
-    await locked.executor.run('DROP TABLE beacon_proof')
-  } finally { locked.close() }
-
-  const sibling = openLaneDb('writable')
-  try {
-    await sibling.executor.run(insertWallet)
-    await sibling.executor.run(insertReceipt, ['old-order', 'old-settlement', '{"lane":"writable"}'])
-    expect(await sibling.executor.get('PRAGMA busy_timeout')).toEqual({ timeout: 0 })
-    const owner = new Database(join(directory, 'lanes', 'lane-locked', 'coinflip.db'), { fileMustExist: true })
-    try {
-      owner.exec('BEGIN IMMEDIATE')
-      await expect(Promise.resolve().then(() => openLaneDb('locked', false).close()))
-        .rejects.toMatchObject({ code: 'SQLITE_BUSY' })
-      await sibling.executor.run(insertReceipt, ['new-order', 'new-settlement', '{"lane":"writable"}'])
-      expect(await sibling.executor.all('SELECT order_txid FROM beacon_receipts ORDER BY order_txid'))
-        .toEqual([{ order_txid: 'new-order' }, { order_txid: 'old-order' }])
-    } finally { owner.close() }
-  } finally { sibling.close() }
-
-  const reopened = openLaneDb('locked', false)
-  try {
-    expect(await reopened.executor.get('PRAGMA busy_timeout')).toEqual({ timeout: 0 })
-    expect(await reopened.executor.get('SELECT public_key_hex FROM house_wallet')).toEqual({ public_key_hex: 'saved' })
-    expect(await reopened.executor.get('SELECT receipt_json FROM beacon_receipts')).toEqual({ receipt_json: '{"lane":"locked"}' })
-    expect(await reopened.executor.get('SELECT count(*) AS rows FROM beacon_proof')).toEqual({ rows: 0 })
-  } finally { reopened.close() }
-})
-
-it('keeps only the latest proof in each lane and repairs a corrupt copy of that round', async () => {
-  const first = openLaneDb('proof-first')
-  const second = openLaneDb('proof-second')
+it('keeps only the latest proof in each game and repairs a corrupt copy of that round', async () => {
+  await provision()
+  const first = openGameJournals(0)
+  const second = openGameJournals(1)
   const store = new SQLiteBeaconReceipts(first.executor).proofStore
   const otherStore = new SQLiteBeaconReceipts(second.executor).proofStore
   const prior = { version: 1 as const, chainHash: 'ab'.repeat(32), round: 100, signature: 'cd'.repeat(48) }
   const current = { ...prior, round: 101, signature: 'ef'.repeat(48) }
   try {
-    await first.executor.run("INSERT INTO house_wallet(id,private_key_hex,public_key_hex) VALUES(1,'first','first')")
     await Promise.all([store.save(current), store.save(prior), otherStore.save(prior)])
     expect(await store.load(prior.round)).toBeUndefined()
     expect(await store.load(current.round)).toEqual(current)
@@ -244,7 +231,7 @@ it('keeps only the latest proof in each lane and repairs a corrupt copy of that 
     second.close()
   }
 
-  const reopened = openLaneDb('proof-first')
+  const reopened = openGameJournals(0)
   try {
     const durable = new SQLiteBeaconReceipts(reopened.executor).proofStore
     expect(await durable.load(current.round)).toEqual(current)
@@ -255,7 +242,8 @@ it('keeps only the latest proof in each lane and repairs a corrupt copy of that 
 })
 
 it('retains only matched rejection digests on the same funded output and counts actual changes', async () => {
-  const lane = openLaneDb('rejection-trace')
+  await provision()
+  const lane = openGameJournals(0)
   const store = new SQLiteBeaconReceipts(lane.executor)
   const head = { txid: '23'.repeat(32), vout: 0, round: 97 }
   const renewed = { ...head, txid: '24'.repeat(32) }
@@ -272,7 +260,6 @@ it('retains only matched rejection digests on the same funded output and counts 
     } as const,
   })
   try {
-    await lane.executor.run("INSERT INTO house_wallet(id,private_key_hex,public_key_hex) VALUES(1,'test','test')")
     const rayId = 'c8339078ab295ab4'
     const initial = make(100, '45', 'identical', rayId)
     for (const change of [
@@ -304,10 +291,9 @@ it('retains only matched rejection digests on the same funded output and counts 
     expect(await store.rejectionHistory(renewed)).toBeUndefined()
     expect(await store.rejectionHistory({ ...head, round: head.round + 1 })).toBeUndefined()
     expect(await store.rejectionHistory({ ...head, vout: 1 })).toBeUndefined()
-    await lane.executor.run('ALTER TABLE beacon_rejection_history DROP COLUMN ray_id')
   } finally { lane.close() }
 
-  const reopened = openLaneDb('rejection-trace')
+  const reopened = openGameJournals(0)
   const durable = new SQLiteBeaconReceipts(reopened.executor)
   try {
     expect(await durable.rejectionHistory(head)).toEqual({
@@ -334,16 +320,16 @@ it('retains only matched rejection digests on the same funded output and counts 
   } finally { reopened.close() }
 })
 
-it('keeps settlement attempts on the exact current head across lane restarts', async () => {
-  const first = openLaneDb('attempt-first')
-  const second = openLaneDb('attempt-second')
+it('keeps settlement attempts on the exact current head across game restarts', async () => {
+  await provision()
+  const first = openGameJournals(0)
+  const second = openGameJournals(1)
   const store = new SQLiteBeaconReceipts(first.executor)
   const otherStore = new SQLiteBeaconReceipts(second.executor)
   const head = { txid: 'ab'.repeat(32), vout: 0, round: 100 }
   const renewed = { ...head, txid: 'cd'.repeat(32) }
   const next = { ...renewed, round: 101 }
   try {
-    await first.executor.run("INSERT INTO house_wallet(id,private_key_hex,public_key_hex) VALUES(1,'first','first')")
     await Promise.all([
       store.recordSettlementAttempt({ ...head, outcome: 'proof-unavailable' }, 1000),
       store.recordSettlementAttempt({ ...head, outcome: 'submission-failed' }, 1002),
@@ -370,7 +356,7 @@ it('keeps settlement attempts on the exact current head across lane restarts', a
     second.close()
   }
 
-  const reopened = openLaneDb('attempt-first')
+  const reopened = openGameJournals(0)
   try {
     const durable = new SQLiteBeaconReceipts(reopened.executor)
     expect(await durable.settlementAttempts(next)).toEqual({

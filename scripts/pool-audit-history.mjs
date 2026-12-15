@@ -1,6 +1,6 @@
 const buildPattern = /^[0-9a-f]{64}$/
 const instancePattern = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
-const lanePattern = /^[a-z][a-z0-9-]{0,23}$/
+const elasticOnly = lanes => Array.isArray(lanes) && lanes.length === 1 && lanes[0] === 'elastic'
 const nonnegative = value => Number.isSafeInteger(value) && value >= 0
 
 function readIdentity(headers, name, pattern, length) {
@@ -8,19 +8,16 @@ function readIdentity(headers, name, pattern, length) {
   return value?.length === length && pattern.test(value) ? value : null
 }
 
-export function poolAuditRegistry(body, headers, expectedDrand) {
+export function poolAuditRegistry(body, headers) {
   const { lanes, proofHistory } = body ?? {}
-  const validLanes = Array.isArray(lanes) && lanes.length > 0 && new Set(lanes).size === lanes.length &&
-    lanes.every(id => typeof id === 'string' && lanePattern.exec(id)?.[0] === id)
   const { complete, rejectedBatches, lastRejectedAtMs, drand } = proofHistory ?? {}
   const validHistory = typeof complete === 'boolean' && nonnegative(rejectedBatches) && nonnegative(lastRejectedAtMs) &&
-    (rejectedBatches === 0 || lastRejectedAtMs > 0) && drand === expectedDrand &&
-    (drand === undefined || drand === 'evmnet' || drand === 'quicknet')
+    (rejectedBatches === 0 || lastRejectedAtMs > 0) && drand === 'evmnet'
   return {
-    lanes: validLanes ? lanes : null,
+    lanes: elasticOnly(lanes) ? lanes : null,
     build: readIdentity(headers, 'x-coinflip-build', buildPattern, 64),
     instance: readIdentity(headers, 'x-coinflip-instance', instancePattern, 36),
-    proofHistory: validHistory ? { complete, rejectedBatches, lastRejectedAtMs, ...(drand && { drand }) } : null,
+    proofHistory: validHistory ? { complete, rejectedBatches, lastRejectedAtMs, drand } : null,
   }
 }
 
@@ -28,9 +25,8 @@ export function poolAuditRegistry(body, headers, expectedDrand) {
 // The instance ID identifies the CoinFlip process. The operator needs separate evidence.
 export function auditProofHistory(initial, final, proofFundedAt) {
   const before = initial.proofHistory
-  const after = final?.proofHistory?.drand === before?.drand ? final?.proofHistory : null
-  const sameRegistry = !!initial.lanes && !!final?.lanes &&
-    initial.lanes.length === final.lanes.length && initial.lanes.every((lane, i) => lane === final.lanes[i]) &&
+  const after = final?.proofHistory
+  const sameRegistry = elasticOnly(initial.lanes) && elasticOnly(final?.lanes) &&
     !!initial.build && initial.build === final.build && !!initial.instance && initial.instance === final.instance
   const complete = sameRegistry && before?.complete === true && after?.complete === true &&
     before.lastRejectedAtMs <= after.lastRejectedAtMs && before.rejectedBatches === after.rejectedBatches
@@ -49,18 +45,12 @@ export function auditProofHistory(initial, final, proofFundedAt) {
   }
 }
 
-export function auditPoolSelection(summary, selected, deployment) {
-  const keep = id => selected.has(id) && (!deployment || id === 'elastic')
-  const checkedIdle = summary.checkedIdle.filter(keep)
-  const coverage = summary.coverage.map(game => ({ ...game, pools: game.pools.filter(keep) }))
+export function auditPoolSelection(summary, registeredPools, publicPools) {
+  const checkedIdle = summary.checkedIdle.filter(id => id === 'elastic')
+  const coverage = summary.coverage.map(game => ({ ...game, pools: game.pools.filter(id => id === 'elastic') }))
   const blockers = []
-  if (deployment) {
-    const elasticOnly = lanes => Array.isArray(lanes) && lanes.length === 1 && lanes[0] === 'elastic'
-    if (!elasticOnly(deployment.publicPools) || !elasticOnly(deployment.registeredPools)) blockers.push('unexpected-public-pools')
-    if (!checkedIdle.includes('elastic')) blockers.push('default-pool-not-ready')
-  } else if (checkedIdle.length < 2) {
-    blockers.push('fewer-than-two-independent-checked-vaults')
-  }
-  if (coverage.some(item => !item.pools.length)) blockers.push('missing-game-coverage')
+  if (!elasticOnly(publicPools) || !elasticOnly(registeredPools)) blockers.push('unexpected-public-pools')
+  if (!elasticOnly(checkedIdle)) blockers.push('default-pool-not-ready')
+  if (!coverage.length || coverage.some(item => !item.pools.length)) blockers.push('missing-game-coverage')
   return { checkedIdle, coverage, blockers }
 }

@@ -70,7 +70,7 @@ function router(control: ElasticControl) {
     }
   }
   const slots = games.map(pool)
-  const routes = directRouting(pool(bank, -1), undefined, slots as unknown as BeaconService[])
+  const routes = directRouting(pool(bank, -1), slots)
   return { slots, routes, choose: () => routes.choose(500, 0) }
 }
 

@@ -12,8 +12,7 @@ export function useWagerHistory({ wallet, owner, pending, lastReceipt }: ReturnT
   const visible = ref(3)
   const revision = ref(0)
   let storageKey = ''
-  const refunds = computed(() => entries.value.filter(item => item.result === 'refunded'))
-  const verified = computed(() => entries.value.flatMap(({ result }) => result && result !== 'refunded' ? [result] : []))
+  const verified = computed(() => entries.value.flatMap(({ result }) => result ? [result] : []))
   const retry = () => { revision.value++ }
   const changed = (event: StorageEvent) => {
     if (event.key === storageKey && personal.value) retry()
@@ -64,5 +63,5 @@ export function useWagerHistory({ wallet, owner, pending, lastReceipt }: ReturnT
       if (valid()) busy.value = false
     }
   })
-  return { personal, verified, refunds, busy, failed, more, retry, showMore: () => { visible.value += 3 } }
+  return { personal, verified, busy, failed, more, retry, showMore: () => { visible.value += 3 } }
 }

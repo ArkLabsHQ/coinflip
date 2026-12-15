@@ -165,7 +165,6 @@ function isEvent(value: unknown): value is ActivityEvent {
 function isActivity(value: unknown): value is Activity {
   const data = value as Partial<Activity> | null
   return !!data && typeof data.head === 'string' && /^[a-f0-9]{64}$/.test(data.head) &&
-    (data.siblingHead === undefined || (typeof data.siblingHead === 'string' && /^[a-f0-9]{64}$/.test(data.siblingHead))) &&
     (data.gameHeads === undefined || (Array.isArray(data.gameHeads) && data.gameHeads.length === 4 &&
       data.gameHeads.every(id => typeof id === 'string' && /^[a-f0-9]{64}$/.test(id)))) &&
     isAmount(data.initialSupply) && BigInt(data.initialSupply) > 0n &&
@@ -193,15 +192,15 @@ let initial = props.retired || props.head || cached?.url === historyUrl ? undefi
 onScopeDispose(() => first.abort())
 
 const vaultId = () => props.evidence?.descriptor.controlAssetId
-const peerHeads = () => JSON.stringify([props.evidence?.peerSnapshot?.outpoint.txid, props.evidence?.gameSnapshots?.map(s => s.outpoint.txid)])
-const reportHeads = (report: Activity) => JSON.stringify([report.siblingHead, report.gameHeads])
-watch([() => props.head, peerHeads, () => props.navSats, () => props.supply, vaultId, retry], ([head, peers, nav, supply, vault, revision], _, cleanup) => {
+const gameHeads = () => JSON.stringify(props.evidence?.gameSnapshots?.map(s => s.outpoint.txid))
+const reportHeads = (report: Activity) => JSON.stringify(report.gameHeads)
+watch([() => props.head, gameHeads, () => props.navSats, () => props.supply, vaultId, retry], ([head, games, nav, supply, vault, revision], _, cleanup) => {
   activity.value = undefined
   failed.value = false
   loading.value = true
   visible.value = pageSize
   if (!head || nav === undefined || supply === undefined) return
-  if (cached?.url === historyUrl && cached.vault === vault && cached.report.head === head && reportHeads(cached.report) === peers &&
+  if (cached?.url === historyUrl && cached.vault === vault && cached.report.head === head && reportHeads(cached.report) === games &&
       cached.nav === nav && cached.supply === supply) {
     activity.value = cached.report
     loading.value = false
@@ -213,17 +212,17 @@ watch([() => props.head, peerHeads, () => props.navSats, () => props.supply, vau
   const controller = started ? first : new AbortController()
   let timer: ReturnType<typeof setTimeout> | undefined
   let queuedAttempt: number | undefined
-  const current = () => !controller.signal.aborted && props.head === head && peerHeads() === peers && props.navSats === nav &&
+  const current = () => !controller.signal.aborted && props.head === head && gameHeads() === games && props.navSats === nav &&
     props.supply === supply && vaultId() === vault && retry.value === revision
 
   const load = async (attempt: number, preloaded?: Promise<HistoryRead>) => {
     const result = await (preloaded ?? readHistory(controller.signal))
     if (!current()) return
     const report = 'data' in result && isActivity(result.data) ? result.data : undefined
-    if (report?.head === head && reportHeads(report) === peers) {
+    if (report?.head === head && reportHeads(report) === games) {
       try {
         if (!Number.isSafeInteger(nav) || report.supply !== String(supply) ||
-            ((report.siblingHead || report.gameHeads) && report.equitySats !== String(nav))) throw new Error('Pool history has changed')
+            (report.gameHeads && report.equitySats !== String(nav))) throw new Error('Pool history has changed')
         const amounts = Object.fromEntries(totals.map(key => [key, BigInt(report[key])])) as TokenVaultActivityTotals
         assertVaultActivityTotals(amounts, BigInt(nav))
         cached = { url: historyUrl, vault, nav, supply, report }
@@ -235,7 +234,7 @@ watch([() => props.head, peerHeads, () => props.navSats, () => props.supply, vau
     }
     failed.value = true
     loading.value = false
-    const transient = 'transient' in result ? result.transient : report && (report.head !== head || reportHeads(report) !== peers)
+    const transient = 'transient' in result ? result.transient : report && (report.head !== head || reportHeads(report) !== games)
     if (transient && attempt < retryDelays.length) {
       queuedAttempt = attempt + 1
       if (!document.hidden) timer = setTimeout(runQueued, retryDelays[attempt])

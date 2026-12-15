@@ -5,7 +5,7 @@ import { base64, hex } from '@scure/base'
 import { buildDirectWager, directWalletScript, MAX_DIRECT_WAGER_INPUTS, type DirectStage } from './direct-wager'
 import { timeOfBeaconRound } from './beacon-market'
 import { waitForRead } from './pool-reads'
-import { createPoolGameVault, poolGameSnapshot, poolInputPolicy, readPoolGamePosition, type PoolGameDescriptor } from './pool-game-vault'
+import { createPoolGameVault, isElasticGame, poolGameSnapshot, poolInputPolicy, readPoolGamePosition, type PoolGameDescriptor } from './pool-game-vault'
 
 const hash = /^[a-f0-9]{64}$/
 const signature = /^[a-f0-9]{128}$/
@@ -34,6 +34,7 @@ type Request = ReturnType<typeof directRequest>
 function valid(value: unknown): value is Request {
   const v = value as Request
   return !!v && typeof v === 'object' && [v.txid, v.headTxid, v.ownerPubkey].every(id => typeof id === 'string' && hash.test(id)) &&
+    typeof v.controlAssetId === 'string' && /^[a-f0-9]{68}$/.test(v.controlAssetId) &&
     typeof v.ticketHex === 'string' && /^[a-f0-9]{116}$/.test(v.ticketHex) && Number.isSafeInteger(v.round) && v.round > 0 &&
     v.round <= 0x7fffffff && Array.isArray(v.inputs) && v.inputs.length > 0 && v.inputs.length <= MAX_DIRECT_WAGER_INPUTS &&
     v.inputs.every(input => !!input && typeof input.txid === 'string' && hash.test(input.txid) &&
@@ -55,7 +56,7 @@ function attach(tx: Transaction, vin: number, owner: string, value: string) {
 export type DirectPhase = 'inputs' | 'verify' | 'sign' | 'arkd'
 export async function relayDirectWager(wallet: Wallet, client: arkade.Arkade, descriptor: PoolGameDescriptor,
   body: unknown, beforeSubmit?: () => void, finishPhase?: (phase: DirectPhase) => void): Promise<string> {
-  if (descriptor.beacon.directAdmission !== 1 || !valid(body)) throw new Error('Invalid direct wager')
+  if (!isElasticGame(descriptor) || !valid(body) || body.controlAssetId !== descriptor.controlAssetId) throw new Error('Invalid direct wager')
   const scheduled = timeOfBeaconRound(body.round, 'evmnet')
   function checkTime() {
     const remaining = scheduled * 1000 - Date.now()
@@ -73,10 +74,9 @@ export async function relayDirectWager(wallet: Wallet, client: arkade.Arkade, de
   ]), Math.min(6000, scheduled * 1000 - Date.now() - 1100))
   finishPhase?.('inputs')
   if (!position || position.coin.txid !== body.headTxid ||
-      (descriptor.beacon.pairedDirect === 1 && body.controlAssetId !== descriptor.controlAssetId) ||
       !poolGameSnapshot(position).readyForOperations || position.state.phase !== 'idle' ||
       hex.encode(intake) !== descriptor.operatorPubkey || body.ownerPubkey === descriptor.operatorPubkey ||
-      info.network !== descriptor.network) throw new Error('Direct pool changed')
+      info.network !== descriptor.network) throw new Error('Game vault changed')
   const script = directWalletScript(hex.decode(body.ownerPubkey), client.operatorKey, info.unilateralExitDelay)
   const minimum = (scheduled + poolInputPolicy(client).minTTL + 60) * 1000
   const inputs = outpoints.map(point => {
@@ -84,11 +84,11 @@ export async function relayDirectWager(wallet: Wallet, client: arkade.Arkade, de
     const coin = coins[0]
     if (coins.length !== 1 || coin.script !== hex.encode(script.pkScript) || coin.assets?.length ||
         isVtxoSpent(coin) || coin.isUnrolled || coin.isSwept || !coin.expiresAt || coin.expiresAt.getTime() <= minimum ||
-        coin.expiresAtHeight !== undefined) throw new Error('Direct funding unavailable')
+        coin.expiresAtHeight !== undefined) throw new Error('Wager funding unavailable')
     return { ...point, value: coin.value, tapTree: script.encode(), tapLeafScript: script.forfeit() }
   })
   const { arkTx, checkpoints } = await buildDirectWager(client, descriptor, position, body.round, hex.decode(body.ticketHex), inputs)
-  if (arkTx.id !== body.txid) throw new Error('Direct transaction differs')
+  if (arkTx.id !== body.txid) throw new Error('Wager transaction differs')
   body.inputs.forEach((input, i) => {
     attach(arkTx, i + 1, body.ownerPubkey, input.signature)
     attach(checkpoints[i + 1], 0, body.ownerPubkey, input.checkpointSignature)

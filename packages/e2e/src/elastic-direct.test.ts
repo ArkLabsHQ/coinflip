@@ -1,7 +1,10 @@
 import { arkade, isVtxoSpent, SingleKey, type Wallet } from '@arkade-os/sdk'
 import { EvmnetProofUnavailableError } from '@arkade-os/spellbook/evmnet'
 import { readArcadeRound } from 'arkade-coinflip/dist/beacon-receipt.js'
-import { executeBeaconStep, recoverCheckedAdmission, recoverIndexedBeaconBatch, timeOfBeaconRound, verifyIndexedBeaconReceipt } from 'arkade-coinflip/dist/beacon-vault.js'
+import {
+  createBeaconReceiptReader, executeBeaconStep, recoverCheckedAdmission, recoverIndexedBeaconBatch,
+  timeOfBeaconRound, verifyFlipReceipt, verifyIndexedBeaconReceipt,
+} from 'arkade-coinflip/dist/beacon-vault.js'
 import { directRequest, relayDirectWager } from 'arkade-coinflip/dist/direct-relay.js'
 import { stageDirectWager } from 'arkade-coinflip/dist/direct-wager.js'
 import { buildElasticScale } from 'arkade-coinflip/dist/elastic-liquidity.js'
@@ -36,7 +39,7 @@ it('opens four games, exits liquid cash with one game stalled, settles it and cl
       (await wallet.getBalance()).available === 25_000 ? true : undefined)))
     let journal: PoolBootstrapJournal | undefined
     const { descriptor, snapshot } = await bootstrapPool(founder, {
-      name: 'Elastic Direct regtest', network: 'regtest', operatorUrl: regtest.ark, initialNavSats: '100000',
+      name: 'Elastic regtest', network: 'regtest', operatorUrl: regtest.ark, initialNavSats: '100000',
       minHouseEdgeBps: 100, maxStakeBps: 2000,
       beacon: {
         games: 2, admissionProof: 1, atomicLiquidity: 1, directAdmission: 1, pairedDirect: 1, drand: 'evmnet',
@@ -83,6 +86,24 @@ it('opens four games, exits liquid cash with one game stalled, settles it and cl
 
     expect(await report()).toMatchObject({ equitySats: '100000', gamePnlSats: '0', events: [{ kind: 'seed' }] })
     const stake = 500
+    const idle = (await slots[0]())!
+    const abandoned = await stageDirectWager(member, subscriber, games[0], stake, 'heads', async () => {})
+    const missing = directRequest(abandoned), invalid = directRequest(abandoned)
+    Reflect.deleteProperty(missing.inputs[0], 'checkpointSignature')
+    const signature = invalid.inputs[0].checkpointSignature
+    invalid.inputs[0].checkpointSignature = (signature[0] === '0' ? '1' : '0') + signature.slice(1)
+    const submitted = jest.fn(), phase = jest.fn()
+    for (const request of [missing, invalid]) {
+      await expect(relayDirectWager(founder, keeper, games[0], request, submitted, phase)).rejects.toThrow()
+    }
+    expect(phase.mock.calls).toEqual([['inputs']])
+    expect(submitted).not.toHaveBeenCalled()
+    const retained = await indexer.getVtxos({
+      outpoints: [{ txid: abandoned.arkTxid, vout: 0 }, ...abandoned.inputOutpoints], spendableOnly: false,
+    })
+    expect(retained.vtxos).toHaveLength(abandoned.inputOutpoints.length)
+    expect(retained.vtxos.every(coin => !isVtxoSpent(coin))).toBe(true)
+    expect((await waitForVaultHead(slots[0], idle.coin)).state).toEqual(idle.state)
     const bets = await Promise.all(games.map(async (game, i) => {
       const bet = await stageDirectWager(players[i], users[i], game, stake, i % 2 ? 'tails' : 'heads', async () => {})
       const accepted = await relayDirectWager(founder, keeper, game, directRequest(bet))
@@ -93,13 +114,32 @@ it('opens four games, exits liquid cash with one game stalled, settles it and cl
     await Promise.all(clients.splice(2).map(client => client.dispose()))
     await Promise.all(wallets.splice(2).map(wallet => wallet.dispose()))
     const funded = await Promise.all(slots.map((slot, i) => waitForVaultHead(slot, { txid: bets[i].arkTxid, vout: 0 })))
-    expect(funded.every(p => p.state.phase === 'funded')).toBe(true)
+    for (const [i, game] of funded.entries()) {
+      expect(game.state).toMatchObject({ phase: 'funded', batch: { round: bets[i].direct.round } })
+      expect(BigInt(game.coin.value)).toBe(game.state.navSats + POOL_RESERVE_SATS + BigInt(stake))
+      const inputs = await indexer.getVtxos({ outpoints: bets[i].inputOutpoints, spendableOnly: false })
+      expect(inputs.vtxos).toHaveLength(bets[i].inputOutpoints.length)
+      expect(inputs.vtxos.every(coin => coin.arkTxId === game.coin.txid && isVtxoSpent(coin))).toBe(true)
+    }
+    const watch = createBeaconReceiptReader(subscriber, undefined, { watch: true })
+    const progress = jest.fn()
+    const reads = jest.spyOn(member.indexerProvider, 'getVtxos')
+    const queries = ({ txid, vout }: { txid: string; vout: number }) =>
+      reads.mock.calls.filter(([query]) => query?.outpoints?.some(point => point.txid === txid && point.vout === vout))
+    try {
+      await expect(watch(games[0], bets[0].arkTxid, progress)).resolves.toBeUndefined()
+      await expect(watch(games[0], bets[0].arkTxid, progress)).resolves.toBeUndefined()
+      expect(progress).toHaveBeenLastCalledWith(expect.objectContaining({ phase: 'admitted', headTxid: bets[0].arkTxid }))
+      expect(queries(funded[0].coin)).toHaveLength(2)
+      expect(queries(idle.coin)).toHaveLength(1)
+    } finally { reads.mockRestore() }
     const pending = await report()
     expect(pending).toMatchObject({ equitySats: '100000', gamePnlSats: '0', lockedStakeSats: '2000',
       gameHeads: bets.map(bet => bet.arkTxid) })
     expect(pending.events.filter(e => e.kind === 'admission')).toHaveLength(4)
     const independentlyIndexed = await readPoolActivity(subscriber, games[3], poolGameSnapshot(funded[3]))
     expect(matchesPoolActivity(pending, independentlyIndexed)).toBe(true)
+    expect(matchesPoolActivity(pending, { ...independentlyIndexed, equitySats: '100001' })).toBe(false)
     const bank = await cash()
     expect(() => buildElasticScale(keeper, descriptor, bank!, funded[3], 3, 0n)).toThrow(/pending/)
     const settlementTxids: string[] = []
@@ -113,16 +153,23 @@ it('opens four games, exits liquid cash with one game stalled, settles it and cl
           throw error
         }
       })
+      const published = jest.fn()
       const step = await waitForIndexedResult('settled game', async () => {
-        const result = await executeBeaconStep(keeper, games[i], { expectedRound: round, refundOrders: false, settlementWallet: founder })
+        const result = await executeBeaconStep(keeper, games[i], { expectedRound: round, refundOrders: false,
+          settlementWallet: i === 3 ? member : founder, onFastSettlement: published })
         if (result.action === 'settled') return result
       })
-      await waitForVaultHead(slots[i], { txid: step.txid!, vout: 0 })
+      if (i === 3) expect(published).not.toHaveBeenCalled()
+      else expect(published).toHaveBeenCalledWith(step.txid, expect.any(Number))
+      const settled = await waitForVaultHead(slots[i], { txid: step.txid!, vout: 0 })
       const [receipt] = step.receipts!
       settlementTxids[i] = receipt.txid
+      expect(verifyFlipReceipt(receipt)).toBe(true)
+      if (i === 0) expect(await waitForIndexedResult('settlement receipt', () => watch(games[i], bets[i].arkTxid))).toEqual(receipt)
       expect(await verifyIndexedBeaconReceipt(subscriber, games[i], receipt)).toMatchObject({
-        orderTxid: bets[i].arkTxid, settlementTxid: step.txid,
+        orderTxid: bets[i].arkTxid, admissionTxid: bets[i].arkTxid, settlementTxid: step.txid,
       })
+      expect(settled.state).toMatchObject({ phase: 'idle', navSats: funded[i].state.navSats + BigInt(stake - receipt.payoutSats) })
       return BigInt(stake - receipt.payoutSats)
     }
     // Keep game D funded and its control entirely outside the withdrawal transaction.

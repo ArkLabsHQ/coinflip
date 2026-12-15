@@ -4,7 +4,7 @@ import { availablePoolInputs, claimPoolInputs } from './poolInputClaims'
 
 const owner = { network: 'regtest', publicKey: 'aa'.repeat(32) }
 const [one, shared, three] = [1, 2, 3].map(vout => ({ txid: '22'.repeat(32), vout }))
-const wager = 'coinflip:beacon-order:v1:regtest:' + owner.publicKey + ':lane:left'
+const wager = 'coinflip:beacon-order:v1:regtest:' + owner.publicKey + ':lane:elastic'
 const lp = 'coinflip:beacon-liquidity:v1:regtest:pool:' + owner.publicKey
 
 afterEach(() => localStorage.clear())

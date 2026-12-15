@@ -1,7 +1,7 @@
 import { SettlementEventType as EventType } from '@arkade-os/sdk'
 import { poolBatchFinalizationId } from 'arkade-coinflip/dist/pool-batch-replay.js'
 import type { PoolGameDescriptor } from 'arkade-coinflip'
-import { elasticDescriptors, pairedDescriptors } from 'arkade-coinflip/dist/pool-protocol.js'
+import { elasticDescriptors } from 'arkade-coinflip/dist/pool-protocol.js'
 import type { PoolBootstrapJournal, PoolRenewalJournal, PoolRenewalReceipt } from 'arkade-coinflip/dist/pool-game-vault.js'
 import type { SQLExecutor } from '../db.js'
 
@@ -36,34 +36,6 @@ CREATE TABLE IF NOT EXISTS arcade_scale_policy (
   desired TEXT NOT NULL CHECK (json_valid(desired))
 );
 `
-
-export async function migrateArcadePool(db: SQLExecutor): Promise<void> {
-  const tables = await db.all<{ name: string }>("SELECT name FROM sqlite_master WHERE type='table' AND name IN ('pool_bootstrap','pool_operations')")
-  if (!tables.some(table => table.name === 'pool_bootstrap')) return
-  const bootstrapColumns = await db.all<{ name: string }>('PRAGMA table_info(pool_bootstrap)')
-  if (!bootstrapColumns.some(column => column.name === 'journal_json')) return
-  await db.run(`INSERT OR IGNORE INTO arcade_bootstrap
-    (id,status,request_json,descriptor_json,journal_json,error,created_at)
-    SELECT id,status,request_json,descriptor_json,journal_json,error,created_at
-    FROM pool_bootstrap
-    WHERE CASE WHEN status='ready' THEN json_extract(descriptor_json,'$.beacon.games')=2
-      ELSE json_extract(request_json,'$.beacon.games')=2 AND journal_json IS NOT NULL END`)
-  if (!tables.some(table => table.name === 'pool_operations')) return
-  const operationColumns = await db.all<{ name: string }>('PRAGMA table_info(pool_operations)')
-  const supported = new Set(operationColumns.map(column => column.name))
-  if (!supported.has('renewal_journal_json') || !supported.has('operation_kind')) return
-  const fields = ['renewal_journal_json', 'renewal_session_json', 'renewal_replay_json', 'renewal_receipt_json']
-  const values = fields.map(field => supported.has(field) ? 'old.' + field : 'NULL')
-  await db.run(`INSERT OR IGNORE INTO arcade_renewals
-    (operation_id,head_txid,head_vout,ark_txid,status,${fields.join(',')},error,created_at,updated_at)
-    SELECT old.operation_id,old.head_txid,old.head_vout,old.ark_txid,old.status,
-      ${values.join(',')},old.error,old.created_at,old.updated_at
-    FROM pool_operations old
-    WHERE old.operation_kind='renewal' AND old.status IN ('submitting','pending','unknown')
-      AND EXISTS (SELECT 1 FROM pool_bootstrap source JOIN arcade_bootstrap target ON source.id=target.id
-        WHERE source.status='ready' AND json_extract(source.descriptor_json,'$.beacon.games')=2
-          AND source.descriptor_json=target.descriptor_json)`)
-}
 
 export interface PoolBootstrapRow {
   status: 'creating' | 'ready' | 'unknown'
@@ -113,10 +85,10 @@ export class SQLitePoolRepository {
       const saved = await this.primary.bootstrap()
       if (saved?.status !== 'ready' || !saved.descriptor_json) return
       const descriptor: PoolGameDescriptor = JSON.parse(saved.descriptor_json)
-      const peer = this.gameIndex === undefined ? pairedDescriptors(descriptor)[1]
-        : elasticDescriptors(descriptor)[1 + this.gameIndex]
-      if (!peer) throw new Error('Unknown vault control')
-      return { ...saved, journal_json: null, descriptor_json: JSON.stringify(peer) }
+      if (this.gameIndex === undefined) throw new Error('Missing game index')
+      const game = elasticDescriptors(descriptor)[1 + this.gameIndex]
+      if (!game) throw new Error('Unknown vault control')
+      return { ...saved, journal_json: null, descriptor_json: JSON.stringify(game) }
     }
     return this.db.get<PoolBootstrapRow>('SELECT * FROM arcade_bootstrap WHERE id = 1')
   }

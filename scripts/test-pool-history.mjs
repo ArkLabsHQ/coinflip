@@ -13,10 +13,16 @@ async function get(path) {
   assert(response.ok)
   return response.json()
 }
-const { descriptor, snapshot } = await get('')
+const { descriptor, snapshot, games } = await get('')
 assert.equal(descriptor.network, 'regtest')
 assert.equal(descriptor.operatorUrl, stack.ark)
+assert.equal(descriptor.beacon.elasticDirect, 1)
+assert.equal(games.length, 4)
+const heads = [snapshot, ...games.map(game => game.snapshot)]
 const report = await get('/activity')
+assert.deepEqual(report.gameHeads, heads.slice(1).map(game => game.outpoint.txid))
+assert.equal(report.equitySats, String(heads.reduce((sum, head) => sum + BigInt(head.navSats), 0n)))
+assert.equal(report.supply, snapshot.supply)
 assert.equal(report.head, snapshot.outpoint.txid, 'Expected a stable regtest vault')
 const admission = report.events.find(event => event.kind === 'admission')
 assert(admission, 'Complete a wager in the local regtest vault first')
@@ -33,11 +39,15 @@ try {
   assert(unexpected, 'Expected the admission checkpoint in the local index')
   const genesis = hex.encode(asset.AssetId.fromString(descriptor.controlAssetId).txid)
   const activation = descriptor.bootstrapTxid
-  const tip = snapshot.outpoint.txid
   const bootstrap = [genesis, activation]
-  const coldBootstrap = [...new Set([...bootstrap, tip])]
   let fault, active = 0, peak = 0
-  const groups = []
+  const groups = [], tips = []
+  const fetchCoins = client.indexer.getVtxos.bind(client.indexer)
+  client.indexer.getVtxos = async (options, ...args) => {
+    tips.push(options.outpoints)
+    const result = await fetchCoins(options, ...args)
+    return fault === 'head' ? { ...result, vtxos: result.vtxos.slice(1) } : result
+  }
   client.indexer.getVirtualTxs = async (ids, ...args) => {
     assert(ids.length > 0 && ids.length <= 24)
     assert.equal(new Set(ids).size, ids.length)
@@ -61,10 +71,10 @@ try {
       return { ...result, txs: rows }
     } finally { active-- }
   }
-  const replay = () => readPoolActivity(client, descriptor, snapshot, { requireCurrent: true })
+  const replay = (overrides = {}) => readPoolActivity(client, descriptor, { ...snapshot, ...overrides }, { requireCurrent: true })
   function checkCold(calls) {
-    assert.deepEqual(calls[0]?.toSorted(), coldBootstrap.toSorted())
-    for (const id of coldBootstrap) assert.equal(calls.filter(ids => ids.includes(id)).length, 1)
+    assert.deepEqual(calls[0]?.toSorted(), bootstrap.toSorted())
+    for (const id of bootstrap) assert.equal(calls.filter(ids => ids.includes(id)).length, 1)
   }
   for (const [mode, error] of [
     ['genesis', /missing transaction/i],
@@ -93,17 +103,16 @@ try {
   const recovered = await replay()
   assert(matchesPoolActivity(recovered, report))
   checkReplay()
+  tips.length = 0
   assert.deepEqual(await replay(), recovered)
-  assert.deepEqual(groups.splice(0).map(ids => ids.toSorted()), [bootstrap.toSorted()])
-  const next = await arkade.Arkade.connect({ arkade: new RestOperatorProvider(stack.ark), indexer, network: networks.regtest })
-  try {
-    const verify = overrides => readPoolActivity(next, descriptor, { ...snapshot, ...overrides }, { requireCurrent: true })
-    await assert.rejects(verify({ expiresAt: snapshot.expiresAt + 1000 }), /expiry or renewal policy/)
-    await assert.rejects(verify({ navSats: String(BigInt(snapshot.navSats) + 1n) }), /does not reconcile/)
-    assert.deepEqual(await verify({}), recovered)
-    assert.deepEqual(groups.map(ids => ids.toSorted()), Array(3).fill(bootstrap.toSorted()))
-  } finally { await next.dispose() }
+  assert.deepEqual(tips, [heads.map(head => head.outpoint)])
+  fault = 'head'
+  await assert.rejects(replay(), /Missing or inconsistent elastic vault head/)
+  fault = undefined
+  await assert.rejects(replay({ expiresAt: snapshot.expiresAt + 1000 }), /snapshot differs/)
+  await assert.rejects(replay({ navSats: String(BigInt(snapshot.navSats) + 1n) }), /snapshot differs/)
+  assert.deepEqual(await replay(), recovered)
+  assert.deepEqual(groups, [], 'An unchanged pool fetched its transaction history again')
   assert(peak <= 4)
-  if (report.events.length > 24) assert.equal(peak >= 2, true)
-  console.log('Verified batched bootstrap, history error recovery and prefix reuse', { head: report.head, peak })
+  console.log('Verified Elastic history, incomplete index recovery and five-head revalidation', { head: report.head, peak })
 } finally { await client.dispose() }

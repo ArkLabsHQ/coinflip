@@ -49,20 +49,21 @@ const terms = { minHouseEdgeBps: 100, maxStakeBps: 2000, operatorFeeBps: 0 as co
 const client = { indexer: {} } as unknown as arkade.Arkade
 const txid = (sequence: number) => sequence.toString(16).padStart(64, '0')
 
-function fixture(sequence: number, equity: number) {
-  const head = txid(sequence * 10 + 3), genesis = txid(sequence * 10 + 1)
+function fixture(equity = 160_000) {
+  const head = txid(3), genesis = txid(1)
   const supply = String(BigInt(equity) * 1_000_000n)
   const expiresAt = now + 86_400_000
   const state: PoolReadinessClaim = {
     status: 'ready',
     descriptor: {
-      version: 1, name: 'Arcade ' + sequence, network: 'mutinynet', operatorUrl: 'https://operator.invalid',
-      controlAssetId: genesis + ':0', shareAssetId: genesis + ':1', bootstrapTxid: txid(sequence * 10 + 2),
-      operatorPubkey: txid(sequence), operatorPayoutPkScript: '5120' + txid(sequence), checkpointPsbts: ['', ''],
-      ...terms, beacon: { games: 2, admissionProof: 1, atomicLiquidity: 1, depositFeeBps: 50, withdrawalFeeBps: 75 },
+      version: 1, name: 'Elastic', network: 'mutinynet', operatorUrl: 'https://operator.invalid',
+      controlAssetId: genesis + '0000', shareAssetId: genesis + '0100', bootstrapTxid: txid(2),
+      operatorPubkey: txid(4), operatorPayoutPkScript: '5120' + txid(4), checkpointPsbts: ['', ''],
+      ...terms, beacon: { games: 2, admissionProof: 1, atomicLiquidity: 1, depositFeeBps: 50, withdrawalFeeBps: 75,
+        directAdmission: 1, pairedDirect: 1, fastSettlement: 1, elasticDirect: 1, drand: 'evmnet' },
     },
     snapshot: {
-      outpoint: { txid: head, vout: 0 }, phase: 'idle', navSats: String(equity), supply, valueSats: String(equity + 330),
+      outpoint: { txid: head, vout: 0 }, phase: 'idle', activeCount: 0, navSats: String(equity), supply, valueSats: String(equity + 330),
       expiresAt, expiresAtHeight: null, admissionClosesAt: expiresAt - 6_060_000, rescueOpensAt: expiresAt - 6_000_000,
       readyForOperations: true, requiredLifetimeSeconds: 6000, recoveryMarginSeconds: 2400,
     },
@@ -70,11 +71,11 @@ function fixture(sequence: number, equity: number) {
   const watch = { version: 1, txid: head, vout: 0, phase: 'idle', status: 'registered', checkedAt: now } as const
   state.renewalWatch = watch
   const activity: PoolActivityReport = {
-    head, supply, initialSupply: supply, initialSats: String(equity), depositsSats: '0', withdrawalsSats: '0',
+    head, gameHeads: Array(4).fill(txid(2)), equitySats: String(equity), supply, initialSupply: supply, initialSats: String(equity), depositsSats: '0', withdrawalsSats: '0',
     feesSats: '0', stakedSats: '0', paidSats: '0', gamePnlSats: '0', lockedStakeSats: '0', events: [],
   }
   const inspect = (claim = state, reported = activity) => {
-    const pkScript = Uint8Array.from(Buffer.from('5120' + txid(sequence), 'hex'))
+    const pkScript = Uint8Array.from(Buffer.from('5120' + txid(5), 'hex'))
     jest.mocked(createPoolGameVault).mockReturnValueOnce({ pkScript } as ReturnType<typeof createPoolGameVault>)
     jest.mocked(readPoolSnapshot).mockResolvedValueOnce(state.snapshot)
     jest.mocked(readPoolActivity).mockResolvedValue(activity)
@@ -100,117 +101,64 @@ it.each<[number, number[]]>([
 })
 
 it('keeps an unresolved rejected batch distinct from the latest transient operator error', async () => {
-  const pool = fixture(1, 100_000)
+  const pool = fixture(100_000)
   const rejectedBatch = { txid: txid(72), round: 34757129 }
   const indexed = await pool.inspect({ ...pool.state, rejectedBatch })
   expect(indexed.blockers).toContain('keeper-not-ready')
   expect(indexed.keeperPriorityAt).toBe(pool.state.snapshot.expiresAt! - 6_000_000)
-  const report = summarizePoolReadiness([{ id: 'primary', indexed }], now)
-  expect(report.reportingProofRejection).toEqual(['primary'])
+  const report = summarizePoolReadiness({ id: 'elastic', indexed }, now)
+  expect(report.reportingProofRejection).toEqual(['elastic'])
   expect(report.checkedIdle).toEqual([])
 })
 
 it('retains explicit operator refusal when a vault is unavailable or moves during verification', async () => {
-  const active = await fixture(1, 160_000).inspect()
-  const moved = await fixture(2, 160_000).inspect()
   const rejectedBatch = { txid: txid(72), round: 34757129 }
-  const outage = { id: 'east', failure: 'no-snapshot', reportedProofRejection: reportedProofRejection({ rejectedBatch }) }
+  const outage = { id: 'elastic', failure: 'no-snapshot', reportedProofRejection: reportedProofRejection({ rejectedBatch }) } as const
+  const report = summarizePoolReadiness(outage, now)
+  expect(report.reportingProofRejection).toEqual(['elastic'])
+  expect(report.checkedIdle).toEqual([])
+  expect(report.pools).toEqual([outage])
   const earlier = reportedProofRejection({ admissionPause: 'unsupported-proof' })
-  const report = summarizePoolReadiness([
-    { id: 'north', indexed: active }, outage,
-    { id: 'south', indexed: moved, reportedProofRejection: earlier },
-    { id: 'west', failure: 'unexpected-operator' },
-  ], now)
-  expect(report.reportingProofRejection).toEqual(['east', 'south'])
-  expect(report.checkedIdle).toEqual(['north'])
-  expect(report.coverage.every(row => row.pools.join() === 'north')).toBe(true)
-  expect(report.pools).toContainEqual(outage)
+  const indexed = await fixture().inspect()
+  const moved = summarizePoolReadiness({ id: 'elastic', indexed, reportedProofRejection: earlier }, now)
+  expect(moved.reportingProofRejection).toEqual(['elastic'])
+  expect(moved.checkedIdle).toEqual([])
   expect(reportedProofRejection({ settlementIssue: 'unsupported-proof' })).toEqual({ settlementIssue: 'unsupported-proof' })
   expect(reportedProofRejection({ admissionPause: 'recovery-only', settlementIssue: 'proof-unavailable' })).toBeUndefined()
   expect(reportedProofRejection({ rejectedBatch: { ...rejectedBatch, txid: 'bad' } })).toBeUndefined()
   expect(reportedProofRejection({ rejectedBatch: { ...rejectedBatch, round: 0 } })).toBeUndefined()
 })
 
-it('reports inspected vaults and requires an exact activation pin per public lane to count readiness', async () => {
-  const north = await fixture(1, 160_000).inspect()
-  const south = await fixture(2, 160_000).inspect()
-  const west = await fixture(3, 160_000).inspect()
-  const rows = [{ id: 'north', indexed: north }, { id: 'south', indexed: south }, { id: 'west', indexed: west }]
-  const report = summarizePoolReadiness(rows, now, { north: north.bootstrapTxid, south: west.bootstrapTxid })
-  expect(report.checkedIdle).toEqual(['north'])
-  expect(report.pools).toEqual([
-    rows[0], { id: 'south', indexed: { ...south, blockers: ['unapproved-activation'] } },
-    { id: 'west', indexed: { ...west, blockers: ['unapproved-activation'] } },
+it('requires the pinned Elastic activation before counting verified game capacity', async () => {
+  const indexed = { ...await fixture().inspect(), limitsIfIdle: defaultStakeLimits(100_000, terms) }
+  const row = { id: 'elastic', indexed } as const
+  const ready = summarizePoolReadiness(row, now, indexed.bootstrapTxid)
+  expect(ready.checkedIdle).toEqual(['elastic'])
+  expect(ready.coverage.map(game => game.pools)).toEqual([
+    ['elastic'], ['elastic'], ['elastic'], ['elastic'], ['elastic'], [],
   ])
-  expect(summarizePoolReadiness(rows, now).checkedIdle).toEqual(['north', 'south', 'west'])
+  const unapproved = summarizePoolReadiness(row, now, txid(999))
+  expect(unapproved.checkedIdle).toEqual([])
+  expect(unapproved.pools).toMatchObject([{ indexed: { blockers: ['unapproved-activation'] } }])
 })
 
-it('counts only checked MutinyNet vaults with atomic liquidity toward restart readiness', async () => {
-  const first = fixture(1, 160_000)
-  const second = fixture(2, 160_000)
-  const oldVault = (pool: ReturnType<typeof fixture>, network = 'mutinynet') => pool.inspect({
-    ...pool.state, descriptor: { ...pool.state.descriptor, network,
-      beacon: { ...pool.state.descriptor.beacon, atomicLiquidity: undefined } },
-  })
-  const firstLegacy = await oldVault(first)
-  const secondLegacy = await oldVault(second)
-  const mixed = await fixture(3, 100_000).inspect()
-  const report = summarizePoolReadiness([
-    { id: 'legacy-a', indexed: firstLegacy }, { id: 'legacy-b', indexed: secondLegacy }, { id: 'mixed', indexed: mixed },
-  ], now)
-  expect(report.checkedIdle).toEqual(['mixed'])
-  expect(report.coverage.map(({ pools }) => pools)).toEqual([
-    ['mixed'], ['mixed'], ['mixed'], ['mixed'], ['mixed'], [],
-  ])
-  expect(report.pools[0]).toMatchObject({
-    indexed: { checkedAdmission: true, equitySats: '160000', gamePnlSats: '0', blockers: ['non-atomic-liquidity'] },
-  })
-  expect(report.pools[1]).toMatchObject({ indexed: { checkedAdmission: true, blockers: ['non-atomic-liquidity'] } })
-  expect(summarizePoolReadiness([{ id: 'local', indexed: await oldVault(first, 'regtest') }], now).checkedIdle)
-    .toEqual(['local'])
+it('does not count the treasury itself as game capacity', async () => {
+  const indexed = await fixture().inspect()
+  const report = summarizePoolReadiness({ id: 'elastic', indexed }, now)
+  expect(report.checkedIdle).toEqual([])
+  expect(report.coverage.every(row => !row.pools.length)).toBe(true)
+  expect(report.pools).toMatchObject([{ indexed: { equitySats: '160000', blockers: ['insufficient-equity'] } }])
 })
 
-it('preserves original recovery and offline rows while reporting an independent pool for each game', async () => {
-  const original = fixture(1, 100_000)
-  const primary = await original.inspect({
-    ...original.state, status: 'paused', admissionPause: 'recovery-only', settlementIssue: 'unsupported-proof',
-    descriptor: { ...original.state.descriptor, beacon: { ...original.state.descriptor.beacon,
-      admissionProof: undefined, atomicLiquidity: undefined } },
-  })
-  expect(primary.blockers).toEqual(['unchecked-admission', 'non-atomic-liquidity', 'keeper-not-ready'])
-  const north = await fixture(2, 160_000).inspect()
-  const south = await fixture(3, 40_000).inspect()
-  const offline = { id: 'east', failure: 'Pool is offline' }
-  const report = summarizePoolReadiness([
-    { id: 'primary', indexed: primary }, { id: 'north', indexed: north }, { id: 'south', indexed: south }, offline,
-  ], now)
-  expect(report.checkedIdle).toEqual(['north', 'south'])
-  expect(report.reportingProofRejection).toEqual(['primary'])
-  expect(report.coverage.map(({ pools }) => pools)).toEqual([
-    ['north', 'south'], ['north', 'south'], ['north', 'south'], ['north', 'south'], ['north', 'south'], ['north'],
-  ])
-  expect(report.pools).toContainEqual(offline)
-})
-
-it.each(['asset', 'script', 'head'] as const)('excludes pools with a shared %s while preserving other lanes', async collision => {
-  const first = await fixture(11, 160_000).inspect()
-  const second = await fixture(13, 160_000).inspect()
-  const independent = await fixture(14, 160_000).inspect()
-  if (collision === 'asset') second.shareAssetId = first.controlAssetId.toUpperCase()
-  if (collision === 'script') second.script = first.script
-  if (collision === 'head') second.outpoint = first.outpoint
-  const report = summarizePoolReadiness([
-    { id: 'primary', indexed: first }, { id: 'alias', indexed: second }, { id: 'north', indexed: independent },
-  ], now)
-  expect(report.checkedIdle).toEqual(['north'])
-  expect(report.pools.slice(0, 2)).toEqual([
-    { id: 'primary', indexed: { ...first, blockers: ['shared-vault'] } },
-    { id: 'alias', indexed: { ...second, blockers: ['shared-vault'] } },
-  ])
+it('rejects a game presented as the treasury before replaying history', async () => {
+  const { state, inspect } = fixture()
+  const controlAssetId = state.descriptor.shareAssetId.slice(0, 64) + '0200'
+  await expect(inspect({ ...state, descriptor: { ...state.descriptor, controlAssetId } })).rejects.toThrow('Elastic treasury')
+  expect(readPoolActivity).not.toHaveBeenCalled()
 })
 
 it('requires a current renewal report for the indexed head and phase', async () => {
-  const pool = fixture(1, 160_000)
+  const pool = fixture()
   const { snapshot } = pool.state
   const changes = [{ txid: txid(999) }, { vout: 1 }, { phase: 'funded' as const }]
   for (const change of changes) {
@@ -225,23 +173,25 @@ it('requires a current renewal report for the indexed head and phase', async () 
 })
 
 it('requires reconciled history and discards a moving head', async () => {
-  const pool = fixture(1, 160_000)
+  const pool = fixture()
   expect((await pool.inspect(pool.state, { ...pool.activity, depositsSats: '1' })).blockers).toEqual(['activity-mismatch'])
+  const changed = { ...pool.state.snapshot, activeCount: 1 }
+  await expect(pool.inspect({ ...pool.state, snapshot: changed })).rejects.toThrow('Indexed state differs')
   const snapshot = { ...pool.state.snapshot, outpoint: { txid: txid(999), vout: 0 } }
   await expect(pool.inspect({ ...pool.state, snapshot })).rejects.toBeInstanceOf(PoolHeadChanged)
 })
 
 it('excludes a pool once its admission cutoff passes and preserves a wholly offline audit', async () => {
-  const indexed = await fixture(1, 160_000).inspect()
-  const offline = [{ id: 'east', failure: 'Pool is offline' }, { id: 'west', failure: 'No indexed pool' }]
+  const indexed = { ...await fixture().inspect(), limitsIfIdle: defaultStakeLimits(160_000, terms) }
+  const offline = { id: 'elastic', failure: 'Pool is offline' } as const
   const missing = summarizePoolReadiness(offline, now)
-  expect(missing.pools).toEqual(offline)
+  expect(missing.pools).toEqual([offline])
   expect(missing.checkedIdle).toEqual([])
   expect(missing.coverage.every(row => row.pools.length === 0)).toBe(true)
-  const stale = summarizePoolReadiness([{ id: 'primary', indexed }], now + WATCH_REFRESH_MS)
+  const stale = summarizePoolReadiness({ id: 'elastic', indexed }, now + WATCH_REFRESH_MS)
   expect(stale.checkedIdle).toEqual([])
   expect(stale.pools[0]).toMatchObject({ indexed: { blockers: ['renewal-unconfirmed'] } })
-  const elapsed = summarizePoolReadiness([{ id: 'primary', indexed }, ...offline], indexed.admissionClosesAt!)
+  const elapsed = summarizePoolReadiness({ id: 'elastic', indexed }, indexed.admissionClosesAt!)
   expect(elapsed.checkedIdle).toEqual([])
-  expect(elapsed.pools[0]).toEqual({ id: 'primary', indexed: { ...indexed, blockers: ['short-lifetime', 'renewal-unconfirmed'] } })
+  expect(elapsed.pools[0]).toEqual({ id: 'elastic', indexed: { ...indexed, blockers: ['short-lifetime', 'renewal-unconfirmed'] } })
 })

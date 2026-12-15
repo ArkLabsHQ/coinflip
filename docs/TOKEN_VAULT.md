@@ -28,17 +28,11 @@ The [liquidity order](../contracts/beacon_elastic_liquidity.ark) fixes the desti
 
 A **cash-only withdrawal** uses the same partial burn formula with treasury cash in place of total NAV. With 100,000 sats of total equity, 80,000 sats in the treasury and a 0.75% fee, burning 10% of supply returns 7,940 sats. A standard burn at the same total equity would return 9,925 sats. The remaining LPs keep the claim on game funds. Cash-only pricing requires explicit approval and cannot retire the pool.
 
-### Paired Direct transactions
-
-The [earlier Direct pair](../contracts/beacon_arcade_fast.ark) has its own LP token and two control assets. CoinFlip has stopped routing games and deposits there. Use [Direct withdrawals](https://coinflip.mutinynet.arkade.sh/lanes/paired/pool) with the wallet that holds the shares. A holder can redeem and separately deposit into Elastic. The operator cannot move a holder’s position between pools.
-
-A [withdrawal order](../contracts/beacon_paired_liquidity.ark) spends both idle vaults and the order in one transaction at their combined NAV. A partial withdrawal updates both control outputs and divides the remaining equity between them. Once all outside holders have redeemed, the operator can review **Final Direct withdrawal** in the [authenticated console](https://admin-coinflip.mutinynet.arkade.sh/lanes/paired/). Both vaults must be idle and the founder wallet must hold the full supply in one fresh output. The final burn returns all equity and the share carrier to the founder and the two 330-sat control reserves to the fixed destination. It opens no new pool.
-
 ### Orders and recovery
 
 When the order’s deadline passes, a refund can return its original sats and any shares without spending a vault. A quote that no longer meets the signed minimum stays unfilled. Renewals preserve the order’s destination and deadline. Keep the saved request until the indexed fill or refund is known.
 
-Both quote functions use integer arithmetic throughout. The transaction builders reject zero shares minted, zero sats redeemed and results below the wallet's approved minimum. A small operation can round to zero even with a nonzero NAV. The browser asks the wallet for a fresh plain coin large enough to fund a deposit plus 330 sats of change. For redemption it uses one eligible share coin, so a wallet spread across several lots can redeem each lot separately. When a share output carries enough excess cash, the browser splits that cash into an ordinary wallet coin and leaves the shares on a 330-sat carrier.
+Both quote functions use integer arithmetic throughout. The transaction builders reject zero shares minted, zero sats redeemed and results below the wallet's approved minimum. A small operation can round to zero even with a nonzero NAV. The browser asks the wallet for a fresh plain coin large enough to fund a deposit plus a 330-sat share carrier. For redemption it uses one eligible share coin, so a wallet spread across several lots can redeem each lot separately. When a share output carries enough excess cash, the browser splits that cash into an ordinary wallet coin and leaves the shares on a 330-sat carrier.
 
 ### A worked example
 
@@ -53,27 +47,7 @@ The 330-sat share carrier is separate from the quoted payout. Any applicable Bit
 
 The public HTTP API exposes `GET /api/beacon` for the treasury, `games` array and recent receipts. `GET /api/beacon/activity` reports combined equity and share supply, game profit or loss, transfers and fees. `GET /api/beacon/receipts/:orderTxid` finds a game by its funding transaction ID. These endpoints require no wallet secret. The browser sends the funded LP order directly to the connected Arkade operator.
 
-The authenticated operator console calls `POST /lanes/elastic/api/admin/beacon/bootstrap` with the reviewed terms and the funding outpoint of a recent successful evmnet check. The `pairedDirect` field is part of the Elastic contract descriptor. The `elasticDirect` field selects the treasury and four games. Replace the sample `quicknetCheck` value with the indexed outpoint before using this request.
-
-```json
-{
-  "name": "Elastic",
-  "initialNavSats": "100000",
-  "quicknetCheck": "TXID:VOUT",
-  "beacon": {
-    "depositFeeBps": 50,
-    "withdrawalFeeBps": 75,
-    "games": 2,
-    "admissionProof": 1,
-    "atomicLiquidity": 1,
-    "directAdmission": 1,
-    "pairedDirect": 1,
-    "fastSettlement": 1,
-    "elasticDirect": 1,
-    "drand": "evmnet"
-  }
-}
-```
+On a fresh MutinyNet volume, use **Create Elastic wallet** in the [admin console](https://admin-coinflip.mutinynet.arkade.sh/). The console submits `POST /api/admin/provision` with `{"confirm":"elastic"}`. Once the wallet is funded, run the [evmnet check](BEACON.md#mutinynet-compatibility-check) and review **Create Elastic pool**. The console sends the verified funding outpoint and reviewed terms to `POST /api/admin/beacon/bootstrap`. A 100,000-sat opening NAV requires another 1,980 sats for the five control outputs and founder share carrier. Check the [activation and share asset](../README.md#open-a-new-pool) before enabling public play.
 
 In TypeScript, applications can price a reviewed transaction with the same math as the vault.
 
@@ -84,15 +58,15 @@ const deposit = quoteVaultDeposit(100_000n, 100_000_000_000n, 10_000n, 150)
 const withdrawal = quoteVaultWithdrawal(deposit.nextNavSats, deposit.nextSupply, 4_925_000_000n, 123)
 ```
 
-The deposit quote returns the fee, minted shares, next NAV and next supply. The withdrawal quote returns gross and net sats, the fee, next NAV and next supply. The [SDK builders](../packages/lib/src/pool-game-vault.ts) accept a minimum share mint or net sat payout alongside the amount. The [wallet flow](../src/services/beaconLiquidity.ts) verifies the live vault head, prepares and journals the exact transactions, then submits them through the wallet's operator connection.
+The deposit quote returns the fee, minted shares, next NAV and next supply. The withdrawal quote returns gross and net sats, the fee, next NAV and next supply. The [SDK builders](../packages/lib/src/elastic-liquidity.ts) accept a minimum share mint or net sat payout alongside the amount. The [wallet flow](../src/services/beaconLiquidity.ts) verifies the live vault head, prepares and journals the exact transactions, then submits them through the wallet's operator connection.
 
 ## Capacity and recovery
 
 - Each game vault supports up to 1,000,000 sats of NAV. Elastic deposits cap resulting combined NAV at 1,000,000 sats and share supply at 10¹² units. Opening issuance uses 1,000,000 units per sat. Ledger quantities use integer arithmetic.
 - Each of the four Elastic vaults can hold one ticket of at least 500 sats. Its exposure limit depends on the equity allocated to that vault.
-- The wallet saves the approved LP operation before broadcasting and keeps unavailable inputs reserved across refresh. Recovery can replay the saved finalization. If the head changed before the vault spend, the wallet follows the staging coin's indexed renewal history and verifies the owner, payout script, sats and shares against the original funding transaction before signing its refund.
-- The native renewal paths preserve the vault continuation, pending orders and LP staging ownership. [Executor registration](../packages/lib/src/beacon-executor.ts) can watch the corresponding scripts and copy their state packets before expiry. The provided templates require zero-fee renewal intents. Operators should verify successful renewal on their actual fee configuration and monitor remaining lifetime. New spending stops when the input lifetime is too short.
-- A batch commits to a future drand round. Settlement depends on the selected chain producing that round, its signature scheme remaining secure and the operator providing service. The [BN254 warning](https://blog.ethereum.org/en/2026/12/06/bn254-security-warning) applies to evmnet. Use only test funds. The single operator key enforces covenant code in the Arkade service. A party controlling that key and bypassing its VM lies outside that enforcement boundary. Bitcoin does not independently verify the Arkade share ledger, and an LP share has no unilateral Bitcoin redemption path.
+- The wallet saves the approved LP operation before broadcasting and keeps unavailable inputs reserved across refresh. Recovery can replay the saved finalization. If the head changed before the vault spend, the wallet follows the staging coin's indexed renewal history and checks the owner, payout script, sats and shares against the original funding transaction before accepting a refund.
+- The native renewal paths preserve the vault continuation, pending orders and LP order ownership. [Executor registration](../packages/lib/src/beacon-executor.ts) can watch the corresponding scripts and copy their state packets before expiry. The provided templates require zero-fee renewal intents. Operators should verify successful renewal on their actual fee configuration and monitor remaining lifetime. New spending stops when the input lifetime is too short.
+- Each wager commits to a future drand round. Settlement depends on the selected chain producing that round, its signature scheme remaining secure and the operator providing service. The [BN254 warning](https://blog.ethereum.org/en/2026/12/06/bn254-security-warning) applies to evmnet. Use only test funds. The single operator key enforces covenant code in the Arkade service. A party controlling that key and bypassing its VM lies outside that enforcement boundary. Bitcoin does not independently verify the Arkade share ledger, and an LP share has no unilateral Bitcoin redemption path.
 
 ## Wallet renewal
 
@@ -102,13 +76,8 @@ Check Executor coverage for the treasury, four game vaults and shared liquidity 
 
 ## Vault state on restart
 
-Use the same data directory and operator for a configured Arcade vault. Startup imports existing Arcade state while keeping the original database rows on disk. The descriptor, share asset and contract address stay fixed. Keep the browser wallet and its saved activity when resuming an interrupted liquidity operation.
+Use the same data directory and operator for a configured Arcade vault. Restore the entire volume, including all four game journals and the treasury database, from the same backup. The descriptor, share asset and contract address stay fixed. Keep the browser wallet and its saved activity when resuming an interrupted liquidity operation.
 
 ## Validation
 
-The [quote tests](../packages/e2e/src/token-vault.unit.test.ts) cover gain and rounding for remaining shareholders, fee bounds and retirement math. The [funded wallet test](../src/services/beaconLiquidity.live.spec.ts) uses the isolated Quicknet-compatible regtest operator. It checks deposit and withdrawal accounting, the approved minimum, interrupted native finalization, API-independent recovery, and a staged refund after a competing operation consumes the original head. The normal profile redeems the last three lots, verifies the full final payout and checks that no control head remains. Setting `BEACON_TEST_LP_RENEWAL=1` with `REGTEST_ENV` pointing to a short-lifetime Executor stack also tests regenerating an interrupted share refund after a real renewal.
-
-```powershell
-npm run build:deps
-npm run test:live -- --run src/services/beaconLiquidity.live.spec.ts
-```
+The [quote tests](../packages/e2e/src/token-vault.unit.test.ts) cover gain and rounding for remaining shareholders, fee bounds and retirement math. The [funded Elastic test](../packages/e2e/src/elastic-direct.test.ts) checks four simultaneous wagers, cash-only redemption during a delay, settlement and the fee-free final withdrawal on [regtest](REGTEST_BEACON.md#funded-checks).

@@ -12,6 +12,8 @@ const encode = (value: Transaction) => base64.encode(value.toPSBT())
 const copy = <T>(value: T): T => JSON.parse(JSON.stringify(value))
 const options = { name: 'Durable pool', initialNavSats: '10000', network: 'regtest', operatorUrl: 'http://operator.invalid',
   minHouseEdgeBps: 100, maxStakeBps: 2000, beacon: { games: 2 as const, depositFeeBps: 50, withdrawalFeeBps: 75 } }
+const elastic = { ...options, beacon: { ...options.beacon, admissionProof: 1, atomicLiquidity: 1, drand: 'evmnet',
+  directAdmission: 1, pairedDirect: 1, fastSettlement: 1, elasticDirect: 1 } } as const
 
 async function fixture(network = 'regtest') {
   const owner = SingleKey.fromHex('01'.repeat(32)), server = SingleKey.fromHex('02'.repeat(32))
@@ -117,11 +119,19 @@ async function fixture(network = 'regtest') {
 }
 
 describe('pool bootstrap durable exact transactions', () => {
+  it.each(['directAdmission', 'pairedDirect', 'fastSettlement', 'elasticDirect'] as const)(
+    'rejects incomplete Elastic terms without %s before reserving any funds', async flag => {
+      const f = await fixture(), owner = f.wallet()
+      const beacon = { ...elastic.beacon, [flag]: undefined }
+      await expect(bootstrapPool(owner.value, { ...elastic, beacon }, f.persistence)).rejects.toThrow(/elastic/i)
+      expect(owner.reserveVtxos).not.toHaveBeenCalled()
+      expect(f.journal()).toBeUndefined()
+      expect(f.submitTx).not.toHaveBeenCalled()
+    })
+
   it('replays treasury and slot splits incrementally, preserves LP cost and rejects a conflicting head', async () => {
     const f = await fixture(), wallet = f.wallet().value
-    const request = { ...options, beacon: { ...options.beacon, admissionProof: 1, atomicLiquidity: 1, drand: 'evmnet',
-      directAdmission: 1, pairedDirect: 1, fastSettlement: 1, elasticDirect: 1 } } as const
-    const { descriptor, snapshot } = await bootstrapPool(wallet, request, f.persistence)
+    const { descriptor, snapshot } = await bootstrapPool(wallet, elastic, f.persistence)
     const indexer = wallet.indexerProvider
     const client = await arkade.Arkade.connect({
       arkade: { getInfo: () => wallet.getArkadeInfo({ requireLive: true }) }, indexer, network: wallet.network, identity: wallet.identity,
@@ -169,11 +179,9 @@ describe('pool bootstrap durable exact transactions', () => {
 
   it('resumes one treasury and four parked controls with a single LP supply, verifying every sibling', async () => {
     const f = await fixture(), wallet = f.wallet().value
-    const request = { ...options, beacon: { ...options.beacon, admissionProof: 1, atomicLiquidity: 1, drand: 'evmnet',
-      directAdmission: 1, pairedDirect: 1, fastSettlement: 1, elasticDirect: 1 } } as const
     f.lose('activation')
-    await expect(bootstrapPool(wallet, request, f.persistence)).rejects.toThrow('submit response lost')
-    const { descriptor, snapshot } = await bootstrapPool(f.wallet().value, request, f.persistence)
+    await expect(bootstrapPool(wallet, elastic, f.persistence)).rejects.toThrow('submit response lost')
+    const { descriptor, snapshot } = await bootstrapPool(f.wallet().value, elastic, f.persistence)
     expect(f.calls).toHaveLength(2)
     expect(snapshot).toMatchObject({ activeCount: 0, navSats: '10000', supply: '10000000000', phase: 'idle' })
     const indexer = wallet.indexerProvider
@@ -182,10 +190,18 @@ describe('pool bootstrap durable exact transactions', () => {
     })
     try {
       const lanes = elasticDescriptors(descriptor)
-      const snapshots = await readElasticPoolSnapshots(client, lanes[4], indexer)
+      const display = { getVtxos: jest.fn(indexer.getVtxos), getVirtualTxs: jest.fn(indexer.getVirtualTxs) }
+      const snapshots = await readElasticPoolSnapshots(client, lanes[4], display)
       expect(snapshots.map(s => s?.outpoint.vout)).toEqual([0, 2, 3, 4, 5])
       expect(snapshots.map(s => s?.valueSats)).toEqual(['10330', '330', '330', '330', '330'])
       expect(snapshots.map(s => s?.activeCount)).toEqual([0, undefined, undefined, undefined, undefined])
+      expect(await readElasticPoolSnapshots(client, descriptor, display)).toEqual(snapshots)
+      expect(display.getVtxos).toHaveBeenCalledTimes(2)
+      expect(display.getVirtualTxs).toHaveBeenCalledTimes(1)
+      const limited = Object.assign(new Error('busy'), { status: 429, retryAfterMs: 2000 })
+      display.getVtxos.mockRejectedValueOnce(limited)
+      await expect(readElasticPoolSnapshots(client, descriptor, display)).rejects.toBe(limited)
+      expect(display.getVtxos).toHaveBeenCalledTimes(3)
       for (const [i, lane] of lanes.entries()) {
         expect(lane.shareAssetId).toBe(descriptor.shareAssetId)
         const verified = await verifyPoolBootstrap(createPoolGameVault(client, lane), lane, indexer)

@@ -4,7 +4,6 @@ export const LIQUIDITY_ORDER_PACKET = 46
 export const LIQUIDITY_ORDER_SIZE = 66
 
 const MAX_NAV = 1_000_000n
-const MAX_PAIRED_NAV = 2n * MAX_NAV
 const MAX_TREASURY = 5n * MAX_NAV
 const MAX_SUPPLY = 1_000_000_000_000n
 const MAX_MONEY = 2_100_000_000_000_000n
@@ -88,18 +87,18 @@ interface LiquidityMember { value: bigint; shares: bigint }
 
 /** Price the LP action at idle equity, before counting the stakes in the new batch. */
 export function quoteLiquidityOrder(policy: TokenVaultFees, state: LiquidityEquity,
-  order: LiquidityOrder, member: LiquidityMember, paired = false) {
+  order: LiquidityOrder, member: LiquidityMember) {
   if (order?.cashOnly) throw new Error('Cash-only exits require an elastic pool')
-  return priceLiquidityOrder(policy, state, order, member, paired ? 'paired' : 'single')
+  return priceLiquidityOrder(policy, state, order, member, 'single')
 }
 
 function priceLiquidityOrder(policy: TokenVaultFees, state: LiquidityEquity,
-  order: LiquidityOrder, member: LiquidityMember, mode: 'single' | 'paired' | 'elastic') {
+  order: LiquidityOrder, member: LiquidityMember, mode: 'single' | 'elastic') {
   validate(order)
   const { depositFeeBps, withdrawalFeeBps } = validateTokenVaultFees(policy)
   const { navSats, supply } = state
-  const maxNav = mode === 'elastic' ? MAX_TREASURY : mode === 'paired' ? MAX_PAIRED_NAV : MAX_NAV
-  bounded(navSats, mode === 'paired' ? 2n : 1n, maxNav, 'NAV')
+  const maxNav = mode === 'elastic' ? MAX_TREASURY : MAX_NAV
+  bounded(navSats, 1n, maxNav, 'NAV')
   bounded(supply, 1n, MAX_SUPPLY, 'supply')
   bounded(member.value, CARRIER, MAX_MONEY, 'input value')
   bounded(member.shares, 0n, supply, 'held shares')
@@ -118,7 +117,7 @@ function priceLiquidityOrder(policy: TokenVaultFees, state: LiquidityEquity,
   bounded(order.amount, 1n, member.shares, 'share burn')
   const { nextNavSats, nextSupply, feeSats, payoutSats } = quoteVaultWithdrawal(navSats, supply, order.amount, withdrawalFeeBps)
   if (payoutSats < order.minimum) throw new Error('Liquidity withdrawal pays fewer than the minimum sats')
-  if (nextSupply > 0n) bounded(nextNavSats, mode === 'paired' ? 2n : 1n, maxNav, 'remaining NAV')
+  if (nextSupply > 0n) bounded(nextNavSats, 1n, maxNav, 'remaining NAV')
   const memberSats = member.value + payoutSats
   bounded(memberSats, CARRIER, MAX_MONEY, 'withdrawal output')
   return { nextNavSats, nextSupply, feeSats, memberSats, memberShares: member.shares - order.amount }
@@ -159,18 +158,4 @@ export function quoteElasticScale(bank: ElasticCash, game: Pick<ElasticCash, 'ph
   // Even if all open games reach their cap, they must still fit on return.
   if (bankNav + BigInt(activeCount) * MAX_NAV > MAX_TREASURY) throw new Error('Insufficient treasury headroom')
   return { bankNav, gameNav: amount, activeCount }
-}
-
-export function quotePairedLiquidityOrder(policy: TokenVaultFees,
-  states: readonly [LiquidityEquity & { phase: string }, LiquidityEquity & { phase: string }],
-  order: LiquidityOrder, member: LiquidityMember) {
-  const [primary, secondary] = states
-  if (primary.phase !== 'idle' || secondary.phase !== 'idle' || primary.supply !== secondary.supply) {
-    throw new Error('Paired liquidity requires two idle vaults with the same share supply')
-  }
-  const quote = quoteLiquidityOrder(policy, {
-    navSats: primary.navSats + secondary.navSats, supply: primary.supply,
-  }, order, member, true)
-  const primaryNav = quote.nextNavSats / 2n
-  return { ...quote, primaryNav, secondaryNav: quote.nextNavSats - primaryNav }
 }

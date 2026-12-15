@@ -3,7 +3,7 @@ import { hex } from '@scure/base'
 import { beaconOrderContract } from 'arkade-coinflip/dist/beacon-vault'
 import { registerBeaconRenewals } from 'arkade-coinflip/dist/beacon-executor'
 import { liquidityOrderContract } from 'arkade-coinflip/dist/liquidity-input'
-import { createPoolFreshInput, createPoolGameVault, elasticDescriptors, pairedDescriptors, type PoolGameDescriptor } from 'arkade-coinflip/dist/pool-game-vault'
+import { createPoolFreshInput, createPoolGameVault, elasticDescriptors, type PoolGameDescriptor } from 'arkade-coinflip/dist/pool-game-vault'
 
 async function fixture() {
   const key = async (last: number) => {
@@ -74,20 +74,23 @@ it('pins the deployed Arcade script addresses and registers their renewal templa
   expect([result.idle.address, result.funded.address, result.orders?.address, result.members?.address]).toEqual(watches.map(watch => watch.address))
 })
 
-it('registers one treasury, one LP order and four independent elastic Direct game scripts', async () => {
+it('registers one treasury, one LP order and four independent Elastic game scripts', async () => {
   const { client, descriptor } = await fixture()
   const [bank, ...games] = elasticDescriptors({ ...descriptor,
     shareAssetId: asset.AssetId.create('01'.repeat(32), 1).toString(),
     beacon: { ...descriptor.beacon, directAdmission: 1, pairedDirect: 1, fastSettlement: 1, elasticDirect: 1,
       atomicLiquidity: 1, admissionProof: 1, drand: 'evmnet' },
   })
-  expect(() => pairedDescriptors(bank)).toThrow()
   expect(() => elasticDescriptors({ ...bank, controlAssetId: bank.shareAssetId })).toThrow()
   expect(() => elasticDescriptors({ ...bank, controlAssetId: asset.AssetId.create('02'.repeat(32), 2).toString() })).toThrow()
   const treasury = createPoolGameVault(client, bank), lp = liquidityOrderContract(client, bank)
   const main = await renewals(client, bank, [treasury, lp])
   expect(main.artifacts).toEqual(['BeaconElasticBank', 'BeaconElasticLiquidity'])
+  expect(main.result.idle.address).toBe(treasury.address)
   expect(main.result.liquidity?.address).toBe(lp.address)
+  expect(main.result.members).toBeUndefined()
+  expect(main.result.orders).toBeUndefined()
+  expect(games).toHaveLength(4)
   const addresses = new Set([treasury.address, lp.address])
   for (const game of games) {
     const slot = createPoolGameVault(client, game)
@@ -95,28 +98,9 @@ it('registers one treasury, one LP order and four independent elastic Direct gam
     expect(artifacts).toEqual(['BeaconElasticGame'])
     expect([result.idle.address, result.funded.address]).toEqual([slot.address, slot.address])
     expect(result.liquidity).toBeUndefined()
+    expect(result.members).toBeUndefined()
+    expect(result.orders).toBeUndefined()
     addresses.add(slot.address)
   }
   expect(addresses.size).toBe(6)
-})
-
-it('registers both Direct vaults and registers their shared liquidity renewal once', async () => {
-  const { client, descriptor } = await fixture()
-  const [main, peer] = pairedDescriptors({ ...descriptor,
-    shareAssetId: asset.AssetId.create('01'.repeat(32), 1).toString(),
-    beacon: { ...descriptor.beacon, directAdmission: 1, pairedDirect: 1, atomicLiquidity: 1, admissionProof: 1, drand: 'evmnet' },
-  })
-  const first = createPoolGameVault(client, main), second = createPoolGameVault(client, peer)
-  const lp = liquidityOrderContract(client, main)
-  const primary = await renewals(client, main, [first, first, lp])
-  const secondary = await renewals(client, peer, [second, second])
-  expect(first.address).not.toBe(second.address)
-  expect(primary.artifacts).toEqual(['BeaconArcadePaired', 'BeaconPairedLiquidity'])
-  expect(secondary.artifacts).toEqual(['BeaconArcadePaired'])
-  expect(primary.result.liquidity?.address).toBe(lp.address)
-  expect(secondary.result.liquidity).toBeUndefined()
-  for (const { result } of [primary, secondary]) {
-    expect(result.members).toBeUndefined()
-    expect(result.orders).toBeUndefined()
-  }
 })

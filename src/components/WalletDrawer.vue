@@ -39,7 +39,7 @@
         <button :class="['tab', { active: tab === 'receive' }]" :aria-pressed="tab === 'receive'" @click="tab = 'receive'">Receive</button>
         <button :class="['tab', { active: tab === 'send' }]" :aria-pressed="tab === 'send'" @click="tab = 'send'">Send</button>
         <button :class="['tab', { active: tab === 'activity' }]" :aria-pressed="tab === 'activity'" @click="tab = 'activity'">Activity</button>
-        <button :class="['tab', { active: tab === 'pools' }]" :aria-pressed="tab === 'pools'" @click="tab = 'pools'">Pools</button>
+        <button :class="['tab', { active: tab === 'pool' }]" :aria-pressed="tab === 'pool'" @click="tab = 'pool'">Pool</button>
       </div>
 
       <div class="drawer-body">
@@ -171,7 +171,7 @@
 
         <WalletActivity v-if="tab === 'activity'" :wallet="wallet" :history="activityHistory" :network="networkName"
           :status="activityStatus" @copy="copyText" @retry="retryActivity" />
-        <WalletPositions v-if="tab === 'pools'" :wallet="wallet" />
+        <WalletPositions v-if="tab === 'pool'" :wallet="wallet" />
 
         <!-- ── Settings ───────────────────────────────────────────── -->
         <section v-if="tab === 'settings'" class="settings-section">
@@ -364,7 +364,7 @@ export default defineComponent({
     // doesn't gain anything by settling them mid-session.
     const hasConfirmedBoarding = computed(() => Number(store.state.ark.walletBalance?.boarding?.confirmed ?? 0) > 0)
     const hasUnconfirmedBoarding = computed(() => Number(store.state.ark.walletBalance?.boarding?.unconfirmed ?? 0) > 0)
-    const tab = ref<'receive' | 'send' | 'activity' | 'pools' | 'settings'>('receive')
+    const tab = ref<'receive' | 'send' | 'activity' | 'pool' | 'settings'>('receive')
     // Watch deposits while the receiving address is visible, even without websocket events.
     useBoardingConfirmation(
       () => props.open && ready.value && (tab.value === 'receive' || hasUnconfirmedBoarding.value),

@@ -3,7 +3,7 @@ EXTENDS Naturals, FiniteSets
 (*
   Prepare / Sign / Abandon -> direct-wager.ts stageDirectWager
   Claim -> direct-relay.ts relayDirectWager; beacon/service.ts directAdmission
-  Admit -> direct-relay.ts submitTx; beacon_arcade_direct.ark direct
+  Admit -> direct-relay.ts submitTx; beacon_elastic_game.ark direct
   ReleaseLease -> beacon/service.ts directAdmission
   Observe -> directAdmission.ts confirmDirectAdmission
   Settle -> beacon-vault.ts buildBeaconSettlement

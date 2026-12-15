@@ -3,7 +3,7 @@ import { hex } from '@scure/base'
 import { fundedBeaconExposure, gameForBet, maxBeaconStake, MIN_STAKE } from './beacon-market'
 import { matchesPoolActivity, PoolHeadChanged, readPoolActivity, readRetiredPoolActivity, type PoolActivityReport } from './pool-activity'
 import { createPoolGameVault, readPoolSnapshot, type PoolGameDescriptor, type PoolGameSnapshot } from './pool-game-vault'
-import { poolKeeperPriorityAt, poolRenewalSchedule, reportedPoolWatch, WATCH_REFRESH_MS, type PoolRenewalWatch } from './pool-protocol'
+import { isElasticBank, poolKeeperPriorityAt, poolRenewalSchedule, reportedPoolWatch, WATCH_REFRESH_MS, type PoolRenewalWatch } from './pool-protocol'
 
 export interface PoolReadinessClaim {
   descriptor: PoolGameDescriptor
@@ -44,7 +44,7 @@ function sameHead(claim: PoolGameSnapshot, actual: PoolGameSnapshot) {
     throw new PoolHeadChanged('Indexed vault output changed')
   }
   const fields = ['phase', 'navSats', 'supply', 'valueSats', 'expiresAt', 'expiresAtHeight', 'admissionClosesAt',
-    'rescueOpensAt', 'requiredLifetimeSeconds', 'recoveryMarginSeconds', 'readyForOperations', 'admittedAt'] as const
+    'rescueOpensAt', 'requiredLifetimeSeconds', 'recoveryMarginSeconds', 'readyForOperations', 'admittedAt', 'activeCount'] as const
   return fields.every(field => claim[field] === actual[field]) && claim.batch?.round === actual.batch?.round &&
     claim.batch?.ticketsHex === actual.batch?.ticketsHex
 }
@@ -69,6 +69,7 @@ export async function inspectRetiredPool(client: arkade.Arkade, descriptor: Pool
 /** Verify the independent indexed position and history before grading public readiness claims. */
 export async function inspectPoolReadiness(client: arkade.Arkade, state: PoolReadinessClaim, activity?: PoolActivityReport) {
   const { descriptor, snapshot } = state
+  if (!isElasticBank(descriptor)) throw new Error('Expected the Elastic treasury')
   const contract = createPoolGameVault(client, descriptor)
   if (!client.indexer) throw new Error('Pool index required')
   const current = await readPoolSnapshot(contract, descriptor, client.indexer)
@@ -98,56 +99,40 @@ export async function inspectPoolReadiness(client: arkade.Arkade, state: PoolRea
     reportedStatus: state.status, admissionPause: state.admissionPause,
     rejectedBatch: state.rejectedBatch, settlementIssue: state.settlementIssue, settlementIssueAt: state.settlementIssueAt,
     round: current.batch?.round, exposure, admissionClosesAt: current.admissionClosesAt,
-    limitsIfIdle: defaultStakeLimits(Number(current.navSats), descriptor), blockers,
+    // Only the four independently checked game outputs can back wagers.
+    limitsIfIdle: [] as ReturnType<typeof defaultStakeLimits>, blockers,
   }
 }
 
 export type IndexedPool = Awaited<ReturnType<typeof inspectPoolReadiness>>
-export type PoolInspection = { id: string; reportedProofRejection?: RejectionClaim } &
+export type PoolInspection = { id: 'elastic'; reportedProofRejection?: RejectionClaim } &
   ({ indexed: IndexedPool } | { retired: Awaited<ReturnType<typeof inspectRetiredPool>> } | { failure: string })
 
-export function summarizePoolReadiness(inspections: PoolInspection[], now = Date.now(), activations?: Readonly<Record<string, string>>) {
-  const ids = new Set<string>()
-  const owners = new Map<string, Set<string>>()
-  for (const row of inspections) {
-    if (ids.has(row.id)) throw new Error('Duplicate pool ID')
-    ids.add(row.id)
-    if ('failure' in row) continue
-    const pool = 'indexed' in row ? row.indexed : row.retired
-    const point = 'outpoint' in pool ? pool.outpoint.txid : pool.lastIdleTxid
-    for (const identity of [pool.controlAssetId, pool.shareAssetId, pool.script, pool.bootstrapTxid, point]) {
-      const key = identity.toLowerCase()
-      const seen = owners.get(key) ?? new Set<string>()
-      seen.add(row.id)
-      owners.set(key, seen)
-    }
-  }
-  const repeated = new Set([...owners.values()].filter(set => set.size > 1).flatMap(set => [...set]))
-  const pools = inspections.map(row => {
-    if ('failure' in row) return row
-    const identity = 'indexed' in row ? row.indexed : row.retired
-    const blockers = new Set(identity.blockers)
-    if (activations && (!Object.hasOwn(activations, row.id) || activations[row.id] !== identity.bootstrapTxid)) {
-      blockers.add('unapproved-activation')
-    }
-    if (row.reportedProofRejection) blockers.add('keeper-not-ready')
-    if (repeated.has(row.id)) blockers.add('shared-vault')
-    if ('retired' in row) return { ...row, retired: { ...row.retired, blockers: [...blockers] } }
-    const pool = row.indexed
-    if (!pool.admissionClosesAt || pool.admissionClosesAt <= now) blockers.add('short-lifetime')
-    if (pool.reportedWatch?.status !== 'registered' || !pool.reportedWatch.checkedAt ||
-        now - pool.reportedWatch.checkedAt >= WATCH_REFRESH_MS) blockers.add('renewal-unconfirmed')
-    if (!pool.limitsIfIdle.some(limit => limit.maxStakeSats >= MIN_STAKE)) blockers.add('insufficient-equity')
-    return { ...row, indexed: { ...pool, blockers: [...blockers] } }
-  })
-  const available = pools.flatMap(row => 'indexed' in row && !row.indexed.blockers.length ? [row] : [])
+function gradePool(row: PoolInspection, now: number, activation?: string) {
+  if ('failure' in row) return row
+  const pool = 'indexed' in row ? row.indexed : row.retired
+  const blockers = new Set(pool.blockers)
+  if (activation !== undefined && activation !== pool.bootstrapTxid) blockers.add('unapproved-activation')
+  if (row.reportedProofRejection) blockers.add('keeper-not-ready')
+  if ('retired' in row) return { ...row, retired: { ...row.retired, blockers: [...blockers] } }
+  const { admissionClosesAt, reportedWatch, limitsIfIdle } = row.indexed
+  if (!admissionClosesAt || admissionClosesAt <= now) blockers.add('short-lifetime')
+  if (reportedWatch?.status !== 'registered' || !reportedWatch.checkedAt ||
+      now - reportedWatch.checkedAt >= WATCH_REFRESH_MS) blockers.add('renewal-unconfirmed')
+  if (!limitsIfIdle.some(limit => limit.maxStakeSats >= MIN_STAKE)) blockers.add('insufficient-equity')
+  return { ...row, indexed: { ...row.indexed, blockers: [...blockers] } }
+}
+
+export function summarizePoolReadiness(inspection: PoolInspection, now = Date.now(), activation?: string) {
+  const pool = gradePool(inspection, now, activation)
+  const available = 'indexed' in pool && !pool.indexed.blockers.length ? pool.indexed : undefined
   const coverage = picks.map(code => ({
     game: gameForBet(code), code, minimumSats: MIN_STAKE,
-    pools: available.filter(row => row.indexed.limitsIfIdle.some(item => item.code === code && item.maxStakeSats >= MIN_STAKE)).map(row => row.id),
+    pools: available?.limitsIfIdle.some(item => item.code === code && item.maxStakeSats >= MIN_STAKE) ? [pool.id] : [],
   }))
+  const rejected = pool.reportedProofRejection || ('indexed' in pool && reportedProofRejection(pool.indexed))
   return {
-    pools, coverage, checkedIdle: available.map(row => row.id),
-    reportingProofRejection: inspections.filter(row => row.reportedProofRejection ||
-      ('indexed' in row && reportedProofRejection(row.indexed))).map(row => row.id),
+    pools: [pool], coverage, checkedIdle: available ? [pool.id] : [],
+    reportingProofRejection: rejected ? [pool.id] : [],
   }
 }

@@ -23,12 +23,12 @@ export function elasticHead(descriptor: PoolGameDescriptor, snapshot: Head): sna
 /** The treasury alone records current supply. Game supplies can predate an LP transfer. */
 export function elasticEvidence(descriptor: PoolGameDescriptor, bank: Head, games: readonly Head[]): PoolEvidence | undefined {
   if (!elasticHead(descriptor, bank) || games.length !== 4) return
-  const [treasury, ...lanes] = elasticDescriptors(descriptor)
+  const [treasury, ...gamesInPool] = elasticDescriptors(descriptor)
   if (descriptor.controlAssetId !== treasury.controlAssetId) return
   const points = new Set([bank.outpoint.txid + ':0'])
   const gameSnapshots: PoolGameSnapshot[] = []
   for (const [i, game] of games.entries()) {
-    if (!elasticHead(lanes[i], game)) return
+    if (!elasticHead(gamesInPool[i], game)) return
     const id = game.outpoint.txid + ':' + game.outpoint.vout
     if (points.has(id)) return
     points.add(id)

@@ -1,5 +1,4 @@
 import { traceKeeperSubmit } from './submit-trace.js'
-import type { PairedFillGate } from 'arkade-coinflip/dist/beacon-vault.js'
 import { operatorUrl } from '../wallet.js'
 import { relayDirectWager, type DirectPhase } from 'arkade-coinflip/dist/direct-relay.js'
 import { createPoolGameVault } from 'arkade-coinflip/dist/pool-game-vault.js'
@@ -11,7 +10,7 @@ import { beaconChainHash, verifyBeaconProofRecord, type BeaconProofRecord, type 
 import { assertRecentQuicknetCheck, type AdmissionRecovery } from 'arkade-coinflip/dist/quicknet-check.js'
 import { readPoolActivity, readRetiredPoolActivity } from 'arkade-coinflip/dist/pool-activity.js'
 import { isRecoveryOnlyVault, poolKeeperPriorityAt, poolRenewalSchedule, WATCH_REFRESH_MS, type PoolRenewalWatch, type PoolGameDescriptor, type PoolGameSnapshot } from 'arkade-coinflip'
-import { canReplayRejectedBatch, isElasticBank, isSecondaryVault } from 'arkade-coinflip/dist/pool-protocol.js'
+import { canReplayRejectedBatch, isElasticBank, isElasticGame } from 'arkade-coinflip/dist/pool-protocol.js'
 import { ElasticControl } from './elastic-control.js'
 import type { OperatorProofGate } from './operator-proof.js'
 import { BeaconOrderRetries, beaconOrderContract, executeBeaconStep, refundNextBeaconOrder, recoverCheckedAdmission, recoverIndexedBeaconBatch, recoverRetiredBeaconBatch, settlementDelayed, type BeaconSettlementAttempt, type FlipReceipt } from 'arkade-coinflip/dist/beacon-vault.js'
@@ -106,7 +105,6 @@ export class BeaconService {
     private readonly maintain: (canStart?: PoolRenewalGate) => Promise<void>,
     private readonly executor?: BeaconExecutorConfig & { fetch?: typeof globalThis.fetch },
     private readonly proofGate?: OperatorProofGate,
-    private readonly directOnly = false,
   ) {
     if (receipts.keeperFinalizations) this.finalizer = new KeeperFinalizer(
       wallet.arkProvider, wallet.indexerProvider, receipts.keeperFinalizations, error => this.logError(error))
@@ -178,7 +176,7 @@ export class BeaconService {
         return 'recovery-only'
       }
     }
-    if ((this.directOnly && descriptor.beacon.directAdmission !== 1) ||
+    if ((this.scale && descriptor.beacon.elasticDirect !== 1) ||
         isRecoveryOnlyVault(descriptor, this.wallet.network?.name)) return 'recovery-only'
     if (this.admissionHold.held) return descriptor.beacon.admissionProof === 1 ? 'unsupported-proof' : 'recovery-only'
     if (!this.stopped && Date.now() - this.lastProgressAt >= 8000) return 'keeper-delayed'
@@ -270,7 +268,7 @@ export class BeaconService {
         snapshot = await this.reader.read(descriptor)
       }
       if (snapshot) {
-        const admissionPause = this.retirementGate ? 'recovery-only' : await this.admissionPause(descriptor)
+        const admissionPause = await this.admissionPause(descriptor)
         // A new observation, including an unclassified error, supersedes any saved issue.
         const saved = this.lastAttempt ? undefined : await this.settlementAttempts(snapshot)
         // A stored refusal never replaces the live attempt, changes a hold
@@ -298,7 +296,7 @@ export class BeaconService {
     } catch (error) {
       this.logError(error)
     }
-    const admissionPause = this.retirementGate ? 'recovery-only' : await this.admissionPause(descriptor)
+    const admissionPause = await this.admissionPause(descriptor)
     return { status: 'unavailable', descriptor, snapshot: null, recent, admissionPause, ...this.admissionEvidence(descriptor),
       keeperTimings: this.keeperTimings.length ? this.keeperTimings : undefined,
       error: 'The current vault state is unavailable' }
@@ -309,7 +307,7 @@ export class BeaconService {
     if (!descriptor || !snapshot) throw new Error('Pool snapshot unavailable')
     const head = snapshot.outpoint.txid
     // Either head may advance while the other is unchanged.
-    if (descriptor.beacon.pairedDirect === 1) {
+    if (descriptor.beacon.elasticDirect === 1) {
       return this.histories.run(head, async () => readPoolActivity(await this.connect('guest'), descriptor, snapshot, { requireCurrent: true }))
     }
     if (this.ledger?.head === head) return this.ledger.result
@@ -489,12 +487,11 @@ export class BeaconService {
 
   private readonly directWork = new Set<Promise<string>>()
   private directHead?: { txid: string; until: number }
-  private retirementGate?: () => Promise<PairedFillGate>
   private scale?: ElasticControl
   private lane?: number
 
   attachGames(games: BeaconService[]) {
-    if (games.length !== 4) throw new Error('Expected four Direct vaults')
+    if (games.length !== 4) throw new Error('Expected four Elastic game vaults')
     const control = this.scale ??= new ElasticControl(
       () => this.pool.readScalePolicy!(), policy => this.pool.saveScalePolicy!(policy),
       index => {
@@ -513,33 +510,25 @@ export class BeaconService {
     return !this.scale || (this.lane !== undefined && this.scale.allows(this.lane))
   }
 
-  async setRetirement(gate?: () => Promise<PairedFillGate>) {
-    this.retirementGate = gate
-    this.view = undefined
-    if (gate) await Promise.allSettled([this.pendingTick, ...this.directWork])
-    this.view = undefined
-    this.wakeKeeper?.()
-  }
-
   async canRouteDirect(head: string): Promise<boolean> {
-    return this.canPlay() && !this.retirementGate && !this.stopped && !this.closed && this.directWork.size < 8 &&
+    return this.canPlay() && !this.stopped && !this.closed && this.directWork.size < 8 &&
       !(this.directHead?.txid === head && this.directHead.until > Date.now()) &&
       !await this.pool.activeRenewal()
   }
 
   async directAdmission(request: unknown, sending: () => void, finishPhase?: (phase: DirectPhase | 'prepare') => void): Promise<string> {
     const descriptor = await this.descriptor()
-    if (!descriptor?.beacon.directAdmission || !this.canPlay() || isElasticBank(descriptor) || this.retirementGate || this.stopped || this.closed || this.directWork.size >= 8 ||
+    if (!descriptor?.beacon.directAdmission || !this.canPlay() || isElasticBank(descriptor) || this.stopped || this.closed || this.directWork.size >= 8 ||
         await this.admissionPause(descriptor) || await this.pool.activeRenewal()) throw new Error('Pool unavailable')
     const client = await this.connect('guest')
-    if (this.retirementGate || this.directWork.size >= 8 || this.stopped) throw new Error('Pool busy')
+    if (this.directWork.size >= 8 || this.stopped) throw new Error('Pool busy')
     let head: BeaconService['directHead']
     finishPhase?.('prepare')
     const work = relayDirectWager(this.wallet, client, descriptor, request, () => {
       // Only a fully validated, signed spend competes for the head. No wait
       // for a player, and no global lock on settlement, renewals or LP exits.
       const { headTxid } = request as { headTxid: string }
-      if (!this.canPlay() || this.retirementGate || this.stopped || this.admissionHold?.held ||
+      if (!this.canPlay() || this.stopped || this.admissionHold?.held ||
           (this.directHead?.txid === headTxid && Date.now() < this.directHead.until)) {
         throw new Error('Pool already advancing')
       }
@@ -580,10 +569,9 @@ export class BeaconService {
       try {
         const client = await this.connect()
         if (signal.aborted) return
-        const paired = descriptor.beacon.pairedDirect === 1
-        const scripts = paired ? [] : [hex.encode(beaconOrderContract(client, descriptor).pkScript)]
+        const scripts = descriptor.beacon.elasticDirect === 1 ? [] : [hex.encode(beaconOrderContract(client, descriptor).pkScript)]
         if (descriptor.beacon.directAdmission === 1) scripts.push(hex.encode(createPoolGameVault(client, descriptor).pkScript))
-        if (descriptor.beacon.atomicLiquidity === 1 && !isSecondaryVault(descriptor)) {
+        if (descriptor.beacon.atomicLiquidity === 1 && !isElasticGame(descriptor)) {
           scripts.push(hex.encode(liquidityOrderContract(client, descriptor).pkScript))
         }
         subscriptionId = await indexer.subscribeForScripts(scripts, undefined, AbortSignal.any([signal, AbortSignal.timeout(INDEX_RESPONSE_TIMEOUT_MS)]))
@@ -602,7 +590,7 @@ export class BeaconService {
   }
 
   // A browser or another keeper can settle first. Only replay a previously
-  // observed Direct batch after its successor appears. Same-round renewals
+  // observed game batch after its successor appears. Same-round renewals
   // are still in play. This read never changes a rejection or delays a tick.
   private observeDirect(descriptor: PoolGameDescriptor, head: PoolGameSnapshot) {
     const control = descriptor.controlAssetId
@@ -611,7 +599,7 @@ export class BeaconService {
     this.observedDirect = head.phase === 'funded' && head.batch
       ? { control, txid: head.outpoint.txid, round: head.batch.round } : undefined
     if (!prior || !canReplayRejectedBatch(head, prior, descriptor)) return
-    // A Direct admission is itself the order. Reuse bounded, coalesced receipt
+    // An atomic admission is itself the order. Reuse bounded, coalesced receipt
     // verification rather than walking both vault histories on a busy pool.
     this.trackWrite(this.receipt(prior.txid).then(result => {
       if (result.status === 'settled') this.view = undefined
@@ -645,7 +633,7 @@ export class BeaconService {
       if (this.executor) this.registerRenewals(descriptor, this.executor)
       if (busy) return await this.duringMaintenance(descriptor)
       const failed = this.admissionHold?.id === descriptor.controlAssetId && this.admissionHold.failed
-      const observe = descriptor.beacon.pairedDirect === 1 && !failed && pause !== 'unsupported-proof'
+      const observe = descriptor.beacon.elasticDirect === 1 && !failed && pause !== 'unsupported-proof'
       if (!observe) this.observedDirect = undefined
       let replay: Promise<void> | undefined
       const reconcile = (snapshot?: PoolGameSnapshot) => {
@@ -660,7 +648,6 @@ export class BeaconService {
       if (this.retries.spends.draining) return false
       const result = await executeBeaconStep(client, descriptor, {
         elasticKeeper: isElasticBank(descriptor) ? await this.scale?.ready() : undefined,
-        allowPairedFill: this.retirementGate ? await this.retirementGate() : undefined,
         ...(descriptor.beacon.fastSettlement === 1 && {
           settlementWallet: this.wallet,
           onFastSettlement: (txid: string, submitMs: number) => {
@@ -835,8 +822,8 @@ export class BeaconService {
       try {
         const descriptor = await this.descriptor()
         if (!descriptor || signal.aborted) return
-        if (queue === 'liquidity' ? descriptor.beacon.atomicLiquidity !== 1 || isSecondaryVault(descriptor)
-          : descriptor.beacon.pairedDirect === 1) return
+        if (queue === 'liquidity' ? descriptor.beacon.atomicLiquidity !== 1 || isElasticGame(descriptor)
+          : descriptor.beacon.elasticDirect === 1) return
         const client = await this.connect(queue)
         if (signal.aborted) return
         const result = await refundNextBeaconOrder(client, descriptor, this.retries, signal, queue)
@@ -848,8 +835,9 @@ export class BeaconService {
         schedule(queue, next)
       }
     }
-    schedule('wager', 2000)
-    schedule('liquidity', 2000)
+    // Elastic admits wagers atomically. Only the treasury has refundable LP requests.
+    if (!this.scale) schedule('wager', 2000)
+    if (this.lane === undefined) schedule('liquidity', 2000)
     signal.addEventListener('abort', () => {
       clearInterval(renewal)
       for (const timer of timers.values()) clearTimeout(timer)

@@ -9,7 +9,6 @@ export type { AdmissionRecovery }
 export interface PoolEvidence {
   descriptor: PoolGameDescriptor
   snapshot: PoolGameSnapshot
-  peerSnapshot?: PoolGameSnapshot
   gameSnapshots?: PoolGameSnapshot[]
 }
 

@@ -13,13 +13,14 @@ export function walletActivityRows(history: readonly Activity[], details: Readon
     const detail = details.get(act.id)
     const source = detail?.fundingTxid && sources.get(detail.fundingTxid)
     const original = source && details.get(source.id)
-    if (!detail || !source || !original || original.poolId !== detail.poolId || combined.has(source.id) ||
+    if (!detail || !source || !original || combined.has(source.id) ||
         (original.kind !== 'pool-deposit' && original.kind !== 'pool-withdrawal') ||
         (detail.kind !== original.kind && detail.kind !== 'refund')) return { act, detail }
     const amount = source.amount + act.amount
     if (detail.kind === 'refund' ? amount !== 0 : detail.kind === 'pool-deposit' ? amount >= 0 : amount <= 0) return { act, detail }
     combined.add(source.id)
-    const label = detail.kind === 'refund' ? 'Pool transfer refunded' : detail.kind === 'pool-deposit' ? 'Pool deposit' : 'Pool withdrawal'
+    const label = detail.kind === 'refund' ? 'Pool transfer refunded' : detail.kind === 'pool-deposit' ? 'Pool deposit'
+      : detail.label
     return {
       act: { ...act, amount, settled: source.settled && act.settled, txs: [...source.txs, ...act.txs] },
       detail: { ...detail, label },

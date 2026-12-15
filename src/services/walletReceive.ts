@@ -36,7 +36,7 @@ export async function receiveLightningAddress(wallet: Wallet, signal: AbortSigna
     }
     return receiver
   }
-  // Main and North can be open at the same time. Serialize lookup and allocation across tabs.
+  // Serialize lookup and allocation across tabs.
   const receiver = navigator.locks
     ? await navigator.locks.request('coinflip:receive:' + domain, { signal }, restoreOrClaim)
     : await restoreOrClaim()

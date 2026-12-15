@@ -5,7 +5,7 @@ import { verifyPoolRetirement } from './pool-retirement'
 import { readElasticPoolHistory } from './elastic-pool-history'
 import { pinVaultLineage, summarizeVaultActivity, traceVaultLineage } from '@arkade-os/spellbook/token-vault'
 import { hex } from '@scure/base'
-import { PoolHeadChanged, PoolReportMismatch, readPairedPoolHistory, type PoolHistoryDeposit as Deposit, type PoolHistoryPoint as Point } from './paired-pool-history'
+import { PoolHeadChanged, PoolReportMismatch, type PoolHistoryDeposit as Deposit, type PoolHistoryPoint as Point } from './shared-pool-history'
 import {
   createPoolGameVault, POOL_RESERVE_SATS, createPoolSourceInspector, createPoolTransactionReader, readPoolBootstrapSources,
   type PoolGameDescriptor, type PoolGameSnapshot,
@@ -101,7 +101,6 @@ export async function readRetiredPoolActivity(client: arkade.Arkade, descriptor:
 async function poolHistory(client: arkade.Arkade, descriptor: PoolGameDescriptor, snapshot: PoolGameSnapshot | 'retired',
   options: ActivityOptions, shared?: SourceReader) {
   if (descriptor.beacon.elasticDirect === 1) return readElasticPoolHistory(client, descriptor, snapshot, options.eventTxids, shared)
-  if (descriptor.beacon.pairedDirect === 1) return readPairedPoolHistory(client, descriptor, snapshot, options.eventTxids, shared)
   return singlePoolHistory(client, descriptor, snapshot, options, shared)
 }
 
@@ -266,7 +265,7 @@ export async function readPoolLotCosts(client: arkade.Arkade, descriptor: PoolGa
 }
 
 export type PoolActivityReport = Awaited<ReturnType<typeof singlePoolHistory>>['report'] & {
-  siblingHead?: string; gameHeads?: string[]; equitySats?: string
+  gameHeads?: string[]; equitySats?: string
 }
 
 /** Compare the complete public report, including event order. JSON key order is irrelevant. */
@@ -278,7 +277,7 @@ export function matchesPoolActivity(indexed: PoolActivityReport, reported: PoolA
   if (gameHeads === undefined ? reported.gameHeads !== undefined :
     !Array.isArray(reported.gameHeads) || gameHeads.length !== reported.gameHeads.length ||
     gameHeads.some((head, i) => head !== reported.gameHeads![i])) return false
-  return indexed.siblingHead === reported.siblingHead && indexed.equitySats === reported.equitySats &&
+  return indexed.equitySats === reported.equitySats &&
     sameFields(totals, reported) && events.length === reported.events.length &&
     events.every((row, i) => !!reported.events[i] && sameFields(row, reported.events[i]))
 }

@@ -14,7 +14,6 @@
       </nav>
     </header>
 
-    <p v-if="!hostedArcade && poolId !== 'elastic'" class="notice">These examples show Elastic on MutinyNet. For a table that queues wagers, see <a href="#queue">queued tickets</a>.</p>
     <section id="contracts">
       <h2>Elastic bank and four game vaults</h2>
       <p class="lead">Elastic keeps cash in a treasury and opens up to four game vaults as needed. One LP token shares the gains and losses of all four.</p>
@@ -108,15 +107,10 @@
 
     <section id="recovery">
       <h2>Waiting and recovery</h2>
-      <details v-if="!hostedArcade && poolId !== 'elastic'" id="queue" open>
-        <summary>Why is my wager still queued?</summary>
-        <p>On a queued table, the <a :href="repo + 'contracts/beacon_wager.ark'">wager contract</a> holds your funded ticket. The <a :href="repo + 'contracts/beacon_arcade.ark'">batch contract</a> accepts up to six together. The table starts with the oldest eligible ticket and fills the remaining capacity with compatible wagers.</p>
-        <p>Unaccepted tickets become refundable after 45 seconds. Once accepted they must settle on the agreed draw. A delay of more than 12 seconds pauses new wagers there. Switching pools leaves existing tickets and shares in their original pool.</p>
-      </details>
       <details>
         <summary>My wager is taking longer than expected</summary>
         <p>Each vault can accept one wager at a time. The selected vault must cover the exposure. If two people compete for the same vault, you only pay if your admission succeeds. Once accepted, the original round stays fixed.</p>
-        <p>Reopen Games in the original browser and wallet. The visible page checks funded tickets automatically. Select Resume pending wager to finish interrupted funding, help settle the draw or recover an unfilled order.</p>
+        <p>Reopen Games in the original browser and wallet. The visible page checks funded tickets automatically. Select Resume pending wager to check admission or help settle the original draw.</p>
       </details>
       <details>
         <summary>My deposit or withdrawal hasn’t filled</summary>
@@ -133,7 +127,6 @@
 </template>
 
 <script setup lang="ts">
-import { hostedArcade, poolId } from '@/services/arcadeLane'
 import ContractWalkthrough from '@/components/arcade/ContractWalkthrough.vue'
 import EntropyTrace from '@/components/arcade/EntropyTrace.vue'
 import GameIcon from '@/components/arcade/GameIcon.vue'

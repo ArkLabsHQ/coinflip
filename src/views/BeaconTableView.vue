@@ -1,13 +1,6 @@
 <template>
   <main class="casino-content arcade-content">
-    <header v-if="archivedPool" class="casino-page-heading">
-      <div>
-        <h1>{{ poolDisplayName(poolId) }} archive</h1>
-        <p>This pool has closed. You can still check an old wager here.</p>
-      </div>
-      <a class="casino-link" href="/">Play on Elastic →</a>
-    </header>
-    <nav v-else class="game-strip" aria-label="Choose a game">
+    <nav class="game-strip" aria-label="Choose a game">
       <button v-for="key in menu" :key="key" type="button" :aria-pressed="game === key" :disabled="renewing || !!auto"
         :title="running && !practice && key !== game ? 'Practice ' + games[key].label : undefined"
         :style="{ '--game-color': games[key].color }" @click="chooseGame(key)">
@@ -43,13 +36,13 @@
               {{ verdict(ticket.result.receipt.payoutSats - ticket.result.receipt.stakeSats) }} sats
             </b>
           </template>
-          <template v-else>{{ ticket.result.error ? 'Check live wager' : 'Stake returned' }}</template>
+          <template v-else>Check live wager</template>
         </div>
       </div>
       <button type="button" class="casino-text-button" :disabled="!!auto" @click="viewTicket">{{ ticket.result?.receipt ? 'View result' : 'View live' }}</button>
     </aside>
 
-    <div v-if="!archivedPool || ticket" class="game-desk" :data-table="game" :data-mode="practice ? 'practice' : 'live'" :style="{ '--accent': current.color }">
+    <div class="game-desk" :data-table="game" :data-mode="practice ? 'practice' : 'live'" :style="{ '--accent': current.color }">
       <section class="game-theatre" aria-labelledby="game-title">
         <header class="theatre-top">
           <div class="game-title-line">
@@ -81,7 +74,6 @@
             <span>Couldn’t verify draw {{ formatAmount(practiceDraw.round) }}</span>
             <button type="button" class="casino-text-button" @click="cancelPracticeDraw">Dismiss</button>
           </template>
-          <span v-else-if="!practice && recovered">{{ recovered }}</span>
           <template v-else-if="outcome">
             <strong>{{ outcomeLabel(outcome.code, outcome.roll, variant) }}</strong>
             <span class="verdict">{{ verdict(outcome.net) }} {{ practice ? 'practice sats' : 'sats' }}</span>
@@ -118,31 +110,17 @@
         </div>
         <div v-if="status && livePaused" class="live-pause">
           <div role="status">
-            <strong>{{ status.savedVault === 'unconfigured' ? 'Waiting for pool funding' : 'Live wagers paused' }}</strong>
+            <strong>Live wagers paused</strong>
             <p v-if="status.savedVault">Your wallet can still check earlier wagers in the saved vault on Arkade.<template v-if="status.draw"> Round {{ formatAmount(status.draw.round) }} belongs to that vault.</template></p>
-            <p v-else-if="status.settlementDelayed && status.draw">All six games in this pool share one vault. Round {{ formatAmount(status.draw.round) }} still needs to settle.</p>
+            <p v-else-if="status.settlementDelayed && status.draw">Round {{ formatAmount(status.draw.round) }} still needs to settle.</p>
             <p v-if="!status.savedVault && status.settlementDelayed && status.reason">{{ status.reason }}</p>
-            <p v-if="!status.savedVault && status.admissionPause === 'recovery-only'">This pool stays open for recovery. Unadmitted orders can be refunded after their deadline.</p>
+            <p v-if="!status.savedVault && status.admissionPause === 'recovery-only'">This pool stays open for recovery.</p>
             <p v-else-if="status.admissionPause === 'keeper-delayed' && !status.settlementDelayed">This pool is catching up. Wagers reopen automatically. You can still check your tickets.</p>
-            <p v-else-if="status.admissionPause === 'unsupported-proof' && !status.settlementDelayed">The operator could not verify the {{ liveChain }} signature. Unadmitted orders can be refunded after their deadline.</p>
-          </div>
-          <div v-if="recoveryReview" class="pool-alternative">
-            <a class="casino-link" :href="poolLink(recoveryReview.id, '/', game)">Review {{ recoveryReview.id === 'primary' ? 'Main' : recoveryReview.id }} pool →</a>
-          </div>
-          <div v-else-if="alternative" class="pool-alternative">
-            <a class="casino-link" :href="poolLink(alternative.id, '/', game)">Review {{ alternative.id === 'primary' ? 'Main' : alternative.id }} pool →</a>
-            <p>Same house edge · up to {{ formatAmount(alternative.limit) }} sats for this pick. Review your selection there. Existing wagers stay here.</p>
+            <p v-else-if="status.admissionPause === 'unsupported-proof' && !status.settlementDelayed">The operator could not verify the {{ liveChain }} signature.</p>
           </div>
           <div class="live-pause-actions">
             <RouterLink class="casino-link" to="/pool">View pool</RouterLink>
             <button type="button" class="casino-text-button" :disabled="checkingLive" @click="checkLive">{{ checkingLive ? 'Checking…' : 'Check again' }}</button>
-          </div>
-        </div>
-        <div v-else-if="recoveryReview" class="live-pause">
-          <strong role="status">Live table unavailable</strong>
-          <div class="live-pause-actions">
-            <a class="casino-link" :href="poolLink(recoveryReview.id, '/', game)">Review {{ recoveryReview.id === 'primary' ? 'Main' : recoveryReview.id }} pool →</a>
-            <button type="button" class="casino-text-button" :disabled="checkingLive" @click="checkLive">{{ checkingLive ? 'Checking…' : 'Retry' }}</button>
           </div>
         </div>
         <form class="casino-form" @submit.prevent="submit">
@@ -205,9 +183,6 @@
               <button v-if="capacityNotice.wins !== undefined" type="button" class="casino-text-button"
                 @click="chances = capacityNotice.wins">{{ 'Use ' + formatRate(multiplier(capacityNotice.wins)) }}</button>
               <RouterLink v-else-if="capacityNotice.poolLink" class="casino-link" to="/pool">View liquidity pool</RouterLink>
-              <a v-if="capacityReview" class="casino-link" :href="poolLink(capacityReview.id, '/', game)">
-                Review {{ capacityReview.id === 'primary' ? 'Main' : capacityReview.id }} pool →
-              </a>
             </div>
           </div>
           <dl class="wager-summary">
@@ -237,23 +212,14 @@
 
         <WalletRenewal v-if="wallet && !practice" :wallet="wallet" :needed="needsRenewal" :minimum-sats="renewalMinimum"
           :disabled="!!auto || flipping || pending || !!status?.pending || !!status?.liquidityPending" @busy="renewing = $event" @renewed="afterRenewal" />
-        <div v-if="fundedTicket || nextPool" class="wager-tracking">
+        <div v-if="fundedTicket" class="wager-tracking">
           <div class="tracking-line">
-            <span v-if="!fundedTicket">This pool is settling</span>
-            <button v-else type="button" class="casino-text-button" aria-label="Copy wager ID"
+            <button type="button" class="casino-text-button" aria-label="Copy wager ID"
               @click="copy(fundedTicket.orderTxid, 'Wager ID')">{{ copied === 'Wager ID copied.' ? 'Copied' : 'Copy wager ID' }}</button>
-            <a v-if="nextPool" class="casino-link" :data-review-pool="nextPool.id" :href="poolLink(nextPool.id, '/', game)"
-              target="_blank" rel="noopener noreferrer" aria-describedby="pool-tab-note">
-              Review {{ nextPool.id === 'primary' ? 'Main' : nextPool.id[0].toUpperCase() + nextPool.id.slice(1) }} pool ↗
-            </a>
-            <span v-else-if="!auto">Practice is still available</span>
+            <span v-if="!auto">Practice is still available</span>
           </div>
-          <code v-if="fundedTicket && copied.startsWith('Copy unavailable')">{{ fundedTicket.orderTxid }}</code>
-          <p id="pool-tab-note" role="status">
-            <template v-if="fundedTicket">{{ pendingDraw ? 'Settling wager.' : 'Wager saved.' }} {{ nextPool ? 'The other pool opens in a new tab.' : 'Your receipt will appear here.' }}</template>
-            <template v-else-if="directAdmission">Opens a new tab. Your stake stays in your wallet until admission.</template>
-            <template v-else>Opens a new tab. Unfilled wagers here are refundable after 45 seconds.</template>
-          </p>
+          <code v-if="copied.startsWith('Copy unavailable')">{{ fundedTicket.orderTxid }}</code>
+          <p role="status">{{ pendingDraw ? 'Settling wager.' : 'Wager saved.' }} Your receipt will appear here.</p>
         </div>
         <p v-else-if="auto" class="casino-muted casino-form-note">Fixed stake · Stop before the next round.</p>
         <p v-else-if="!practice && running" class="casino-muted casino-form-note">You can play in Practice while you wait.</p>
@@ -265,10 +231,10 @@
 
         <p v-else-if="!practice && button.label === 'Adjust stake'" class="casino-message" role="status">Your wallet can’t fund this amount. Use Max or choose a different stake.</p>
         <p v-else-if="!practice && !livePaused && status?.reason" class="casino-message" role="status">{{ status.reason }}</p>
-        <p v-else-if="!practice && !livePaused && status?.busy" class="casino-message" role="status">This pool is settling. {{ directAdmission ? 'Your stake stays in your wallet until admission.' : 'Unfilled wagers are refundable after 45 seconds.' }}</p>
-        <p v-else-if="!autoOpen && !practice && !capacityNotice && directAdmission" class="casino-muted casino-form-note">One transaction funds and admits your wager.</p>
+        <p v-else-if="!practice && !livePaused && status?.busy" class="casino-message" role="status">All game vaults are settling. Your stake stays in your wallet until admission.</p>
+        <p v-else-if="!autoOpen && !practice && !capacityNotice" class="casino-muted casino-form-note">One transaction funds and admits your wager.</p>
         <p v-else-if="!autoOpen && !capacityNotice" class="casino-muted casino-form-note">{{ practice ? 'Live evmnet draws. Practice spends no sats.' : 'Gross payout includes your stake.' }}</p>
-        <p v-if="practice && statusError && !recoveryReview" class="casino-message" role="status">
+        <p v-if="practice && statusError" class="casino-message" role="status">
           Live table unavailable.
           <button type="button" class="casino-text-button" @click="refresh">Retry</button>
         </p>
@@ -324,17 +290,12 @@
         </details>
       </div>
       <template v-if="personal">
-        <div v-for="refund in refunds" :key="refund.orderTxid" class="history-refund">
-          <strong>Stake returned</strong>
-          <code>{{ refund.orderTxid.slice(0, 8) }}…{{ refund.orderTxid.slice(-6) }}</code>
-          <button type="button" class="casino-text-button" @click="copy(refund.orderTxid, 'Wager ID')">Copy ID</button>
-        </div>
         <p v-if="historyBusy" role="status" class="casino-empty">Checking indexed receipts…</p>
         <p v-else-if="historyFailed" role="status" class="casino-empty">
           Some wagers couldn’t be verified.
           <button type="button" class="casino-text-button" @click="retryHistory">Retry</button>
         </p>
-        <p v-else-if="!receipts.length && !refunds.length" class="casino-empty">Your completed live wagers will appear here.</p>
+        <p v-else-if="!receipts.length" class="casino-empty">Your completed live wagers will appear here.</p>
         <button v-if="more && !historyBusy" type="button" class="casino-secondary history-more" @click="showMore">Show older wagers</button>
       </template>
       <p v-else-if="feedPhase !== 'ready'" class="casino-muted" role="status">
@@ -368,8 +329,6 @@
 <script setup lang="ts">
 import { computed, defineAsyncComponent, inject, nextTick, onBeforeUnmount, onMounted, watch, ref, shallowRef } from 'vue'
 import { useRouter } from 'vue-router'
-import { canReviewRecovery, otherPoolsKey, openPoolFor, usePoolReview } from '@/services/otherPools'
-import { archivedPool, poolDisplayName, poolId, poolLink } from '@/services/arcadeLane'
 import { formatAmount, needsCoinRenewal, parseSats, useBeaconTable } from '@/composables/useBeaconTable'
 import { useRecentPlays } from '@/composables/useRecentPlays'
 import { useWagerHistory } from '@/composables/useWagerHistory'
@@ -444,9 +403,8 @@ const current = computed(() => games[game.value])
 const preferredPractice = ref<boolean>()
 const livePaused = computed(() => !!(status.value?.settlementDelayed || status.value?.admissionPause))
 const liveReady = computed(() => !!status.value?.available && !livePaused.value && !statusError.value)
-const directAdmission = computed(() => status.value?.receiptVault?.beacon?.directAdmission === 1)
 const liveChain = computed(() => drandLabel(status.value?.receiptVault?.beacon?.drand))
-const canViewLive = computed(() => liveReady.value || !!((status.value?.settlementDelayed && !status.value.savedVault) || status.value?.pending || ticket.value || lastReceipt.value || recovered.value || actionError.value))
+const canViewLive = computed(() => liveReady.value || !!((status.value?.settlementDelayed && !status.value.savedVault) || status.value?.pending || ticket.value || lastReceipt.value || actionError.value))
 const practice = computed({
   get: () => !canViewLive.value || (preferredPractice.value ?? !(status.value?.pending || ticket.value)),
   set: (value: boolean) => { preferredPractice.value = value },
@@ -465,7 +423,6 @@ const streakText = computed(() => {
   if (!n) return '—'
   return Math.abs(n) + (n > 0 ? (n === 1 ? ' win' : ' wins') : (n === -1 ? ' loss' : ' losses'))
 })
-const recovered = ref('')
 const checkingLive = ref(false)
 
 async function checkLive() {
@@ -486,7 +443,7 @@ const stake = ref('500')
 const wheel = ref(3)
 const ball = ref(7)
 const defaultWins = { slots: 4, wheel: 8, lottery: 1 }
-const coverage = ref(poolId === 'elastic' ? { slots: 16, wheel: 16, lottery: 16 } : { ...defaultWins })
+const coverage = ref({ slots: 16, wheel: 16, lottery: 16 })
 const variant = computed<ArcadeVariant | undefined>(() => {
   const kind = game.value
   if (kind !== 'slots' && kind !== 'wheel' && kind !== 'lottery') return
@@ -527,11 +484,11 @@ const maximum = computed(() => {
 })
 const freshFunding = computed(() => status.value?.funding?.fresh.map(value => ({ value })))
 const canFund = computed(() => !freshFunding.value || (validStake.value !== undefined &&
-  selectBeaconFunding(freshFunding.value, validStake.value, directAdmission.value).length > 0))
+  selectBeaconFunding(freshFunding.value, validStake.value, true).length > 0))
 const maxNow = computed(() => {
   const cap = maximum.value
   const fresh = status.value?.funding?.fresh
-  return practice.value || cap === undefined || !fresh ? cap : maxBeaconFundingStake(fresh, cap, directAdmission.value)
+  return practice.value || cap === undefined || !fresh ? cap : maxBeaconFundingStake(fresh, cap, true)
 })
 const quote = computed(() => quoteBeaconBet(1, code.value, edge.value))
 const multiplier = (wins: number) => 64 * (10000 - edge.value) / (10000 * wins)
@@ -555,26 +512,6 @@ const autoButton = ref<HTMLButtonElement>()
 const walletOpen = inject('walletOpen', ref(false))
 const { active: auto, start: startAuto, stop: stopAuto, message: autoMessage } = useAutoplay(playRound, () => autoBlock.value)
 const locked = computed(() => !!auto.value || flipping.value || (!practice.value && pending.value) || renewing.value)
-const pools = inject(otherPoolsKey, {})
-const reviewPool = usePoolReview(pools, status)
-const reviewConflict = computed(() => locked.value || pending.value || ticket.value || status.value?.pending ||
-  status.value?.liquidityPending || lookupBusy.value || lookupInput.value.trim() || lastReceipt.value ||
-  actionError.value || recovered.value || showDuel.value || router.currentRoute.value.hash)
-const recoveryReview = computed(() => {
-  if (reviewConflict.value || !canReviewRecovery(status.value, !!statusError.value, initialized.value, !!wallet.value)) return
-  return reviewPool({ code: code.value, stake: validStake.value })
-})
-const capacityReview = computed(() => {
-  const market = status.value
-  const wager = validStake.value
-  const cap = maximum.value
-  if (practice.value || !liveReady.value || !market?.receiptVault || market.busy || reviewConflict.value ||
-      wager === undefined || wager < minimum.value || cap === undefined || wager <= cap) return
-  return reviewPool({ code: code.value, stake: wager })
-})
-const alternative = computed(() => status.value && status.value.admissionPause !== 'recovery-only' &&
-  !locked.value && !pending.value && !statusError.value
-  ? openPoolFor(pools, status.value, code.value, validStake.value) : undefined)
 const adjustmentDisabled = computed(() => locked.value || !validStake.value ||
   maximum.value === undefined || maximum.value < minimum.value)
 const capacityNotice = computed<{ message: string; wins?: number; poolLink?: boolean } | undefined>(() => {
@@ -619,22 +556,6 @@ const pendingDraw = computed(() => {
 })
 const fundedTicket = computed(() => !practice.value && running.value ? ticket.value?.funded : undefined)
 watch(() => ticket.value?.funded?.orderTxid ?? status.value?.pending, () => { copied.value = '' })
-const nextPool = computed(() => {
-  const market = status.value
-  if (practice.value || !liveReady.value || !market?.receiptVault || market.savedVault ||
-      market.liquidityPending || renewing.value || showDuel.value || lookupBusy.value) return
-  const funded = fundedTicket.value
-  if (funded) {
-    const pick = ticket.value?.selection
-    const sameVault = funded.controlAssetId === market.receiptVault.controlAssetId ||
-      market.games?.some(slot => slot.evidence?.descriptor.controlAssetId === funded.controlAssetId)
-    if (!wallet.value || !pick || pick.code !== code.value || !sameVariant(pick.variant, variant.value) || !sameVault ||
-        (market.pending && market.pending !== funded.orderTxid)) return
-    return reviewPool(pick)
-  }
-  if (!market.busy || reviewConflict.value || !gross.value) return
-  return reviewPool({ code: code.value, stake: validStake.value })
-})
 const outcome = computed(() => {
   if (flipping.value) return undefined
   if (practice.value) {
@@ -642,7 +563,7 @@ const outcome = computed(() => {
     return result && { ...result, net: result.payout - practiceStake.value }
   }
   const receipt = lastReceipt.value
-  if (actionError.value || recovered.value || !receipt || receipt.code !== code.value || !sameVariant(receiptVariant(receipt), variant.value)) return undefined
+  if (actionError.value || !receipt || receipt.code !== code.value || !sameVariant(receiptVariant(receipt), variant.value)) return undefined
   return { code: code.value, roll: receipt.roll, payout: receipt.payoutSats, net: receipt.payoutSats - receipt.stakeSats }
 })
 const instructions = computed(() => {
@@ -670,7 +591,6 @@ watch([code, variant, stake, practice], cancelPracticeDraw, { flush: 'sync' })
 watch([code, variant], () => {
   if (!practice.value && !ticket.value) {
     actionError.value = ''
-    recovered.value = ''
   }
 }, { flush: 'sync' })
 
@@ -693,7 +613,6 @@ function viewTicket() {
   if (pick !== undefined && ticketStake.value !== undefined) restoreWager(pick, ticketStake.value, layout)
   if (active.result) {
     actionError.value = active.result.error
-    recovered.value = !receipt && !active.result.error ? 'Stake returned to your wallet.' : ''
     dismiss()
   }
 }
@@ -716,7 +635,7 @@ function restoreWager(pick: number, sats: number, layout?: ArcadeVariant) {
   }
 }
 const { plays, phase: feedPhase } = useRecentPlays(status)
-const { personal, verified, refunds, busy: historyBusy, failed: historyFailed, more, showMore, retry: retryHistory } = useWagerHistory(table)
+const { personal, verified, busy: historyBusy, failed: historyFailed, more, showMore, retry: retryHistory } = useWagerHistory(table)
 const receipts = computed(() => {
   if (personal.value) return verified.value
   const found = [lookedUp.value, lastReceipt.value, ...plays.value]
@@ -738,7 +657,7 @@ const button = computed(() => {
   if (status.value?.pending) return { disabled: true, label: 'Wager in progress' }
   if (livePaused.value) return { disabled: true, label: 'Wagers unavailable' }
   if (!liveReady.value) return { disabled: true, label: status.value || statusError.value ? 'Table unavailable' : 'Checking table…' }
-  if (directAdmission.value && status.value?.busy) return { disabled: true, label: 'Pool settling…' }
+  if (status.value?.busy) return { disabled: true, label: 'Pool settling…' }
   if (maximum.value !== undefined && (maximum.value < minimum.value || (validStake.value ?? 0) > maximum.value)) {
     return { disabled: true, label: 'Above pool limit' }
   }
@@ -751,12 +670,12 @@ const button = computed(() => {
   if (validStake.value !== undefined && balance.value < validStake.value) return { disabled: false, label: 'Fund wallet' }
   if (!canFund.value) return (maxNow.value ?? 0) < minimum.value ? { disabled: false, label: 'Fund wallet' } :
     { disabled: true, label: 'Adjust stake' }
-  return { disabled: false, label: status.value?.busy ? 'Queue for next batch' : game.value === 'coin' ? 'Place wager' :
+  return { disabled: false, label: game.value === 'coin' ? 'Place wager' :
     current.value.action + ' · ' + formatAmount(validStake.value!) + ' sats' }
 })
 
 const autoBlock = computed(() => {
-  if (walletOpen.value || showDuel.value || archivedPool) return 'Return to the game first.'
+  if (walletOpen.value || showDuel.value) return 'Return to the game first.'
   if (button.value.disabled) return button.value.label
   if (practice.value) return practiceDraw.value?.state === 'unavailable' ? 'Resolve or dismiss the previous draw first.' : undefined
   if (!wallet.value || !table.owner.value || balance.value === null) return 'Connect your wallet first.'
@@ -822,7 +741,7 @@ const inspectedVault = computed(() => {
   if (market.poolHead === headTxid && market.draw) {
     return { draw: market.draw, evidence: market.poolEvidence, renewal: market.renewal }
   }
-  return market.peer?.head === headTxid ? market.peer : market.games?.find(slot => slot.head === headTxid)
+  return market.games?.find(slot => slot.head === headTxid)
 })
 const receiptDraw = computed(() => {
   const draw = inspectedVault.value?.draw
@@ -831,7 +750,7 @@ const receiptDraw = computed(() => {
 })
 const receiptHeads = computed(() => {
   const market = status.value
-  return market?.games?.map(slot => slot.head) ?? [market?.poolHead, market?.peer?.head]
+  return market?.games?.map(slot => slot.head) ?? [market?.poolHead]
 })
 const receiptHeadChanged = computed(() => {
   const head = timeline.value?.headTxid
@@ -1036,10 +955,6 @@ async function lookup(attempt = 0) {
         clearLookupEvidence()
         lookupMessage.value = 'No settled receipt is indexed for this ID yet.'
       }
-    } else {
-      if (previous) throw new Error('The reported refund conflicts with the earlier admission.')
-      clearLookupEvidence()
-      lookupMessage.value = 'A stake refund was reported for this wager.'
     }
   } catch (error) {
     if (!isCurrent()) return
@@ -1071,7 +986,6 @@ async function lookup(attempt = 0) {
 async function recover() {
   if (auto.value || pending.value || flipping.value || !wallet.value) return
   practice.value = false
-  recovered.value = ''
   await run()
 }
 
@@ -1130,7 +1044,6 @@ async function playRound() {
     return result.payout - sats
   }
   if (gross.value === undefined || !wallet.value) return
-  recovered.value = ''
   const receipt = await run({ code: code.value, stake: sats, variant: variant.value })
   if (receipt && receipt.stakeSats === sats) return receipt.payoutSats - sats
 }
@@ -1139,9 +1052,6 @@ async function playRound() {
 <style scoped>
 .history-mode { width: min(100%, 300px); margin-block: 14px 6px; }
 .history-more { margin-top: 12px; }
-.history-refund { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; padding-block: 12px; border-bottom: 1px solid var(--line); }
-.history-refund code { color: var(--muted); }
-.history-refund button { margin-left: auto; }
 .stake-capacity {
   display: flex;
   flex-wrap: wrap;
@@ -1161,7 +1071,6 @@ async function playRound() {
   font-size: .85rem;
 }
 .live-pause p { margin: .25rem 0 0; color: var(--muted); }
-.pool-alternative { padding: .65rem 0 .25rem; margin-top: .6rem; border-top: 1px solid var(--line); overflow-wrap: anywhere; }
 .wager-tracking { color: var(--muted); font-size: .83rem; overflow-wrap: anywhere; }
 .wager-tracking p { margin: 0; text-align: center; }
 .tracking-line { display: flex; align-items: center; justify-content: space-between; gap: .5rem; }

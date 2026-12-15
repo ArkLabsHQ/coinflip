@@ -11,40 +11,31 @@ const auditBuild = 'ab'.repeat(32)
 const auditInstance = 'cbfc8d0b-a6fe-4670-a741-a53c85666535'
 
 function auditRegistry({ lanes = ['elastic'], complete = true, rejectedBatches = 0, lastRejectedAtMs = 100,
-  build = auditBuild, instance = auditInstance, drand, expectedDrand } = {}) {
+  build = auditBuild, instance = auditInstance, drand = 'evmnet' } = {}) {
   const headers = new Headers()
   if (build !== null) headers.set('x-coinflip-build', build)
   if (instance !== null) headers.set('x-coinflip-instance', instance)
-  return poolAuditRegistry({ lanes, proofHistory: { complete, rejectedBatches, lastRejectedAtMs, drand } }, headers, expectedDrand)
+  return poolAuditRegistry({ lanes, proofHistory: { complete, rejectedBatches, lastRejectedAtMs, drand } }, headers)
 }
 
-test('requires only Elastic in both registries and excludes archived game capacity', () => {
-  const summary = {
-    checkedIdle: ['elastic'], coverage: [{ game: 'coin', pools: ['elastic'] }],
+test('requires exactly one Elastic pool in each registry and independently verified game coverage', () => {
+  const pools = ['elastic']
+  const summary = { checkedIdle: pools, coverage: [{ game: 'coin', pools }] }
+  assert.deepEqual(auditPoolSelection(summary, pools, pools), { ...summary, blockers: [] })
+  for (const invalid of [null, [], ['unknown'], ['elastic', 'unknown'], ['elastic', 'elastic']]) {
+    assert.deepEqual(auditPoolSelection(summary, invalid, pools).blockers, ['unexpected-public-pools'])
+    assert.deepEqual(auditPoolSelection(summary, pools, invalid).blockers, ['unexpected-public-pools'])
   }
-  const selected = new Set(['elastic'])
-  const deployment = { registeredPools: ['elastic'], publicPools: ['elastic'] }
-  assert.deepEqual(auditPoolSelection(summary, selected, deployment), {
-    checkedIdle: ['elastic'], coverage: summary.coverage, blockers: [],
-  })
-  assert.deepEqual(auditPoolSelection(summary, selected).blockers, ['fewer-than-two-independent-checked-vaults'])
-  for (const key of ['registeredPools', 'publicPools']) {
-    for (const invalid of [null, [], ['paired'], ['elastic', 'paired'], ['elastic', 'elastic']]) {
-      assert.deepEqual(auditPoolSelection(summary, selected, { ...deployment, [key]: invalid }).blockers,
-        ['unexpected-public-pools'])
-    }
-  }
-  assert.deepEqual(auditPoolSelection(summary, new Set(['paired']), deployment).blockers,
+  assert.deepEqual(auditPoolSelection({ checkedIdle: [], coverage: [] }, pools, pools).blockers,
     ['default-pool-not-ready', 'missing-game-coverage'])
-
-  const stale = { checkedIdle: ['elastic', 'paired'], coverage: [{ game: 'lottery', pools: ['paired'] }] }
-  assert.deepEqual(auditPoolSelection(stale, new Set(stale.checkedIdle), deployment), {
-    checkedIdle: ['elastic'], coverage: [{ game: 'lottery', pools: [] }], blockers: ['missing-game-coverage'],
+  const stale = { checkedIdle: ['elastic', 'unknown'], coverage: [{ game: 'lottery', pools: ['unknown'] }] }
+  assert.deepEqual(auditPoolSelection(stale, pools, pools), {
+    checkedIdle: pools, coverage: [{ game: 'lottery', pools: [] }], blockers: ['missing-game-coverage'],
   })
 })
 
 test('accepts a stable single-pool proof registry', () => {
-  const registry = auditRegistry({ drand: 'evmnet', expectedDrand: 'evmnet' })
+  const registry = auditRegistry()
   assert.deepEqual(registry.lanes, ['elastic'])
   assert.deepEqual(auditProofHistory(registry, registry, 101).blockers, [])
   assert.equal(auditRegistry({ lanes: [] }).lanes, null)
@@ -55,7 +46,7 @@ test('requires a completed history and a single application instance around the 
   for (const final of [
     undefined, auditRegistry({ complete: false }), auditRegistry({ rejectedBatches: -1 }),
     auditRegistry({ rejectedBatches: 1, lastRejectedAtMs: 0 }),
-    auditRegistry({ lanes: ['primary', 'east', 'west'] }), auditRegistry({ lanes: ['primary', 'primary'] }),
+    auditRegistry({ lanes: ['elastic', 'extra'] }), auditRegistry({ lanes: ['elastic', 'elastic'] }),
     auditRegistry({ instance: '7673d528-eeb8-430e-bf6c-e3a541846c62' }),
     auditRegistry({ instance: 'not-an-instance' }), auditRegistry({ instance: null }),
     auditRegistry({ build: 'cd'.repeat(32) }), auditRegistry({ build: auditBuild.toUpperCase() }),
@@ -94,16 +85,16 @@ test('keeps an active refusal during consistent retries and requires a check new
   assert.equal(auditProofHistory(clean, clean, 111).rejected, false)
 })
 
-test('requires a chain-scoped history instead of mixing Quicknet and EVMNET cutoffs', () => {
-  const evmnet = auditRegistry({ drand: 'evmnet', expectedDrand: 'evmnet' })
+test('rejects proof history that is missing or belongs to a different drand chain', () => {
+  const evmnet = auditRegistry()
   assert.equal(evmnet.proofHistory.drand, 'evmnet')
-  const quicknet = auditRegistry({ drand: 'quicknet', expectedDrand: 'quicknet', rejectedBatches: 1, lastRejectedAtMs: 200 })
-  assert.deepEqual(auditProofHistory(evmnet, evmnet, 101).blockers, [])
-  const mismatched = auditProofHistory(evmnet, quicknet, 101)
-  assert.deepEqual(mismatched.blockers, ['operator-history-unconfirmed'])
-  assert.equal(mismatched.rejected, false)
-  assert.equal(auditRegistry({ drand: 'quicknet', expectedDrand: 'evmnet' }).proofHistory, null)
-  assert.equal(auditRegistry({ expectedDrand: 'evmnet' }).proofHistory, null)
+  for (const drand of [null, 'unknown']) {
+    const invalid = auditRegistry({ drand, rejectedBatches: 1, lastRejectedAtMs: 200 })
+    assert.equal(invalid.proofHistory, null)
+    const result = auditProofHistory(evmnet, invalid, 101)
+    assert.deepEqual(result.blockers, ['operator-history-unconfirmed'])
+    assert.equal(result.rejected, false)
+  }
 })
 
 const run = (outcomes, timeoutMs = 10_000) => {

@@ -107,7 +107,7 @@ export function useBeaconTable() {
   function poll() {
     if (document.hidden || pending.value) return
     const table = status.value
-    const idle = table?.receiptVault?.beacon.pairedDirect === 1 && table.available &&
+    const idle = table?.receiptVault?.beacon.elasticDirect === 1 && table.available &&
       !table.liquidityBusy && !table.pending && !table.liquidityPending && !table.missingSnapshot &&
       !table.admissionPause && !statusError.value
     const next = lastReadAt + (idle ? IDLE_PAIRED_POLL_MS : POLL_MS)

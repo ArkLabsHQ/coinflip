@@ -39,8 +39,7 @@ export function reportedPoolWatch(state: { descriptor?: PoolGameDescriptor; rene
   snapshot: WatchTarget, now = Date.now()): Pick<PoolRenewalWatch, 'status' | 'checkedAt'> | undefined {
   const watch = state.renewalWatch
   if (watch?.version !== 1 || watch.txid !== snapshot.outpoint.txid || watch.vout !== snapshot.outpoint.vout ||
-      (watch.vout !== 0 && watch.vout !== 2 && !(state.descriptor?.beacon.elasticDirect &&
-        (watch.vout === 1 || [3, 4, 5].includes(watch.vout)))) ||
+      (watch.vout !== 0 && !(state.descriptor?.beacon.elasticDirect === 1 && [1, 2, 3, 4, 5].includes(watch.vout))) ||
       watch.phase !== snapshot.phase || state.snapshot?.outpoint?.txid !== watch.txid ||
       state.snapshot.outpoint.vout !== watch.vout || state.snapshot.phase !== watch.phase) return
   const { status, checkedAt } = watch
@@ -83,16 +82,6 @@ export interface BeaconVaultPolicy extends TokenVaultFees {
   drand?: 'evmnet'
 }
 
-// Both identities are determined by the share genesis. Asset IDs encode
-// the group as a little-endian uint16 after the 32-byte transaction ID.
-export function pairedDescriptors(descriptor: PoolGameDescriptor): [PoolGameDescriptor, PoolGameDescriptor] {
-  const genesis = descriptor.shareAssetId.slice(0, 64)
-  if (descriptor.beacon.elasticDirect !== undefined || descriptor.beacon.pairedDirect !== 1 || descriptor.beacon.directAdmission !== 1 ||
-      !/^[0-9a-f]{64}$/.test(genesis) || descriptor.shareAssetId !== genesis + '0100' ||
-      ![genesis + '0000', genesis + '0200'].includes(descriptor.controlAssetId)) throw new Error('Invalid paired Direct identities')
-  return [{ ...descriptor, controlAssetId: genesis + '0000' }, { ...descriptor, controlAssetId: genesis + '0200' }]
-}
-
 export function elasticDescriptors(descriptor: PoolGameDescriptor):
   [PoolGameDescriptor, PoolGameDescriptor, PoolGameDescriptor, PoolGameDescriptor, PoolGameDescriptor] {
   const genesis = descriptor.shareAssetId.slice(0, 64)
@@ -100,7 +89,7 @@ export function elasticDescriptors(descriptor: PoolGameDescriptor):
       descriptor.beacon.pairedDirect !== 1 || descriptor.beacon.directAdmission !== 1 ||
       !/^[0-9a-f]{64}$/.test(genesis) || descriptor.shareAssetId !== genesis + '0100' ||
       !['0000', '0200', '0300', '0400', '0500'].some(id => descriptor.controlAssetId === genesis + id)) {
-    throw new Error('Invalid elastic Direct identities')
+    throw new Error('Invalid elastic vault identities')
   }
   const slot = (group: number) => ({ ...descriptor, controlAssetId: genesis + '0' + group + '00' })
   return [slot(0), slot(2), slot(3), slot(4), slot(5)]
@@ -110,9 +99,8 @@ export function isElasticBank(descriptor: PoolGameDescriptor) {
   return descriptor.beacon.elasticDirect === 1 && descriptor.controlAssetId === elasticDescriptors(descriptor)[0].controlAssetId
 }
 
-export function isSecondaryVault(descriptor: PoolGameDescriptor) {
-  if (descriptor.beacon.elasticDirect === 1) return !isElasticBank(descriptor)
-  return descriptor.beacon.pairedDirect === 1 && descriptor.controlAssetId === pairedDescriptors(descriptor)[1].controlAssetId
+export function isElasticGame(descriptor: PoolGameDescriptor) {
+  return descriptor.beacon.elasticDirect === 1 && !isElasticBank(descriptor)
 }
 
 type VaultPolicy = { network: string; beacon: BeaconVaultPolicy }
@@ -134,23 +122,13 @@ export function validateBeaconVaultPolicy(policy: BeaconVaultPolicy): BeaconVaul
   if (policy.drand !== undefined && (policy.drand !== 'evmnet' || policy.atomicLiquidity !== 1)) {
     throw new Error('Unsupported drand chain or vault program')
   }
-  if (policy.directAdmission !== undefined && (policy.directAdmission !== 1 || policy.drand !== 'evmnet')) {
-    throw new Error('Direct admission requires the evmnet vault')
-  }
-  if (policy.pairedDirect !== undefined && (policy.pairedDirect !== 1 || policy.directAdmission !== 1)) {
-    throw new Error('Paired vaults require Direct admission')
-  }
-  if (policy.fastSettlement !== undefined && (policy.fastSettlement !== 1 || policy.pairedDirect !== 1)) {
-    throw new Error('One-shot settlement requires paired Direct vaults')
-  }
-  if (policy.elasticDirect !== undefined && (policy.elasticDirect !== 1 || policy.fastSettlement !== 1)) {
-    throw new Error('Elastic vaults require one-shot Direct settlement')
+  // The four flags form one immutable descriptor for the deployed Elastic contracts.
+  const flags = [policy.elasticDirect, policy.fastSettlement, policy.pairedDirect, policy.directAdmission]
+  if (flags.some(flag => flag !== undefined) && (flags.some(flag => flag !== 1) || policy.drand !== 'evmnet')) {
+    throw new Error('Unsupported vault policy. Atomic admission requires an Elastic evmnet vault')
   }
   return { ...validateTokenVaultFees(policy), games: 2,
-    ...(policy.elasticDirect === 1 ? { elasticDirect: 1 as const } : {}),
-    ...(policy.fastSettlement === 1 ? { fastSettlement: 1 as const } : {}),
-    ...(policy.pairedDirect === 1 ? { pairedDirect: 1 as const } : {}),
-    ...(policy.directAdmission === 1 ? { directAdmission: 1 as const } : {}),
+    ...(policy.elasticDirect === 1 ? { elasticDirect: 1, fastSettlement: 1, pairedDirect: 1, directAdmission: 1 } as const : {}),
     ...(policy.drand === 'evmnet' ? { drand: 'evmnet' as const } : {}),
     ...(policy.admissionProof === 1 ? { admissionProof: 1 as const } : {}),
     ...(policy.atomicLiquidity === 1 ? { atomicLiquidity: 1 as const } : {}) }

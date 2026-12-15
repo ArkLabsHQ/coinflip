@@ -1,85 +1,69 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { mkdtempSync, rmdirSync, unlinkSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
-import { join } from 'node:path'
 import { test } from 'node:test'
-import { fileURLToPath } from 'node:url'
-import { RestIndexerProvider, RestOperatorProvider } from '@arkade-os/sdk'
-import { inspectLiveWager, originalWager, readArchivedPrimary } from './inspect-live-wager.mjs'
+import { arkade, networks, RestIndexerProvider, RestOperatorProvider } from '@arkade-os/sdk'
+import { inspectLiveWager } from './inspect-live-wager.mjs'
 import { reconcileElasticPool } from './audit-elastic.mjs'
 import { ledgerForVault, mutinynet as policy, mutinynetBeaconPath, poolVaults } from './mutinynet-pools.mjs'
 
-const descriptor = {
-  version: 1, network: 'mutinynet', operatorUrl: policy.operator, bootstrapTxid: policy.historical[0],
-  beacon: { games: 2 }, checkpointPsbts: ['first', 'second'],
-}
-
-test('requires a descriptor for the pinned primary and both activation checkpoints', () => {
-  const directory = mkdtempSync(join(tmpdir(), 'coinflip-archive-'))
-  const file = join(directory, 'archive.json')
-  const save = value => writeFileSync(file, JSON.stringify(value))
-  try {
-    save(descriptor)
-    assert.deepEqual(readArchivedPrimary(file), descriptor)
-    for (const invalid of [
-      { descriptor }, { ...descriptor, network: 'regtest' },
-      { ...descriptor, operatorUrl: policy.operator + '/other' }, { ...descriptor, bootstrapTxid: '00'.repeat(32) },
-    ]) {
-      save(invalid)
-      assert.throws(() => readArchivedPrimary(file), /pinned MutinyNet primary/)
-    }
-    save({ ...descriptor, checkpointPsbts: ['first'] })
-    assert.throws(() => readArchivedPrimary(file), /both bootstrap checkpoints/)
-  } finally { unlinkSync(file); rmdirSync(directory) }
-})
-
-test('rejects another archive order and mode before reading any network state', async () => {
-  await assert.rejects(inspectLiveWager('ab'.repeat(32), { archivedPrimary: descriptor }), /original MutinyNet order/)
-  await assert.rejects(inspectLiveWager(originalWager, { archivedPrimary: { ...descriptor, network: 'regtest' } }),
-    /pinned MutinyNet primary/)
-  const audit = fileURLToPath(new URL('./audit-pools.mjs', import.meta.url))
-  const result = spawnSync(process.execPath, [audit, '--regtest', '--archive', 'unused.json'], { encoding: 'utf8' })
-  assert.equal(result.status, 1)
-  assert.match(result.stderr, /--archive requires the MutinyNet audit/)
-})
-
-test('uses Elastic at the root and never requests an archived pool as live', async t => {
+test('reads wagers only from the pinned Elastic deployment', async t => {
   const { state } = elastic()
   const reads = t.mock.method(globalThis, 'fetch', async url => {
     assert.equal(new URL(url).pathname, '/api/beacon')
     return Response.json(state)
   })
   assert.equal(await inspectLiveWager(undefined), undefined)
-  for (const lane of ['primary', 'north', 'direct', 'paired', 'constructor']) {
-    await assert.rejects(inspectLiveWager(undefined, { lane }), /Only Elastic/)
-  }
-  await assert.rejects(inspectLiveWager(originalWager, { lane: 'elastic', archivedPrimary: descriptor }), /primary lane/)
   assert.equal(reads.mock.callCount(), 1)
   for (const change of [
-    { network: 'regtest' }, { operatorUrl: policy.operator + '/other' }, { bootstrapTxid: policy.activations.paired },
+    { network: 'regtest' }, { operatorUrl: policy.operator + '/other' }, { bootstrapTxid: '00'.repeat(32) },
+    { shareAssetId: 'aa'.repeat(32) + '0100' },
     { beacon: { ...state.descriptor.beacon, elasticDirect: undefined } },
     { beacon: { ...state.descriptor.beacon, drand: undefined } },
   ]) {
     reads.mock.mockImplementation(async () => Response.json({ ...state, descriptor: { ...state.descriptor, ...change } }))
-    await assert.rejects(inspectLiveWager(undefined), /pinned MutinyNet elastic/)
+    await assert.rejects(inspectLiveWager(undefined))
   }
 })
 
-test('inspects an archived order independently of live pool state', async t => {
+test('rejects malformed wager IDs before any network request', async t => {
   const reads = t.mock.method(globalThis, 'fetch', async () => { throw new Error('Unexpected public read') })
-  const stop = new Error('Abort before index reads')
-  t.mock.method(RestOperatorProvider.prototype, 'getInfo', async () => { throw stop })
-  await assert.rejects(inspectLiveWager(originalWager, { archivedPrimary: descriptor }), stop)
+  await assert.rejects(inspectLiveWager('invalid'), /transaction ID/)
   assert.equal(reads.mock.callCount(), 0)
+})
+
+test('ignores a wager outside the four indexed game scripts without looking up another descriptor', async t => {
+  const { state } = elastic()
+  const operatorPubkey = '79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798'
+  for (const { descriptor } of [state, ...state.games]) {
+    Object.assign(descriptor, { operatorPubkey, operatorPayoutPkScript: '5120' + operatorPubkey })
+  }
+  const reads = t.mock.method(globalThis, 'fetch', async url => {
+    assert.equal(new URL(url).pathname, '/api/beacon')
+    return Response.json(state)
+  })
+  const order = 'bc'.repeat(32)
+  const getVtxos = t.mock.fn(async query => {
+    assert.deepEqual(query, { outpoints: [{ txid: order, vout: 0 }], spendableOnly: false })
+    return { vtxos: [{ txid: order, vout: 0, script: '5120' + operatorPubkey }] }
+  })
+  const operatorKey = Uint8Array.from(Buffer.from(operatorPubkey, 'hex'))
+  t.mock.method(arkade.Arkade, 'connect', async () => ({
+    operatorKey, serverKey: operatorKey, operatorExitDelay: 1536n, serverExitDelay: 1536n,
+    network: networks.mutinynet, indexer: { getVtxos }, dispose() {},
+  }))
+  assert.equal(await inspectLiveWager(order), undefined)
+  assert.equal(getVtxos.mock.callCount(), 1)
+  assert.equal(reads.mock.callCount(), 1)
 })
 
 test('only audits the live root and rejects a prior activation even when both registries name Elastic', () => {
   const audit = new URL('./audit-pools.mjs', import.meta.url)
-  const prior = { ...descriptor, bootstrapTxid: policy.activations.paired, beacon: { pairedDirect: 1, drand: 'evmnet' } }
+  const prior = { ...elastic().state.descriptor, bootstrapTxid: 'aa'.repeat(32) }
   const run = spawnSync(process.execPath, ['--input-type=module', '-e', `
-    globalThis.fetch = async url => {
-      const { pathname } = new URL(url)
+    globalThis.fetch = async (url, init) => {
+      if ((init?.method ?? 'GET') !== 'GET' || init.redirect !== 'error') process.exit(3)
+      const { pathname, search } = new URL(url)
+      if (search && search !== '?proofHistory=true&drand=evmnet') process.exit(3)
       if (pathname === '/api/lanes') return Response.json({ lanes: ['elastic'],
         proofHistory: { drand: 'evmnet', complete: true, rejectedBatches: 0, lastRejectedAtMs: 0 }
       }, { headers: { 'x-coinflip-build': 'ba'.repeat(32), 'x-coinflip-instance': 'cbfc8d0b-a6fe-4670-a741-a53c85666535' } })
@@ -92,14 +76,15 @@ test('only audits the live root and rejects a prior activation even when both re
   assert.equal(run.status, 2, run.stderr)
   const report = JSON.parse(run.stdout)
   assert.equal(report.restartReady, false)
-  assert.deepEqual(report.pools, [{ id: 'elastic', failure: 'unapproved-activation' }])
+  assert.deepEqual(report.pools, [{ id: 'elastic', failure: 'invalid-vault-identity' }])
   assert.deepEqual(report.blockers, ['default-pool-not-ready', 'missing-game-coverage', 'recent-check-required'])
 })
 
 function elastic() {
-  const genesis = 'ea'.repeat(32), activation = policy.activations.elastic
+  const genesis = policy.shareAssets.elastic.slice(0, 64), activation = policy.activations.elastic
   const now = Date.now()
-  const common = { ...descriptor, bootstrapTxid: activation, shareAssetId: genesis + '0100',
+  const common = { version: 1, network: 'mutinynet', operatorUrl: policy.operator,
+    bootstrapTxid: activation, shareAssetId: policy.shareAssets.elastic,
     minHouseEdgeBps: 100, maxStakeBps: 2000, operatorFeeBps: 0,
     beacon: { games: 2, pairedDirect: 1, directAdmission: 1, fastSettlement: 1, elasticDirect: 1,
       atomicLiquidity: 1, admissionProof: 1, drand: 'evmnet', depositFeeBps: 50, withdrawalFeeBps: 75 } }
@@ -128,16 +113,16 @@ test('binds all elastic slots, their order, treasury supply, equity and pinned a
   assert.equal(vaults.length, 5)
   assert.equal(ledgerForVault(report, vaults), report)
   for (const patch of [{ gameHeads: report.gameHeads.toReversed() }, { gameHeads: [] },
-    { supply: '120000' }, { equitySats: '99999' }, { siblingHead: report.gameHeads[0] }]) {
+    { supply: '120000' }, { equitySats: '99999' }, { head: report.gameHeads[0] }]) {
     assert.throws(() => ledgerForVault({ ...report, ...patch }, vaults))
   }
   assert.throws(() => poolVaults({ ...state, games: state.games.slice(1) }))
   assert.throws(() => poolVaults({ ...state, games: state.games.toReversed() }))
   const other = structuredClone(state)
-  other.games[2].descriptor.bootstrapTxid = policy.activations.paired
+  other.games[2].descriptor.bootstrapTxid = '00'.repeat(32)
   assert.throws(() => poolVaults(other), /pinned treasury/)
-  assert.throws(() => poolVaults({ ...state, peer: state.games[0] }))
-  assert.throws(() => poolVaults({ ...state, descriptor: { ...state.descriptor, beacon: { pairedDirect: 1 } } }))
+  assert.throws(() => poolVaults({ ...state, games: [...state.games, state.games[0]] }))
+  assert.throws(() => poolVaults({ ...state, descriptor: state.games[0].descriptor }), /treasury first/)
 })
 
 test('reports only single-game limits, binds the parked renewal and rejects inconsistent indexed heads', () => {
@@ -188,10 +173,10 @@ test('discovers a pending elastic game from the shared ledger even while the ban
     throw new Error('An atomic admission has no separately funded order to discover')
   })
   const info = t.mock.method(RestOperatorProvider.prototype, 'getInfo', async () => { throw stop })
-  await assert.rejects(inspectLiveWager(undefined, { lane: 'elastic' }), stop)
+  await assert.rejects(inspectLiveWager(), stop)
   assert.deepEqual(reads.mock.calls.map(call => new URL(call.arguments[0]).pathname), [path, path + '/activity'])
   report.gameHeads[2] = 'fa'.repeat(32)
-  await assert.rejects(inspectLiveWager(undefined, { lane: 'elastic' }), /Pool game heads changed/)
+  await assert.rejects(inspectLiveWager(), /Pool game heads changed/)
   assert.equal(info.mock.callCount(), 1)
   assert.equal(checkpoints.mock.callCount(), 0)
 })

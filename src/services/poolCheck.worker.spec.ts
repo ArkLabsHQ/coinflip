@@ -43,9 +43,10 @@ vi.mock('arkade-coinflip/beacon-market', () => ({}))
 
 const outpoint = { txid: 'a'.repeat(64), vout: 0 }
 const evidence = {
-  descriptor: { network: 'mutinynet', operatorUrl: policy.operator, bootstrapTxid: policy.activations.primary,
-    beacon: { games: 2, admissionProof: 1 } },
-  snapshot: { phase: 'idle', outpoint, readyForOperations: true },
+  descriptor: { network: 'mutinynet', operatorUrl: policy.operator, bootstrapTxid: policy.activations.elastic,
+    controlAssetId: policy.shareAssets.elastic.slice(0, 64) + '0200', shareAssetId: policy.shareAssets.elastic,
+    beacon: { games: 2, admissionProof: 1, directAdmission: 1, pairedDirect: 1, fastSettlement: 1, elasticDirect: 1 } },
+  snapshot: { phase: 'idle', outpoint, readyForOperations: true, navSats: '50000', supply: '1000000' },
 } as PoolEvidence
 const admissionRecovery = { outpoint: outpoint.txid + ':0', rejectedAt: 1000, fundedAt: 2000, resumedAt: 3000 }
 const request = { ...evidence, admissionRecovery }
@@ -142,7 +143,7 @@ it.each([
   { ...request, descriptor: { ...evidence.descriptor, beacon: { ...evidence.descriptor.beacon, drand: 'evmnet' as const } } },
   { ...request, admissionRecovery: { ...admissionRecovery, drand: 'evmnet' as const } },
   { ...request, snapshot: { ...evidence.snapshot, phase: 'funded' as const } },
-  { ...request, snapshot: { ...evidence.snapshot, outpoint: { ...outpoint, vout: 1 } } },
+  { ...request, snapshot: { ...evidence.snapshot, outpoint: { ...outpoint, vout: 2 } } },
 ])('rejects unauthorized activation, network endpoint or vault state before connecting %#', async candidate => {
   await check(candidate, 'mismatch')
   expect(mocks.getInfo).not.toHaveBeenCalled()

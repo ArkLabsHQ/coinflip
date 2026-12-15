@@ -1,8 +1,8 @@
-import { arcadeApi, hostedArcade, poolId } from './arcadeLane'
+import { arcadeApi } from './arcadeLane'
 import { drawProofFor } from './drawProof'
 import type { DrandChain } from './drandChain'
 import { guestRequest } from './guestRequest'
-import { acceptsDeployment, approvedActivation, approvedHistoricalActivation } from './mutinynet'
+import { acceptsDeployment } from './mutinynet'
 import { poolIndexTarget } from './poolIndexTarget'
 import type { Wallet } from '@arkade-os/sdk'
 import type { BeaconAdmission, BeaconReceiptEvidence } from 'arkade-coinflip/beacon-vault'
@@ -21,7 +21,7 @@ export type SettledReceiptLookup = {
   receiptVault?: PoolGameDescriptor
 }
 type ReceiptStatus = { status: 'pending'; admission?: BeaconAdmission; timeline?: WagerTimelineData } |
-  { status: 'refunded' } | SettledReceiptLookup
+  SettledReceiptLookup
 
 export class UnverifiedReceipt extends Error {
   constructor() { super('The receipt could not be verified.') }
@@ -74,8 +74,7 @@ function receiptVaultFor(vault: PoolGameDescriptor | undefined, receipt: FlipRec
       !vault.checkpointPsbts.every(psbt => typeof psbt === 'string' && psbt.startsWith('cHNidP') && psbt.length <= 65_536) ||
       vault.minHouseEdgeBps !== receipt.edgeBps) return
   try {
-    if ((acceptsDeployment(vault, poolId) || approvedHistoricalActivation(vault) ||
-        (hostedArcade && approvedActivation(vault))) &&
+    if (acceptsDeployment(vault) &&
         poolIndexTarget(vault, globalThis.location?.hostname ?? '')) return vault
   } catch { return }
 }
@@ -91,7 +90,6 @@ export async function lookupBeaconReceipt(input: string, wallet?: Wallet | null,
       if (observed.orderTxid === orderTxid) evidence = observed
     })
     if (!indexed) return pending(orderTxid, admission, evidence?.settlementTxid === null ? evidence : undefined)
-    if (indexed === 'refunded') return { status: 'refunded' }
     return { status: 'settled', receipt: indexed, evidence: evidence?.settlementTxid === indexed.txid ? evidence : undefined }
   }
   let response: Response
@@ -114,7 +112,6 @@ export async function lookupBeaconReceipt(input: string, wallet?: Wallet | null,
   }
   signal?.throwIfAborted()
   if (result?.status === 'pending') return pending(orderTxid, result.admission, result.timeline)
-  if (result?.status === 'refunded') return { status: 'refunded' }
   if (result?.status === 'settled' && result.receipt?.orderTxid === orderTxid &&
       /^[\da-f]{64}$/.test(result.receipt.txid) && await checkReceiptDraw(result.receipt)) {
     signal?.throwIfAborted()

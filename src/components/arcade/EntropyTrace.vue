@@ -58,7 +58,7 @@ import { drandProofUrl } from '@/services/drandChain'
 defineProps<{ repo: string; settlement: string }>()
 
 // Published vector used in packages/e2e/src/beacon-receipt.unit.test.ts.
-// Synthetic Direct tickets use the scheduled time and slot 0, not a queued order.
+// The atomic wager commits to the scheduled draw and slot 0.
 const round = 22936000
 const signature = '0da66d02924dc2a9ae06fe60b5239afba88d0d839fab40c57f40d0f56336fa220d4619940f87043a239eb80bc266c12606cbc158fc34f2d46f685f393f595f32'
 const tag = 'coinflip/evmnet/v1'

@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { readWagerHistory, rememberWager, wagerHistoryKey } from './wagerHistory'
 
 const owner = 'aa'.repeat(32)
-const key = 'coinflip:beacon-order:v1:regtest:' + owner
+const key = 'coinflip:beacon-order:v1:regtest:' + owner + ':lane:elastic'
 const historyKey = wagerHistoryKey(key)
 const order = (value: number) => value.toString(16).padStart(64, '0')
 

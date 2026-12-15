@@ -1,3 +1,4 @@
+import { elasticState } from './elastic.fixture'
 import 'fake-indexeddb/auto'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { ArkAddress, asset, Batch, DefaultVtxo, Extension, P2A, SettlementEventType, SingleKey, Transaction,
@@ -413,7 +414,7 @@ describe('reviewed wallet input renewal', () => {
     expect(plain.inputs).toHaveLength(1)
     expect(share.inputs).toHaveLength(1)
     expect(share.inputs[0].outpoint).not.toEqual(plain.inputs[0].outpoint)
-    const key = 'coinflip:beacon-order:v1:' + f.context.network + ':' + f.context.publicKey + ':lane:side'
+    const key = 'coinflip:beacon-order:v1:' + f.context.network + ':' + f.context.publicKey + ':lane:elastic'
     const wager = JSON.stringify({
       descriptor: { network: f.context.network, operatorUrl: f.context.operatorUrl, beacon: { games: 2 } },
       stage: { arkTxid: 'aa'.repeat(32), confirmed: false, submitted: true, inputOutpoints: [plain.inputs[0].outpoint] },
@@ -514,9 +515,9 @@ describe('reviewed wallet input renewal', () => {
     expect(observer.releases[0]).not.toHaveBeenCalled()
     const [active] = await savedRenewals(f.context)
     await saveRenewal({ ...active, state: 'aborted' })
-    const key = 'coinflip:beacon-order:v1:regtest:' + f.context.publicKey
-    const stage = { arkTxid: '22'.repeat(32), submitted: true, inputOutpoints: [quote.inputs[0].outpoint] }
-    localStorage.setItem(key, JSON.stringify({ descriptor: { beacon: { games: 2 } }, stage }))
+    const key = 'coinflip:beacon-order:v1:regtest:' + f.context.publicKey + ':lane:elastic'
+    const stage = { arkTxid: '22'.repeat(32), direct: { round: 23225211 }, submitted: true, inputOutpoints: [quote.inputs[0].outpoint] }
+    localStorage.setItem(key, JSON.stringify({ descriptor: elasticState().games[0].descriptor, stage }))
     try {
       await refreshPoolHolds(observer.wallet)
       expect(observer.releases[0]).toHaveBeenCalledOnce()

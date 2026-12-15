@@ -13,15 +13,11 @@ import { assertRecentQuicknetCheck } from './quicknet-check'
 import { sha256 } from '@scure/btc-signer/utils.js'
 import arcadeArtifact from './artifact/beacon_arcade.json'
 import evmnetArtifact from './artifact/beacon_arcade_evmnet.json'
-import directArtifact from './artifact/beacon_arcade_direct.json'
-import pairedArtifact from './artifact/beacon_arcade_paired.json'
-import fastArtifact from './artifact/beacon_arcade_fast.json'
-import pairedLiquidityArtifact from './artifact/beacon_paired_liquidity.json'
 import elasticBankArtifact from './artifact/beacon_elastic_bank.json'
 import elasticGameArtifact from './artifact/beacon_elastic_game.json'
 import elasticLiquidityArtifact from './artifact/beacon_elastic_liquidity.json'
-import { elasticDescriptors, isElasticBank, pairedDescriptors, isSecondaryVault } from './pool-protocol'
-export { elasticDescriptors, isElasticBank, pairedDescriptors, isSecondaryVault } from './pool-protocol'
+import { elasticDescriptors, isElasticBank } from './pool-protocol'
+export { elasticDescriptors, isElasticBank, isElasticGame } from './pool-protocol'
 import atomicArtifact from './artifact/beacon_arcade_atomic.json'
 import wagerArtifact from './artifact/beacon_wager.json'
 import liquidityArtifact from './artifact/beacon_liquidity.json'
@@ -136,18 +132,12 @@ const checkedProgram = arkade.programFromArtifact(checkedArtifact, programOption
 const atomicOptions = { singleOperatorKey: true, contracts: [memberArtifact, wagerArtifact, liquidityArtifact] }
 const atomicProgram = arkade.programFromArtifact(atomicArtifact, atomicOptions)
 const evmnetProgram = arkade.programFromArtifact(evmnetArtifact, atomicOptions)
-const directProgram = arkade.programFromArtifact(directArtifact, atomicOptions)
-const pairedProgram = arkade.programFromArtifact(pairedArtifact, { singleOperatorKey: true, contracts: [pairedLiquidityArtifact] })
-const fastProgram = arkade.programFromArtifact(fastArtifact, { singleOperatorKey: true, contracts: [pairedLiquidityArtifact] })
 const elasticBankProgram = arkade.programFromArtifact(elasticBankArtifact, { singleOperatorKey: true, contracts: [elasticLiquidityArtifact] })
 const elasticGameProgram = arkade.programFromArtifact(elasticGameArtifact, { singleOperatorKey: true })
 
 export function beaconVaultArtifact(policy: BeaconVaultPolicy, bank = false) {
   validateBeaconVaultPolicy(policy)
   if (policy.elasticDirect === 1) return bank ? elasticBankArtifact : elasticGameArtifact
-  if (policy.fastSettlement === 1) return fastArtifact
-  if (policy.pairedDirect === 1) return pairedArtifact
-  if (policy.directAdmission === 1) return directArtifact
   if (policy.drand === 'evmnet') return evmnetArtifact
   if (policy.atomicLiquidity === 1) return atomicArtifact
   return policy.admissionProof === 1 ? checkedArtifact : arcadeArtifact
@@ -167,7 +157,6 @@ export function createPoolGameVault(client: arkade.Arkade, descriptor: PoolGameD
     recoveryMargin: BigInt(poolInputPolicy(client).recoveryMarginSeconds),
   }
   const terms = {
-    ...(descriptor.beacon.directAdmission === 1 ? { intake: toXOnly(hex.decode(descriptor.operatorPubkey)) } : {}),
     edgeBps: descriptor.minHouseEdgeBps, maxStakeBps: descriptor.maxStakeBps,
   }
   if (descriptor.beacon.elasticDirect === 1) {
@@ -179,19 +168,12 @@ export function createPoolGameVault(client: arkade.Arkade, descriptor: PoolGameD
       })
     }
     return new arkade.ArkadeContract(client, elasticGameProgram, {
-      ...common, ...terms, treasuryId: assetFields(bank.controlAssetId),
+      ...common, intake: toXOnly(hex.decode(descriptor.operatorPubkey)), ...terms, treasuryId: assetFields(bank.controlAssetId),
     })
   }
-  const pair = descriptor.beacon.pairedDirect && pairedDescriptors(descriptor)
-  const second = isSecondaryVault(descriptor)
-  const program = descriptor.beacon.fastSettlement === 1 ? fastProgram
-    : pair ? pairedProgram : descriptor.beacon.directAdmission === 1 ? directProgram
-    : descriptor.beacon.drand === 'evmnet' ? evmnetProgram
+  const program = descriptor.beacon.drand === 'evmnet' ? evmnetProgram
     : descriptor.beacon.atomicLiquidity === 1 ? atomicProgram : descriptor.beacon.admissionProof === 1 ? checkedProgram : arcadeProgram
-  return new arkade.ArkadeContract(client, program, {
-    ...common, ...terms,
-    ...(pair && { peerId: assetFields(pair[second ? 0 : 1].controlAssetId), lane: second ? 2n : 0n }),
-  })
+  return new arkade.ArkadeContract(client, program, { ...common, ...terms })
 }
 
 function assertContract(contract: Contract, descriptor: PoolGameDescriptor): void {
@@ -248,8 +230,7 @@ export function createPoolSourceInspector(contract: Contract, descriptor: PoolGa
   const slot = descriptor.beacon.elasticDirect ? ids(descriptor).control.groupIndex : undefined
   return (tx: Transaction, coin: { txid: string; vout: number; value: number }): PoolSourceEvidence => {
     const id = tx.id, output = tx.getOutput(coin.vout)
-    const validOutput = coin.vout === 0 || (slot === undefined ? coin.vout === 2 && isSecondaryVault(descriptor)
-      : slot >= 2 && (coin.vout === 1 || (coin.vout === slot && id === descriptor.bootstrapTxid)))
+    const validOutput = coin.vout === 0 || (slot !== undefined && slot >= 2 && (coin.vout === 1 || (coin.vout === slot && id === descriptor.bootstrapTxid)))
     if (!validOutput || coin.txid !== id || !Number.isSafeInteger(coin.value) ||
         output.amount !== BigInt(coin.value) || output.amount < 0n || output.amount > MAX_MONEY || !same(output.script, script)) {
       throw new Error('Pool position is not the canonical control output')
@@ -360,11 +341,6 @@ function allowIndividualLookup(error: unknown) {
         (cause.name === 'ProviderUnavailableError' && /\b(429|503)\b/.test(cause.message))) throw error
   }
   return undefined
-}
-
-export async function readPairedPoolSnapshots(client: arkade.Arkade, descriptor: PoolGameDescriptor, indexer: Indexer) {
-  const [a, b] = await readPoolSnapshots(client, pairedDescriptors(descriptor), indexer)
-  return [a, b] as [typeof a, typeof b]
 }
 
 export async function readElasticPoolSnapshots(client: arkade.Arkade, descriptor: PoolGameDescriptor, indexer: Indexer) {
@@ -508,14 +484,13 @@ export async function readPoolBootstrapSources(contract: Contract, descriptor: P
   const cg = groups?.[control.groupIndex], sg = groups?.[shares.groupIndex]
   if (!cg?.isIssuance() || cg.controlAsset || cg.outputs.length !== 1 || cg.outputs[0].amount !== 1n ||
       !sg?.isIssuance() || sg.outputs.length !== 1 || sg.controlAsset?.ref.type !== AssetRefType.ByGroup ||
-      sg.controlAsset.ref.groupIndex !== (descriptor.beacon.pairedDirect ? 0 : control.groupIndex)) throw new Error('Invalid pool genesis authority')
-  const elastic = descriptor.beacon.elasticDirect === 1
-  const lanes = elastic ? elasticDescriptors(descriptor) : descriptor.beacon.pairedDirect && pairedDescriptors(descriptor)
+      sg.controlAsset.ref.groupIndex !== (descriptor.beacon.elasticDirect ? 0 : control.groupIndex)) throw new Error('Invalid pool genesis authority')
+  const lanes = descriptor.beacon.elasticDirect === 1 ? elasticDescriptors(descriptor) : undefined
   const supply = total(sg.outputs), tail = lanes ? lanes.length + 1 : 2
   if (lanes) {
     if (groups?.length !== tail || sg.outputs[0].vout !== 1 || supply % POOL_SHARE_UNITS_PER_SAT !== 0n ||
         groups.some((group, i) => i !== 1 && (!group.isIssuance() || group.controlAsset || group.outputs.length !== 1 ||
-          group.outputs[0].amount !== 1n || group.outputs[0].vout !== 0))) throw new Error('Invalid paired vault issuance')
+          group.outputs[0].amount !== 1n || group.outputs[0].vout !== 0))) throw new Error('Invalid elastic vault issuance')
   }
   const checkpoints = descriptor.checkpointPsbts.map(encoded => Transaction.fromPSBT(base64.decode(encoded)))
   if (activation.inputsLength !== 2 || activation.outputsLength !== tail + 2 || checkpoints.length !== 2 || new Set(checkpoints.map(tx => tx.id)).size !== 2) throw new Error('Invalid pool activation shape')
@@ -531,18 +506,18 @@ export async function readPoolBootstrapSources(contract: Contract, descriptor: P
   let siblingValue = 0n
   if (lanes) {
     const nav = supply / POOL_SHARE_UNITS_PER_SAT
-    if (nav < 330n || nav > MAX_NAV || (elastic && readState(activation, activation.getOutput(0).amount!, lanes[0]).activeCount !== 0) ||
-        activation.getOutput(1).amount !== genesis.getOutput(1).amount) throw new Error('Invalid paired Direct activation')
+    if (nav < 330n || nav > MAX_NAV || readState(activation, activation.getOutput(0).amount!, lanes[0]).activeCount !== 0 ||
+        activation.getOutput(1).amount !== genesis.getOutput(1).amount) throw new Error('Invalid elastic vault activation')
     for (const lane of lanes) {
       const index = ids(lane).control.groupIndex
-      const allocation = elastic ? index === 0 ? nav : 0n : index === 0 ? nav / 2n : nav - nav / 2n
+      const allocation = index === 0 ? nav : 0n
       const carried = transfer?.groups.find(group => group.assetId?.toString() === lane.controlAssetId)
       const target = activation.getOutput(index)
       const script = index === slot ? contract.pkScript : createPoolGameVault(contract.client, lane).pkScript
       if (target.amount !== allocation + POOL_RESERVE_SATS || !same(target.script, script) ||
           carried?.inputs.length !== 1 || carried.inputs[0].vin !== 0 || carried.inputs[0].amount !== 1n ||
           carried.outputs.length !== 1 || carried.outputs[0].vout !== index || carried.outputs[0].amount !== 1n) {
-        throw new Error('Invalid paired Direct activation')
+        throw new Error('Invalid elastic vault activation')
       }
       if (index !== slot) siblingValue += target.amount
     }
@@ -794,8 +769,7 @@ export async function bootstrapPool(wallet: Wallet, options: PoolBootstrapReques
       releaseBootstrapHold(wallet, key)
     }
     const supply = initialNavSats * POOL_SHARE_UNITS_PER_SAT
-    const paired = preview.beacon.pairedDirect === 1
-    const extraControls = elastic ? 4 : paired ? 1 : 0
+    const extraControls = elastic ? 4 : 0
     const capital = initialNavSats + BigInt(1 + extraControls) * POOL_RESERVE_SATS
     if (!journal.genesis) {
       await checkFunding()
@@ -834,10 +808,9 @@ export async function bootstrapPool(wallet: Wallet, options: PoolBootstrapReques
         return control && shares ? [control, shares] as const : undefined
       }, 'pool genesis outputs')
       bootstrapHold(wallet, `${optionsHash}:activation`, genesisCoins.map(coin => ({ txid: coin.txid, vout: coin.vout })))
-      const peers = elastic ? elasticDescriptors(descriptor).slice(1) : paired ? [pairedDescriptors(descriptor)[1]] : []
-      const first = paired && !elastic ? initialNavSats / 2n : initialNavSats
-      const outputs = [{ script: contract.pkScript, amount: first + 330n }, { script, amount: genesis.getOutput(1).amount! },
-        ...peers.map(peer => ({ script: createPoolGameVault(client!, peer).pkScript, amount: initialNavSats - first + 330n })),
+      const peers = elastic ? elasticDescriptors(descriptor).slice(1) : []
+      const outputs = [{ script: contract.pkScript, amount: initialNavSats + POOL_RESERVE_SATS }, { script, amount: genesis.getOutput(1).amount! },
+        ...peers.map(peer => ({ script: createPoolGameVault(client!, peer).pkScript, amount: POOL_RESERVE_SATS })),
         Extension.create([Packet.create([controlGroup(descriptor), AssetGroup.create(ids(descriptor).shares, null, [AssetInput.create(1, supply)], [AssetOutput.create(1, supply)], []),
           ...peers.map((peer, i) => AssetGroup.create(ids(peer).control, null, [AssetInput.create(0, 1n)], [AssetOutput.create(i + 2, 1n)], []))]),
           ...poolStatePackets({ supply, phase: 'idle' })]).txOut()]

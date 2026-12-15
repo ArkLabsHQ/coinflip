@@ -2,7 +2,6 @@ import { defineConfig, loadEnv } from 'vite'
 import vue from '@vitejs/plugin-vue'
 import { readFileSync } from 'node:fs'
 import { fileURLToPath, URL } from 'node:url'
-import mutinynet from './src/services/mutinynet.json'
 
 export default defineConfig(({ mode }) => {
   const env = loadEnv(mode, process.cwd(), 'VUE_APP_')
@@ -18,8 +17,7 @@ export default defineConfig(({ mode }) => {
         handler() {
           return [{
             tag: 'script',
-            attrs: { 'data-base': encodeURIComponent(base), 'data-api': encodeURIComponent(env.VUE_APP_API_URL || ''),
-              'data-site': mutinynet.site, 'data-default-pool': mutinynet.defaultPool },
+            attrs: { 'data-base': encodeURIComponent(base), 'data-api': encodeURIComponent(env.VUE_APP_API_URL || '') },
             children: readFileSync(new URL('./src/guest-start.js', import.meta.url), 'utf8'),
             injectTo: 'head',
           }]

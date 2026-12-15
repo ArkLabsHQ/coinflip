@@ -40,3 +40,19 @@ export function checkProject() {
     if (actual !== project) throw new Error('Unexpected Compose project for ' + service)
   }
 }
+
+export function regtestCommand(...args) {
+  return execFileSync(process.execPath, [resolve(root, 'scripts/regtest.mjs'), ...args, '--env', stack.envFile],
+    { env: { ...process.env, ...stack.env }, encoding: 'utf8', timeout: 60_000, windowsHide: true })
+}
+
+export function prepareBoarding(info) {
+  const tip = JSON.parse(regtestCommand('rpc', 'getblockchaininfo'))
+  if (info.network !== 'regtest' || tip.chain !== 'regtest') throw new Error('Expected the local regtest chain')
+  // Catch up before funding so the confirmation block cannot age a fresh deposit past its exit delay.
+  const delay = Number(info.boardingExitDelay)
+  if (delay >= 512 && Date.now() / 1000 - tip.mediantime >= delay - 120) {
+    regtestCommand('mine', '6')
+    console.log('Advanced the idle regtest median time before boarding')
+  }
+}

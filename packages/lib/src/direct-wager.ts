@@ -13,13 +13,13 @@ import {
   createPoolGameVault, createPoolSourceInspector, poolGameSnapshot, poolInputPolicy, poolStatePackets,
   readPoolGamePosition, verifyPoolBootstrap, type PoolBootstrapStage, type PoolGameDescriptor, type PoolGamePosition,
 } from './pool-game-vault'
-import { assertVaultFundingAllowed, POOL_RESERVE_SATS } from './pool-protocol'
+import { assertVaultFundingAllowed, isElasticGame, POOL_RESERVE_SATS } from './pool-protocol'
 
 export { MAX_DIRECT_WAGER_INPUTS } from './beacon-market'
 
 /** Wallet signatures only. The relay adds its vault signatures before sending. */
 export interface DirectStage extends PoolBootstrapStage {
-  direct: { round: number; ticketHex: string; headTxid: string; ownerPubkey: string; controlAssetId?: string }
+  direct: { round: number; ticketHex: string; headTxid: string; ownerPubkey: string; controlAssetId: string }
 }
 
 export function directWalletScript(ownerPubkey: Uint8Array, operatorPubkey: Uint8Array, exitDelay: bigint) {
@@ -41,9 +41,9 @@ export function directFundingWindow(nowMs: number, minTtl: number, fastRouteElap
 
 function assertDirectVault(descriptor: PoolGameDescriptor, network?: string) {
   assertVaultFundingAllowed(descriptor, network)
-  if (descriptor.beacon.directAdmission !== 1 || descriptor.beacon.drand !== 'evmnet' ||
+  if (!isElasticGame(descriptor) || descriptor.beacon.drand !== 'evmnet' ||
       !['mutinynet', 'regtest'].includes(descriptor.network) || network !== descriptor.network) {
-    throw new Error('Direct wagers require an evmnet vault on this network')
+    throw new Error('Wagers require an elastic evmnet game vault on this network')
   }
 }
 
@@ -56,11 +56,11 @@ export async function buildDirectWager(client: arkade.Arkade, descriptor: PoolGa
   const { state } = createPoolSourceInspector(vault, descriptor)(Transaction.fromRaw(position.sourceTx), position.coin)
   if (state.phase !== 'idle' || position.state.phase !== 'idle' || state.navSats !== position.state.navSats ||
       state.supply !== position.state.supply || position.state.batch || position.coin.isSwept) {
-    throw new Error('Direct wager requires an idle vault')
+    throw new Error('Atomic wager requires an idle vault')
   }
   const { stakeSats, expires, script } = decodeArcadeTicket(ticket)
   if (expires !== timeOfBeaconRound(round, 'evmnet') || hex.encode(script) === hex.encode(vault.pkScript)) {
-    throw new Error('Direct wager has invalid draw time or payout')
+    throw new Error('Atomic wager has invalid draw time or payout')
   }
   quoteBeaconBatch(descriptor, Number(state.navSats), [ticket])
   if (!inputs.length || inputs.length > MAX_DIRECT_WAGER_INPUTS) throw new Error('Invalid direct wager input count')
@@ -71,14 +71,14 @@ export async function buildDirectWager(client: arkade.Arkade, descriptor: PoolGa
     if (!/^[0-9a-f]{64}$/.test(input.txid) || !Number.isInteger(input.vout) || input.vout < 0 || input.vout > 0xffffffff ||
         !Number.isSafeInteger(input.value) || input.value < 1 || points.has(point) || input.operatorKeyTweaks?.length ||
         hex.encode(VtxoScript.decode(input.tapTree).pkScript) !== hex.encode(script)) {
-      throw new Error('Direct wager has invalid wallet funding')
+      throw new Error('Atomic wager has invalid wallet funding')
     }
     points.add(point)
     total += BigInt(input.value)
   }
   const change = total - BigInt(stakeSats)
   if (change < 0n || (change !== 0n && change < POOL_RESERVE_SATS)) {
-    throw new Error('Direct wager cannot be funded with spendable change')
+    throw new Error('Atomic wager cannot be funded with spendable change')
   }
 
   const id = asset.AssetId.fromString(descriptor.controlAssetId)
@@ -118,7 +118,7 @@ export async function stageDirectWager(wallet: Wallet, client: arkade.Arkade, de
   assertDirectVault(descriptor, wallet.network?.name)
   if (!Number.isSafeInteger(stake) || stake < MIN_STAKE) throw new Error('Invalid direct wager stake')
   const indexer = client.indexer
-  if (!indexer) throw new Error('Direct wagers require an indexer')
+  if (!indexer) throw new Error('Atomic wagers require an indexer')
   const vault = createPoolGameVault(client, descriptor)
   if (!vault.functions.direct) throw new Error('This vault does not support direct wagers')
   const [, position, coins, info, owner] = await Promise.all([
@@ -129,7 +129,7 @@ export async function stageDirectWager(wallet: Wallet, client: arkade.Arkade, de
     wallet.identity.xOnlyPublicKey(),
   ])
   if (!position || position.state.phase !== 'idle' || !poolGameSnapshot(position).readyForOperations) {
-    throw new Error('Direct wager requires a ready idle vault')
+    throw new Error('Atomic wager requires a ready idle vault')
   }
   const { round, expires, minExpiryMs } = directFundingWindow(Date.now(), poolInputPolicy(client).minTTL,
     fastRouteStart === undefined ? undefined : performance.now() - fastRouteStart)
@@ -164,7 +164,7 @@ export async function stageDirectWager(wallet: Wallet, client: arkade.Arkade, de
       arkTxid: arkTx.id, arkTx: base64.encode(arkTx.toPSBT()), checkpointTxs: checkpoints.map(tx => base64.encode(tx.toPSBT())),
       inputOutpoints, submitted: false,
       direct: { round, ticketHex: hex.encode(ticket), headTxid: position.coin.txid, ownerPubkey,
-        ...(descriptor.beacon.pairedDirect && { controlAssetId: descriptor.controlAssetId }) },
+        controlAssetId: descriptor.controlAssetId },
     }
     await save(stage)
     return stage

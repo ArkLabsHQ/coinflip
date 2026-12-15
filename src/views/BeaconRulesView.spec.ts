@@ -6,8 +6,6 @@ import { createApp, nextTick } from 'vue'
 import { createMemoryHistory, createRouter } from 'vue-router'
 import BeaconRulesView from './BeaconRulesView.vue'
 
-const lane = vi.hoisted(() => ({ hostedArcade: true, poolId: 'elastic' }))
-vi.mock('@/services/arcadeLane', () => lane)
 
 const host = document.createElement('div')
 let app: ReturnType<typeof createApp>
@@ -22,8 +20,6 @@ async function openGuide() {
 }
 afterEach(() => {
   app.unmount()
-  lane.hostedArcade = true
-  lane.poolId = 'elastic'
   vi.unstubAllGlobals()
 })
 async function choose(text: string) {
@@ -94,7 +90,6 @@ it('explains a win, loss, deposit, partial redemption, final burn and renewal us
   expect(host.querySelector('a[href$="beacon_elastic_liquidity.ark"]')).toBeTruthy()
   expect(host.querySelectorAll('#games li')).toHaveLength(6)
   expect(host.querySelector('#queue')).toBeNull()
-  expect(host.querySelector('a[href^="/lanes/"]')).toBeNull()
 })
 
 it('explains Elastic isolation, opt-in cash pricing and recursive controls', async () => {
@@ -110,12 +105,4 @@ it('explains Elastic isolation, opt-in cash pricing and recursive controls', asy
   expect(host.querySelector('#entropy a[href$="beacon_elastic_game.ark#L148-L174"]')).toBeTruthy()
   expect(host.querySelector('#recovery a[href*="beacon_elastic_liquidity.ark#"]')).toBeTruthy()
   expect(host.querySelector('a[href*="beacon_arcade_fast.ark"], a[href*="beacon_paired_liquidity.ark"]')).toBeNull()
-})
-
-it('preserves queued-table refund and timing information outside Direct', async () => {
-  lane.hostedArcade = false
-  lane.poolId = 'primary'
-  await openGuide()
-  expect(host.querySelector('#queue')?.textContent).toContain('45 seconds')
-  expect(host.querySelector('a[href="/lanes/direct/pool"]')).toBeNull()
 })

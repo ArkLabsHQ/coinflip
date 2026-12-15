@@ -1123,24 +1123,24 @@ describe('Beacon server lifecycle', () => {
     }
   })
 
-  describe('paired Direct public receipts', () => {
+  describe('Elastic game receipts', () => {
     const vault: PoolGameDescriptor = {
-      ...descriptor, controlAssetId: '11'.repeat(32) + '0000', shareAssetId: '11'.repeat(32) + '0100',
-      beacon: { ...descriptor.beacon, drand: 'evmnet', atomicLiquidity: 1, directAdmission: 1, pairedDirect: 1, fastSettlement: 1 },
+      ...descriptor, controlAssetId: '11'.repeat(32) + '0200', shareAssetId: '11'.repeat(32) + '0100',
+      beacon: { ...descriptor.beacon, drand: 'evmnet', atomicLiquidity: 1, directAdmission: 1, pairedDirect: 1, fastSettlement: 1, elasticDirect: 1 },
     }
     const funded: PoolGameSnapshot = { ...snapshot, phase: 'funded', outpoint: { txid: receipt.orderTxid, vout: 0 },
       batch: { round: receipt.round, ticketsHex: receipt.ticketHex } }
-    async function openPair(lane: PoolGameDescriptor) {
+    async function openGame(lane: PoolGameDescriptor) {
       await pool.beginBootstrap(setup)
       await pool.finishBootstrap(lane)
     }
 
     it.each([
       ['idle', vault], ['funded', vault],
-      ['idle', { ...vault, controlAssetId: '11'.repeat(32) + '0200' }],
-      ['funded', { ...vault, controlAssetId: '11'.repeat(32) + '0200' }],
+      ['idle', { ...vault, controlAssetId: '11'.repeat(32) + '0500' }],
+      ['funded', { ...vault, controlAssetId: '11'.repeat(32) + '0500' }],
     ] as const)('backfills an externally settled wager without blocking the next %s tick (case %#)', async (phase, lane) => {
-      await openPair(lane)
+      await openGame(lane)
       const step = jest.mocked(executeBeaconStep)
       const replay = deferred<FlipReceipt>()
       const recover = jest.mocked(recoverBeaconReceipt).mockReturnValueOnce(replay.pending)
@@ -1175,7 +1175,7 @@ describe('Beacon server lifecycle', () => {
     })
 
     it('never replays a settlement the keeper already saved', async () => {
-      await openPair(vault)
+      await openGame(vault)
       jest.mocked(executeBeaconStep).mockImplementationOnce(async (_client, _descriptor, options) => {
         options?.onFunded?.(funded)
         return { action: 'settled', txid: receipt.txid, receipts: [receipt] }

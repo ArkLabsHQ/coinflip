@@ -39,7 +39,13 @@ export function createAdminRoutes(wallet: Wallet, work = new AdminWork()) {
         return
       }
       res.json({ txid: await wallet.settle() })
-    } catch { res.status(503).json({ error: 'Deposit settlement unavailable. Check the balance before retrying.' }) }
+    } catch (error) {
+      // The SDK can see a mined deposit before it has a selectable input. Never
+      // suggest a retry for an ambiguous submission failure.
+      if (error instanceof Error && error.message === 'No inputs found') {
+        res.status(409).json({ code: 'BOARDING_INDEX_PENDING', error: 'No eligible deposit yet. Check the balance before retrying.' })
+      } else res.status(503).json({ error: 'Deposit settlement unavailable. Check the balance before retrying.' })
+    }
     finally { settling = false }
   }))
   return admin

@@ -1,7 +1,6 @@
 import assert from 'node:assert/strict'
 import { chromium } from 'playwright-core'
 import { assertVaultActivityTotals } from '@arkade-os/spellbook/token-vault'
-import { QUICKNET, QUICKNET_RELAYS } from '@arkade-os/spellbook/quicknet-clock'
 import { EVMNET, EVMNET_RELAYS } from '@arkade-os/spellbook/evmnet-clock'
 import { inspectLiveWager } from './inspect-live-wager.mjs'
 import { observePublicReads } from './public-read.mjs'
@@ -18,11 +17,7 @@ const activity = '.pool-performance .performance-result'
 const notice = '.casino-lookup > .casino-message[role=status]'
 const noOverflow = page => page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)
 
-function drawSource(wager) {
-  return wager.drand === 'evmnet'
-    ? { name: 'evmnet', chainHash: EVMNET.chainHash, relays: EVMNET_RELAYS }
-    : { name: 'Quicknet', chainHash: QUICKNET.chainHash, relays: QUICKNET_RELAYS }
-}
+const source = { name: 'evmnet', chainHash: EVMNET.chainHash, relays: EVMNET_RELAYS }
 
 function installMeasurements(direct) {
   window.observeTargets = (selectors, start, proofSelector) => {
@@ -115,7 +110,7 @@ async function readReceipt(page, wager, mobile) {
   assert(reply.ok(), 'Public receipt API failed')
   const { status, admission, receipt, timeline } = await reply.json()
   let browserProof, ticketCheck, ticketCheckMs, renewal
-  assert(['pending', 'refunded', 'settled'].includes(status), 'Invalid public receipt status')
+  assert(['pending', 'settled'].includes(status), 'Invalid public receipt status')
   if (wager.status !== 'pending') assert.equal(status, wager.status, 'Receipt API disagrees with indexed status')
   const message = await page.locator(notice).innerText()
   if (status === 'settled') {
@@ -138,9 +133,8 @@ async function readReceipt(page, wager, mobile) {
       browserProof = 'Settlement verified'
       ticketCheck = 'verified'
     }
-  } else if (status === 'refunded') {
-    assert.match(message, /refund was reported/i)
-  } else if (admission) {
+  } else {
+    assert(admission, 'Receipt API omitted independently verified admission')
     assert.equal(admission.orderTxid, orderTxid)
     assert.equal(admission.drand, wager.drand, 'Admission differs at drand')
     for (const field of ['round', 'stakeSats', 'slot', 'code']) {
@@ -160,7 +154,7 @@ async function readReceipt(page, wager, mobile) {
       const indexed = [wager.orderedAt, wager.admittedAt, wager.drawAt].filter(t => t !== null)
       assert.deepEqual(displayed, indexed.map(t => new Date(t * 1000).toISOString()))
       if (Date.now() >= wager.drawAt * 1000) {
-        const { name, relays, chainHash } = drawSource(wager)
+        const { name, relays, chainHash } = source
         const label = card.getByText(new RegExp(`^${name} proof (verified|unavailable)$`))
         await label.waitFor({ timeout })
         browserProof = await label.innerText()
@@ -177,9 +171,6 @@ async function readReceipt(page, wager, mobile) {
         ticketCheckMs = result.elapsed
       }
     }
-  } else {
-    assert.equal(wager.round, undefined, 'Receipt API omitted independently verified admission')
-    assert.match(message, /No settled receipt is indexed/i)
   }
   assert(await noOverflow(page), 'Receipt lookup overflows')
   const proofReadyMs = await page.evaluate(() => window.proofReadyMs)
@@ -300,7 +291,7 @@ async function directVisit(context, mobile, errors, wager, pool) {
       } else if (data.receipt) {
         assert.equal(data.receipt.orderTxid, wager.orderTxid)
         assert.match(message, /Draw verified/i)
-      } else assert.match(message, /refund was reported|No settled receipt is indexed/i)
+      } else assert.fail('Receipt API omitted independently verified admission')
     }
     assert(await noOverflow(page))
     return await page.evaluate(({ stateUrl, target }) => {
@@ -356,7 +347,6 @@ async function benchmark(browser, wager, mobile) {
     assert.equal(new URL(page.url()).origin, app)
     assert(stateResponse.ok(), 'Public Beacon API failed')
     const state = await stateResponse.json()
-    assert.equal(state.descriptor?.bootstrapTxid, mutinynet.activations.elastic, 'Deployed vault changed')
     const vaults = poolVaults(state)
     await page.waitForFunction(() => performance.getEntriesByName('first-contentful-paint').length > 0, null, { timeout })
     let liveBlocked
@@ -405,7 +395,6 @@ async function benchmark(browser, wager, mobile) {
       })),
       guestLiveBlocked: liveBlocked,
     }
-    const source = drawSource(wager)
     const relays = new Set(source.relays.map(base => `${base}/${source.chainHash}/public/${wager.round}`))
     let reads = 0, workers = 0, indexWorkers = 0, infoReads = 0, outputReads = 0
     const batches = []
@@ -413,7 +402,7 @@ async function benchmark(browser, wager, mobile) {
       if (request.method() !== 'GET') return
       if (relays.has(request.url())) reads++
       const url = new URL(request.url())
-      if (url.origin !== 'https://mutinynet.arkade.sh') return
+      if (url.origin !== mutinynet.operator) return
       if (url.pathname === '/v1/info') infoReads++
       if (url.pathname === '/v1/indexer/vtxos') outputReads++
       if (url.pathname === '/v1/indexer/virtualTxs') {

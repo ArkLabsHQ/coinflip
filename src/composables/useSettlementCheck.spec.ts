@@ -28,7 +28,7 @@ describe('Wallet settlement replay', () => {
     const scope = effectScope()
     const wallet = shallowRef({} as Wallet)
     const lookup = vi.mocked(lookupBeaconReceipt)
-    if (mode === 'mismatch') lookup.mockResolvedValueOnce({ status: 'refunded' })
+    if (mode === 'mismatch') lookup.mockResolvedValueOnce({ status: 'settled', receipt: { ...receipt, txid: 'f'.repeat(64) } })
     else lookup.mockRejectedValueOnce(new Error('indexer request failed'))
     if (mode === 'recover') lookup.mockResolvedValueOnce({ status: 'settled', receipt, evidence })
     else lookup.mockRejectedValue(new Error('indexer request failed'))

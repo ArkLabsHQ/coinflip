@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { createApp, nextTick, shallowReactive } from 'vue'
+import { createApp, nextTick } from 'vue'
 import { EVMNET, timeOfRound } from '@arkade-os/spellbook/evmnet-clock'
 import { encodeTicket, verifyTableReceipt } from 'arkade-coinflip/beacon-receipt'
 import { variantTicketId, type ArcadeVariant } from 'arkade-coinflip/beacon-market'
@@ -9,7 +9,6 @@ import { createMemoryHistory, createRouter } from 'vue-router'
 import { createStore } from 'vuex'
 import BeaconTableView from './BeaconTableView.vue'
 import BeaconPoolView from './BeaconPoolView.vue'
-import { observePoolOperator, otherPoolsKey, type OtherPools } from '@/services/otherPools'
 import type { TableStatus } from '@/services/beaconTable'
 import { PublicReadRateLimit } from '@/services/guestRequest'
 import mutinynet from '@/services/mutinynet.json'
@@ -49,6 +48,7 @@ const wallet = { name: 'test wallet' }
 const largestLot = { txid: 'a'.repeat(64), vout: 1, shares: 25_000_000_000n, ready: true }
 const ready = {
   available: true, navSats: 500_000, supply: 500_000_000_000n, shareLots: [largestLot],
+  liquidityReady: true, liquidityBusy: false, finalWithdrawalReady: true,
   maxStakeSats: 25_000, minStakeSats: 500, edgeBps: 100, depositFeeBps: 50, withdrawalFeeBps: 75,
   busy: false, shareAssetId: 'share-asset', recent: [],
 } satisfies TableStatus
@@ -74,20 +74,27 @@ function guestPool(id: string, navSats = 100_000, operatorUrl = 'http://operator
     },
   } satisfies TableStatus
 }
+const elasticDraw = {
+  ...verifiedDraw, side: 'heads', code: 0, roll: 0, stakeSats: 500, payoutSats: 990, round: 23225211, drand: 'evmnet',
+  ticketHex: '4d3f020effb61cf7f8eedbdddb9c04df5bece03e19974c30d6624e771b3435f9f401000000c70b1f6b007805d34ddd326157958eec3fc817b601',
+  signature: '02b338055e58aa37fb4e36798dde01c2d662e711f9461b64c6d83384b377ad1d1ef32a8d559294e0983b0d9a0a7f912aa3d5c970d41310c7010f14a1ba4639e4',
+  randomness: 'cf14b4886cbf7581fce6768f97470145e8cbcd6febfd11f3d71488e0b65d2d28',
+}
 const offlineReceiptVault = {
-  ...guestPool('primary').receiptVault, network: 'mutinynet', operatorUrl: mutinynet.operator,
-  bootstrapTxid: mutinynet.activations.primary, operatorPubkey: 'e'.repeat(64),
-  operatorPayoutPkScript: '5120' + 'f'.repeat(64), controlAssetId: 'aa'.repeat(32) + '0000',
-  shareAssetId: 'aa'.repeat(32) + '0100', checkpointPsbts: ['cHNidP8=', 'cHNidP9='],
+  ...guestPool('elastic').receiptVault, network: 'mutinynet', operatorUrl: mutinynet.operator,
+  bootstrapTxid: mutinynet.activations.elastic, beacon: { games: 2, elasticDirect: 1, pairedDirect: 1, directAdmission: 1, fastSettlement: 1, drand: 'evmnet' } as const, operatorPubkey: 'e'.repeat(64),
+  operatorPayoutPkScript: '5120' + 'f'.repeat(64), controlAssetId: mutinynet.shareAssets.elastic.slice(0, 64) + '0200',
+  shareAssetId: mutinynet.shareAssets.elastic, checkpointPsbts: ['cHNidP8=', 'cHNidP9='],
 }
 function atomicPool(busy = false): TableStatus {
-  const market = guestPool('atomic', ready.navSats)
-  return { ...market, busy, shareLots: ready.shareLots,
-    receiptVault: { ...market.receiptVault, beacon: { ...market.receiptVault.beacon, atomicLiquidity: 1 } } }
+  const market = guestPool('elastic', ready.navSats)
+  return { ...market, busy, shareLots: ready.shareLots, liquidityReady: !busy, liquidityBusy: busy, finalWithdrawalReady: !busy,
+    receiptVault: { ...market.receiptVault, beacon: { ...market.receiptVault.beacon, atomicLiquidity: 1,
+      directAdmission: 1, pairedDirect: 1, fastSettlement: 1, elasticDirect: 1, drand: 'evmnet' } } }
 }
 function queuedTransfer(kind: 'deposit' | 'withdraw' = 'deposit', seconds = 120) {
   return {
-    queued: true as const, kind, revision: 'shown-revision', confirmed: true, orderTxid: 'b'.repeat(64), expires: Math.floor(Date.now() / 1000) + seconds,
+    kind, revision: 'shown-revision', confirmed: true, orderTxid: 'b'.repeat(64), expires: Math.floor(Date.now() / 1000) + seconds,
     amount: kind === 'deposit' ? '10000' : '10000000000', minimum: kind === 'deposit' ? '9950000000' : '9925',
   }
 }
@@ -111,7 +118,7 @@ afterEach(() => {
   vi.unstubAllGlobals()
 })
 
-async function mount(component: typeof BeaconPoolView | typeof BeaconTableView, initialized = true, location = '/', pools: OtherPools = {}) {
+async function mount(component: typeof BeaconPoolView | typeof BeaconTableView, initialized = true, location = '/') {
   const view = document.createElement('main')
   document.body.appendChild(view)
   const router = createRouter({
@@ -128,7 +135,6 @@ async function mount(component: typeof BeaconPoolView | typeof BeaconTableView, 
   })
   await router.push(location)
   const app = createApp(component).use(store).use(router)
-  app.provide(otherPoolsKey, pools)
   app.mount(view)
   const cleanup = () => { app.unmount(); view.remove() }
   cleanups.push(cleanup)
@@ -155,11 +161,11 @@ async function mount(component: typeof BeaconPoolView | typeof BeaconTableView, 
 type TableView = Awaited<ReturnType<typeof mount>>
 
 describe('Beacon casino', () => {
-  it('polls an idle paired table less often and honors Retry-After while healing', async () => {
+  it('polls an idle Elastic table less often and honors Retry-After while healing', async () => {
     vi.useFakeTimers()
     const visibility = vi.spyOn(document, 'hidden', 'get').mockReturnValue(false)
-    const pool = guestPool('paired')
-    const market = { ...pool, receiptVault: { ...pool.receiptVault, beacon: { ...pool.receiptVault.beacon, pairedDirect: 1 } } }
+    const pool = guestPool('elastic')
+    const market = { ...pool, receiptVault: { ...pool.receiptVault, beacon: { ...pool.receiptVault.beacon, pairedDirect: 1, elasticDirect: 1 } } }
     api.readTable.mockResolvedValue(market)
     try {
       const table = await mount(BeaconTableView)
@@ -334,7 +340,7 @@ describe('Beacon casino', () => {
     await table.submit('Spin reels')
     expect(table.view.querySelector('h1')?.textContent).toBe('Triple Spin')
     expect(table.button('Practice')?.getAttribute('aria-pressed')).toBe('true')
-    expect(table.view.querySelector('.casino-result strong')?.textContent).toMatch(/^(Three of a kind|No match)$/)
+    expect(table.view.querySelector('.casino-result strong')?.textContent).toMatch(/^(First two reels matched|No match on the first two reels)$/)
     expect(api.playTable).not.toHaveBeenCalled()
   })
 
@@ -374,7 +380,7 @@ describe('Beacon casino', () => {
       requestProof.mock.calls[0][1]('00'.repeat(32))
       await nextTick()
       expect(table.view.querySelector('[data-practice-verified]')).toBeNull()
-      expect(table.view.querySelector('.casino-result')?.textContent).toContain('Match three symbols')
+      expect(table.view.querySelector('.casino-result')?.textContent).toContain('16 of 64 combinations win')
       expect(api.playTable).not.toHaveBeenCalled()
     } finally { vi.useRealTimers() }
   })
@@ -427,7 +433,6 @@ describe('Beacon casino', () => {
     api.readTable.mockResolvedValue({ ...ready, admissionPause: 'unsupported-proof' })
     const table = await mount(BeaconTableView)
     await vi.waitFor(() => expect(table.text()).toContain('The operator could not verify the Quicknet signature.'))
-    expect(table.text()).toContain('Unadmitted orders can be refunded after their deadline.')
     expect(table.button('Live')?.disabled).toBe(true)
     await table.submit('Spin reels')
     expect(requestProof).toHaveBeenCalledOnce()
@@ -461,51 +466,6 @@ describe('Beacon casino', () => {
     expect(table.button('Spin reels · 500 sats')?.disabled).toBe(false)
   })
 
-  it('offers only a separate idle pool with matching terms and capacity without moving a saved wager', async () => {
-    const vault = { network: 'regtest', controlAssetId: 'original', shareAssetId: 'original-shares', operatorUrl: 'http://operator.test/', operatorPubkey: 'operator' }
-    const draw = { round: 34_757_129, delayed: true, issue: 'proof-unavailable' }
-    api.readTable.mockResolvedValue({
-      ...arcade, available: false, pending: 'saved', receiptVault: vault, settlementDelayed: true, busy: true, draw,
-    })
-    const other = { ...vault, controlAssetId: 'independent', shareAssetId: 'other-shares', operatorUrl: 'http://operator.test', operatorPubkey: 'other-pool',
-      beacon: { games: 2, admissionProof: 1 } } as TableStatus['receiptVault']
-    const open = { ...arcade, navSats: 100_000, receiptVault: other }
-    const pools = shallowReactive<OtherPools>({ east: open })
-    const table = await mount(BeaconTableView, true, '/?game=coin', pools)
-    const link = () => table.view.querySelector('.pool-alternative a')
-    await vi.waitFor(() => expect(link()?.getAttribute('href')).toBe('/lanes/east/?game=coin'))
-    expect(table.text()).toContain('Existing wagers stay here')
-    for (const bad of [{ busy: true }, { settlementDelayed: true }, { admissionPause: 'recovery-only' },
-      { available: false }, { edgeBps: 200 }, { rejectedBatch: { txid: 'ab'.repeat(32), round: draw.round } },
-      { receiptVault: { ...other!, beacon: { games: 2 } } }, { receiptVault: vault }, { receiptVault: { ...other!, network: 'mutinynet' } }]) {
-      pools.east = { ...open, ...bad } as TableStatus
-      await nextTick()
-      expect(link()).toBeNull()
-    }
-    pools.east = open
-    await table.submit('Practice')
-    await table.submit('Lottery')
-    await nextTick()
-    expect(link()).toBeNull() // 500 sats at 63.36x exceeds this pool's 20,000 sat exposure limit.
-    await table.submit('Coinflip')
-    await vi.waitFor(() => expect(link()).not.toBeNull())
-    api.readTable.mockResolvedValue({ ...arcade, receiptVault: vault, settlementDelayed: true, busy: true,
-      draw: { ...draw, issue: 'unsupported-proof' } })
-    await table.submit('Check again')
-    await vi.waitFor(() => expect(link()).toBeNull())
-    pools.east = { ...open, receiptVault: { ...other!, operatorUrl: 'http://different.test' } }
-    await nextTick()
-    expect(link()).not.toBeNull()
-    api.readTable.mockResolvedValue({ ...arcade, receiptVault: vault, admissionPause: 'unsupported-proof' })
-    await table.submit('Check again')
-    await vi.waitFor(() => expect(table.text()).toContain('The operator could not verify the Quicknet signature.'))
-    expect(link()).not.toBeNull()
-    pools.east = open
-    await nextTick()
-    expect(link()).toBeNull()
-    expect(api.playTable).not.toHaveBeenCalled()
-  })
-
   it('opens the linked game before the vault responds', async () => {
     const service = Promise.withResolvers<TableStatus>()
     api.readTable.mockReturnValue(service.promise)
@@ -519,88 +479,6 @@ describe('Beacon casino', () => {
     await nextTick()
     expect(table.view.querySelector('h1')?.textContent).toBe('Triple Spin')
     expect(api.playTable).not.toHaveBeenCalled()
-  })
-
-  it('lets an offline Main guest review a checked pool that can cover the current pick', async () => {
-    api.readTable.mockRejectedValue(new Error('The beacon table is offline.'))
-    const east = guestPool('east')
-    const pools = shallowReactive<OtherPools>({
-      old: { ...east, receiptVault: { ...east.receiptVault, beacon: { games: 2, depositFeeBps: 50, withdrawalFeeBps: 75 } } },
-      busy: { ...east, busy: true },
-      paused: { ...east, admissionPause: 'unsupported-proof' },
-      east,
-    })
-    const table = await mount(BeaconTableView, false, '/?game=coin', pools)
-    const link = () => table.view.querySelector<HTMLAnchorElement>('.live-pause a')
-    await vi.waitFor(() => expect(link()?.getAttribute('href')).toBe('/lanes/east/?game=coin'))
-    expect(table.text()).toContain('Live table unavailable')
-    expect(table.text()).not.toContain('Same house edge')
-    expect(table.button('Live')?.disabled).toBe(true)
-    await table.submit('Lottery')
-    expect(link()).toBeNull()
-    pools.east = guestPool('east', 160_000)
-    await vi.waitFor(() => expect(link()?.getAttribute('href')).toBe('/lanes/east/?game=lottery'))
-    expect(table.router.currentRoute.value.fullPath).toBe('/?game=lottery')
-    expect(api.playTable).not.toHaveBeenCalled()
-    expect(api.resumeTable).not.toHaveBeenCalled()
-  })
-
-  it('keeps stale operator rejection out of new guest recommendations after Main goes offline', async () => {
-    const main = guestPool('primary')
-    api.readTable.mockResolvedValue({
-      ...main, available: false, admissionPause: 'recovery-only', settlementDelayed: true, busy: true,
-      draw: { round: 34_757_129, delayed: true, issue: 'unsupported-proof' },
-    })
-    const west = guestPool('west', 100_000, 'http://different.test')
-    const pools = shallowReactive<OtherPools>({
-      rejected: guestPool('rejected', 100_000, 'http://operator.test/shared'),
-      edge: { ...west, edgeBps: 200 },
-      'wrong-network': { ...west, receiptVault: { ...west.receiptVault, network: 'mutinynet' } },
-      'same-vault': { ...west, receiptVault: { ...west.receiptVault, controlAssetId: main.receiptVault.controlAssetId } },
-    })
-    const table = await mount(BeaconTableView, false, '/?game=coin', pools)
-    const link = () => table.view.querySelector('.live-pause a[href^="/lanes/"]')
-    await vi.waitFor(() => expect(table.text()).toContain('Live wagers paused'))
-    expect(link()).toBeNull()
-    api.readTable.mockRejectedValue(new Error('The beacon table is offline.'))
-    await table.submit('Check again')
-    await vi.waitFor(() => expect(table.text()).toContain('Live table unavailable'))
-    expect(link()).toBeNull()
-    pools.west = west
-    await vi.waitFor(() => expect(link()?.getAttribute('href')).toBe('/lanes/west/?game=coin'))
-  })
-
-  it.each(['offline', 'recovery-only'] as const)('links a guest to another pool’s share view when Main is %s', async state => {
-    if (state === 'offline') api.readTable.mockRejectedValue(new Error('The beacon table is offline.'))
-    else api.readTable.mockResolvedValue({
-      ...guestPool('primary'), admissionPause: 'recovery-only', settlementDelayed: true, busy: true,
-      draw: { round: 34_757_129, delayed: true, issue: 'unsupported-proof' },
-    })
-    const west = guestPool('west', 100_000, 'http://different.test')
-    const pool = await mount(BeaconPoolView, false, '/pool', { west })
-    const link = () => pool.view.querySelector<HTMLAnchorElement>('a[href="/lanes/west/pool"]')
-    await vi.waitFor(() => expect(link()?.textContent?.trim()).toBe('Review west pool →'))
-    expect(pool.router.currentRoute.value.fullPath).toBe('/pool')
-    expect(api.depositTable).not.toHaveBeenCalled()
-    expect(api.resumeLiquidity).not.toHaveBeenCalled()
-  })
-
-  it('keeps receipt links and a saved LP transfer on Main during recovery', async () => {
-    api.readTable.mockResolvedValue({
-      ...guestPool('primary'), admissionPause: 'recovery-only', liquidityPending: true,
-    })
-    const pools = { west: guestPool('west', 100_000, 'http://different.test') }
-    const pool = await mount(BeaconPoolView, true, '/pool', pools)
-    await vi.waitFor(() => expect(pool.button('Resume pool transfer')?.disabled).toBe(false))
-    expect(pool.view.querySelector('a[href^="/lanes/"]')).toBeNull()
-
-    api.readTable.mockRejectedValue(new Error('The beacon table is offline.'))
-    const order = 'c'.repeat(64)
-    vi.stubGlobal('fetch', vi.fn(async () => Response.json({ status: 'pending' })))
-    const table = await mount(BeaconTableView, false, '/#receipt/' + order, pools)
-    await vi.waitFor(() => expect(table.text()).toContain('Live table unavailable'))
-    expect(table.view.querySelector('a[href^="/lanes/"]')).toBeNull()
-    expect(table.router.currentRoute.value.hash).toBe('#receipt/' + order)
   })
 
   it('offers Live only when available and retains the game during wallet setup', async () => {
@@ -627,6 +505,8 @@ describe('Beacon casino', () => {
     await table.submit('Live')
     expect(table.view.querySelector('h1')?.textContent).toBe('Triple Spin')
     await table.submit(game)
+    table.view.querySelector<HTMLButtonElement>('.coverage-options button')?.click()
+    await nextTick()
     await pick?.(table)
     await table.submit(action + ' · 500 sats')
     expect(api.playTable).toHaveBeenCalledExactlyOnceWith(wallet, 500, code, expect.any(Function))
@@ -714,6 +594,7 @@ describe('Beacon casino', () => {
       vi.spyOn(document, 'hidden', 'get').mockReturnValue(false)
       const table = await mount(BeaconTableView, false, '/?game=lottery')
       const stake = table.view.querySelector<HTMLInputElement>('#beacon-wager')!
+      table.view.querySelector<HTMLButtonElement>('.coverage-options button')!.click()
       table.amount('beacon-wager', '721')
       await vi.advanceTimersByTimeAsync(0)
       table.button('Live')!.click()
@@ -763,56 +644,6 @@ describe('Beacon casino', () => {
     expect(api.playTable).toHaveBeenCalledExactlyOnceWith(wallet, 750, code, expect.any(Function))
   })
 
-  it.each([false, true])('offers a checked pool for a Lottery stake the current pool cannot cover (wallet connected %s)', async initialized => {
-    api.readTable.mockResolvedValue(guestPool('primary', 40_000))
-    const east = guestPool('east', 160_000)
-    const pools = shallowReactive<OtherPools>({ east })
-    const table = await mount(BeaconTableView, initialized, '/?game=lottery', pools)
-    const link = () => table.view.querySelector<HTMLAnchorElement>('.stake-capacity a[href^="/lanes/"]')
-    await table.submit('Live')
-    expect(table.button('Above pool limit')?.disabled).toBe(true)
-    expect(link()?.getAttribute('href')).toBe('/lanes/east/?game=lottery')
-
-    table.amount('beacon-wager', '514')
-    await nextTick()
-    expect(link()).toBeNull()
-    table.amount('beacon-wager', '499')
-    await nextTick()
-    expect(link()).toBeNull()
-    table.amount('beacon-wager', '505')
-    await nextTick()
-    expect(link()?.textContent?.trim()).toBe('Review east pool →')
-    expect(table.router.currentRoute.value.fullPath).toBe('/?game=lottery')
-    expect(api.playTable).not.toHaveBeenCalled()
-    expect(api.resumeTable).not.toHaveBeenCalled()
-  })
-
-  it('excludes unavailable, unchecked and incompatible pools from the Lottery capacity review', async () => {
-    const main = guestPool('primary', 40_000)
-    const east = guestPool('east', 160_000)
-    api.readTable.mockResolvedValue(main)
-    const pools = shallowReactive<OtherPools>({ east })
-    const table = await mount(BeaconTableView, false, '/?game=lottery', pools)
-    const link = () => table.view.querySelector('.stake-capacity a[href^="/lanes/"]')
-    await table.submit('Live')
-    expect(link()).not.toBeNull()
-    for (const change of [
-      { available: false }, { busy: true }, { admissionPause: 'unsupported-proof' }, { edgeBps: 200 },
-      { receiptVault: { ...east.receiptVault, network: 'mutinynet' } },
-      { receiptVault: { ...east.receiptVault, shareAssetId: main.receiptVault.controlAssetId } },
-      { receiptVault: { ...east.receiptVault, beacon: { ...east.receiptVault.beacon, admissionProof: undefined } } },
-    ] satisfies Partial<TableStatus>[]) {
-      pools.east = { ...east, ...change }
-      await nextTick()
-      expect(link()).toBeNull()
-    }
-    pools.east = east
-    observePoolOperator(pools, { ...east, admissionPause: 'unsupported-proof' })
-    await nextTick()
-    expect(link()).toBeNull()
-    expect(api.playTable).not.toHaveBeenCalled()
-  })
-
   it('shows when the vault has too little remaining capacity for the minimum Lottery stake', async () => {
     api.readTable.mockResolvedValue({ ...arcade, navSats: 999_700 })
     const table = await mount(BeaconTableView, false, '/?game=lottery')
@@ -825,8 +656,8 @@ describe('Beacon casino', () => {
   })
 
   it('keeps recovery ahead of an unavailable Lottery stake', async () => {
-    api.readTable.mockResolvedValue({ ...guestPool('primary'), pending: 'saved' })
-    const table = await mount(BeaconTableView, true, '/?game=lottery', { east: guestPool('east', 160_000) })
+    api.readTable.mockResolvedValue({ ...guestPool('elastic'), pending: 'saved' })
+    const table = await mount(BeaconTableView, true, '/?game=lottery')
     await vi.waitFor(() => expect(table.button('Wager in progress')?.disabled).toBe(true))
     expect(table.view.querySelector('#wager-capacity')).toBeNull()
     await table.submit('Resume pending wager')
@@ -862,76 +693,6 @@ describe('Beacon casino', () => {
     await table.submit('Place wager')
     expect(api.playTable).toHaveBeenCalledExactlyOnceWith(wallet, 1250, 'tails', expect.any(Function))
     await vi.waitFor(() => expect(table.text()).toContain('Wager ticket'))
-  })
-
-  it('opens a separate game only after durable funding, without sharing the order or unlocking it', async () => {
-    const main = guestPool('primary')
-    const open = guestPool('north')
-    const pools = shallowReactive<OtherPools>({ north: open })
-    api.readTable.mockResolvedValue(main)
-    const payout = Promise.withResolvers<unknown>()
-    const draw = { orderTxid: 'c'.repeat(64), round: 45, stakeSats: 500, code: 0, roll: 24, payoutSats: 990 }
-    api.playTable.mockReturnValue(payout.promise)
-    const table = await mount(BeaconTableView, true, '/?game=coin', pools)
-    const link = () => table.view.querySelector<HTMLAnchorElement>('.wager-tracking a')
-    await table.submit('Live')
-    await table.submit('Place wager')
-    try {
-      const report = api.playTable.mock.calls[0][3]
-      report('Submitting wager…')
-      await nextTick()
-      expect(link()).toBeNull()
-      report('Confirming ticket…', undefined, { orderTxid: draw.orderTxid, controlAssetId: main.receiptVault.controlAssetId })
-      await nextTick()
-      expect(link()?.getAttribute('href')).toBe('/lanes/north/?game=coin')
-      expect(link()?.target).toBe('_blank')
-      expect(link()?.rel).toContain('noopener')
-      expect(table.button('Copy wager ID')).toBeTruthy()
-      expect(table.button('Live · 500 sats')?.disabled).toBe(true)
-      for (const change of [{ busy: true }, { edgeBps: 200 }, { navSats: 100 }, { settlementDelayed: true }]) {
-        pools.north = { ...open, ...change }
-        await nextTick()
-        expect(link()).toBeNull()
-      }
-      pools.north = open
-      report('Confirming settlement…', { ...draw, orderTxid: 'b'.repeat(64) })
-      await nextTick()
-      expect(table.text()).not.toContain('990 sats pending')
-      report('Confirming settlement…', draw)
-      await nextTick()
-      expect(table.view.querySelector('.casino-result')?.textContent).toContain('990 sats pending')
-      expect(link()?.dataset.reviewPool).toBe('north')
-      await table.submit('Practice')
-      await table.submit('Dice')
-      expect(link()).toBeNull()
-      await table.submit('View live')
-      expect(link()?.getAttribute('href')).toBe('/lanes/north/?game=coin')
-      expect(api.playTable).toHaveBeenCalledOnce()
-    } finally {
-      payout.resolve({ ...draw, side: 'heads', result: 'heads', txid: 'settlement' })
-    }
-    await vi.waitFor(() => expect(table.text()).toContain('You won 490 sats'))
-    expect(table.view.querySelector('.wager-tracking')).toBeNull()
-  })
-
-  it('offers the same game before queuing only while another pool can cover it', async () => {
-    const tableState = { ...guestPool('primary', 400_000), busy: true }
-    api.readTable.mockResolvedValue(tableState)
-    const pools = shallowReactive<OtherPools>({ north: guestPool('north', 200_000) })
-    const table = await mount(BeaconTableView, true, '/?game=lottery', pools)
-    await table.submit('Live')
-    const link = () => table.view.querySelector('.wager-tracking a')
-    expect(link()?.getAttribute('href')).toBe('/lanes/north/?game=lottery')
-    table.amount('beacon-wager', '900')
-    await nextTick()
-    expect(link()).toBeNull()
-    table.amount('beacon-wager', '500')
-    await nextTick()
-    expect(link()).toBeTruthy()
-    pools.north = { ...pools.north, busy: true }
-    await nextTick()
-    expect(link()).toBeNull()
-    expect(api.playTable).not.toHaveBeenCalled()
   })
 
   it('reveals an indexed live draw while keeping the wager locked until settlement', async () => {
@@ -992,12 +753,12 @@ describe('Beacon casino', () => {
     expect(api.playTable).toHaveBeenCalledExactlyOnceWith(wallet, 1000, 'heads', expect.any(Function))
   })
 
-  it('limits Direct wagers and their Max button to four wallet outputs', async () => {
-    const direct = guestPool('direct')
+  it('limits Elastic wagers and their Max button to four wallet outputs', async () => {
+    const direct = guestPool('elastic')
     api.readTable.mockResolvedValue({
       ...direct,
       receiptVault: { ...direct.receiptVault, beacon: {
-        ...direct.receiptVault.beacon, directAdmission: 1, atomicLiquidity: 1, drand: 'evmnet',
+        ...direct.receiptVault.beacon, elasticDirect: 1, pairedDirect: 1, directAdmission: 1, atomicLiquidity: 1, drand: 'evmnet',
       } },
       funding: { fresh: [700, 700, 700, 700, 700], renewable: [] },
     })
@@ -1022,14 +783,14 @@ describe('Beacon casino', () => {
     } })
     api.savedWagerIds.mockResolvedValue({ storageKey: 'saved-ids', ids })
     api.readWagerPage
-      .mockResolvedValueOnce([row(ids[0], 404), { orderTxid: ids[1] }, { orderTxid: ids[2], result: 'refunded' }])
+      .mockResolvedValueOnce([row(ids[0], 404), { orderTxid: ids[1] }, row(ids[2], 402)])
       .mockResolvedValueOnce([row(ids[1], 403)]).mockResolvedValueOnce([row(ids[3], 401)])
     const table = await mount(BeaconTableView)
     expect(api.savedWagerIds).not.toHaveBeenCalled()
     await table.submit('Your wagers')
     await vi.waitFor(() => expect(table.text()).toContain('Some wagers couldn’t be verified'))
     expect(api.readWagerPage).toHaveBeenCalledExactlyOnceWith(wallet, ids.slice(0, 3))
-    expect(table.text()).toContain('Stake returned')
+    expect(table.text()).toContain('Round 402')
     expect(table.view.querySelector('.casino-receipts details[open]')?.textContent).toContain(ids[0])
     await table.submit('Retry')
     await vi.waitFor(() => expect(table.text()).toContain('Round 403'))
@@ -1055,9 +816,9 @@ describe('Beacon casino', () => {
     await table.submit('Roll dice')
     expect(table.view.querySelector('.casino-result')?.textContent).toContain('Rolled')
     table.store.state.wallet.publicKey = 'another-owner'
-    page.resolve([{ orderTxid: id, result: 'refunded' }])
+    page.resolve([{ orderTxid: id, result: elasticDraw }])
     await nextTick()
-    expect(table.text()).not.toContain('Stake returned')
+    expect(table.text()).not.toContain(elasticDraw.txid)
     expect(table.button('All plays')?.getAttribute('aria-pressed')).toBe('true')
   })
 
@@ -1087,7 +848,7 @@ describe('Beacon casino', () => {
 
   it('keeps an indexed receipt through a missing, failed, conflicting and then matching guest refresh', async () => {
     api.readTable.mockRejectedValue(new Error('The beacon table is offline.'))
-    const receipt = verifiedDraw
+    const receipt = elasticDraw
     const reply = () => Response.json({ status: 'settled', receipt, receiptVault: offlineReceiptVault })
     const pending = Promise.withResolvers<Response>()
     const read = vi.fn().mockResolvedValueOnce(reply()).mockReturnValueOnce(pending.promise)
@@ -1120,7 +881,7 @@ describe('Beacon casino', () => {
 
   it('lets a guest switch IDs before a stuck lookup returns and discards the old response', async () => {
     const held = Promise.withResolvers<Response>()
-    const fetch = vi.fn().mockReturnValueOnce(held.promise).mockResolvedValueOnce(Response.json({ status: 'refunded' }))
+    const fetch = vi.fn().mockReturnValueOnce(held.promise).mockResolvedValueOnce(Response.json({ status: 'pending' }))
     vi.stubGlobal('fetch', fetch)
     const table = await mount(BeaconTableView, false, '/#receipt/' + verifiedDraw.orderTxid)
     await vi.waitFor(() => expect(fetch).toHaveBeenCalledOnce())
@@ -1128,18 +889,18 @@ describe('Beacon casino', () => {
     table.amount('wager-lookup', 'a'.repeat(64))
     expect(fetch.mock.calls[0][1].signal.aborted).toBe(true)
     await table.submit('Find receipt')
-    await vi.waitFor(() => expect(table.text()).toContain('A stake refund was reported'))
+    await vi.waitFor(() => expect(table.text()).toContain('No settled receipt is indexed for this ID yet.'))
     held.resolve(Response.json({ status: 'settled', receipt: verifiedDraw }))
     await held.promise
     await nextTick()
-    expect(table.text()).toContain('A stake refund was reported')
+    expect(table.text()).toContain('No settled receipt is indexed for this ID yet.')
     expect(table.text()).not.toContain(verifiedDraw.txid)
     expect(api.playTable).not.toHaveBeenCalled()
   })
 
   it('lets a guest verify the exact saved receipt while the table is unavailable', async () => {
     api.readTable.mockRejectedValue(new Error('The beacon table is offline.'))
-    const receipt = verifiedDraw
+    const receipt = elasticDraw
     const fetch = vi.fn(async () => Response.json({ status: 'settled', receipt, receiptVault: offlineReceiptVault }))
     vi.stubGlobal('fetch', fetch)
     settlementCheck.mockReturnValue(vi.fn())
@@ -1166,7 +927,7 @@ describe('Beacon casino', () => {
   it.each([{ bootstrapTxid: 'd'.repeat(64) }, { operatorUrl: 'https://other.invalid' }, { minHouseEdgeBps: 0 }])(
     'keeps the draw when an offline receipt supplies incompatible vault metadata %j', async patch => {
       api.readTable.mockRejectedValue(new Error('The beacon table is offline.'))
-      const receipt = verifiedDraw
+      const receipt = elasticDraw
       vi.stubGlobal('fetch', async () => Response.json({ status: 'settled', receipt, receiptVault: { ...offlineReceiptVault, ...patch } }))
       const table = await mount(BeaconTableView, false, '/#receipt/' + receipt.orderTxid)
       await vi.waitFor(() => expect(table.text()).toContain('Draw verified. Open the receipt to check settlement.'))
@@ -1178,12 +939,12 @@ describe('Beacon casino', () => {
 
   it('resumes a pending wager and keeps new purchases disabled until the order clears', async () => {
     api.readTable.mockResolvedValue({ ...ready, pending: 'waiting-order' })
-    api.resumeTable.mockResolvedValue(undefined)
+    api.resumeTable.mockResolvedValue(elasticDraw)
     const table = await mount(BeaconTableView)
     await vi.waitFor(() => expect(table.text()).toContain('Wager in progress'))
     await table.submit('Resume pending wager')
     expect(api.resumeTable).toHaveBeenCalledExactlyOnceWith(wallet, expect.any(Function), 'waiting-order')
-    await vi.waitFor(() => expect(table.text()).toContain('Stake returned to your wallet.'))
+    await vi.waitFor(() => expect(table.text()).toContain('You won 490 sats'))
   })
 
   it('keeps a saved deposit checkable while the wallet scan is still in progress', async () => {
@@ -1241,9 +1002,9 @@ describe('Beacon casino', () => {
     table.store.state.ark.status = 'connecting'
     await nextTick()
     connected.wallet.mockReturnValue(wallet)
-    api.indexedTableReceipt.mockResolvedValueOnce('refunded')
+    api.indexedTableReceipt.mockResolvedValueOnce(undefined)
     table.store.state.ark.status = 'connected'
-    await vi.waitFor(() => expect(table.text()).toContain('A stake refund was reported'))
+    await vi.waitFor(() => expect(table.text()).toContain('No settled receipt is indexed for this ID yet.'))
     expect(api.indexedTableReceipt).toHaveBeenCalledWith(wallet, id, expect.any(Function), expect.any(Function))
     table.store.state.wallet.publicKey = 'another-owner'
     await nextTick()
@@ -1578,7 +1339,7 @@ describe('Beacon casino', () => {
 
   it('follows one live wager through practice without changing either result or signing twice', async () => {
     const draw = Promise.withResolvers<unknown>()
-    api.readTable.mockResolvedValue({ ...arcade, busy: true })
+    api.readTable.mockResolvedValue(arcade)
     api.playTable.mockImplementation((_wallet, _stake, _code, report) => {
       report('Confirming ticket…')
       return draw.promise
@@ -1586,9 +1347,11 @@ describe('Beacon casino', () => {
     const table = await mount(BeaconTableView)
     await table.submit('Live')
     await table.submit('Wheel')
+    table.view.querySelector<HTMLButtonElement>('.coverage-options button')!.click()
+    await nextTick()
     await table.submit('8')
     table.amount('beacon-wager', '1500')
-    await table.submit('Queue for next batch')
+    await table.submit('Spin wheel · 1,500 sats')
     const primary = table.view.querySelector<HTMLButtonElement>('.casino-primary')!
     expect(primary.disabled).toBe(true)
     primary.form!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))
@@ -1605,7 +1368,7 @@ describe('Beacon casino', () => {
     table.amount('beacon-wager', '5')
     await table.submit('Spin reels')
     const result = table.view.querySelector('.casino-result')?.textContent
-    expect(result).toMatch(/Three of a kind|No match/)
+    expect(result).toMatch(/First two reels matched|No match/)
     draw.resolve({ round: 45, stakeSats: 1500, payoutSats: 11880, code: 15, roll: 7, txid: 'settlement',
       orderTxid: 'order', signature: 'signature', randomness: 'randomness', slot: 1, ticketHex: 'ticket', edgeBps: 100 })
     await vi.waitFor(() => expect(table.view.querySelector('.live-ticket')?.textContent).toContain('You won 10,380 sats'))
@@ -1633,60 +1396,30 @@ describe('Beacon casino', () => {
     await table.submit('View live')
     expect(table.text()).toContain('Your order is saved.')
     expect(table.button('Wager in progress')?.disabled).toBe(true)
+    api.resumeTable.mockResolvedValue(elasticDraw)
     await table.submit('Resume pending wager')
-    await vi.waitFor(() => expect(table.text()).toContain('Stake returned to your wallet.'))
+    await vi.waitFor(() => expect(table.text()).toContain('You won 490 sats'))
     expect(api.playTable).toHaveBeenCalledOnce()
     expect(api.resumeTable).toHaveBeenCalledOnce()
   })
 
-  it('lets players queue while a batch settles and keeps liquidity transfers paused', async () => {
+  it('holds the stake in the wallet until a game vault opens', async () => {
     api.readTable.mockResolvedValue({ ...ready, busy: true })
-    api.playTable.mockResolvedValue(undefined)
     const table = await mount(BeaconTableView)
     await table.submit('Live')
-    await table.submit('Queue for next batch')
-    expect(api.playTable).toHaveBeenCalledExactlyOnceWith(wallet, 500, 2, expect.any(Function))
-    const pool = await mount(BeaconPoolView)
-    await vi.waitFor(() => expect(pool.text()).toContain('Settling a batch…'))
-    expect(pool.view.querySelector<HTMLButtonElement>('.casino-primary')?.disabled).toBe(true)
+    expect(table.button('Pool settling…')?.disabled).toBe(true)
+    expect(table.text()).toContain('Your stake stays in your wallet until admission.')
+    expect(api.playTable).not.toHaveBeenCalled()
   })
 
-  it('keeps the previous indexed vault separate when the current server has no pool', async () => {
+  it('keeps a saved Elastic request accessible while the public service is offline', async () => {
     api.readTable.mockResolvedValue({
-      ...ready, savedVault: 'unconfigured', admissionPause: 'recovery-only', settlementDelayed: true, busy: true,
-      draw: { round: 34757129, delayed: true },
-      renewal: { txid: 'f'.repeat(64), funded: true, schedule: { kind: 'unknown' } },
-    })
-    const pool = await mount(BeaconPoolView)
-    await vi.waitFor(() => expect(pool.text()).toContain('Waiting for pool funding'))
-    expect(pool.text()).not.toContain('500,000')
-    expect(pool.text()).not.toContain('Settlement delayed')
-    expect(pool.view.querySelector('#pool-amount')).toBeNull()
-    await pool.submit('View saved vault')
-    expect(pool.text()).toContain('Saved vault equity')
-    expect(pool.text()).toContain('500,000')
-    expect(pool.text()).toContain('Executor watch unconfirmed')
-    expect(pool.text()).not.toContain('Schedule reported by the pool')
-    expect(pool.text()).not.toContain('Stake ceiling')
-    expect(pool.text()).toContain('Saved draw')
-    expect(pool.button('Deposit')?.disabled).toBe(true)
-    await pool.submit('← Back to current pool')
-    expect(pool.text()).toContain('Waiting for pool funding')
-    expect(pool.text()).not.toContain('500,000')
-    const table = await mount(BeaconTableView)
-    await vi.waitFor(() => expect(table.text()).toContain('Waiting for pool funding'))
-    expect(table.text()).toContain('saved vault on Arkade')
-    expect(table.text()).not.toContain('All six games in this pool')
-    expect(table.button('Live')?.disabled).toBe(true)
-  })
-
-  it('keeps a saved transfer accessible during fresh setup', async () => {
-    api.readTable.mockResolvedValue({
-      ...ready, savedVault: 'unconfigured', admissionPause: 'recovery-only', liquidityPending: true,
+      ...ready, savedVault: 'offline', admissionPause: 'recovery-only', liquidityPending: true,
       liquidityOrder: queuedTransfer('deposit', -5),
     })
     const pool = await mount(BeaconPoolView)
-    await vi.waitFor(() => expect(pool.text()).toContain('Waiting for pool funding'))
+    await vi.waitFor(() => expect(pool.text()).toContain('Elastic treasury on Arkade'))
+    expect(pool.text()).not.toContain('Stake ceiling')
     expect(pool.button('Recover expired transfer')?.disabled).toBe(false)
     expect(pool.view.querySelector('#pool-amount')).toBeNull()
   })
@@ -1707,7 +1440,7 @@ describe('Beacon casino', () => {
       api.readTable.mockResolvedValue({ ...ready, shareLots: [] })
       await vi.advanceTimersByTimeAsync(6000)
       expect(pool.text()).toContain('Pool active')
-      expect(pool.text()).toContain('500,000')
+      expect(pool.text()).toContain('Pool equity')
       expect(pool.text()).toContain('0 shares')
       expect(pool.view.querySelector('#pool-amount')).not.toBeNull()
     } finally {
@@ -1725,43 +1458,12 @@ describe('Beacon casino', () => {
     await vi.waitFor(() => expect(pool.text()).toContain('Pool active'))
   })
 
-  it.each([false, true])('keeps new wagers closed and offers a checked alternate during indexing (wallet %s)', async initialized => {
-    const market = { ...guestPool('primary'), available: false, missingSnapshot: 'indexing', maxStakeSats: 0 }
-    api.readTable.mockResolvedValue(market)
-    const west = guestPool('west')
-    const table = await mount(BeaconTableView, initialized, '/?game=coin', { west })
-    const link = () => table.view.querySelector('a[href^="/lanes/"]')
-    await vi.waitFor(() => expect(link()?.getAttribute('href')).toBe('/lanes/west/?game=coin'))
-    expect(table.button('Live')?.disabled).toBe(true)
-    expect(table.router.currentRoute.value.fullPath).toBe('/?game=coin')
-    expect(api.playTable).not.toHaveBeenCalled()
-    expect(retirementCheck).not.toHaveBeenCalled()
-    api.readTable.mockResolvedValue({ ...market, liquidityPending: true })
-    await table.submit('Retry')
-    await vi.waitFor(() => expect(link()).toBeNull())
-  })
-
-  it('lets a connected wallet review another pool after recovery and never redirects a saved wager', async () => {
-    const current = { ...guestPool('primary'), admissionPause: 'recovery-only' }
-    api.readTable.mockResolvedValue(current)
-    const pools = { west: guestPool('west') }
-    const pool = await mount(BeaconPoolView, true, '/pool', pools)
-    await vi.waitFor(() => expect(pool.view.querySelector('a[href="/lanes/west/pool"]')).not.toBeNull())
-    expect(pool.view.querySelector('#pool-amount')).not.toBeNull()
-    const table = await mount(BeaconTableView, true, '/?game=coin', pools)
-    await vi.waitFor(() => expect(table.view.querySelector('a[href="/lanes/west/?game=coin"]')).not.toBeNull())
-    api.readTable.mockResolvedValue({ ...current, pending: 'saved' })
-    await table.submit('Check again')
-    await vi.waitFor(() => expect(table.view.querySelector('a[href^="/lanes/"]')).toBeNull())
-    expect(table.router.currentRoute.value.fullPath).toBe('/?game=coin')
-    expect(api.playTable).not.toHaveBeenCalled()
-  })
-
   it('distinguishes a verified final withdrawal from an index outage and keeps saved transfers recoverable', async () => {
-    const market = { ...guestPool('primary'), available: false, missingSnapshot: 'indexing', liquidityPending: true, liquidityRevision: 'direct-revision' }
+    const order = queuedTransfer('withdraw', -5)
+    const market = { ...guestPool('elastic'), available: false, missingSnapshot: 'indexing', liquidityPending: true, liquidityOrder: order }
     api.readTable.mockResolvedValue(market)
     retirementCheck.mockImplementationOnce((_, done) => { done(undefined); return vi.fn() })
-    const pool = await mount(BeaconPoolView, true, '/pool', { west: guestPool('west') })
+    const pool = await mount(BeaconPoolView, true, '/pool')
     await vi.waitFor(() => expect(retirementCheck).toHaveBeenCalledTimes(1))
     expect(pool.text()).toContain('Syncing pool state')
     expect(pool.text()).not.toContain('Final withdrawal')
@@ -1778,22 +1480,20 @@ describe('Beacon casino', () => {
     expect(pool.text()).toContain('Paid on withdrawals99,510 sats')
     expect(pool.text()).not.toContain('Value per share')
     expect(pool.view.querySelector('#pool-amount')).toBeNull()
-    expect(pool.view.querySelector('a[href^="/lanes/"]')).toBeNull()
     api.resumeLiquidity.mockResolvedValue({ refunded: true, txid: 'refund-tx' })
-    await pool.submit('Resume pool transfer')
+    await pool.submit('Recover expired transfer')
     await vi.waitFor(() => expect(pool.text()).toContain('Pool transfer refunded'))
-    expect(api.resumeLiquidity).toHaveBeenCalledExactlyOnceWith(wallet, 'direct-revision')
+    expect(api.resumeLiquidity).toHaveBeenCalledExactlyOnceWith(wallet, order.revision)
     expect(retirementCheck).toHaveBeenCalledTimes(2)
   })
 
   it('cancels a stale burn check on a descriptor change and when an active head returns', async () => {
-    const missing = { ...guestPool('primary'), available: false, missingSnapshot: 'indexing' }
+    const missing = { ...guestPool('elastic'), available: false, missingSnapshot: 'indexing' }
     api.readTable.mockResolvedValue(missing)
     const cancel = vi.fn()
     retirementCheck.mockReturnValue(cancel)
-    const pool = await mount(BeaconPoolView, false, '/pool', { west: guestPool('west') })
+    const pool = await mount(BeaconPoolView, false, '/pool')
     await vi.waitFor(() => expect(retirementCheck).toHaveBeenCalledTimes(1))
-    expect(pool.view.querySelector('a[href="/lanes/west/pool"]')).not.toBeNull()
     api.readTable.mockResolvedValue({ ...missing, receiptVault: { ...missing.receiptVault, bootstrapTxid: 'new' } })
     await pool.submit('Retry')
     await vi.waitFor(() => expect(retirementCheck).toHaveBeenCalledTimes(2))
@@ -1812,20 +1512,18 @@ describe('Beacon casino', () => {
 
   it('keeps recovery accessible while the vault snapshot is missing', async () => {
     api.readTable.mockResolvedValue({ ...ready, available: false, missingSnapshot: 'indexing',
-      liquidityPending: true, liquidityRevision: 'direct-revision', reason: 'Waiting for the indexed vault.' })
+      liquidityPending: true, liquidityRevision: 'pending-revision', reason: 'Waiting for the indexed vault.' })
     api.resumeLiquidity.mockResolvedValue({ refunded: true, txid: 'refund-tx' })
     const pool = await mount(BeaconPoolView)
     await vi.waitFor(() => expect(pool.text()).toContain('Waiting for the indexed vault.'))
     expect(pool.view.querySelector('#pool-amount')).toBeNull()
     await pool.submit('Resume pool transfer')
     await vi.waitFor(() => expect(pool.text()).toContain('Pool transfer refunded'))
-    expect(api.resumeLiquidity).toHaveBeenCalledExactlyOnceWith(wallet, 'direct-revision')
+    expect(api.resumeLiquidity).toHaveBeenCalledExactlyOnceWith(wallet, 'pending-revision')
   })
 
   it('requires review and passes the minimum share amount to deposit', async () => {
-    api.depositTable.mockResolvedValue('deposit-tx')
-    const freshStatus = Promise.withResolvers<TableStatus>()
-    api.readTable.mockResolvedValueOnce(ready).mockReturnValueOnce(freshStatus.promise)
+    api.depositTable.mockResolvedValue(queuedTransfer())
     const pool = await mount(BeaconPoolView)
     await vi.waitFor(() => expect(pool.view.querySelector('#pool-amount')).not.toBeNull())
     pool.amount('pool-amount', '10000')
@@ -1834,15 +1532,12 @@ describe('Beacon casino', () => {
     expect(api.depositTable).not.toHaveBeenCalled()
     await pool.submit('Confirm deposit')
     expect(api.depositTable).toHaveBeenCalledExactlyOnceWith(wallet, 10_000, 9_950_000_000n)
-    expect(pool.text()).toContain('Updating pool position…')
-    expect(pool.text()).not.toContain('deposit-tx')
-    freshStatus.resolve({ ...ready, navSats: 510_000 })
-    await vi.waitFor(() => expect(pool.text()).toContain('deposit-tx'))
-    expect(pool.text()).toContain('510,000')
+    await vi.waitFor(() => expect(pool.text()).toContain('Deposit queued'))
+    expect(pool.text()).not.toContain('Deposit complete')
   })
 
-  it('queues an atomic deposit while busy and publishes only the verified fill', async () => {
-    const market = atomicPool(true)
+  it('queues an atomic deposit and publishes only the verified fill', async () => {
+    const market = atomicPool()
     const order = queuedTransfer()
     const evidence = Promise.withResolvers<{ refunded: boolean; txid: string }>()
     api.readTable.mockResolvedValue(market)
@@ -1912,22 +1607,35 @@ describe('Beacon casino', () => {
     }
   })
 
-  it('lets a busy atomic vault queue a partial exit and waits for idle to retire the vault', async () => {
-    const market = atomicPool(true)
+  it('waits for pending games before offering a full-value deposit', async () => {
+    api.readTable.mockResolvedValue({ ...atomicPool(), liquidityBusy: true, liquidityReady: false })
+    const pool = await mount(BeaconPoolView)
+    await vi.waitFor(() => expect(pool.button('Waiting for games…')?.disabled).toBe(true))
+    expect(pool.text()).toContain('Full-value transfers reopen')
+    expect(api.depositTable).not.toHaveBeenCalled()
+  })
+
+  it('offers only a partial treasury exit with explicit consent while a game is stalled', async () => {
+    const market = atomicPool()
     const entireSupply = { ...largestLot, shares: market.supply }
-    api.readTable.mockResolvedValue({ ...market, shareLots: [entireSupply] })
-    api.withdrawTable.mockResolvedValue(queuedTransfer('withdraw'))
+    api.readTable.mockResolvedValue({ ...market, shareLots: [entireSupply], cashOnlyReady: true,
+      bankCashSats: 200_000, liquidityBusy: true, liquidityReady: false, finalWithdrawalReady: false })
+    api.withdrawTable.mockResolvedValue({ ...queuedTransfer('withdraw'), cashOnly: true, minimum: '3970' })
     const pool = await mount(BeaconPoolView)
     await pool.submit('Withdraw')
     await pool.submit('Max this lot')
-    expect(pool.button('Settling a batch…')?.disabled).toBe(true)
+    expect(pool.button('Full-value withdrawals paused')?.disabled).toBe(true)
+    pool.view.querySelector<HTMLInputElement>('.cash-exit input')!.click()
+    await nextTick()
+    expect(pool.button('Leave some shares outstanding')?.disabled).toBe(true)
     expect(api.withdrawTable).not.toHaveBeenCalled()
 
     pool.amount('pool-amount', '10000')
-    await pool.submit('Review withdrawal')
-    await pool.submit('Confirm withdrawal')
-    expect(api.withdrawTable).toHaveBeenCalledExactlyOnceWith(wallet, 10_000_000_000n, 9_925n, entireSupply)
-    await vi.waitFor(() => expect(pool.text()).toContain('Withdrawal queued'))
+    await pool.submit('Review cash-only withdrawal')
+    expect(pool.text()).toContain('Minimum cash payout3,970 sats')
+    await pool.submit('Confirm cash-only withdrawal')
+    expect(api.withdrawTable).toHaveBeenCalledExactlyOnceWith(wallet, 10_000_000_000n, 3_970n, entireSupply, true)
+    await vi.waitFor(() => expect(pool.text()).toContain('Cash-only withdrawal queued'))
     expect(pool.text()).not.toContain('Withdrawal complete')
   })
 
@@ -2025,7 +1733,7 @@ describe('Beacon casino', () => {
 
   it.each(['unsupported-proof', 'recovery-only', 'keeper-delayed'] as const)('allows withdrawal from an idle %s pool', async admissionPause => {
     api.readTable.mockResolvedValue({ ...ready, admissionPause })
-    api.withdrawTable.mockResolvedValue('withdraw-tx')
+    api.withdrawTable.mockResolvedValue(queuedTransfer('withdraw'))
     const pool = await mount(BeaconPoolView)
     await vi.waitFor(() => expect(pool.text()).toContain('New wagers and deposits are paused.'))
     expect(pool.button('Deposit')?.disabled).toBe(true)
@@ -2042,7 +1750,7 @@ describe('Beacon casino', () => {
     const smallerLot = { txid: 'b'.repeat(64), vout: 2, shares: 10_000_000_000n, ready: true }
     const agingLot = { txid: 'c'.repeat(64), vout: 1, shares: 4_000_000_000n, ready: false }
     api.readTable.mockResolvedValue({ ...ready, shareLots: [largestLot, smallerLot, agingLot] })
-    api.withdrawTable.mockResolvedValue('withdraw-tx')
+    api.withdrawTable.mockResolvedValue(queuedTransfer('withdraw'))
     const pool = await mount(BeaconPoolView)
     await pool.submit('Withdraw')
     expect(pool.text()).toContain('39,000 shares')

@@ -6,18 +6,15 @@ import type { BeaconService } from './service.js'
 import { TABLE_RESPONSE_TIMEOUT_MS, INDEX_RESPONSE_TIMEOUT_MS, waitForRead } from '../pool/reads.js'
 import { directRouting, type BeaconRoutePool } from './direct-routing.js'
 
-export function createBeaconRoutes(beacon: BeaconRoutePool, peer?: BeaconRoutePool, games?: BeaconService[], withdrawalsOnly = false): Router {
+export function createBeaconRoutes(beacon: BeaconRoutePool, games?: BeaconRoutePool[]): Router {
   const router = Router()
-  const direct = directRouting(beacon, peer, games)
-  if (withdrawalsOnly) {
-    router.post('/api/beacon/direct', (_req, res) => res.status(409).json({ status: 'not-submitted' }))
-    router.post('/api/beacon/route', (_req, res) => res.status(409).json({ error: 'This pool only accepts withdrawals.' }))
-  } else mountGames(router, direct)
+  const direct = directRouting(beacon, games)
+  mountGames(router, direct)
   router.get('/api/beacon', async (_req, res) => {
     res.set('Cache-Control', 'no-store')
     try {
-      const { primary, peer, games } = await waitForRead(direct.table(), TABLE_RESPONSE_TIMEOUT_MS)
-      res.json({ ...primary, peer, games, ...(withdrawalsOnly && { withdrawalsOnly: true }) })
+      const { primary, games } = await waitForRead(direct.table(), TABLE_RESPONSE_TIMEOUT_MS)
+      res.json({ ...primary, games })
     } catch {
       res.status(503).json({ error: 'Beacon table is unavailable' })
     }
@@ -113,7 +110,7 @@ export function createReceiptRoute(lookup: BeaconService['receipt']): RequestHan
 type AdminBeacon = Pick<BeaconService, 'state' | 'executorStatus' | 'proofRecovery' | 'settlementAttempts' | 'resumeAdmissions'>
 
 export function createBeaconAdminRoutes(pool: Pick<PoolService, 'bootstrap' | 'bootstrapStatus'> & Partial<Pick<PoolService, 'bootstrapReview'>>, beacon: AdminBeacon,
-  work = new AdminWork(), directOnly = false, peer?: AdminBeacon & Pick<BeaconService, 'descriptor'>, games?: BeaconService[]): Router {
+  work = new AdminWork(), games?: BeaconService[]): Router {
   const router = Router()
   const control = games && (beacon as BeaconService).attachGames(games)
   if (control) router.post('/api/admin/beacon/scale', work.handle(async (req, res) => {
@@ -133,18 +130,23 @@ export function createBeaconAdminRoutes(pool: Pick<PoolService, 'bootstrap' | 'b
       const bootstrapStatus = await pool.bootstrapStatus()
       const state = await beacon.state(true)
       const status = bootstrapStatus === 'creating' || bootstrapStatus === 'unknown' ? 'initializing' : state.status
-      const peerState = peer && state.descriptor?.beacon.pairedDirect === 1 ? peer.state(true) : undefined
-      const [proofRecovery, settlementAttempts, secondary] = await Promise.all([
+      const [proofRecovery, settlementAttempts] = await Promise.all([
         beacon.proofRecovery(state.snapshot, state.descriptor?.beacon.drand), beacon.settlementAttempts(state.snapshot),
-        peerState?.catch(() => undefined),
       ])
       const review = status === 'initializing' ? await pool.bootstrapReview?.() : undefined
-      const slots = games && await Promise.all(games.map(async game => ({
-        ...await game.state(true).catch(() => ({ status: 'unavailable', snapshot: null })), executor: game.executorStatus(),
-      })))
+      const slots = games && await Promise.all(games.map(async game => {
+        const executor = game.executorStatus()
+        try {
+          const slot = await game.state(true)
+          if (!slot.snapshot) return { ...slot, executor }
+          const [proofRecovery, settlementAttempts] = await Promise.all([
+            game.proofRecovery(slot.snapshot, slot.descriptor?.beacon.drand), game.settlementAttempts(slot.snapshot),
+          ])
+          return { ...slot, executor, proofRecovery, settlementAttempts }
+        } catch { return { status: 'unavailable', snapshot: null, executor } }
+      }))
       res.json({ ...state, status, bootstrapStatus, ...review, executor: beacon.executorStatus(), proofRecovery, settlementAttempts,
-        ...(control && { scale: (await control.ready()).status(), games: slots }),
-        ...(secondary && peer && { peer: { ...secondary, executor: peer.executorStatus() } }) })
+        ...(control && { scale: (await control.ready()).status(), games: slots }) })
     } catch {
       res.status(503).json({ error: 'Beacon setup status is unavailable' })
     }
@@ -160,7 +162,6 @@ export function createBeaconAdminRoutes(pool: Pick<PoolService, 'bootstrap' | 'b
         }
         const index = games && (await Promise.all(games.map(g => g.descriptor()))).findIndex(d => d?.controlAssetId === control)
         if (games && index !== undefined && index >= 0) target = games[index]
-        else if (peer && (await peer.descriptor())?.controlAssetId === control) target = peer
         else if ((await beacon.state()).descriptor?.controlAssetId !== control) {
           res.status(409).json({ error: 'Vault unavailable' })
           return
@@ -178,18 +179,8 @@ export function createBeaconAdminRoutes(pool: Pick<PoolService, 'bootstrap' | 'b
   router.post('/api/admin/beacon/bootstrap', work.handle(async (req, res) => {
     try {
       const setup = req.body?.beacon
-      if (!!games !== (setup?.elasticDirect === 1)) {
-        res.status(409).json({ error: 'Use the Elastic dashboard for four game vaults.' })
-        return
-      }
-      if ((!games && !peer && setup?.pairedDirect === 1) ||
-          (peer && setup?.pairedDirect !== 1 && await pool.bootstrapStatus() === 'unconfigured')) {
-        res.status(409).json({ error: 'Use the paired Direct dashboard to create a shared pool with two vaults.' })
-        return
-      }
-      if (directOnly && req.body?.beacon?.directAdmission !== 1 &&
-          await pool.bootstrapStatus() === 'unconfigured') {
-        res.status(409).json({ error: 'Open the Direct pool to create a direct-admission vault.' })
+      if (games && (setup?.elasticDirect !== 1 || setup.drand !== 'evmnet')) {
+        res.status(409).json({ error: 'Create an Elastic treasury with four game vaults and drand evmnet.' })
         return
       }
       await pool.bootstrap(req.body)

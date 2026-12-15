@@ -23,7 +23,7 @@
           </div>
           <div class="meta">
             <strong>{{ label }}</strong>
-            <span><template v-if="detail">{{ poolDisplayName(detail.poolId) }} · </template>{{ timeLabel(act.createdAt) }}</span>
+            <span>{{ timeLabel(act.createdAt) }}</span>
           </div>
           <div class="amount">
             <strong :class="{ credit: amount > 0 }">{{ amount > 0 ? '+' : '' }}{{ amount.toLocaleString() }} <small>sats</small></strong>
@@ -48,7 +48,6 @@
 <script setup lang="ts">
 import { computed, ref, shallowRef, watch } from 'vue'
 import type { Activity, Wallet } from '@arkade-os/sdk'
-import { poolDisplayName } from '@/services/arcadeLane'
 import type { activityPages, WalletActivityDetails } from '@/services/walletActivity'
 import { walletActivityRows } from '@/services/walletActivityRows'
 import { withTimeout } from '@/utils/withTimeout'
@@ -118,7 +117,7 @@ const rows = computed(() => walletActivityRows(visible.value, details.value).map
   const label = detail?.label || act.intent?.label || (act.intent?.kind === 'boarding' ? 'On-chain deposit' :
     act.amount > 0 ? 'Received' : act.amount < 0 ? 'Sent' : 'Wallet transfer')
   const ids = [...new Set(act.txs.map(tx => tx.key.arkTxid || tx.key.commitmentTxid || tx.key.boardingTxid).filter(Boolean))]
-  return { act, amount: detail?.amountSats ?? act.amount, detail, label, ids }
+  return { act, amount: act.amount, detail, label, ids }
 }))
 
 function statusLabel(act: Activity, detail?: WalletActivityDetails) {

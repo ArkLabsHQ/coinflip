@@ -1,3 +1,5 @@
+import { wagerJournalKey } from './arcadeLane'
+import { shareAssets } from './mutinynet.json'
 import type { Wallet } from '@arkade-os/sdk'
 import { hex } from '@scure/base'
 import { hasPoolBatchFinalization, poolBatchFinalizationId, type PoolBatchReplayJournal } from 'arkade-coinflip/dist/pool-batch-replay.js'
@@ -35,11 +37,21 @@ export function ambiguousReplay(replay: PoolBatchReplayJournal | undefined, row:
   try { return hasPoolBatchFinalization(replay) } catch { return true }
 }
 
+const liquidityPrefix = 'coinflip:beacon-liquidity:v1:'
+
+export function liquidityJournalKey(network: string, controlAssetId: string, publicKey: string) {
+  return `${liquidityPrefix}${network}:${controlAssetId}:${publicKey}`
+}
+
+export function liquidityJournalKeys({ network, publicKey }: Owner) {
+  if (network === 'mutinynet') return [liquidityJournalKey(network, shareAssets.elastic.slice(0, 64) + '0000', publicKey)]
+  const prefix = liquidityPrefix + network + ':'
+  return Object.keys(localStorage).filter(key => key.startsWith(prefix) && key.endsWith(':' + publicKey))
+}
+
 function heldInputs({ network, publicKey }: Owner, renewals: SavedRenewal[], replay: ReadonlyMap<string, PoolBatchReplayJournal>) {
   const claimed = new Set<string>()
-  const wager = 'coinflip:beacon-order:v1:' + network + ':' + publicKey
-  const lane = wager + ':lane:'
-  const transfer = 'coinflip:beacon-liquidity:v1:' + network + ':'
+  const wager = wagerJournalKey(network, publicKey)
   const add = (point: PoolOutpoint) => {
     if (!/^[0-9a-f]{64}$/.test(point.txid) || !Number.isSafeInteger(point.vout) || point.vout < 0) {
       throw new Error('Review the saved wallet inputs before funding.')
@@ -50,13 +62,11 @@ function heldInputs({ network, publicKey }: Owner, renewals: SavedRenewal[], rep
     if (renewal.state !== 'pending' && !(renewal.state === 'aborted' && ambiguousReplay(replay.get(renewal.key), renewal))) continue
     for (const input of renewal.quote.inputs) add(input.outpoint)
   }
-  for (const key of Object.keys(localStorage)) {
-    const order = key === wager || (key.startsWith(lane) && !key.slice(lane.length).includes(':'))
-    if (!order && !(key.startsWith(transfer) && key.endsWith(':' + publicKey))) continue
+  for (const key of [wager, ...liquidityJournalKeys({ network, publicKey })]) {
     const raw = localStorage.getItem(key)
     if (!raw) continue
     const entry = JSON.parse(raw) as { stage: PoolBootstrapStage; cashRelease?: PoolBootstrapStage; descriptor?: { beacon?: { games: number } } }
-    if (order && entry.descriptor?.beacon && entry.descriptor.beacon.games !== 2) continue
+    if (key === wager && entry.descriptor?.beacon && entry.descriptor.beacon.games !== 2) continue
     for (const stage of [entry.stage, entry.cashRelease]) {
       if (!stage || stage.confirmed === true) continue
       for (const input of stage.inputOutpoints) add(input)

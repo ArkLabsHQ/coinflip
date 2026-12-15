@@ -2,13 +2,13 @@
 
 The Arcade offers six games. Each ticket fixes the game, selection, stake and payout destination before acceptance.
 
-On MutinyNet, Elastic funds and admits each wager in a single Arkade transaction. Up to four game vaults settle independently and share one LP token. Before signing, the table requests an eligible vault for the chosen game and stake, then the wallet checks that vault against Arkade. If two signed wagers target the same output, only the accepted transaction debits its wallet. Once admitted, the ticket settles against its committed evmnet round without another player signature. See the [Direct admission flow](BEACON.md#direct-wager-admission).
+On MutinyNet, Elastic funds and admits each wager in a single Arkade transaction. Up to four game vaults settle independently and share one LP token. Before signing, the table requests an eligible vault for the chosen game and stake, then the wallet checks that vault against Arkade. If two signed wagers target the same output, only the accepted transaction debits its wallet. Once admitted, the ticket settles against its committed evmnet round without another player signature. See the [admission flow](BEACON.md#wager-admission).
 
-Once Arkade confirms a ticket’s admission, the browser can show the result before the payout arrives. On evmnet it verifies the signature for the exact round and derives the roll from the committed ticket and its position in the batch. A pending payout means the draw is verified and the wallet is still checking the payment. Only an indexed settlement can confirm a win. If proof retrieval fails, the browser waits for the receipt.
+Once Arkade confirms a ticket’s admission, the browser can show the result before the payout arrives. On evmnet it verifies the signature for the exact round and derives the roll from the committed ticket and slot zero. A pending payout means the draw is verified and the wallet is still checking the payment. Only an indexed settlement can confirm a win. If proof retrieval fails, the browser waits for the receipt.
 
 If a vault is still funded 12 seconds after the draw, that vault reports **Settlement delayed**. Other open vaults can still accept eligible wagers. When the index has already recorded a spend, the browser keeps checking for payout details. You can leave the game with the ticket saved. The Games page checks confirmed tickets while it is visible. You can play in Practice meanwhile. An admitted ticket keeps its original round through retries and renewal.
 
-If the operator rejects the draw signature scheme, the table pauses new wagers as soon as it receives that report. The keeper keeps trying the same round. A temporary delay getting a verified proof from drand uses the usual 12-second threshold.
+An operator rejection of the draw signature scheme can pause admissions. Check the status of each game vault. The keeper keeps trying the same round. A temporary delay getting a verified proof from drand uses the usual 12-second threshold.
 
 After reopening the game, use **Copy wager ID** on the saved wager to keep a reference for receipt lookup. Keep this browser’s wallet and site data until settlement. The ID alone cannot resume an interrupted funding transaction.
 
@@ -24,7 +24,7 @@ Open the balance in the top right. **Available balance** excludes the estimated 
 
 **Activity** shows wallet movements immediately and checks the Arkade index for game stakes, payouts, refunds, pool deposits and withdrawals. A matched deposit or withdrawal shows the net change. Expand it to see the funding and return transactions. An entry that cannot be matched keeps its wallet label. Older entries load in groups of 24. A game can have a verified result while the underlying Arkade transaction still awaits settlement.
 
-**Pools** shows positions held by this wallet. The estimated profit or loss is the withdrawal value after fees minus the original cost of those shares. It excludes previously redeemed shares. When the wallet cannot verify the cost or current value, it leaves the estimate blank. If you hold older Direct shares, connect that wallet at [Direct withdrawals](https://coinflip.mutinynet.arkade.sh/lanes/paired/pool). Those shares cannot be converted into Elastic shares.
+**Pool** shows this wallet’s Elastic shares. The estimated profit or loss is the withdrawal value after fees minus the original cost of those shares. It excludes previously redeemed shares. When the wallet cannot verify the cost or current value, it leaves the estimate blank.
 
 Use the settings button next to the balance for backup, resync and diagnostics.
 
@@ -91,49 +91,37 @@ exposure = max(stake, gross - stake)
 nextNAV = previousNAV + sum(stakes) - sum(winnerPayments)
 ```
 
-The signer sums exposure across all selected tickets before accepting a batch. Exposure must fit `floor(previousNAV * maxStakeBps / 10000)`. The sum of stakes plus previous NAV must also fit the 1,000,000-sat vault ceiling. For a 600,000-sat vault with a 20% aggregate exposure limit and 1% edge, a 500-sat single-ball Lottery ticket uses 31,180 sats of that budget. Elastic needs one eligible vault to accept the full wager.
-
-## Which orders enter the next batch?
-
-The following selection rules apply to mixed-batch contracts on regtest and earlier deployments. Each Elastic game vault admits one ticket at a time.
-
-The keeper sorts funded orders by creation time and then transaction ID. It skips orders that are too close to their refund deadline or renewal window. Spellbook's `selectWagerBatch` keeps the oldest order that fits both limits. If a simple pass fills all six slots, the keeper uses that result. Otherwise it searches the first 16 individually eligible orders for the largest feasible group containing the oldest. Ties favor earlier orders. The keeper fills any remaining slots from the rest of the queue and keeps the simple pass whenever it admits at least as many orders.
-
-The keeper sorts the complete list of spendable output metadata, then fetches the source transactions for just the first six orders. If all six fit in order, those six are final for this scan. Otherwise the keeper reads additional groups of up to 32 transactions. If filling the slots required skipping an earlier eligible order, the keeper keeps reading because a later ticket could allow that earlier order to fit. The selected tickets always retain their relative order. A selected ticket that becomes too old during a slow scan triggers a fresh eligibility check against a complete snapshot before admission. During settlement, refund scans stop at the first page with a refundable order. Calling `discoverBeaconOrders` directly still returns the complete queue.
-
-For example, consider a 1,000-sat flip followed by a 1,900-sat lottery slip and five more 1,000-sat flips. At the terms above, taking the first two would use 119,484 of 120,000 sats of exposure and leave 516 sats. The [funded selection test](../packages/e2e/src/beacon-selection.test.ts) admits all six flips instead, verifies their receipts in queue order and settles the lottery in the following round.
-
-This policy applies before the draw round is chosen. It leaves all unselected orders intact. A different keeper can choose another qualifying group. The contract still enforces the original caps and ordered ticket bytes. Once a batch is funded, its tickets and slots cannot be rearranged.
+The game vault checks that `exposure` fits `floor(previousNAV * maxStakeBps / 10000)`. The stake plus that vault’s previous NAV must fit the 1,000,000-sat ceiling. Each eligible vault can admit one ticket. A signed request cannot move to another vault if a competing wager wins the race. Check the original transaction before placing another wager.
 
 ## Contract and receipts
 
 The Arcade descriptor sets `beacon.games` to `2`, the game rules version. In Elastic, a single genesis creates five control assets and one LP token. Use the receipt’s game vault descriptor to verify that wager and the treasury descriptor for liquidity operations. Keep verified descriptors with the wallet backup to recover pending orders and past receipts.
 
-The 58-byte order packet retains its layout. Byte 36 is the game code in Arcade. Bytes 0–31 are the payout witness program, bytes 32–35 are the little-endian stake, bytes 37–41 are the little-endian Unix refund deadline and bytes 42–57 distinguish the ticket. Admission copies the exact ordered tickets into packet 36 and writes the little-endian round to packet 37. Settlement publishes the 64-byte evmnet proof (48 bytes for Quicknet) in packet 45. See [Beacon transactions and trust assumptions](BEACON.md).
+The 58-byte ticket is committed before the draw. Byte 36 is the game code in Arcade. Bytes 0–31 are the payout witness program, bytes 32–35 are the little-endian stake, bytes 37–41 are the little-endian Unix draw time and bytes 42–57 distinguish the ticket. Admission copies the exact ticket into packet 36 and writes the little-endian round to packet 37. Settlement publishes the 64-byte evmnet proof in packet 45. See [Beacon transactions and trust assumptions](BEACON.md).
 
 Arcade receipts include the committed code and six-bit roll. The SDK's `verifyFlipReceipt` checks the selected chain’s signature, ticket code, roll, stake and computed payment. `recoverBeaconReceipt` also follows the admission checkpoints and renewal lineage and checks the actual indexed settlement outputs. A client can quote a ticket with `quoteBeaconBet(stakeSats, code, edgeBps)` and derive the largest single stake with `maxBeaconStake(navSats, maxStakeBps, code, edgeBps)`.
 
-The [variant mapping](BEACON.md#arcade-variants) lets current clients display the selection encoded in the signed ticket. Earlier clients may label those threshold wagers as Dice. They still verify the same payout and settlement.
+The [variant mapping](BEACON.md#arcade-variants) lets current clients display the selection encoded in the signed ticket.
 
-`beaconStakeCapacity(navSats, maxStakeBps, code, edgeBps, stakeSats)` uses `fixedOddsEquityRange` and `minFixedOddsWins` from `@arkade-os/spellbook/odds` to explain those limits. Its equity range applies to a single ticket. Batch admission still checks the combined exposure and vault balance.
+`beaconStakeCapacity(navSats, maxStakeBps, code, edgeBps, stakeSats)` uses `fixedOddsEquityRange` and `minFixedOddsWins` from `@arkade-os/spellbook/odds` to explain those limits. Its equity range applies to a single ticket.
 
-The keeper and receipt reader use Spellbook’s `createEvmnetVerifier()` or `createQuicknetVerifier()`. A consumer remembers up to 32 successful proofs per chain in memory. An exact match on the round and signature saves another pairing calculation. Each receipt still needs its own ticket, randomness, result and payout checks. Indexed replay also checks the settlement transaction and renewal chain. Reloading starts with an empty cache.
+The keeper and receipt reader use Spellbook’s `createEvmnetVerifier()`. A consumer remembers up to 32 successful proofs per chain in memory. An exact match on the round and signature saves another pairing calculation. Each receipt still needs its own ticket, randomness, result and payout checks. Indexed replay also checks the settlement transaction and renewal chain. Reloading starts with an empty cache.
 
-The optional fourth argument to `recoverBeaconReceipt(client, descriptor, orderTxid, report)` receives `{ phase, round }` for indexed milestones. The `admitted` phase follows the ticket check against the funded batch. The `verifying` phase starts when the index shows a settlement. Callbacks can repeat across reads. Display an outcome only after the method returns a receipt. A return value of `undefined` means the result is still unknown. A return value of `'refunded'` means the stake was returned.
+The optional fourth argument to `recoverBeaconReceipt(client, descriptor, orderTxid, report)` receives `{ phase, round }` for indexed milestones. The `admitted` phase follows the ticket check against the funded batch. The `verifying` phase starts when the index shows a settlement. Callbacks can repeat across reads. Display an outcome only after the method returns a receipt. A return value of `undefined` means the result is still unknown.
 
-The same Arkade operator key authorizes contract execution and cosigns native spends. Correct enforcement depends on that signer running the contract checks. The Executor watches the particular derived vault, order and member scripts so its publisher can renew pending obligations without changing their terms.
+The same Arkade operator key authorizes contract execution and cosigns native spends. Correct enforcement depends on that signer running the contract checks. The Executor watches the particular derived treasury, game and LP order scripts so its publisher can renew pending obligations without changing their terms.
 
 ## Verify draws without a wallet
 
 **Recent plays** checks up to 30 public receipts in a background worker. Practice games, wallet actions and verified results from your own wagers remain available while those checks run. Each public row must match the current table edge, round signature, randomness, ticket, game code, stake, roll and quoted payout. A changed receipt must pass the checks again even if its order ID stays the same. If verification stalls, the page keeps unchecked results hidden and retries on refresh.
 
-**Your wagers** lists settlements and refunds from this wallet, network and browser. On completion the browser records the transaction ID in a separate list of up to 12 distinct IDs. This starts with wagers completed on this version. No account or public history service is involved. Keep the transaction ID separately if you clear site data, use private browsing or need longer history.
+**Your wagers** lists settlements from this wallet, network and browser. On completion the browser records the transaction ID in a separate list of up to 12 distinct IDs. This starts with wagers completed on this version. No account or public history service is involved. Keep the transaction ID separately if you clear site data, use private browsing or need longer history.
 
-Opening this view checks three entries at a time using the saved vault descriptors. For each ticket the client checks its payout script against the wallet, replays the admission and renewal history, then verifies the settlement outputs or refund. A failed check leaves the ID available to retry. Choose **Show older wagers** for the next page. Use **All plays → Find a receipt by transaction ID** to look up a different wager.
+Opening this view checks three entries at a time using the saved vault descriptors. For each ticket the client checks its payout script against the wallet, replays the admission and renewal history, then verifies the settlement outputs. A failed check leaves the ID available to retry. Choose **Show older wagers** for the next page. Use **All plays → Find a receipt by transaction ID** to look up a different wager.
 
 For applications checking several orders, `createBeaconReceiptReader(client, payoutScripts)` returns a function that accepts a descriptor and an order ID. The optional set of payout scripts contains hex-encoded output scripts. Calls on the same reader share concurrent requests through Spellbook’s `createTxidBatchReader`. Each response is matched by transaction ID. Later calls fetch fresh index data so pending orders and renewals can progress.
 
-A browser worker or Node application can use the same verifier without loading the wallet SDK or vault contracts. The `arkade-coinflip/beacon-receipt` entry point uses the vault’s Spellbook verifier, ticket decoder and fixed-odds quotes for the Arcade v2 ticket layout and the `coinflip/evmnet/v1` draw domain. Receipts for earlier contracts omit `drand` and use `coinflip/quicknet/v1`. The two proof formats cannot be exchanged.
+A browser worker or Node application can use the same verifier without loading the wallet SDK or vault contracts. The `arkade-coinflip/beacon-receipt` entry point uses the vault’s Spellbook verifier, ticket decoder and fixed-odds quotes for the Arcade v2 ticket layout and the `coinflip/evmnet/v1` draw domain.
 
 ```ts
 import { verifyTableReceipt, type FlipReceipt } from 'arkade-coinflip/beacon-receipt'
@@ -181,11 +169,4 @@ Shares can change hands. Each LP can see their current balance and estimated red
 
 The [Elastic test](../packages/e2e/src/elastic-direct.test.ts) admits four simultaneous wagers, holds one game open while an LP redeems against treasury cash, then settles the game and burns all five controls on final redemption.
 
-The [funded Arcade suite](../packages/e2e/src/beacon-arcade.test.ts) stages a mixed batch across independent wallets, including a split-funded ticket. It checks both SDK and signer rejection above the exposure limit, verifies receipts against a real Quicknet round and reconciles each winning output with the vault's new balance. It also checks that the keeper admits a fresh wager ahead of an expired lottery order and returns the full lottery stake to its original payout address. Follow [the local regtest guide](REGTEST_BEACON.md) to start the operator and configure the environment.
-
-```sh
-npm run build:server
-npm run test -w arkade-coinflip-e2e -- --runTestsByPath src/beacon-arcade.test.ts
-```
-
-Set `BEACON_TEST_RENEWAL=1` on the short 7,168-second profile to exercise native renewal of a funded mixed-game batch before settlement.
+Follow the [regtest guide](REGTEST_BEACON.md#funded-checks) to configure the isolated operator and wallet funding.

@@ -63,8 +63,9 @@ async function practice(width) {
     assert(await page.evaluate(() => document.documentElement.scrollWidth) <= width, game + ' overflows')
   }
   await page.getByRole('link', { name: 'How it works', exact: true }).click()
-  await page.getByRole('heading', { name: 'Why is my wager still queued?' }).waitFor()
-  await page.getByText(/unaccepted ticket becomes refundable after 45 seconds/i).waitFor()
+  await page.getByText('Why is my wager still queued?', { exact: true }).waitFor()
+  await page.getByText(/unaccepted tickets become refundable after 45 seconds/i).waitFor()
+  await page.getByText('My wager is taking longer than expected', { exact: true }).click()
   await page.getByText(/checks funded tickets automatically/i).waitFor()
   assert(await page.evaluate(() => document.documentElement.scrollWidth) <= width, 'Queue rules overflow')
   await page.close()

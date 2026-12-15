@@ -70,6 +70,7 @@ const connTitle = computed(() => {
   return 'Disconnected'
 })
 const walletOpen = ref(false)
+provide('walletOpen', walletOpen)
 
 function leaveImmediately(_element: Element, done: () => void) {
   done()

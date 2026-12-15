@@ -1,85 +1,202 @@
 <template>
-  <main class="casino-content casino-docs">
+  <main class="casino-content guide">
     <header class="casino-page-heading">
       <div>
         <h1>How it works</h1>
-        <p>Each live wager has a public draw, a fixed payout rule and an Arkade transaction.</p>
+        <p>Follow the sats from your wallet to the vault and back.</p>
       </div>
+      <nav aria-label="On this page">
+        <a href="#contracts">Contracts</a>
+        <a href="#verify">Verify a draw</a>
+        <a href="#games">Game rules</a>
+        <a href="#recovery">Recovery</a>
+      </nav>
     </header>
 
-    <section class="casino-docs-section">
-      <h2>From wager to result</h2>
-      <ol>
-        <li><strong>Choose a game and stake.</strong> Your wallet signs a ticket that fixes your selection, stake and payout destination.</li>
-        <li v-if="directOnly"><strong>An available vault accepts your ticket.</strong> The table selects a vault before your wallet signs. A single Arkade transaction funds the wager and commits it to a future drand round.</li>
-        <li v-else><strong>Your ticket joins the queue.</strong> The pool can accept up to six wagers together. When it accepts a batch, it locks in the tickets and a future round from the vault’s drand chain.</li>
-        <li><strong>drand publishes its signed round.</strong> The compiled Arkade contract checks the signature and calculates the result and payout for each accepted wager.</li>
-      </ol>
-      <p>The table shows the gross payout including your stake. If you lose, the pool keeps your stake.</p>
-      <p>Practice uses the next live evmnet round and spends no sats. Your browser checks the signature before showing a result. Open the numbered link beside the result to see the proof. If verification fails, Retry same draw checks the original round.</p>
-      <p>While a funded wager settles, select Practice or another game to keep playing. The live ticket stays above the game. Select View result to see its verified outcome.</p>
+    <p v-if="!directOnly" class="notice">The examples show paired Direct on MutinyNet. For a table that queues wagers, see
+      <a href="#queue">queued tickets</a>.</p>
+    <p v-else-if="archivedPool" class="notice">This table is archived. The examples cover <a href="/">the active Direct pool</a>.</p>
+    <ContractWalkthrough :source="vault" />
+
+    <section id="contracts">
+      <h2>Two vaults, one pool</h2>
+      <p class="lead">One vault can take your wager while the other settles. Deposits and withdrawals change the share price across both, so they require both vaults to be idle.</p>
+      <div class="columns">
+        <div>
+          <div class="vault-map" aria-label="Vault controls and LP shares">
+            <div class="vaults">
+              <div><b>Vault A</b><span>Control A · 1 unit</span></div>
+              <div><b>Vault B</b><span>Control B · 1 unit</span></div>
+            </div>
+            <div class="join" aria-hidden="true"></div>
+            <strong>Shared LP token</strong>
+            <p>Equity per share = combined net equity ÷ outstanding shares</p>
+          </div>
+          <p>When a player loses, the pool gains the stake. When a player wins, the pool loses the payout minus the stake. Pending stakes and the two 330-sat reserves do not count as equity.</p>
+          <RouterLink class="go" to="/pool">Inspect the pool and your shares →</RouterLink>
+        </div>
+        <div class="source">
+          <h3>What the contracts enforce</h3>
+          <p>A control asset is a unique token held by a vault. Each game must send it back to the same script and preserve the share supply. This repeating rule is a <strong>recursive covenant</strong>.</p>
+          <p>Control A authorizes new LP shares. Control B identifies the second vault. Both contracts check the price, supply and fees together. The final redemption destroys both controls.</p>
+          <a :href="vault" target="_blank" rel="noopener noreferrer">beacon_arcade_fast.ark ↗</a>
+          <small>direct · settle · settleFast · liquidity · renew</small>
+          <a :href="liquidity" target="_blank" rel="noopener noreferrer">beacon_paired_liquidity.ark ↗</a>
+          <small>fill · refund · renew</small>
+          <a :href="repo + 'packages/lib/src/pool-game-vault.ts#L755-L786'" target="_blank" rel="noopener noreferrer">Asset issuance and activation ↗</a>
+        </div>
+      </div>
     </section>
 
-    <section class="casino-docs-section">
-      <h2>Can I play a friend?</h2>
-      <p>Open <RouterLink class="casino-link" to="/?game=coin">Coinflip</RouterLink>, choose <strong>Challenge a friend</strong> and share the invite. Your opponent takes the other side when they join. Both browsers verify the same future Quicknet round before showing the winner. Duels are practice only and use no sats.</p>
-      <p>The first person to join gets the open seat. Anyone else with the link can watch. Rooms last 15 minutes from creation or joining and disappear if the server restarts.</p>
-    </section>
-
-    <section v-if="directOnly" class="casino-docs-section">
-      <h2>Why is my wager waiting?</h2>
-      <p>Direct has two vaults. Each accepts one wager at a time, so one can take a wager while the other settles. The selected vault must have enough equity to cover your payout. If wagers compete for the same vault, your wallet pays only if its transaction is accepted.</p>
-      <p>If you lose your connection during submission, reopen Games with the same browser and wallet to check the original wager.</p>
-    </section>
-
-    <section v-else class="casino-docs-section">
-      <h2>Why is my wager still queued?</h2>
-      <p>The pool needs enough funds to pay every winner. This table starts with the oldest eligible ticket, then looks for a group that fits the payout limit. A large potential win can leave a ticket waiting while several smaller wagers go through.</p>
-      <p>You can queue while a batch settles. An unaccepted ticket becomes refundable after 45 seconds. Once accepted, your ticket stays in its original draw. If settlement is more than 12 seconds late, that pool pauses new wagers until the batch clears.</p>
-      <p>Each pool holds its balance and accepted tickets together. Skipping a draw would let someone discard a winning ticket. If another pool is open, select it above the games for a new wager. Your existing ticket and shares stay with the original pool.</p>
-      <p>Return to Games in the original pool with the same browser and wallet. The page checks funded tickets automatically while it’s visible. Select <strong>Resume pending wager</strong> to finish interrupted funding, help settle the draw or recover an unfilled stake.</p>
-    </section>
-
-    <section class="casino-docs-section">
-      <h2>What wins?</h2>
-      <p>Each Arcade ticket draws one of 64 equally likely results. The same game options are available in Live and Practice. The table shows your chance of winning and the payout after the house edge and rounding down to whole sats. Larger potential payouts reduce the maximum stake.</p>
-      <dl class="arcade-rules">
-        <div><dt>Slots</dt><dd>Choose three of a kind, a match on the first two reels, or any pair including three of a kind. These options win on 4, 16 or 40 of the 64 possible combinations.</dd></div>
-        <div><dt>Coinflip</dt><dd>Call heads or tails. Each side wins half the draws.</dd></div>
-        <div><dt>Dice</dt><dd>Roll below your target. Read the dice as a row and column in an eight-by-eight grid. The first pair, 1 and 1, gives 1. The last, 8 and 8, gives 64.</dd></div>
-        <div><dt>Wheel</dt><dd>Cover one, two or four adjacent pockets on the eight-pocket wheel. You win if the arrow stops on any pocket you covered.</dd></div>
-        <div><dt>Rocket</dt><dd>Pick your multiplier before launch. The rocket must reach the target. There is no mid-flight cash-out.</dd></div>
-        <div><dt>Lottery</dt><dd>Pick one ball or a group of 4, 8, 16 or 32 consecutive numbers. You win if the drawn ball is in your selection. Each winning ticket pays its own prize.</dd></div>
-      </dl>
-    </section>
-
-    <section class="casino-docs-section">
+    <section id="verify">
       <h2>Verify a draw</h2>
-      <p>Choose <strong>Your wagers</strong> under Recent plays to check the last 12 completed wagers saved by this wallet in this browser. The browser saves their IDs and checks the actual payments against Arkade when you open the list.</p>
-      <p>Open a receipt below the table or find it by wager transaction ID. Your browser can verify the drand signature and reproduce the draw and quoted payout from the round, signature, wager ticket and batch slot.</p>
-      <p>Follow the receipt’s beacon link for the original proof. Verify an evmnet signature with BLS on BN254 or a Quicknet signature with BLS12-381, using the corresponding drand group key. The round randomness is the SHA-256 hash of those signature bytes. Choose Verify settlement on a receipt to check admission checkpoints and payout outputs directly with Arkade. Anyone can do this without a wallet.</p>
+      <p class="lead">A receipt lets anyone check how a ticket resolved and whether Arkade paid the right address. No wallet is required to verify a public receipt.</p>
+      <ol class="checks">
+        <li><h3>Find the ticket</h3><p>Under <RouterLink to="/">Recent plays</RouterLink>, open a receipt or search by wager transaction ID. Your wagers shows up to 12 completed plays saved by your wallet in this browser.</p></li>
+        <li><h3>Reproduce the roll</h3><p>Open the beacon link for the signed round. Your browser checks the signature, hashes the proof with your ticket and slot, then applies the game’s winning rule.</p></li>
+        <li><h3>Check the payment</h3><p>Choose <strong>Verify settlement</strong>. The browser checks the admission checkpoints and payout outputs against Arkade. Use <strong>Copy receipt link</strong> to share the evidence.</p></li>
+      </ol>
+      <details>
+        <summary>How does a signature become a number from 1 to 64?</summary>
+        <p>Direct commits to a future evmnet round and a 58-byte ticket. The contract checks a BLS signature on BN254 against the drand group key. A Quicknet vault uses a different chain and BLS12-381.</p>
+        <code>digest = SHA-256("coinflip/evmnet/v1" || proof || ticket || slot)<br>roll = digest[0] % 64</code>
+        <p>Here || joins the raw bytes. The last byte is the zero-based slot, always 0 for Direct’s single ticket. Each possible remainder occurs four times among the 256 possible first bytes. The interface adds one to display rolls 1 through 64.</p>
+        <a :href="vault + '#L196-L222'" target="_blank" rel="noopener noreferrer">Read settleDraw() ↗</a>
+      </details>
+      <div class="trust">
+        <h3>What you still trust</h3>
+        <p>CoinFlip can delay or refuse new wagers. The fast path uses the casino intake key, but public settlement can use the same proof without that key. The Arkade operator still has to run the contract checks honestly and cosign. Bitcoin alone cannot enforce the LP ledger or redeem shares unilaterally.</p>
+        <p>Both vaults depend on the operator, indexer and drand. A missing proof can delay settlement and block LP transfers. MutinyNet uses test sats. Read the <a href="https://blog.ethereum.org/en/2026/12/06/bn254-security-warning" target="_blank" rel="noopener noreferrer">BN254 security warning ↗</a>.</p>
+      </div>
     </section>
 
-    <section class="casino-docs-section">
-      <h2>Provide liquidity</h2>
-      <p>A deposit earns pool shares at the pool’s current equity per share, after the deposit fee. Pool wins raise share value and player payouts reduce it. The pool retains deposit and withdrawal fees.</p>
-      <p v-if="directOnly">One share token covers both vaults. The pool page combines their equity and game results. Deposits and withdrawals use that shared balance when both vaults are idle. An unfilled request can be refunded after its deadline.</p>
-      <p>Your withdrawal redeems shares from one spendable lot. Share value can change before redemption. The pool shows a quote before sending a transaction so you can review the fees and estimated payout.</p>
-      <p>Partial withdrawals pay the fixed withdrawal fee into the pool. Redeeming all outstanding shares closes the pool and pays out its remaining equity without a withdrawal fee.</p>
-      <RouterLink class="casino-link" to="/pool">View the liquidity pool</RouterLink>
+    <section id="games">
+      <h2>Six games, 64 possible rolls</h2>
+      <p class="lead">Each roll is equally likely. The gross payout includes your stake and rounds down to whole sats after the house edge. A higher payout reduces the maximum stake.</p>
+      <ul class="games">
+        <li v-for="key in menu" :key="key">
+          <GameIcon :game="key" />
+          <div><h3><RouterLink :to="{ path: '/', query: { game: key } }">{{ games[key].label }} →</RouterLink></h3>
+            <p>{{ rules[key] }}</p></div>
+        </li>
+      </ul>
+      <details>
+        <summary>Session P&amp;L, streaks and autoplay</summary>
+        <p>Session P&amp;L adds each settled payout minus its stake across all six games in this tab. A 500-sat wager that pays 990 adds 490 sats. A loss subtracts 500. Unsettled wagers, refunds, transfers and fees outside the wager stay out of these totals. Streaks count consecutive wins or losses.</p>
+        <p>Practice and each live wallet have separate totals. Reset clears only the displayed session. Reloading keeps your stats when tab storage is available.</p>
+        <p>Autoplay repeats one fixed stake and pick for up to 100 rounds. Profit, net loss and streak limits start at zero for each run. Each new round waits for a verified result. A 500-sat stake with a 750-sat loss limit stops after a first loss because another loss could exceed the limit.</p>
+        <p>Stop autoplay, hide this tab or leave the game to stop future bets. A wager already submitted can still settle. Autoplay never restarts on reload.</p>
+      </details>
+      <details>
+        <summary>Live, practice and challenges</summary>
+        <p>Live wagers spend wallet sats. Practice uses a real evmnet round without moving funds. The browser verifies the signature, hashes it and uses the first byte modulo 64. Open the numbered proof link to inspect the round. Retry same draw checks the original round.</p>
+        <p>While a funded wager settles, switch to Practice. Your live ticket stays above the game. Choose View result to see its verified outcome.</p>
+        <p>Open <RouterLink to="/?game=coin">Coinflip</RouterLink> and choose Challenge a friend. The first person joining takes the opposite side. Both browsers verify the same future Quicknet round. Duels are practice only. Others can watch. Rooms last 15 minutes from creation or joining and disappear if the server restarts.</p>
+      </details>
     </section>
 
-    <section class="casino-docs-section">
-      <h2>Renewal and recovery</h2>
-      <p>If a wager does not finish, open the table in the same browser with the original wallet to resume the pending order. Accepted orders must settle against the chosen round. Keep the wallet’s recovery phrase backed up.</p>
-      <p>Your own coins and share lots may need a new Arkade batch before they can fund a wager or withdrawal. Review the fee, the amount returning to your wallet and any share units, then sign. To renew a share lot, open the pool and choose Withdraw. Renewal never places a wager or sells your shares.</p>
-      <p>After checking the vault, your browser saves its rules so the wallet can check pending transfers against Arkade if the casino API is down. The contract fixes the draw chain and the payout destination. A pending paired liquidity order can be refunded through Arkade after its deadline.</p>
-      <p v-if="directOnly">The <a class="casino-link" href="/lanes/primary/pool">Main archive</a>, <a class="casino-link" href="/lanes/north/pool">North archive</a> and <a class="casino-link" href="/lanes/direct/pool">original Direct archive</a> preserve vault details and receipts. CoinFlip has stopped its keepers for those vaults. Connect the original wallet to check your shares and redeem them while the vault and share outputs remain spendable.</p>
-      <p>The Arkade operator’s key is used for both contract emulation and Arkade cosigning. Correct enforcement depends on that signer running the contract checks. The Arkade operator and executor must remain available for offchain recovery and timely renewal of virtual outputs. Settlement also depends on the vault’s drand chain publishing the chosen round.</p>
+    <section id="recovery">
+      <h2>Waiting and recovery</h2>
+      <details v-if="!directOnly" id="queue" open>
+        <summary>Why is my wager still queued?</summary>
+        <p>On a queued table, the <a :href="repo + 'contracts/beacon_wager.ark'">wager contract</a> holds your funded ticket. The <a :href="repo + 'contracts/beacon_arcade.ark'">batch contract</a> accepts up to six together. The table starts with the oldest eligible ticket and fills the remaining capacity with compatible wagers.</p>
+        <p>Unaccepted tickets become refundable after 45 seconds. Once accepted they must settle on the agreed draw. A delay of more than 12 seconds pauses new wagers there. Switching pools leaves existing tickets and shares in their original pool.</p>
+      </details>
+      <details>
+        <summary>My wager is taking longer than expected</summary>
+        <p>Direct can accept one wager per vault. The selected vault must cover the exposure. If two people compete for the same vault, you only pay if your admission succeeds. Once accepted, the original round stays fixed.</p>
+        <p>Reopen Games in the original browser and wallet. The visible page checks funded tickets automatically. Select Resume pending wager to finish interrupted funding, help settle the draw or recover an unfilled order.</p>
+      </details>
+      <details>
+        <summary>My deposit or withdrawal hasn’t filled</summary>
+        <p>An LP order waits for two idle vaults and must meet your minimum return. Share value can change before redemption. After the deadline, an unfilled order’s <a :href="liquidity + '#L42-L54'">refund path</a> returns your original sats or share lot to the destination you specified.</p>
+        <p>Your browser saves the verified vault rules so the wallet can check pending transfers against Arkade during a casino API outage.</p>
+      </details>
+      <details>
+        <summary>Which outputs need renewal?</summary>
+        <p>The Executor watches vault outputs and pending LP orders. Renewal needs an available Arkade operator. Your own wallet signs renewals of ordinary coins and share lots. To renew a lot, open the pool and choose Withdraw. Check the fee, change and shares before signing.</p>
+        <p>Renewal never places a wager or sells your shares. Back up your recovery phrase.</p>
+      </details>
+      <details v-if="directOnly">
+        <summary>Where are older pools?</summary>
+        <p>Open the <a href="/lanes/primary/pool">Main archive</a>, <a href="/lanes/north/pool">North archive</a> or <a href="/lanes/direct/pool">original Direct archive</a> for vault details and receipts. Their keepers have stopped. Use the original wallet to check shares and redeem them while both the vault and share outputs remain spendable.</p>
+      </details>
     </section>
   </main>
 </template>
 
 <script setup lang="ts">
-import { directOnly } from '@/services/arcadeLane'
+import { archivedPool, directOnly } from '@/services/arcadeLane'
+import ContractWalkthrough from '@/components/arcade/ContractWalkthrough.vue'
+import GameIcon from '@/components/arcade/GameIcon.vue'
+import { games, menu } from '@/components/arcade/games'
+
+const repo = 'https://github.com/ArkLabsHQ/coinflip/blob/master/'
+const vault = repo + 'contracts/beacon_arcade_fast.ark'
+const liquidity = repo + 'contracts/beacon_paired_liquidity.ark'
+const rules = {
+  slots: 'Three of a kind, first two matching or any pair wins on 4, 16 or 40 of the 64 combinations respectively.',
+  coin: 'Choose heads or tails. Each side wins on half the rolls.',
+  dice: 'Roll below your target. A pair of dice selects a row and column in an eight-by-eight grid, from 1 to 64.',
+  wheel: 'Cover one, two or four adjacent pockets on an eight-pocket wheel.',
+  rocket: 'Pick a multiplier before launch. The rocket must reach your target. There is no mid-flight cash-out.',
+  lottery: 'Pick one ball or 4, 8, 16 or 32 consecutive numbers. Each winning ticket pays its own prize.',
+}
 </script>
+
+<style scoped>
+.guide { max-width: 1100px; }
+.guide nav { display: flex; flex-wrap: wrap; gap: 8px 18px; font-size: .92rem; }
+a { color: var(--brass); text-underline-offset: .25em; font-weight: 600; }
+a:hover { color: #ffe4a8; text-decoration: underline; }
+.notice { padding-bottom: 14px; }
+section[id] { padding-block: 36px; scroll-margin-top: 20px; }
+section[id] + section { border-top: 1px solid var(--line); }
+h2 { font-size: clamp(1.45rem, 3vw, 2rem); letter-spacing: -.025em; margin-bottom: 9px; }
+h3 { font-size: 1.12rem; font-weight: 650; }
+p { color: #bdc7df; line-height: 1.55; margin: 6px 0 0; }
+strong, b { color: var(--ink); }
+.lead { max-width: 75ch; font-size: 1.02rem; }
+.columns, .games, .checks { display: grid; gap: 24px; margin: 22px 0 0; padding: 0; }
+.columns { grid-template-columns: repeat(2, minmax(0,1fr)); gap: 40px; }
+.source p, .columns p { font-size: .96rem; margin-top: 12px; }
+.go, .source a, details > a { display: inline-block; margin-top: 14px; }
+.source a { display: block; font: 600 .92rem/1.5 monospace; overflow-wrap: anywhere; }
+.source small { display: block; margin-top: 2px; color: var(--muted); }
+.vault-map { text-align: center; padding: 22px; background: #161c31; border-radius: 14px; border: 1px solid var(--line); }
+.vaults { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+.vaults > div { background: #222c48; padding: 12px 4px; border-radius: 8px; border: 1px solid #43567a; }
+.vaults span { display: block; color: #a4cdfd; margin-top: 4px; font-size: .89rem; }
+.join { width: 52%; height: 18px; border: 2px solid #798fba; border-top: 0; margin: 0 auto 18px; border-radius: 0 0 10px 10px; }
+.join::after { content: ''; display: block; width: 2px; height: 15px; background: #798fba; margin: auto; transform: translateY(16px); }
+.vault-map strong { display: inline-block; background: #16373f; color: var(--green-lit); border: 1px solid #315e65; padding: 9px 24px; border-radius: 8px; }
+.vault-map p { font-size: .87rem; }
+.games, .checks { grid-template-columns: repeat(3,minmax(0,1fr)); list-style: none; margin-bottom: 22px; }
+.checks { counter-reset: step; }
+.checks li { border-top: 2px solid #47587d; padding-top: 15px; counter-increment: step; }
+.checks h3::before { content: '0' counter(step); color: var(--green-lit); font-size: .88rem; margin-right: 10px; }
+.games li { display: flex; align-items: flex-start; gap: 12px; }
+.games .game-icon { width: 42px; flex-shrink: 0; }
+.games p, .checks p, .trust p { font-size: .92rem; }
+details { border-bottom: 1px solid var(--line); }
+summary { padding: 18px 0; font-size: 1.06rem; color: #d3ddf8; cursor: pointer; font-weight: 600; }
+summary::marker { color: var(--brass); }
+details[open] { padding-bottom: 20px; }
+details p { max-width: 78ch; margin-top: 0; }
+details p + p { margin-top: 10px; }
+code { display: block; background: #181f36; padding: 16px; border-radius: 9px; color: var(--green-lit); font: .9rem/1.7 monospace; margin-block: 12px; overflow-wrap: anywhere; }
+.trust { border-left: 3px solid var(--brass); padding: 6px 0 6px 20px; margin-top: 24px; }
+@media (max-width: 900px) {
+  .guide header { flex-direction: column; align-items: flex-start; }
+  .columns { gap: 22px; }
+  .games { grid-template-columns: 1fr 1fr; }
+}
+@media (max-width: 740px) {
+  .guide nav { font-size: .85rem; gap: 10px 14px; }
+  .columns, .checks, .games { grid-template-columns: 1fr; gap: 16px; }
+  section[id] { padding-block: 24px; }
+  .guide .vault-map { padding: 15px 10px; }
+  .checks li { border: 0; padding-top: 0; }
+  .trust { padding-left: 14px; }
+}
+</style>

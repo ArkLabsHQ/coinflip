@@ -101,11 +101,19 @@ async function practice(browser, app, width) {
     await startPracticeDraw(page, 'Launch rocket')
     await button(page, 'Slots').click()
     assert.equal(await page.locator('[data-practice-round], .arcade-stage.is-drawing').count(), 0, 'Navigation must interrupt practice')
+    let net = 0, rounds = 0
     for (const [game, action] of games) {
       await button(page, game).click()
       requestedRounds.clear()
       const round = await playVerifiedPractice(page, action)
       assert(requestedRounds.has(round), game + ' never requested its evmnet proof')
+      const verdict = await page.locator('.casino-result .verdict').innerText()
+      const delta = /^You (won|lost) ([\d,]+) practice sats$/.exec(verdict)
+      assert(delta, game + ' should state the outcome and practice amount')
+      net += Number(delta[2].replaceAll(',', '')) * (delta[1] === 'won' ? 1 : -1)
+      const sign = net < 0 ? '−' : net > 0 ? '+' : ''
+      assert.equal(await page.locator('.session-bar b').first().innerText(), sign + Math.abs(net).toLocaleString('en-US') + ' sats')
+      assert((await page.locator('.session-bar').innerText()).includes(++rounds + ' round'))
       assert(
         await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth),
         game + ' overflows at ' + width + ' px',

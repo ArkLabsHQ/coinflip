@@ -137,7 +137,8 @@ async function mount(component: typeof BeaconPoolView | typeof BeaconTableView, 
     cleanup()
   }
   const text = () => view.textContent
-  const button = (label: string) => Array.from(view.querySelectorAll('button')).find(node => node.textContent?.trim() === label)
+  const button = (label: string) => Array.from(view.querySelectorAll('button')).find(node =>
+    node.getAttribute('aria-label') === label || node.textContent?.trim() === label)
   function amount(id: string, value: string) {
     const input = view.querySelector<HTMLInputElement>(`#${id}`)!
     input.value = value
@@ -190,6 +191,47 @@ describe('Beacon casino', () => {
     const result = table.view.querySelector('.casino-result strong')
     expect(result?.textContent).toMatch(/^(Heads|Tails)$/)
     expect(api.playTable).not.toHaveBeenCalled()
+  })
+
+  it('requires a separate live confirmation and accounts for the settled loss before stopping', async () => {
+    const table = await mount(BeaconTableView, true, '/?game=coin')
+    for (const name of ['showModal', 'close'] as const) {
+      if (name in HTMLDialogElement.prototype) continue
+      Object.defineProperty(HTMLDialogElement.prototype, name, {
+        configurable: true, value(this: HTMLDialogElement) { this.toggleAttribute('open', name === 'showModal') },
+      })
+      cleanups.push(() => Reflect.deleteProperty(HTMLDialogElement.prototype, name))
+    }
+    await table.submit('Live')
+    table.view.querySelector<HTMLInputElement>('input[value="tails"]')!.click()
+    table.amount('beacon-wager', '1000')
+    await table.submit('Autoplay')
+    expect(api.playTable).not.toHaveBeenCalled()
+    expect(table.view.querySelector('.mode-badge')?.textContent).toBe('Live')
+    const loss = table.view.querySelector<HTMLInputElement>('.thresholds input')!
+    loss.value = '999'
+    loss.dispatchEvent(new Event('input'))
+    await nextTick()
+    expect(table.button('Start live autoplay')?.disabled).toBe(true)
+    loss.value = '1000'
+    loss.dispatchEvent(new Event('input'))
+    const settled = Promise.withResolvers<typeof verifiedDraw>()
+    api.playTable.mockReturnValueOnce(settled.promise)
+    await table.submit('Start live autoplay')
+    expect(api.playTable).toHaveBeenCalledOnce()
+    expect(table.button('Practice')?.disabled).toBe(true)
+    expect(table.view.querySelector('.session-bar')?.textContent).toContain('0 rounds')
+    settled.resolve(verifiedDraw)
+    await vi.waitFor(() => expect(table.text()).toContain('Loss limit reached.'))
+    expect(table.view.querySelector('[data-result="loss"]')?.textContent).toContain('You lost 1,000 sats')
+    expect(table.view.querySelector('.session-bar')?.textContent).toContain('−1,000 sats')
+    expect(table.view.querySelector('.session-bar')?.textContent).toContain('1 loss')
+    await table.submit('Practice')
+    expect(table.view.querySelector('.mode-badge')?.textContent).toBe('Practice')
+    await table.submit('Live')
+    expect(table.view.querySelector('.session-bar')?.textContent).toContain('1 round')
+    await table.submit('Reset live session')
+    expect(table.view.querySelector('.session-bar')?.textContent).toContain('0 rounds')
   })
 
   it('locks a future draw, retries the same failed round and reveals only after verification', async () => {
@@ -577,7 +619,7 @@ describe('Beacon casino', () => {
     expect(table.view.querySelector('.pockets button[aria-pressed=true]')?.textContent).toBe('8')
     expect(table.view.querySelectorAll('.pockets .covered')).toHaveLength(2)
     await table.submit('1')
-    expect(table.view.querySelector('.casino-result')?.textContent).not.toContain('Won')
+    expect(table.view.querySelector('.casino-result')?.textContent).not.toContain('You won')
     expect(api.playTable).toHaveBeenCalledOnce()
   })
 
@@ -803,7 +845,7 @@ describe('Beacon casino', () => {
     } finally {
       payout.resolve({ ...draw, side: 'heads', result: 'heads', txid: 'settlement' })
     }
-    await vi.waitFor(() => expect(table.text()).toContain('Won 990 sats'))
+    await vi.waitFor(() => expect(table.text()).toContain('You won 490 sats'))
     expect(table.view.querySelector('.wager-tracking')).toBeNull()
   })
 
@@ -852,7 +894,8 @@ describe('Beacon casino', () => {
       expect(stage.classList.contains('is-won')).toBe(false)
       expect(result()).toContain('Heads')
       expect(result()).toContain('990 sats pending')
-      expect(result()).not.toContain('Won')
+      expect(result()).not.toContain('You won')
+      expect(table.view.querySelector('.session-bar')?.textContent).toContain('0 rounds')
       expect(table.button('Live · 500 sats')?.disabled).toBe(true)
     } finally {
       settlement.resolve({
@@ -860,7 +903,8 @@ describe('Beacon casino', () => {
         signature: 'signature', randomness: 'randomness', slot: 0, ticketHex: 'ticket', edgeBps: 100,
       })
     }
-    await vi.waitFor(() => expect(result()).toContain('Won 990 sats'))
+    await vi.waitFor(() => expect(result()).toContain('You won 490 sats'))
+    expect(table.view.querySelector('.session-bar')?.textContent).toContain('+490 sats')
   })
 
   it('uses combined wallet outputs for a wager and keeps dust change out of the stake', async () => {
@@ -1499,7 +1543,7 @@ describe('Beacon casino', () => {
     expect(result).toMatch(/Three of a kind|No match/)
     draw.resolve({ round: 45, stakeSats: 1500, payoutSats: 11880, code: 15, roll: 7, txid: 'settlement',
       orderTxid: 'order', signature: 'signature', randomness: 'randomness', slot: 1, ticketHex: 'ticket', edgeBps: 100 })
-    await vi.waitFor(() => expect(table.view.querySelector('.live-ticket')?.textContent).toContain('Won 11,880 sats'))
+    await vi.waitFor(() => expect(table.view.querySelector('.live-ticket')?.textContent).toContain('You won 10,380 sats'))
     expect(table.view.querySelector('.casino-result')?.textContent).toBe(result)
     expect(table.view.querySelector<HTMLInputElement>('#beacon-wager')!.value).toBe('5')
     await table.submit('View result')

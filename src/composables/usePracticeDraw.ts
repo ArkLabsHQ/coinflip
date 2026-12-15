@@ -38,10 +38,13 @@ export function usePracticeDraw() {
     reset()
     const active = { ...selection, state: 'pending' } as const
     draw.value = active
-    stop = requestRoundProof(selection.round, randomness => {
+    let finish!: (value?: typeof result.value) => void
+    const completed = new Promise<typeof result.value>(resolve => { finish = resolve })
+    const cancel = requestRoundProof(selection.round, randomness => {
       if (draw.value !== active) return
       if (!randomness) {
         draw.value = { ...selection, state: 'unavailable' }
+        finish()
         return
       }
       // Spellbook recomputes SHA-256(signature) after BLS verification. 64 divides 256.
@@ -51,7 +54,10 @@ export function usePracticeDraw() {
         payout: winsBeaconBet(code, roll) ? selection.gross : 0,
         proofUrl: drandProofUrl(selection.round, 'evmnet'),
       }
+      finish(result.value)
     }, undefined, 'evmnet')
+    stop = () => { cancel(); finish() }
+    return completed
   }
   return { draw, pending, result, play, reset }
 }

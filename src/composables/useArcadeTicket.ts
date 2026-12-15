@@ -3,6 +3,7 @@ import { sameVariant, type ArcadeVariant } from 'arkade-coinflip/beacon-market'
 import type { BeaconAdmission, FlipReceipt, FundedWager, VerifiedDraw } from '@/services/beaconTable'
 import { walletTable } from '@/store/modules/ark/walletRuntime'
 import type { useBeaconTable } from './useBeaconTable'
+import { usePlaySession } from './usePlaySession'
 
 type Selection = { code: number; stake: number; variant?: ArcadeVariant }
 type Ticket = {
@@ -19,7 +20,12 @@ type Ticket = {
 const current = shallowRef<Ticket>()
 
 export function useArcadeTicket(table: ReturnType<typeof useBeaconTable>) {
-  const { actionError, owner, pending, perform, progress, storeReceipt, wallet } = table
+  const { actionError, owner, pending, perform, progress, wallet } = table
+  const session = usePlaySession(owner)
+  function storeReceipt(receipt: FlipReceipt, player: string | null) {
+    table.storeReceipt(receipt, player)
+    return player && session.recordLive(player, receipt)
+  }
   const ticket = computed(() => current.value?.owner === owner.value ? current.value : undefined)
   const running = computed(() => !!ticket.value && !ticket.value.result)
   const waiting = ref(false)
@@ -117,13 +123,14 @@ export function useArcadeTicket(table: ReturnType<typeof useBeaconTable>) {
       const pick = selection.variant ?? (code === 0 ? 'heads' : code === 1 ? 'tails' : code)
       return playTable(connected, stake, pick, report)
     }, selection ? 'Preparing wager…' : 'Recovering wager…')
-    if (receipt) storeReceipt(receipt, active.owner)
+    const settled = receipt && storeReceipt(receipt, active.owner)
     if (current.value === active) current.value = { ...active, draw: undefined, result: { receipt, error: actionError.value } }
+    return settled ? receipt : undefined
   }
 
   function dismiss() {
     if (ticket.value?.result) current.value = undefined
   }
 
-  return { ticket, running, waiting, observing, admission, run, dismiss }
+  return { ticket, running, waiting, observing, admission, run, dismiss, session }
 }

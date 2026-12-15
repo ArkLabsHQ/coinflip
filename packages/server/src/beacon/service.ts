@@ -59,6 +59,7 @@ export class BeaconService {
   private readonly refundReads = { wager: new PoolReads(8000, 8, 6), liquidity: new PoolReads(8000, 8, 6) }
   private readonly snapshots = new PoolReads(TABLE_RESPONSE_TIMEOUT_MS, 2)
   private readonly batchRecovery = new PoolReads(INDEX_RESPONSE_TIMEOUT_MS, 2)
+  private observedDirect?: { control: string; txid: string; round: number }
   private readonly histories = new PoolReads(INDEX_RESPONSE_TIMEOUT_MS, 4)
   private readonly retiredHistories = new PoolReads(INDEX_RESPONSE_TIMEOUT_MS, 2)
   private readonly tickets = new PoolReads(INDEX_RESPONSE_TIMEOUT_MS, 24)
@@ -570,6 +571,23 @@ export class BeaconService {
     })()
   }
 
+  // A browser or another keeper can settle first. Only replay a previously
+  // observed Direct batch after its successor appears. Same-round renewals
+  // are still in play. This read never changes a rejection or delays a tick.
+  private observeDirect(descriptor: PoolGameDescriptor, head: PoolGameSnapshot) {
+    const control = descriptor.controlAssetId
+    const prior = this.observedDirect?.control === control ? this.observedDirect : undefined
+    if (prior && head.phase === 'funded' && head.batch?.round === prior.round) return
+    this.observedDirect = head.phase === 'funded' && head.batch
+      ? { control, txid: head.outpoint.txid, round: head.batch.round } : undefined
+    if (!prior || !canReplayRejectedBatch(head, prior)) return
+    // A Direct admission is itself the order. Reuse bounded, coalesced receipt
+    // verification rather than walking both vault histories on a busy pool.
+    this.trackWrite(this.receipt(prior.txid).then(result => {
+      if (result.status === 'settled') this.view = undefined
+    }).catch(error => this.logError(error)))
+  }
+
   private async runTick(): Promise<boolean> {
     this.drawAtMs = undefined
     try {
@@ -597,6 +615,8 @@ export class BeaconService {
       if (this.executor) this.registerRenewals(descriptor, this.executor)
       if (busy) return await this.duringMaintenance(descriptor)
       const failed = this.admissionHold?.id === descriptor.controlAssetId && this.admissionHold.failed
+      const observe = descriptor.beacon.pairedDirect === 1 && !failed && pause !== 'unsupported-proof'
+      if (!observe) this.observedDirect = undefined
       let replay: Promise<void> | undefined
       const reconcile = (snapshot?: PoolGameSnapshot) => {
         if (replay || this.maintenanceReplay) return
@@ -621,10 +641,11 @@ export class BeaconService {
         refundOrders: this.stopped,
         recoveryOnly: pause === 'recovery-only' || !!failed,
         onMissingHead: failed ? reconcile : undefined,
-        onIdle: failed || pause === 'unsupported-proof' ? reconcile : undefined,
+        onIdle: failed || pause === 'unsupported-proof' ? reconcile :
+          observe ? snapshot => this.observeDirect(descriptor, snapshot) : undefined,
         onFunded: failed ? snapshot => {
           if (canReplayRejectedBatch(snapshot, failed)) reconcile(snapshot)
-        } : undefined,
+        } : observe ? snapshot => this.observeDirect(descriptor, snapshot) : undefined,
         retries: this.retries,
         onAdmissionProof: outcome => {
           if (!this.closed && outcome === 'rejected' && descriptor.beacon.admissionProof === 1) {
@@ -649,7 +670,10 @@ export class BeaconService {
           if (write) this.trackWrite(write)
         },
       }).then(async step => {
-        if (!this.closed && step.receipts?.length) await this.receipts.save(step.receipts)
+        if (!this.closed && step.receipts?.length) {
+          await this.receipts.save(step.receipts)
+          this.observedDirect = undefined
+        }
         return step
       }).finally(() => replay)
       this.lastProgressAt = Date.now()

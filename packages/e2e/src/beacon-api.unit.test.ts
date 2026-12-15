@@ -1123,6 +1123,74 @@ describe('Beacon server lifecycle', () => {
     }
   })
 
+  describe('paired Direct public receipts', () => {
+    const vault: PoolGameDescriptor = {
+      ...descriptor, controlAssetId: '11'.repeat(32) + '0000', shareAssetId: '11'.repeat(32) + '0100',
+      beacon: { ...descriptor.beacon, drand: 'evmnet', atomicLiquidity: 1, directAdmission: 1, pairedDirect: 1, fastSettlement: 1 },
+    }
+    const funded: PoolGameSnapshot = { ...snapshot, phase: 'funded', outpoint: { txid: receipt.orderTxid, vout: 0 },
+      batch: { round: receipt.round, ticketsHex: receipt.ticketHex } }
+    async function openPair(lane: PoolGameDescriptor) {
+      await pool.beginBootstrap(setup)
+      await pool.finishBootstrap(lane)
+    }
+
+    it.each([
+      ['idle', vault], ['funded', vault],
+      ['idle', { ...vault, controlAssetId: '11'.repeat(32) + '0200' }],
+      ['funded', { ...vault, controlAssetId: '11'.repeat(32) + '0200' }],
+    ] as const)('backfills an externally settled wager without blocking the next %s tick (case %#)', async (phase, lane) => {
+      await openPair(lane)
+      const step = jest.mocked(executeBeaconStep)
+      const replay = deferred<FlipReceipt>()
+      const recover = jest.mocked(recoverBeaconReceipt).mockReturnValueOnce(replay.pending)
+      const renewed = { ...funded, outpoint: { txid: 'ba'.repeat(32), vout: 0 } }
+      const next = phase === 'idle' ? snapshot : { ...snapshot, phase, batch: { round: receipt.round + 1, ticketsHex: receipt.ticketHex } }
+      step.mockImplementationOnce(async (_client, _descriptor, options) => {
+        options?.onFunded?.(funded)
+        return { action: 'waiting' }
+      }).mockImplementationOnce(async (_client, _descriptor, options) => {
+        options?.onFunded?.(renewed)
+        throw new Error('VTXO_ALREADY_SPENT')
+      })
+      await beacon.tick()
+      await expect(beacon.tick()).rejects.toThrow('VTXO_ALREADY_SPENT')
+      expect(recover).not.toHaveBeenCalled()
+      for (let i = 0; i < 2; i++) {
+        step.mockImplementationOnce(async (_client, _descriptor, options) => {
+          if (phase === 'idle') options?.onIdle?.(next)
+          else options?.onFunded?.(next)
+          return { action: 'waiting' }
+        })
+        expect(await beacon.tick()).toBe(false)
+      }
+      expect(recover).toHaveBeenCalledTimes(1)
+      expect(recover).toHaveBeenCalledWith(expect.anything(), lane, funded.outpoint.txid, expect.any(Function), expect.any(Function))
+      expect(recoverIndexedBeaconBatch).not.toHaveBeenCalled()
+      expect((await beacon.state()).recent).toEqual([])
+      replay.resolve(receipt)
+      await new Promise(resolve => setImmediate(resolve))
+      expect((await beacon.state()).recent).toEqual([receipt])
+      expect(await receipts.admissionHeld(lane.controlAssetId)).toBe(false)
+    })
+
+    it('never replays a settlement the keeper already saved', async () => {
+      await openPair(vault)
+      jest.mocked(executeBeaconStep).mockImplementationOnce(async (_client, _descriptor, options) => {
+        options?.onFunded?.(funded)
+        return { action: 'settled', txid: receipt.txid, receipts: [receipt] }
+      }).mockImplementationOnce(async (_client, _descriptor, options) => {
+        options?.onIdle?.(snapshot)
+        return { action: 'waiting' }
+      })
+      expect(await beacon.tick()).toBe(true)
+      expect(await beacon.tick()).toBe(false)
+      expect(recoverIndexedBeaconBatch).not.toHaveBeenCalled()
+      expect(recoverBeaconReceipt).not.toHaveBeenCalled()
+      expect(await receipts.recent()).toEqual([receipt])
+    })
+  })
+
   it('replays a rejected batch after missing the idle interval without clearing the next rejection', async () => {
     const asset = descriptor.controlAssetId
     const failed = { txid: '23'.repeat(32), round: receipt.round }

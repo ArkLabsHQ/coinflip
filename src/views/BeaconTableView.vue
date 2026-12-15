@@ -2,10 +2,10 @@
   <main class="casino-content arcade-content">
     <header v-if="archivedPool" class="casino-page-heading">
       <div>
-        <h1>{{ poolId === 'primary' ? 'Main' : poolId === 'direct' ? 'Direct' : 'North' }} archive</h1>
+        <h1>{{ poolDisplayName(poolId) }} archive</h1>
         <p>This pool has closed. You can still check an old wager here.</p>
       </div>
-      <a class="casino-link" href="/">Play on Direct →</a>
+      <a class="casino-link" href="/">Play on Elastic →</a>
     </header>
     <nav v-else class="game-strip" aria-label="Choose a game">
       <button v-for="key in menu" :key="key" type="button" :aria-pressed="game === key" :disabled="renewing || !!auto"
@@ -369,7 +369,7 @@
 import { computed, defineAsyncComponent, inject, nextTick, onBeforeUnmount, onMounted, watch, ref, shallowRef } from 'vue'
 import { useRouter } from 'vue-router'
 import { canReviewRecovery, otherPoolsKey, openPoolFor, usePoolReview } from '@/services/otherPools'
-import { archivedPool, poolId, poolLink } from '@/services/arcadeLane'
+import { archivedPool, poolDisplayName, poolId, poolLink } from '@/services/arcadeLane'
 import { formatAmount, needsCoinRenewal, parseSats, useBeaconTable } from '@/composables/useBeaconTable'
 import { useRecentPlays } from '@/composables/useRecentPlays'
 import { useWagerHistory } from '@/composables/useWagerHistory'
@@ -486,8 +486,7 @@ const stake = ref('500')
 const wheel = ref(3)
 const ball = ref(7)
 const defaultWins = { slots: 4, wheel: 8, lottery: 1 }
-// A 500-sat wager at 3.96× fits either opening Direct vault's 2,000-sat loss limit.
-const coverage = ref(poolId === 'paired' || poolId === 'elastic' ? { slots: 16, wheel: 16, lottery: 16 } : { ...defaultWins })
+const coverage = ref(poolId === 'elastic' ? { slots: 16, wheel: 16, lottery: 16 } : { ...defaultWins })
 const variant = computed<ArcadeVariant | undefined>(() => {
   const kind = game.value
   if (kind !== 'slots' && kind !== 'wheel' && kind !== 'lottery') return

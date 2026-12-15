@@ -18,7 +18,7 @@ import type { BeaconService } from '../beacon/service.js'
 import type { PairedFillGate } from 'arkade-coinflip/dist/beacon-vault.js'
 
 const OPERATOR = 'https://mutinynet.arkade.sh'
-const ACTIVATION = '731a445fa1a24017c5fd471214af5627bb02cd6ffc3fb7287ac58ba23762f421'
+export const PAIRED_ACTIVATION = 'ebfb0ca37e1f8ddeca23ec624c493ef37b78bd779f1d1887ffd2c36b086f39d8'
 const ID = /^[a-f0-9]{64}$/
 const ORDER_LIFETIME = 120
 const SCHEMA = `CREATE TABLE IF NOT EXISTS beacon_pair_retirement (
@@ -65,7 +65,7 @@ async function load(db: SQLExecutor): Promise<Saved | undefined> {
   const review = JSON.parse(row.review) as Review
   const stage = JSON.parse(row.stage) as PoolBootstrapStage
   const input = stage.inputOutpoints?.[0]
-  if (!ID.test(row.id) || row.id !== stage.arkTxid || review.activation !== ACTIVATION ||
+  if (!ID.test(row.id) || row.id !== stage.arkTxid || review.activation !== PAIRED_ACTIVATION ||
       stage.inputOutpoints?.length !== 1 || !input || !review.lot || !same(input, review.lot)) {
     throw new RetirementError('The retirement journal does not match the saved share input.')
   }
@@ -84,6 +84,8 @@ export async function confirmedRetirement(db: SQLExecutor) {
   return saved?.outcome === 'retired' ? saved.id : undefined
 }
 
+export const withdrawalsOnly: PairedFillGate = ({ order }) => order.kind === 'withdraw'
+
 export async function retirementGate(db: SQLExecutor): Promise<PairedFillGate> {
   const saved = await load(db)
   if (!saved || saved.outcome) return () => false
@@ -98,10 +100,10 @@ export async function retirementGate(db: SQLExecutor): Promise<PairedFillGate> {
 async function connect(wallet: Wallet, beacon: Pick<BeaconService, 'descriptor'> & Partial<Pick<BeaconService, 'checkProvider'>>) {
   const descriptor = await beacon.descriptor()
   if (!descriptor || wallet.network.name !== 'mutinynet' || descriptor.network !== 'mutinynet' ||
-      descriptor.operatorUrl !== OPERATOR || descriptor.bootstrapTxid !== ACTIVATION ||
+      descriptor.operatorUrl !== OPERATOR || descriptor.bootstrapTxid !== PAIRED_ACTIVATION ||
       descriptor.beacon.pairedDirect !== 1 || descriptor.beacon.directAdmission !== 1 ||
       descriptor.beacon.drand !== 'evmnet' || !('serverUrl' in wallet.arkProvider) || wallet.arkProvider.serverUrl !== OPERATOR) {
-    throw new RetirementError('Retirement is only available for the original paired pool on MutinyNet.')
+    throw new RetirementError('Retirement requires the pinned Direct pool on MutinyNet.')
   }
   return { descriptor, client: await arkade.Arkade.connect({
     arkade: beacon.checkProvider ?? wallet.arkProvider, indexer: wallet.indexerProvider, network: wallet.network,
@@ -130,9 +132,9 @@ async function reviewPool(wallet: Wallet, client: arkade.Arkade, descriptor: Poo
     coin.expiresAtHeight == null && (coin.expiresAt?.getTime() ?? 0) > freshUntil &&
     Number.isSafeInteger(coin.value) && BigInt(coin.value) >= POOL_RESERVE_SATS && coin.script === script &&
     coin.assets?.length === 1 && coin.assets[0].assetId === descriptor.shareAssetId && coin.assets[0].amount === supply)
-  if (lots.length !== 1) throw new RetirementError('The founder wallet must hold all shares in one fresh output.')
+  if (lots.length !== 1) throw new RetirementError('Waiting for all LPs to withdraw. The founder wallet must hold all shares in one fresh output before closing.')
   const point = ({ txid, vout }: Point) => ({ txid, vout })
-  return { activation: ACTIVATION, heads: [point(first.coin), point(second.coin)], lot: point(lots[0]),
+  return { activation: PAIRED_ACTIVATION, heads: [point(first.coin), point(second.coin)], lot: point(lots[0]),
     supply: String(supply), equity: String(first.state.navSats + second.state.navSats), carrier: lots[0].value, address }
 }
 

@@ -14,13 +14,10 @@
       </nav>
     </header>
 
-    <p v-if="elastic && archivedPool" class="notice">Elastic is awaiting activation. Live wagers and transfers are unavailable here.</p>
-    <p v-else-if="!elastic && !directOnly" class="notice">The examples show paired Direct on MutinyNet. For a table that queues wagers, see
-      <a href="#queue">queued tickets</a>.</p>
-    <p v-else-if="archivedPool" class="notice">This table is archived. The examples cover <a href="/">the active Direct pool</a>.</p>
-    <section v-if="elastic" id="contracts">
+    <p v-if="!hostedArcade && poolId !== 'elastic'" class="notice">These examples show Elastic on MutinyNet. For a table that queues wagers, see <a href="#queue">queued tickets</a>.</p>
+    <section id="contracts">
       <h2>Elastic bank and four game vaults</h2>
-      <p class="lead">Paired Direct divides equity between two vaults. Elastic keeps cash in a treasury and opens up to four game slots as needed. One LP token shares the gains and losses of all four.</p>
+      <p class="lead">Elastic keeps cash in a treasury and opens up to four game vaults as needed. One LP token shares the gains and losses of all four.</p>
       <div class="columns">
         <div>
           <div class="vault-map" aria-label="Elastic pool structure">
@@ -30,17 +27,20 @@
               <div v-for="slot in 'ABCD'" :key="slot"><b>Vault {{ slot }}</b><span>One wager at a time</span></div>
             </div>
           </div>
+          <p>The keeper aims for four open vaults during play and two after ten quiet minutes, as long as there’s enough equity.</p>
           <p>Each slot starts parked with a 330-sat reserve. Opening it moves 2,500 to 1,000,000 sats from the treasury, at most half the available cash per split. Only idle slots can return equity.</p>
           <p>A stake starts at 500 sats. Both the stake and the possible net win must fit the selected vault’s exposure limit, at most 20% of its equity.</p>
           <RouterLink class="go" to="/pool">Inspect the treasury and vaults →</RouterLink>
         </div>
         <div class="source">
+          <h3>Who controls the vaults?</h3>
+          <p>The treasury holds the control asset that authorizes LP shares. Each game vault holds a separate control asset. Every spend must return its control to the same contract until final redemption. That repeating rule is a <strong>recursive covenant</strong>.</p>
           <h3>What happens if one game stalls?</h3>
           <p>Your wallet and one open vault commit the stake and future round in a single transaction. A delayed proof holds that vault. Other eligible vaults can keep taking wagers.</p>
           <p><strong>No penalty for a delay.</strong> After admission, nobody needs the player online. Settlement still requires the original proof and pays the agreed result. A timeout cannot cancel the wager or forfeit the stake.</p>
           <a :href="vault" target="_blank" rel="noopener noreferrer">beacon_elastic_game.ark ↗</a>
           <small>direct · settle · settleFast · renew</small>
-          <a :href="repo + 'contracts/beacon_elastic_bank.ark'" target="_blank" rel="noopener noreferrer">beacon_elastic_bank.ark ↗</a>
+          <a :href="bank" target="_blank" rel="noopener noreferrer">beacon_elastic_bank.ark ↗</a>
           <small>scale · liquidity · renew</small>
           <a :href="liquidity" target="_blank" rel="noopener noreferrer">beacon_elastic_liquidity.ark ↗</a>
           <small>fill · refund · renew</small>
@@ -52,48 +52,18 @@
         <li><h3>Final redemption</h3><p>Cash-only exits must leave shares outstanding. The final normal withdrawal burns all five control assets and pays all remaining equity without a withdrawal fee. The five reserves return separately to the operator.</p></li>
       </ol>
     </section>
-    <ContractWalkthrough v-else :source="vault" />
+    <ContractWalkthrough :game="vault" :bank="bank" />
 
     <section id="entropy">
       <h2>Where the randomness comes from</h2>
       <p class="lead">The unpredictable input, or entropy, comes from a future round of drand’s public evmnet beacon. The player and casino agree on the ticket before the signature is available. Neither needs to reveal a secret afterward.</p>
       <ol class="checks">
-        <li><h3>Commit first</h3><p>The <a :href="vault + (elastic ? '#L99-L112' : '#L147-L160')" target="_blank" rel="noopener noreferrer">Direct admission</a> locks the ticket and round number together. A delayed draw must still use that round. The ticket ID distinguishes wagers, even on the same pick.</p></li>
+        <li><h3>Commit first</h3><p>The <a :href="vault + '#L99-L112'" target="_blank" rel="noopener noreferrer">admission contract</a> locks the ticket and round number together. A delayed draw must still use that round. The ticket ID distinguishes wagers, even on the same pick.</p></li>
         <li><h3>Combine signatures</h3><p>Every three seconds, drand nodes sign a round with separate key shares. Once enough nodes contribute, <a href="https://docs.drand.love/docs/cryptography/" target="_blank" rel="noopener noreferrer">threshold BLS</a> combines their contributions into one signature for that round.</p></li>
         <li><h3>Verify and hash</h3><p>Relays deliver the proof. The contract checks it against the fixed evmnet public key on BN254, then hashes it with the ticket and slot. The browser independently reproduces the calculation.</p></li>
       </ol>
-      <EntropyTrace :repo="repo" :settlement="vault + (elastic ? '#L148-L174' : '#L196-L222')" />
+      <EntropyTrace :repo="repo" :settlement="vault + '#L148-L174'" />
       <p class="assumption">Fairness depends on fewer than the threshold of drand participants colluding to sign early, the signature scheme remaining secure and the Arkade operator enforcing the admission clock. A valid signature alone cannot prove when someone first saw it.</p>
-    </section>
-
-    <section v-if="!elastic" id="contracts">
-      <h2>Two vaults, one pool</h2>
-      <p class="lead">One vault can take your wager while the other settles. Deposits and withdrawals change the share price across both, so they require both vaults to be idle.</p>
-      <div class="columns">
-        <div>
-          <div class="vault-map" aria-label="Vault controls and LP shares">
-            <div class="vaults">
-              <div><b>Vault A</b><span>Control A · 1 unit</span></div>
-              <div><b>Vault B</b><span>Control B · 1 unit</span></div>
-            </div>
-            <div class="join" aria-hidden="true"></div>
-            <strong>Shared LP token</strong>
-            <p>Equity per share = combined net equity ÷ outstanding shares</p>
-          </div>
-          <p>When a player loses, the pool gains the stake. When a player wins, the pool loses the payout minus the stake. Pending stakes and the two 330-sat reserves do not count as equity.</p>
-          <RouterLink class="go" to="/pool">Inspect the pool and your shares →</RouterLink>
-        </div>
-        <div class="source">
-          <h3>What the contracts enforce</h3>
-          <p>A control asset is a unique token held by a vault. Each game must send it back to the same script and preserve the share supply. This repeating rule is a <strong>recursive covenant</strong>.</p>
-          <p>Control A authorizes new LP shares. Control B identifies the second vault. Both contracts check the price, supply and fees together. The final redemption destroys both controls.</p>
-          <a :href="vault" target="_blank" rel="noopener noreferrer">beacon_arcade_fast.ark ↗</a>
-          <small>direct · settle · settleFast · liquidity · renew</small>
-          <a :href="liquidity" target="_blank" rel="noopener noreferrer">beacon_paired_liquidity.ark ↗</a>
-          <small>fill · refund · renew</small>
-          <a :href="repo + 'packages/lib/src/pool-game-vault.ts#L798-L848'" target="_blank" rel="noopener noreferrer">Asset issuance and activation ↗</a>
-        </div>
-      </div>
     </section>
 
     <section id="verify">
@@ -107,7 +77,7 @@
       <div class="trust">
         <h3>What you still trust</h3>
         <p>CoinFlip can delay or refuse new wagers. The fast path uses the casino intake key, but public settlement can use the same proof without that key. The Arkade operator still has to run the contract checks honestly and cosign. Bitcoin alone cannot enforce the LP ledger or redeem shares unilaterally.</p>
-        <p><template v-if="elastic">All four games depend on the same operator, indexer and drand. A shared outage can disrupt every game. Even a cash-only exit needs a usable treasury and operator.</template><template v-else>Both vaults depend on the operator, indexer and drand. A missing proof can delay settlement and block LP transfers.</template> MutinyNet uses test sats. Read the <a href="https://blog.ethereum.org/en/2026/12/06/bn254-security-warning" target="_blank" rel="noopener noreferrer">BN254 security warning ↗</a>.</p>
+        <p>All four games depend on the same operator, indexer and drand. A shared outage can disrupt every game. Even a cash-only exit needs a usable treasury and operator. MutinyNet uses test sats. Read the <a href="https://blog.ethereum.org/en/2026/12/06/bn254-security-warning" target="_blank" rel="noopener noreferrer">BN254 security warning ↗</a>.</p>
       </div>
     </section>
 
@@ -138,19 +108,19 @@
 
     <section id="recovery">
       <h2>Waiting and recovery</h2>
-      <details v-if="!directOnly && !elastic" id="queue" open>
+      <details v-if="!hostedArcade && poolId !== 'elastic'" id="queue" open>
         <summary>Why is my wager still queued?</summary>
         <p>On a queued table, the <a :href="repo + 'contracts/beacon_wager.ark'">wager contract</a> holds your funded ticket. The <a :href="repo + 'contracts/beacon_arcade.ark'">batch contract</a> accepts up to six together. The table starts with the oldest eligible ticket and fills the remaining capacity with compatible wagers.</p>
         <p>Unaccepted tickets become refundable after 45 seconds. Once accepted they must settle on the agreed draw. A delay of more than 12 seconds pauses new wagers there. Switching pools leaves existing tickets and shares in their original pool.</p>
       </details>
       <details>
         <summary>My wager is taking longer than expected</summary>
-        <p>Direct can accept one wager per vault. The selected vault must cover the exposure. If two people compete for the same vault, you only pay if your admission succeeds. Once accepted, the original round stays fixed.</p>
+        <p>Each vault can accept one wager at a time. The selected vault must cover the exposure. If two people compete for the same vault, you only pay if your admission succeeds. Once accepted, the original round stays fixed.</p>
         <p>Reopen Games in the original browser and wallet. The visible page checks funded tickets automatically. Select Resume pending wager to finish interrupted funding, help settle the draw or recover an unfilled order.</p>
       </details>
       <details>
         <summary>My deposit or withdrawal hasn’t filled</summary>
-        <p><template v-if="elastic">The keeper returns available idle equity before filling an order. It cannot change a normal withdrawal to cash-only or pay less than your minimum.</template><template v-else>An LP order waits for two idle vaults and must meet your minimum return.</template> Share value can change before redemption. After the deadline, an unfilled order’s <a :href="liquidity + (elastic ? '#L40-L54' : '#L42-L54')">refund path</a> returns your original sats or share lot to the destination you specified.</p>
+        <p>The keeper returns available idle equity before filling an order. It cannot change a normal withdrawal to cash-only or pay less than your minimum. Share value can change before redemption. After the deadline, an unfilled order’s <a :href="liquidity + '#L40-L54'">refund path</a> returns your original sats or share lot to the destination you specified.</p>
         <p>Your browser saves the verified vault rules so the wallet can check pending transfers against Arkade during a casino API outage.</p>
       </details>
       <details>
@@ -158,25 +128,21 @@
         <p>The Executor watches vault outputs and pending LP orders. Renewal needs an available Arkade operator. Your own wallet signs renewals of ordinary coins and share lots. To renew a lot, open the pool and choose Withdraw. Check the fee, change and shares before signing.</p>
         <p>Renewal never places a wager or sells your shares. Back up your recovery phrase.</p>
       </details>
-      <details v-if="directOnly">
-        <summary>Where are older pools?</summary>
-        <p>Open the <a href="/lanes/primary/pool">Main archive</a>, <a href="/lanes/north/pool">North archive</a> or <a href="/lanes/direct/pool">original Direct archive</a> for vault details and receipts. Their keepers have stopped. Use the original wallet to check shares and redeem them while both the vault and share outputs remain spendable.</p>
-      </details>
     </section>
   </main>
 </template>
 
 <script setup lang="ts">
-import { archivedPool, directOnly, poolId } from '@/services/arcadeLane'
+import { hostedArcade, poolId } from '@/services/arcadeLane'
 import ContractWalkthrough from '@/components/arcade/ContractWalkthrough.vue'
 import EntropyTrace from '@/components/arcade/EntropyTrace.vue'
 import GameIcon from '@/components/arcade/GameIcon.vue'
 import { games, menu } from '@/components/arcade/games'
 
 const repo = 'https://github.com/ArkLabsHQ/coinflip/blob/master/'
-const elastic = poolId === 'elastic'
-const vault = repo + (elastic ? 'contracts/beacon_elastic_game.ark' : 'contracts/beacon_arcade_fast.ark')
-const liquidity = repo + (elastic ? 'contracts/beacon_elastic_liquidity.ark' : 'contracts/beacon_paired_liquidity.ark')
+const vault = repo + 'contracts/beacon_elastic_game.ark'
+const bank = repo + 'contracts/beacon_elastic_bank.ark'
+const liquidity = repo + 'contracts/beacon_elastic_liquidity.ark'
 const rules = {
   slots: 'Three of a kind, first two matching or any pair wins on 4, 16 or 40 of the 64 combinations respectively.',
   coin: 'Choose heads or tails. Each side wins on half the rolls.',
@@ -203,7 +169,7 @@ strong, b { color: var(--ink); }
 .lead { max-width: 75ch; font-size: 1.02rem; }
 .columns, .games, .checks { display: grid; gap: 24px; margin: 22px 0 0; padding: 0; }
 .columns { grid-template-columns: repeat(2, minmax(0,1fr)); gap: 40px; }
-.source p, .columns p { font-size: .96rem; margin-top: 12px; }
+.source h3, .source p, .columns p { font-size: .96rem; margin-top: 12px; }
 .go, .source a, details > a { display: inline-block; margin-top: 14px; }
 .source a { display: block; font: 600 .92rem/1.5 monospace; overflow-wrap: anywhere; }
 .source small { display: block; margin-top: 2px; color: var(--muted); }
@@ -212,8 +178,6 @@ strong, b { color: var(--ink); }
 .slots { margin-top: 12px; }
 .vaults > div { background: #222c48; padding: 12px 4px; border-radius: 8px; border: 1px solid #43567a; }
 .vaults span { display: block; color: #a4cdfd; margin-top: 4px; font-size: .89rem; }
-.join { width: 52%; height: 18px; border: 2px solid #798fba; border-top: 0; margin: 0 auto 18px; border-radius: 0 0 10px 10px; }
-.join::after { content: ''; display: block; width: 2px; height: 15px; background: #798fba; margin: auto; transform: translateY(16px); }
 .vault-map strong { display: inline-block; background: #16373f; color: var(--green-lit); border: 1px solid #315e65; padding: 9px 24px; border-radius: 8px; }
 .vault-map p { font-size: .87rem; }
 .games, .checks { grid-template-columns: repeat(3,minmax(0,1fr)); list-style: none; margin-bottom: 22px; }

@@ -1,6 +1,6 @@
 {
   "site": "coinflip.mutinynet.arkade.sh",
-  "defaultPool": "paired",
+  "defaultPool": "elastic",
   "operator": "https://mutinynet.arkade.sh",
   "activations": {
     "primary": "2ad66747ced2519587b945c4eb3c2c2dc715883d313452226c7f5516de43f68a",
@@ -8,6 +8,10 @@
     "direct": "326acfdd8f7c5714fd980c2d1316d38fb8b2a8162eedc29fdf40af6dcd1cccaa",
     "paired": "ebfb0ca37e1f8ddeca23ec624c493ef37b78bd779f1d1887ffd2c36b086f39d8",
     "elastic": "5d675f9787e83488f69dd95a233e6203ed175ca34d0c0901725ca89ca0aad3a2"
+  },
+  "shareAssets": {
+    "paired": "9efc2a6028f5fa6ede19e6e3d9177771d123a66d699befed628d61965e035b080100",
+    "elastic": "3c7cc88773d37ba3c79c15b851661b9e2302b6ca2a50c692d7b69578c53908b30100"
   },
   "historical": [
     "b9ee504c7b6dfe5771ed8e83ebcb19e7c63e2c545be10041fad0be7a30206c78",

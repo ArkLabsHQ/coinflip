@@ -34,7 +34,7 @@ const key = hex.decode('97'.repeat(32))
 const address = new ArkAddress(key, key, 'tark').encode()
 const payout = ArkAddress.decode(address).pkScript
 const descriptor = {
-  network: 'mutinynet', operatorUrl, bootstrapTxid: '731a445fa1a24017c5fd471214af5627bb02cd6ffc3fb7287ac58ba23762f421',
+  network: 'mutinynet', operatorUrl, bootstrapTxid: 'ebfb0ca37e1f8ddeca23ec624c493ef37b78bd779f1d1887ffd2c36b086f39d8',
   controlAssetId: 'aa'.repeat(32) + '0000', shareAssetId: 'aa'.repeat(32) + '0100',
   operatorPayoutPkScript: hex.encode(payout),
   beacon: { games: 2, pairedDirect: 1, directAdmission: 1, atomicLiquidity: 1, admissionProof: 1, drand: 'evmnet' },
@@ -97,7 +97,7 @@ it('requires the pinned pool, the full share lot and the terms reviewed before f
   const f = fixture()
   try {
     const api = request(f.app())
-    f.changePool('ff'.repeat(32))
+    f.changePool('731a445fa1a24017c5fd471214af5627bb02cd6ffc3fb7287ac58ba23762f421')
     await api.get(route).expect(200).expect(res => expect(res.body.status).toBe('unavailable'))
     f.changePool(descriptor.bootstrapTxid)
     f.changeShares(supply - 1n)

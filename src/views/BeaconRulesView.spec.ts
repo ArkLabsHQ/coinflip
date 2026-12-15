@@ -6,7 +6,7 @@ import { createApp, nextTick } from 'vue'
 import { createMemoryHistory, createRouter } from 'vue-router'
 import BeaconRulesView from './BeaconRulesView.vue'
 
-const lane = vi.hoisted(() => ({ directOnly: true, archivedPool: false, poolId: 'paired' }))
+const lane = vi.hoisted(() => ({ hostedArcade: true, poolId: 'elastic' }))
 vi.mock('@/services/arcadeLane', () => lane)
 
 const host = document.createElement('div')
@@ -22,9 +22,8 @@ async function openGuide() {
 }
 afterEach(() => {
   app.unmount()
-  lane.directOnly = true
-  lane.poolId = 'paired'
-  lane.archivedPool = false
+  lane.hostedArcade = true
+  lane.poolId = 'elastic'
   vi.unstubAllGlobals()
 })
 async function choose(text: string) {
@@ -78,7 +77,7 @@ it('balances the displayed inputs and outputs for each branch of the contract wa
 
 it('explains a win, loss, deposit, partial redemption, final burn and renewal using worked examples', async () => {
   await openGuide()
-  const guide = host.querySelector('[aria-label="Direct contract walkthrough"]')!
+  const guide = host.querySelector('[aria-label="Elastic contract walkthrough"]')!
   expect(guide.querySelectorAll('ol li')).toHaveLength(3)
   expect(guide.textContent).toContain('You win 490 sats')
   await choose('Loss')
@@ -88,21 +87,19 @@ it('explains a win, loss, deposit, partial redemption, final burn and renewal us
   await choose('Withdraw')
   expect(guide.textContent).toContain('9,925 sats')
   await choose('All shares')
-  expect(guide.textContent).toContain('Both controls burn')
+  expect(guide.textContent).toContain('All five controls burn')
   await choose('Renew')
   expect(guide.textContent).toContain('Same stake, same round')
-  expect(guide.querySelector('a')?.href).toContain('/contracts/beacon_arcade_fast.ark#L224')
-  expect(host.querySelector('a[href$="beacon_paired_liquidity.ark"]')).toBeTruthy()
+  expect(guide.querySelector('a')?.href).toContain('/contracts/beacon_elastic_game.ark#L176')
+  expect(host.querySelector('a[href$="beacon_elastic_liquidity.ark"]')).toBeTruthy()
   expect(host.querySelectorAll('#games li')).toHaveLength(6)
   expect(host.querySelector('#queue')).toBeNull()
-  expect(host.querySelector('a[href="/lanes/direct/pool"]')).toBeTruthy()
+  expect(host.querySelector('a[href^="/lanes/"]')).toBeNull()
 })
 
-it('explains Elastic isolation, opt-in cash pricing and the contract paths even while awaiting activation', async () => {
-  lane.poolId = 'elastic'
-  lane.archivedPool = true
+it('explains Elastic isolation, opt-in cash pricing and recursive controls', async () => {
   await openGuide()
-  expect(host.querySelector('.notice')?.textContent).toContain('awaiting activation')
+  expect(host.textContent).toContain('recursive covenant')
   expect(host.querySelectorAll('#contracts')).toHaveLength(1)
   expect(host.querySelectorAll('.slots > div')).toHaveLength(4)
   expect(host.textContent).toContain('No penalty for a delay')
@@ -112,11 +109,12 @@ it('explains Elastic isolation, opt-in cash pricing and the contract paths even 
   expect(host.querySelector('a[href$="beacon_elastic_bank.ark"]')).toBeTruthy()
   expect(host.querySelector('#entropy a[href$="beacon_elastic_game.ark#L148-L174"]')).toBeTruthy()
   expect(host.querySelector('#recovery a[href*="beacon_elastic_liquidity.ark#"]')).toBeTruthy()
-  expect(host.querySelector('a[href*="beacon_arcade_fast.ark"], a[href*="beacon_paired_liquidity.ark"], .transaction')).toBeNull()
+  expect(host.querySelector('a[href*="beacon_arcade_fast.ark"], a[href*="beacon_paired_liquidity.ark"]')).toBeNull()
 })
 
 it('preserves queued-table refund and timing information outside Direct', async () => {
-  lane.directOnly = false
+  lane.hostedArcade = false
+  lane.poolId = 'primary'
   await openGuide()
   expect(host.querySelector('#queue')?.textContent).toContain('45 seconds')
   expect(host.querySelector('a[href="/lanes/direct/pool"]')).toBeNull()

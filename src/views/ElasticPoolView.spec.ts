@@ -6,6 +6,10 @@ import type { TableStatus } from '@/services/beaconMarket'
 import BeaconPoolView from './BeaconPoolView.vue'
 
 const api = vi.hoisted(() => ({ readTable: vi.fn(), withdrawTable: vi.fn(), depositTable: vi.fn() }))
+const lane = vi.hoisted(() => ({ archived: false }))
+vi.mock('@/services/arcadeLane', async original => ({
+  ...await original<object>(), get archivedPool() { return lane.archived }, get poolId() { return lane.archived ? 'paired' : 'elastic' },
+}))
 const wallet = {}
 vi.mock('@/store/modules/ark/walletRuntime', () => ({ getSDKWallet: () => wallet, walletTable: () => api }))
 vi.mock('@/components/arcade/PoolActivity.vue', () => ({ default: { render: () => null } }))
@@ -32,6 +36,7 @@ function market(stalled: boolean) {
 let dispose: () => void
 afterEach(() => {
   dispose?.()
+  lane.archived = false
   vi.resetAllMocks()
 })
 
@@ -60,9 +65,29 @@ async function mount(state: TableStatus) {
     input.dispatchEvent(new Event('input', { bubbles: true }))
     await nextTick()
   }
-  await click('Withdraw')
+  if (!lane.archived) await click('Withdraw')
+  else await vi.waitFor(() => expect(button('Max this lot')).toBeDefined())
   return { view, amount, button, click }
 }
+
+it('shows only withdrawal actions to a wallet returning with paired shares', async () => {
+  lane.archived = true
+  const state: TableStatus = market(false)
+  delete state.receiptVault!.beacon.elasticDirect
+  delete state.games
+  state.admissionPause = 'recovery-only'
+  state.available = false
+  const { view, amount, click, button } = await mount(state)
+  expect(view.textContent).toContain('Withdrawals only')
+  expect(view.textContent).toContain('Direct withdrawals')
+  expect(button('Deposit')).toBeUndefined()
+  expect(view.querySelector('a[href="/pool"]')).toBeTruthy()
+  await amount('10000')
+  await click('Review withdrawal')
+  await click('Confirm withdrawal')
+  expect(api.withdrawTable).toHaveBeenCalledExactlyOnceWith(wallet, 10_000_000_000n, 9925n, lot)
+  expect(api.depositTable).not.toHaveBeenCalled()
+})
 
 it('requires separate consent, partial shares and a treasury-based minimum before signing a cash exit', async () => {
   const { view, button, amount, click } = await mount(market(true))

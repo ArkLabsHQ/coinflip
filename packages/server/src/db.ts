@@ -18,14 +18,19 @@ export interface PoolStorage {
 }
 
 // Archive queries cannot create a database, migrate it or initialize its wallet.
-export function archivedPool(id: 'primary' | 'north' | 'direct'): Pick<SQLExecutor, 'get'> {
-  const filename = id === 'primary' ? DB_PATH : path.join(LANES_DIR, LANE_PREFIX + id, 'coinflip.db')
+export function archivedPool(lifetime: AbortSignal, id: 'primary' | 'north' | 'direct' | 'paired',
+  journal: 'coinflip' | 'peer' | 'replacement' | 'replacement-peer' = 'coinflip'): Pick<SQLExecutor, 'get'> {
+  const filename = id === 'primary' ? DB_PATH : path.join(LANES_DIR, LANE_PREFIX + id, journal + '.db')
+  let archive: Database.Database | undefined
+  lifetime.addEventListener('abort', () => archive?.close(), { once: true })
   return {
     async get<T>(sql: string, params?: unknown[]) {
-      if (!fs.lstatSync(filename).isFile()) throw new Error('Pool archive unavailable')
-      const archive = new Database(filename, { readonly: true, fileMustExist: true, timeout: 0 })
-      try { return archive.prepare(sql).get(...bindParams(params)) as T | undefined }
-      finally { archive.close() }
+      lifetime.throwIfAborted()
+      if (!archive) {
+        if (!fs.lstatSync(filename).isFile()) throw new Error('Pool archive unavailable')
+        archive = new Database(filename, { readonly: true, fileMustExist: true, timeout: 0 })
+      }
+      return archive.prepare(sql).get(...bindParams(params)) as T | undefined
     },
   }
 }
@@ -133,6 +138,7 @@ export function canProvisionElastic(): boolean {
 }
 
 export function claimElasticProvision(): void {
+  fs.mkdirSync(LANES_DIR, { recursive: true })
   assertDirectory(LANES_DIR)
   if (!canProvisionElastic()) throw new Error('Elastic storage already exists')
   fs.writeFileSync(ELASTIC_MARKER, 'elastic\n', { flag: 'wx' })
@@ -141,7 +147,7 @@ export function claimElasticProvision(): void {
 // Each control has its own finalization, receipt and renewal journals, but
 // shares the operator identity of its pool.
 export function openPeerJournals(name: 'peer' | 'replacement' | 'replacement-peer' = 'peer'): PoolStorage {
-  return openJournals('paired', name)
+  return openJournals('paired', name, name !== 'peer')
 }
 
 export function openGameJournals(index: number): PoolStorage {
@@ -149,12 +155,12 @@ export function openGameJournals(index: number): PoolStorage {
   return openJournals('elastic', 'game-' + index)
 }
 
-function openJournals(id: string, name: string): PoolStorage {
+function openJournals(id: string, name: string, required = false): PoolStorage {
   const directory = path.join(LANES_DIR, LANE_PREFIX + id)
   assertDirectory(directory)
   const file = path.join(directory, name + '.db')
   const info = fs.lstatSync(file, { throwIfNoEntry: false })
-  if (info && !info.isFile()) throw new Error('Invalid vault journal file')
+  if ((required && !info?.size) || (info && !info.isFile())) throw new Error('Missing or invalid vault journal file')
   return openDatabase(file, !!info, undefined)
 }
 

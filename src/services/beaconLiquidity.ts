@@ -78,7 +78,8 @@ async function indexedCoin(wallet: Wallet, point: { txid: string; vout: number }
   return vtxos.find(value => samePoint(value, point))
 }
 
-async function operationKey(wallet: Wallet, descriptor: PoolGameDescriptor) {
+type VaultKey = Pick<PoolGameDescriptor, 'network' | 'controlAssetId'>
+async function operationKey(wallet: Wallet, descriptor: VaultKey) {
   return `${JOURNAL_PREFIX}${descriptor.network}:${descriptor.controlAssetId}:${hex.encode(await wallet.identity.xOnlyPublicKey())}`
 }
 
@@ -142,7 +143,7 @@ export async function captureLiquidityRequest(wallet: Wallet, descriptor: PoolGa
   return () => localStorage.getItem(key) === raw
 }
 
-export async function pendingVaultLiquidity(wallet: Wallet, descriptor: PoolGameDescriptor): Promise<boolean> {
+export async function pendingVaultLiquidity(wallet: Wallet, descriptor: VaultKey): Promise<boolean> {
   return localStorage.getItem(await operationKey(wallet, descriptor)) !== null
 }
 

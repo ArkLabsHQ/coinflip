@@ -1,4 +1,4 @@
-import { apiRoot, directOnly, poolId, poolPrefix, validPool } from './arcadeLane'
+import { apiRoot, hostedArcade, poolId, poolPrefix, validPool } from './arcadeLane'
 import type { PublicState } from './beaconMarket'
 import { acceptsDeployment } from './mutinynet'
 import policy from './mutinynet.json'
@@ -58,9 +58,9 @@ async function get(path: string, signal?: AbortSignal): Promise<unknown> {
 }
 
 export async function discoverWalletPools(signal?: AbortSignal) {
-  if (directOnly) {
+  if (hostedArcade) {
     signal?.throwIfAborted()
-    return { ids: [policy.defaultPool, ...Object.keys(policy.activations).filter(id => id !== policy.defaultPool)], complete: true }
+    return { ids: [policy.defaultPool], complete: true }
   }
   const result = await get('/api/lanes', signal).catch(() => undefined) as { lanes?: unknown } | undefined
   signal?.throwIfAborted()

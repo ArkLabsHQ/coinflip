@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, rmSync } from 'node:fs'
+import { copyFileSync, existsSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
@@ -111,18 +111,18 @@ async function waitForHealth(api: Runtime['api'], offline?: string) {
   }
 }
 
-it('starts only paired Direct on MutinyNet and leaves old wallets closed when reading archived receipts', async () => {
+it('serves Elastic at both public paths and leaves old wallets closed when reading archived receipts', async () => {
   process.env.BEACON_LANES = 'north,green'
   Object.assign(wallets, { operatorUrl: 'https://mutinynet.arkade.sh/' })
   await seedMain()
   await seedGreen()
-  const paired = storage.openLaneDb('paired')
+  const elastic = storage.openLaneDb('elastic')
   try {
-    await paired.executor.run('INSERT INTO house_wallet(id,private_key_hex,public_key_hex) VALUES(1,?,?)', ['fake', 'paired'])
-  } finally { paired.close() }
+    await elastic.executor.run('INSERT INTO house_wallet(id,private_key_hex,public_key_hex) VALUES(1,?,?)', ['fake', 'elastic'])
+  } finally { elastic.close() }
   process.env.REQUIRE_EXISTING_WALLET = '1'
   const opened = jest.spyOn(wallets, 'openWallet').mockImplementation(async db => {
-    expect(await db.get('SELECT public_key_hex FROM house_wallet')).toEqual({ public_key_hex: 'paired' })
+    expect(await db.get('SELECT public_key_hex FROM house_wallet')).toEqual({ public_key_hex: 'elastic' })
     return fakeWallet()
   })
   const runtime = await server.bootstrap()
@@ -130,18 +130,17 @@ it('starts only paired Direct on MutinyNet and leaves old wallets closed when re
     expect((await waitForHealth(runtime.api)).status).toBe(200)
     const { api, admin } = runtime
     for (const suffix of ['', '?proofHistory=true&drand=evmnet']) {
-      expect((await request(api).get('/api/lanes' + suffix).expect(200)).body.lanes).toEqual(['paired'])
+      expect((await request(api).get('/api/lanes' + suffix).expect(200)).body.lanes).toEqual(['elastic'])
     }
-    await request(admin).get('/').auth(adminUser, adminPassword).expect(302).expect('location', '/lanes/paired/')
-    await request(admin).get('/api/lanes').auth(adminUser, adminPassword).expect({ lanes: ['paired', 'elastic'] })
-    await request(api).get('/lanes/elastic/api/beacon').expect(503)
-    expect(existsSync(join(directory, 'lanes', 'lane-elastic'))).toBe(false)
+    await request(admin).get('/').auth(adminUser, adminPassword).expect(302).expect('location', '/lanes/elastic/')
+    await request(admin).get('/api/lanes').auth(adminUser, adminPassword).expect({ lanes: ['elastic'] })
+    expect(existsSync(join(directory, 'lanes', 'lane-paired'))).toBe(false)
     await request(admin).get('/lanes/north/').auth(adminUser, adminPassword).expect(404)
-    for (const base of ['', '/lanes/paired']) {
+    for (const base of ['', '/lanes/elastic']) {
       await request(api).get(base + '/api/beacon').expect(200).expect({ status: 'unconfigured', descriptor: null, snapshot: null, recent: [] })
       await request(api).post(base + '/api/beacon/direct').send({}).expect(409)
     }
-    for (const id of ['primary', 'green', 'north', 'direct']) {
+    for (const id of ['primary', 'green', 'north', 'direct', 'paired']) {
       await request(api).post('/lanes/' + id + '/api/beacon/direct').send({}).expect(404)
     }
     const archived = await request(api).get('/lanes/primary/api/beacon').expect(200)
@@ -156,7 +155,54 @@ it('starts only paired Direct on MutinyNet and leaves old wallets closed when re
   } finally { await runtime.stop() }
 })
 
-it('never creates a replacement Direct wallet or falls back to Main when Direct is missing', async () => {
+it('keeps old LP withdrawals separate from games and never treats the exit wallet as a healthy Elastic pool', async () => {
+  Object.assign(wallets, { operatorUrl: 'https://mutinynet.arkade.sh' })
+  const paired = storage.openLaneDb('paired')
+  const pairDir = join(directory, 'lanes', 'lane-paired')
+  try {
+    await paired.executor.run('INSERT INTO house_wallet(id,private_key_hex,public_key_hex) VALUES(1,?,?)', ['fake', 'paired'])
+  } finally { paired.close() }
+  const journal = storage.openPeerJournals()
+  try {
+    const repo = new server.SQLitePoolRepository(journal.executor)
+    await repo.beginBootstrap({})
+    await repo.finishBootstrap({ ...descriptor, network: 'mutinynet', operatorUrl: wallets.operatorUrl,
+      bootstrapTxid: 'ebfb0ca37e1f8ddeca23ec624c493ef37b78bd779f1d1887ffd2c36b086f39d8',
+      beacon: { ...descriptor.beacon, admissionProof: 1, atomicLiquidity: 1, directAdmission: 1, pairedDirect: 1,
+        fastSettlement: 1, drand: 'evmnet' } })
+  } finally { journal.close() }
+  copyFileSync(join(pairDir, 'peer.db'), join(pairDir, 'replacement.db'))
+  copyFileSync(join(pairDir, 'peer.db'), join(pairDir, 'replacement-peer.db'))
+  jest.spyOn(wallets, 'openWallet').mockResolvedValue(fakeWallet())
+  const gate = jest.spyOn(server.BeaconService.prototype, 'setRetirement')
+  const relay = jest.spyOn(server.BeaconService.prototype, 'directAdmission')
+  const runtime = await server.bootstrap()
+  try {
+    const { api, admin } = runtime
+    const base = '/lanes/paired/api'
+    await request(api).get('/api/lanes').expect({ lanes: [] })
+    await request(admin).get('/api/lanes').auth(adminUser, adminPassword).expect({ lanes: ['elastic', 'paired'] })
+    await request(api).get('/lanes/paired/').expect(302).expect('location', '/')
+    await request(api).get(base + '/network').expect(200)
+    await request(api).get('/api/network').expect(503)
+    await request(api).get('/health').expect(503)
+    await request(api).get('/api/beacon').expect(503)
+    await request(api).get(base + '/beacon').expect(200).expect(({ body }) =>
+      expect(body).toMatchObject({ withdrawalsOnly: true, admissionPause: 'recovery-only', peer: { admissionPause: 'recovery-only' } }))
+    await request(api).post(base + '/beacon/route').send({ stakeSats: 500, code: 1 }).expect(409)
+    await request(api).post(base + '/beacon/direct').send({}).expect(409, { status: 'not-submitted' })
+    await request(admin).post(base + '/admin/beacon/bootstrap').auth(adminUser, adminPassword).send({}).expect(404)
+    expect(relay).not.toHaveBeenCalled()
+    expect(gate).toHaveBeenCalledTimes(2)
+    for (const [factory] of gate.mock.calls) {
+      const fill = await factory!()
+      expect(fill({ order: { kind: 'deposit' } } as never, [] as never)).toBe(false)
+      expect(fill({ order: { kind: 'withdraw' } } as never, [] as never)).toBe(true)
+    }
+  } finally { await runtime.stop() }
+})
+
+it('never creates a replacement Elastic wallet or falls back to Main when Elastic is missing', async () => {
   Object.assign(wallets, { operatorUrl: 'https://mutinynet.arkade.sh' })
   await seedMain()
   process.env.REQUIRE_EXISTING_WALLET = '1'

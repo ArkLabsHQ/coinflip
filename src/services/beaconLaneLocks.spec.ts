@@ -1,9 +1,9 @@
 import 'fake-indexeddb/auto'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { arkade, type Wallet } from '@arkade-os/sdk'
-import { checkSavedWager, depositTable, playTable, readTable, resumeTable, withdrawTable } from './beaconTable'
+import { checkSavedWager, depositTable, playTable, readTable, resumeTable, savedWagerIds, withdrawTable } from './beaconTable'
 import policy from './mutinynet.json'
-import { readWagerHistory } from './wagerHistory'
+import { readWagerHistory, rememberWager } from './wagerHistory'
 import { projectTable } from './beaconMarket'
 import { tableWagerEquity } from './arcadeOdds'
 import { readElasticPoolSnapshots, readPairedPoolSnapshots, type PoolGameSnapshot } from 'arkade-coinflip/dist/pool-game-vault.js'
@@ -21,6 +21,8 @@ vi.mock('arkade-coinflip/dist/direct-wager.js', async original => ({
 }))
 vi.mock('./arcadeLane', async original => ({
   ...await original<object>(), get poolId() { return api.lane },
+  get hostedArcade() { return globalThis.location?.hostname === policy.site },
+  get archivedPool() { return api.lane === 'paired' && globalThis.location?.hostname === policy.site },
 }))
 vi.mock('arkade-coinflip/beacon-vault', async original => ({
   ...await original<object>(), ...api,
@@ -246,6 +248,48 @@ it('keeps the other vault open when a draw stalls and prices shares from both va
   const mismatch = projectTable({ ...paused, peer: { ...paused.peer, snapshot: { ...paused.peer.snapshot, supply: '1' } } })
   expect(mismatch).toMatchObject({ available: true, liquidityReady: false, missingSnapshot: 'indexing', navSats: 0 })
   expect(mismatch.poolEvidence).toBeUndefined()
+})
+
+it('keeps paired history in the new table without resuming or migrating the old wager', async () => {
+  vi.stubGlobal('location', { hostname: policy.site })
+  api.lane = 'elastic'
+  const wallet = { ...tab(), network: { name: 'mutinynet' } } as unknown as Wallet
+  const base = main.replace('regtest', 'mutinynet')
+  const old = base + ':lane:paired'
+  localStorage.setItem(old, JSON.stringify(second))
+  rememberWager(old, first.stage.arkTxid)
+  rememberWager(base + ':lane:elastic', 'cd'.repeat(32))
+  expect((await savedWagerIds(wallet)).ids).toEqual(['cd'.repeat(32), first.stage.arkTxid])
+  await expect(resumeTable(wallet, progress, second.stage.arkTxid)).rejects.toThrow('No pending wager')
+  expect(localStorage.getItem(old)).toBe(JSON.stringify(second))
+  expect(api.confirmDirectAdmission).not.toHaveBeenCalled()
+  expect(api.submitPoolWalletStage).not.toHaveBeenCalled()
+})
+
+it('allows only pinned withdrawals on the retired MutinyNet pair even if the server advertises it as ready', async () => {
+  vi.stubGlobal('location', { hostname: policy.site })
+  api.lane = 'paired'
+  const wallet = Object.assign(tab(), { network: { name: 'mutinynet' }, getOperatorInfo: async () => ({ unilateralExitDelay: 512n }) })
+  const { descriptor, snapshot, peer } = pairedState()
+  const paired = { ...descriptor, network: 'mutinynet', operatorUrl: policy.operator, bootstrapTxid: policy.activations.paired,
+    controlAssetId: policy.shareAssets.paired.slice(0, 64) + '0000', shareAssetId: policy.shareAssets.paired }
+  const state = { descriptor: paired, snapshot, recent: [],
+    peer: { ...peer, descriptor: { ...paired, controlAssetId: paired.shareAssetId.slice(0, 64) + '0200' } } }
+  vi.mocked(readPairedPoolSnapshots).mockResolvedValue([snapshot, peer.snapshot])
+  vi.stubGlobal('fetch', async () => Response.json(state))
+  expect(await readTable(wallet)).toMatchObject({ admissionPause: 'recovery-only', available: false, liquidityReady: true })
+  await expect(playTable(wallet, 500, 'heads', progress)).rejects.toThrow('paused')
+  await expect(depositTable(wallet, 5000, 1n)).rejects.toThrow('paused')
+  expect(api.stageDirectWager).not.toHaveBeenCalled()
+  expect(api.queueVaultLiquidity).not.toHaveBeenCalled()
+  const lot = { txid: 'af'.repeat(32), vout: 1 }
+  const paused = { status: 'paused', admissionPause: 'recovery-only' }
+  vi.stubGlobal('fetch', async () => Response.json({ ...state, ...paused, withdrawalsOnly: true, peer: { ...state.peer, ...paused } }))
+  await withdrawTable(wallet, 500_000_000n, 490n, lot)
+  expect(api.queueVaultLiquidity).toHaveBeenCalledExactlyOnceWith(wallet, expect.anything(), paired, 'withdraw', 500_000_000n, 490n, lot, undefined)
+  vi.stubGlobal('fetch', async () => Response.json({ ...state, descriptor: { ...paired, bootstrapTxid: policy.activations.elastic } }))
+  await expect(withdrawTable(wallet, 500_000_000n, 490n, lot)).rejects.toThrow('Pool changed')
+  expect(api.queueVaultLiquidity).toHaveBeenCalledTimes(1)
 })
 
 it.each(['peer', 'unrelated'])('requires the routing response to belong to the selected pair (%s)', async mode => {

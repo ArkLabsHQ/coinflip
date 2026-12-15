@@ -1,4 +1,4 @@
-import { arcadeApi, directOnly, poolId } from './arcadeLane'
+import { arcadeApi, hostedArcade, poolId } from './arcadeLane'
 import { drawProofFor } from './drawProof'
 import type { DrandChain } from './drandChain'
 import { guestRequest } from './guestRequest'
@@ -75,7 +75,7 @@ function receiptVaultFor(vault: PoolGameDescriptor | undefined, receipt: FlipRec
       vault.minHouseEdgeBps !== receipt.edgeBps) return
   try {
     if ((acceptsDeployment(vault, poolId) || approvedHistoricalActivation(vault) ||
-        (directOnly && approvedActivation(vault))) &&
+        (hostedArcade && approvedActivation(vault))) &&
         poolIndexTarget(vault, globalThis.location?.hostname ?? '')) return vault
   } catch { return }
 }

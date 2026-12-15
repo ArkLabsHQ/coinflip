@@ -13,6 +13,7 @@ import {
 } from 'arkade-coinflip/dist/pool-game-vault.js'
 import { pairedDescriptors, POOL_RESERVE_SATS } from 'arkade-coinflip/dist/pool-protocol.js'
 import { quoteVaultDeposit, quoteVaultWithdrawal } from 'arkade-coinflip/dist/token-vault/index.js'
+import { withdrawalsOnly } from 'arkade-coinflip-server/dist/admin/retire.js'
 import { createTestWallet, fundWallet, regtest, sleep } from './helpers'
 import { waitForIndexedResult, waitForVaultHead } from './test-helpers/await-beacon-index'
 
@@ -154,10 +155,13 @@ it.each([true, false])('settles concurrent Direct games and deposits, redeems an
     const settledNav = idle0.state.navSats + idle2.state.navSats
     expect(settledNav).toBe(initialNav + BigInt(pnl))
 
-    const liquidity = () => waitForIndexedResult('paired liquidity fill', async () => {
-      const step = await executeBeaconStep(keeper, primary, { refundOrders: false })
+    const liquidity = (exiting = false) => waitForIndexedResult('paired liquidity fill', async () => {
+      const step = await executeBeaconStep(keeper, primary, { refundOrders: false, allowPairedFill: exiting ? withdrawalsOnly : undefined })
       return step.action === 'liquidity' ? step.txid : undefined
     })
+    const blocked = await executeBeaconStep(keeper, primary, { refundOrders: false, allowPairedFill: withdrawalsOnly })
+    expect(blocked.action).toBe('waiting')
+    expect(await recoverLiquidityOutcome(memberClient, primary, depositId)).toBeUndefined()
     const deposited = await liquidity()
     const depositQuote = quoteVaultDeposit(settledNav, initialSupply, deposit, descriptor.beacon.depositFeeBps)
     const [subscribed0, subscribed2] = await headsAt(deposited)
@@ -178,7 +182,7 @@ it.each([true, false])('settles concurrent Direct games and deposits, redeems an
       depositQuote.mintedShares, descriptor.beacon.withdrawalFeeBps)
     const withdrawalId = await stageLiquidityOrder(member, memberClient, secondary, 'withdraw', depositQuote.mintedShares,
       withdrawQuote.payoutSats, async () => {}, 90, memberShares)
-    const withdrew = await liquidity()
+    const withdrew = await liquidity(true)
     const [redeemed0, redeemed2] = await headsAt(withdrew)
     expect(redeemed0.state.navSats + redeemed2.state.navSats).toBe(withdrawQuote.nextNavSats)
     expect([redeemed0.state.supply, redeemed2.state.supply]).toEqual([initialSupply, initialSupply])

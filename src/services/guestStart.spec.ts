@@ -21,6 +21,8 @@ it('only starts a wallet configuration lookup for a returning wallet', () => {
 })
 
 it('uses the active network for archived pools and the selected lane elsewhere', () => {
+  expect(startup('/lanes/paired/pool', true)).toEqual(['/lanes/paired/api/beacon', '/api/network'])
+  expect(startup('/lanes/elastic/pool', true)).toEqual(['/lanes/elastic/api/beacon', '/lanes/elastic/api/beacon/activity', '/lanes/elastic/api/network'])
   expect(startup('/lanes/north/pool', true)).toEqual(['/lanes/north/api/beacon', '/api/network'])
   expect(startup('/lanes/green/', true, 'localhost')).toEqual(['/lanes/green/api/beacon', '/lanes/green/api/network'])
 })

@@ -1,18 +1,18 @@
 # Beacon Arcade
 
-Arcade vaults offer six games. The ticket fixes the game, selection, stake and payout destination before acceptance. The earlier Main and North contracts and the mixed-batch regtest vaults can admit up to six orders to a future drand round and settle them with the same verified signature.
+The Arcade offers six games. Each ticket fixes the game, selection, stake and payout destination before acceptance.
 
-Direct funds and admits one wager in a single Arkade transaction. The hosted pool has two vaults, with independent admissions and settlements and one shared LP token. Before signing, the table requests an eligible vault for the chosen game and stake, then the wallet checks that vault against Arkade. If two signed wagers target the same output, only the accepted transaction debits its wallet. Once admitted, the ticket settles against its committed evmnet round without another player signature. See the [Direct admission flow](BEACON.md#direct-wager-admission).
+On MutinyNet, Elastic funds and admits each wager in a single Arkade transaction. Up to four game vaults settle independently and share one LP token. Before signing, the table requests an eligible vault for the chosen game and stake, then the wallet checks that vault against Arkade. If two signed wagers target the same output, only the accepted transaction debits its wallet. Once admitted, the ticket settles against its committed evmnet round without another player signature. See the [Direct admission flow](BEACON.md#direct-wager-admission).
 
 Once Arkade confirms a ticket’s admission, the browser can show the result before the payout arrives. On evmnet it verifies the signature for the exact round and derives the roll from the committed ticket and its position in the batch. A pending payout means the draw is verified and the wallet is still checking the payment. Only an indexed settlement can confirm a win. If proof retrieval fails, the browser waits for the receipt.
 
-If a vault is still funded 12 seconds after the draw, that vault reports **Settlement delayed**. The other Direct vault can still accept an eligible wager. When the index has already recorded a spend, the browser keeps checking for payout details. You can leave the game with the ticket saved. The Games page checks confirmed tickets while it is visible. You can play in Practice meanwhile. On mixed-batch contracts, an unaccepted staged order can be refunded after 45 seconds. An admitted ticket keeps its original round through retries and renewal.
+If a vault is still funded 12 seconds after the draw, that vault reports **Settlement delayed**. Other open vaults can still accept eligible wagers. When the index has already recorded a spend, the browser keeps checking for payout details. You can leave the game with the ticket saved. The Games page checks confirmed tickets while it is visible. You can play in Practice meanwhile. An admitted ticket keeps its original round through retries and renewal.
 
 If the operator rejects the draw signature scheme, the table pauses new wagers as soon as it receives that report. The keeper keeps trying the same round. A temporary delay getting a verified proof from drand uses the usual 12-second threshold.
 
 After reopening the game, use **Copy wager ID** on the saved wager to keep a reference for receipt lookup. Keep this browser’s wallet and site data until settlement. The ID alone cannot resume an interrupted funding transaction.
 
-Before funding a ticket, the table checks the receiving vault’s exposure limit and remaining capacity. At 1% edge and 20% exposure, a 500-sat single-ball Lottery ticket pays 31,680 sats on a win. The receiving vault must cover 31,180 sats of net exposure, so it needs at least 155,900 sats of equity. The combined pool can have more than that while neither individual vault can cover the wager. Choosing more winning outcomes lowers the potential payout and can make a stake fit. The table never changes the odds automatically.
+Before funding a ticket, the table checks the receiving vault’s exposure limit and remaining capacity. At 1% edge and 20% exposure, a 500-sat single-ball Lottery ticket pays 31,680 sats on a win. The receiving vault must cover 31,180 sats of net exposure, so it needs at least 155,900 sats of equity. The combined pool can have more than that while no individual vault can cover the wager. Choosing more winning outcomes lowers the potential payout and can make a stake fit. The table never changes the odds automatically.
 
 ## Wallet
 
@@ -24,7 +24,7 @@ Open the balance in the top right. **Available balance** excludes the estimated 
 
 **Activity** shows wallet movements immediately and checks the Arkade index for game stakes, payouts, refunds, pool deposits and withdrawals. A matched deposit or withdrawal shows the net change. Expand it to see the funding and return transactions. An entry that cannot be matched keeps its wallet label. Older entries load in groups of 24. A game can have a verified result while the underlying Arkade transaction still awaits settlement.
 
-**Pools** checks each configured pool for shares you hold. The estimated profit or loss is the withdrawal value after fees minus the original cost of those shares. It excludes previously redeemed shares. When the wallet cannot verify the cost or current value, it leaves the estimate blank. **Manage** opens the corresponding pool in a new tab.
+**Pools** shows positions held by this wallet. The estimated profit or loss is the withdrawal value after fees minus the original cost of those shares. It excludes previously redeemed shares. When the wallet cannot verify the cost or current value, it leaves the estimate blank. If you hold older Direct shares, connect that wallet at [Direct withdrawals](https://coinflip.mutinynet.arkade.sh/lanes/paired/pool). Those shares cannot be converted into Elastic shares.
 
 Use the settings button next to the balance for backup, resync and diagnostics.
 
@@ -32,7 +32,7 @@ Use the settings button next to the balance for backup, resync and diagnostics.
 
 Once funding is confirmed and the order is saved, **Copy wager ID** is available while the game is still running. A locally verified draw can show the expected payout as pending. The game reports a win only after verifying the indexed settlement.
 
-In paired Direct, the table routes a new wager automatically when one vault is free and can cover the selected payout. A submitted ticket stays with its original vault. If both are occupied, wait for a settlement or switch to Practice. Regtest deployments with separately configured pools can offer a link such as **Review North pool** to open the game in a separate tab.
+Elastic routes wagers to open vaults that can cover the selected payout. A submitted ticket stays with its original vault. If no vault qualifies, wait for a settlement, adjust the stake or switch to Practice.
 
 If the evmnet relays miss the first proof request, the browser retries the same round once after 900 ms. Receipt checks keep running throughout. A verified settlement cancels any outstanding proof request.
 
@@ -81,7 +81,7 @@ Slots, Wheel and Lottery offer these choices in Live and Practice. The original 
 
 For each winning ticket, the gross payment includes the stake. At a 1% edge, 1,000 sats returns 1,980 sats for a winning Coinflip or 15,840 sats for three matching Slots reels. A lost ticket pays zero. Integer rounding can reduce the effective return for small stakes.
 
-A wager uses one fresh, asset-free Arkade output when it can cover the stake. If the wallet balance is split, funding starts with the largest eligible output. Staged orders can use up to eight inputs and Direct can use up to four. Funding must match the stake exactly or leave at least 330 sats of change for the wallet. **Max** checks the wallet balance and the vault limit. After a Direct submission with an unknown outcome, **Resume pending wager** checks the original transaction through Arkade without sending it again.
+A wager uses one fresh, asset-free Arkade output when it can cover the stake. If the wallet balance is split, funding starts with the largest eligible output. Elastic uses up to four inputs. Funding must match the stake exactly or leave at least 330 sats of change for the wallet. **Max** checks the wallet balance and the vault limit. After a submission with an unknown outcome, **Resume pending wager** checks the original transaction through Arkade without sending it again.
 
 ```text
 digest = SHA256(UTF8("coinflip/evmnet/v1") || proof || ticket || uint8(slot))
@@ -91,9 +91,11 @@ exposure = max(stake, gross - stake)
 nextNAV = previousNAV + sum(stakes) - sum(winnerPayments)
 ```
 
-The signer sums exposure across all selected tickets before accepting a batch. Exposure must fit `floor(previousNAV * maxStakeBps / 10000)`. The sum of stakes plus previous NAV must also fit the 1,000,000-sat vault ceiling. For a 600,000-sat vault with a 20% aggregate exposure limit and 1% edge, a 500-sat single-ball Lottery ticket uses 31,180 sats of that budget. An order outside the remaining batch budget can stay queued for the next eligible round until its deadline. After that deadline anyone can return its stake to the committed wallet address.
+The signer sums exposure across all selected tickets before accepting a batch. Exposure must fit `floor(previousNAV * maxStakeBps / 10000)`. The sum of stakes plus previous NAV must also fit the 1,000,000-sat vault ceiling. For a 600,000-sat vault with a 20% aggregate exposure limit and 1% edge, a 500-sat single-ball Lottery ticket uses 31,180 sats of that budget. Elastic needs one eligible vault to accept the full wager.
 
 ## Which orders enter the next batch?
+
+The following selection rules apply to mixed-batch contracts on regtest and earlier deployments. Each Elastic game vault admits one ticket at a time.
 
 The keeper sorts funded orders by creation time and then transaction ID. It skips orders that are too close to their refund deadline or renewal window. Spellbook's `selectWagerBatch` keeps the oldest order that fits both limits. If a simple pass fills all six slots, the keeper uses that result. Otherwise it searches the first 16 individually eligible orders for the largest feasible group containing the oldest. Ties favor earlier orders. The keeper fills any remaining slots from the rest of the queue and keeps the simple pass whenever it admits at least as many orders.
 
@@ -105,7 +107,7 @@ This policy applies before the draw round is chosen. It leaves all unselected or
 
 ## Contract and receipts
 
-The Arcade descriptor sets `beacon.games` to `2`. Each vault has its own control asset. With `beacon.pairedDirect = 1`, both controls and the common share token derive from the same genesis. Use the receipt’s vault descriptor for indexed verification and the paired pool’s verified descriptor for liquidity operations. Save the verified descriptors with the wallet backup to recover pending orders and past receipts.
+The Arcade descriptor sets `beacon.games` to `2`, the game rules version. In Elastic, a single genesis creates five control assets and one LP token. Use the receipt’s game vault descriptor to verify that wager and the treasury descriptor for liquidity operations. Keep verified descriptors with the wallet backup to recover pending orders and past receipts.
 
 The 58-byte order packet retains its layout. Byte 36 is the game code in Arcade. Bytes 0–31 are the payout witness program, bytes 32–35 are the little-endian stake, bytes 37–41 are the little-endian Unix refund deadline and bytes 42–57 distinguish the ticket. Admission copies the exact ordered tickets into packet 36 and writes the little-endian round to packet 37. Settlement publishes the 64-byte evmnet proof (48 bytes for Quicknet) in packet 45. See [Beacon transactions and trust assumptions](BEACON.md).
 
@@ -147,11 +149,13 @@ For an independent check, import `verifyIndexedBeaconReceipt` from `arkade-coinf
 
 ## Pool performance
 
-Open [Liquidity pool](https://coinflip.mutinynet.arkade.sh/pool) without a wallet to see the active pool's profit or loss, transfers and fees. Expand a row for the full transaction ID and the settlement or fee breakdown. The latest 60 changes are available in groups of six. Totals combine both vaults' settled stakes and payouts. Each joint deposit or withdrawal appears once.
+Open [Liquidity pool](https://coinflip.mutinynet.arkade.sh/pool) without a wallet to see the active pool's profit or loss, transfers and fees. Expand a row for the full transaction ID and the settlement or fee breakdown. The latest 60 changes are available in groups of six. Totals combine settled stakes and payouts across all four game vaults. Each deposit or withdrawal appears once.
 
 ### Your shares
 
 When you connect your wallet, **Your position** shows your share of the pool, the current value of your holdings and estimated withdrawal proceeds. The estimate redeems one lot at a time in the order shown, updating equity and supply after each withdrawal. Fees left in the pool and whole-sat rounding can change the next lot’s value. The last outstanding share receives the remaining equity without a withdrawal fee. A lot that cannot pay a whole sat after fees prevents a full exit estimate.
+
+A standard withdrawal waits for idle equity to return to the treasury. If a game stalls, **cash-only withdrawal** lets you redeem part of your position against available treasury cash. The redeemed shares permanently lose their claim on any equity still in game vaults. Wait for a standard withdrawal if you want the full pool value.
 
 Select **Check my return** to compare estimated proceeds with the original deposits for the shares you still hold. The browser checks the vault history and looks up share outputs directly with the Arkade indexer. It can match a full deposit lot and the wallet’s subsequent split returning its extra sats to the same script. It checks the complete history even when the deposit is older than the 60 displayed events.
 
@@ -159,9 +163,9 @@ Transferred, renewed, partially redeemed or otherwise unrecognized lots may have
 
 ### Checking public activity
 
-Select **Check with Arkade** under **Pool performance** to check the displayed figures without connecting a wallet. A browser worker contacts Arkade directly. It reconstructs both scripts, checks the common activation and follows each control asset through spends and renewals. It compares combined equity, the one share supply, committed tickets, game profit or loss, transfers, fees and the latest 60 entries. A change to either vault’s current output invalidates the previous check.
+Select **Check with Arkade** under **Pool performance** to check the displayed figures without connecting a wallet. A browser worker contacts Arkade directly. It reconstructs the treasury and four game scripts, checks the common activation and follows each control asset through spends and renewals. It compares combined equity, the one share supply, committed tickets, game profit or loss, transfers, fees and the latest 60 entries. A change to any control output invalidates the previous check.
 
-The MutinyNet check uses the fixed operator at `https://mutinynet.arkade.sh` and the activation pinned in [the deployment configuration](../src/services/mutinynet.json). A match means the displayed report agrees with that index at the time checked. Draw proofs and individual settlements have their own checks. If either vault moves during the check, let the page refresh and try again.
+The MutinyNet check uses the fixed operator at `https://mutinynet.arkade.sh` and the activation pinned in [the deployment configuration](../src/services/mutinynet.json). A match means the displayed report agrees with that index at the time checked. Draw proofs and individual settlements have their own checks. If any vault moves during the check, let the page refresh and try again.
 
 While a draw is pending, anyone can see its ticket counts by game, stakes held, maximum gross payouts and maximum loss to the pool. The browser checks the committed batch against the public vault snapshot and uses the same limits as admission. For example, a 500-sat ticket paying up to 990 sats puts 490 sats of pool equity at risk. Admission reserves the larger of the stake and the possible net win, so that ticket uses 500 sats of the limit. A mismatch disables new play while saved wagers remain accessible.
 
@@ -174,6 +178,8 @@ The share price is the pool equity divided by issued shares. The opening price u
 Shares can change hands. Each LP can see their current balance and estimated redemption value in their own wallet. Pool-wide profit cannot establish an individual holder's cost basis or personal return.
 
 ## Regtest validation
+
+The [Elastic test](../packages/e2e/src/elastic-direct.test.ts) admits four simultaneous wagers, holds one game open while an LP redeems against treasury cash, then settles the game and burns all five controls on final redemption.
 
 The [funded Arcade suite](../packages/e2e/src/beacon-arcade.test.ts) stages a mixed batch across independent wallets, including a split-funded ticket. It checks both SDK and signer rejection above the exposure limit, verifies receipts against a real Quicknet round and reconciles each winning output with the vault's new balance. It also checks that the keeper admits a fresh wager ahead of an expired lottery order and returns the full lottery stake to its original payout address. Follow [the local regtest guide](REGTEST_BEACON.md) to start the operator and configure the environment.
 

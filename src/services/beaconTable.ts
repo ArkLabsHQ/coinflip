@@ -27,7 +27,7 @@ import { confirmDirectAdmission, isDirectStage, routeDirectWager } from './direc
 import { directFundingWindow, directWalletScript, stageDirectWager, type DirectStage } from 'arkade-coinflip/dist/direct-wager.js'
 import { readWagerHistory, rememberWager, wagerHistoryKey } from './wagerHistory'
 import { holdSavedStage, refreshPoolHolds, releaseFundedPoolInput, stageId, stageWithWalletHold, type FundedPoolContext, type SavedStage } from './fundedPoolJournal'
-import { archivedPool, directOnly, poolId, validPool } from './arcadeLane'
+import { archivedPool, hostedArcade, poolId, validPool } from './arcadeLane'
 import { acceptsDeployment } from './mutinynet'
 import { PublicReadRateLimit, readRateLimit } from './guestRequest'
 import { pairedPeer, publicState, publicTableState, projectTable, readGuestTable, sameVaultDescriptor, unavailable,
@@ -48,9 +48,9 @@ const table = new WeakMap<Wallet, PoolGameDescriptor>()
 type LiquidityPolicy = Pick<TableStatus,
   'supply' | 'admissionPause' | 'available' | 'liquidityReady' | 'cashOnlyReady' | 'finalWithdrawalReady'>
 const liquidityPolicy = new WeakMap<Wallet, LiquidityPolicy>()
-async function orderKey(wallet: Wallet) {
+async function orderKey(wallet: Wallet, id = poolId) {
   const base = prefix + wallet.network.name + ':' + hex.encode(await wallet.identity.xOnlyPublicKey())
-  return poolId === 'primary' ? base : base + ':lane:' + poolId
+  return id === 'primary' ? base : base + ':lane:' + id
 }
 function journalKeys(base: string) {
   const extra = base + ':lane:'
@@ -254,9 +254,10 @@ function selected(wallet: Wallet) {
   if (!descriptor) throw new Error('Refresh the table before confirming.')
   return descriptor
 }
-function assertFundingDeployment(wallet: Wallet, descriptor: PoolGameDescriptor) {
+function assertFundingDeployment(wallet: Wallet, descriptor: PoolGameDescriptor, withdrawal = false) {
   if (!acceptsDeployment(descriptor, poolId)) throw new Error('This vault does not match the approved pool.')
-  if (archivedPool || isRecoveryOnlyVault(descriptor, wallet.network?.name)) {
+  const exiting = withdrawal && poolId === 'paired' && descriptor.beacon.pairedDirect === 1
+  if ((archivedPool && !exiting) || isRecoveryOnlyVault(descriptor, wallet.network?.name)) {
     throw new Error('New wagers and deposits are paused for this pool.')
   }
 }
@@ -268,7 +269,7 @@ function elasticWithdrawalReady(policy: LiquidityPolicy | undefined, shares: big
 }
 
 async function fundingClient(wallet: Wallet, descriptor: PoolGameDescriptor, withdrawal?: { shares: bigint; cashOnly?: true }) {
-  assertFundingDeployment(wallet, descriptor)
+  assertFundingDeployment(wallet, descriptor, !!withdrawal)
   const [connected, market] = await Promise.allSettled([connect(wallet), publicState()])
   if (connected.status === 'rejected') throw connected.reason
   const client = connected.value
@@ -388,7 +389,7 @@ async function assistUnadmitted(wallet: Wallet, descriptor: PoolGameDescriptor, 
     if (signal.aborted) return
     const state = await publicState().catch(() => undefined)
     if (signal.aborted) return
-    const recoveryOnly = !acceptsDeployment(descriptor, poolId) ||
+    const recoveryOnly = archivedPool || !acceptsDeployment(descriptor, poolId) ||
       isRecoveryOnlyVault(descriptor, wallet.network?.name) || (state?.descriptor?.controlAssetId === descriptor.controlAssetId
       ? !acceptsDeployment(state.descriptor, poolId) || !!state.rejectedBatch || !!state.admissionPause ||
         state.status === 'paused' || state.status === 'delayed' || state.status === 'unavailable'
@@ -731,12 +732,17 @@ function wagerDescriptors(descriptor: PoolGameDescriptor) {
   return descriptor.beacon.pairedDirect === 1 ? pairedDescriptors(descriptor) : [descriptor]
 }
 
-function receiptVaultResolver(wallet: Wallet, client: arkade.Arkade, key: string, localOnly: boolean) {
-  const archive = key + ':vault:'
+async function receiptKeys(wallet: Wallet) {
+  const key = await orderKey(wallet)
+  return hostedArcade && !archivedPool ? [key, await orderKey(wallet, 'paired')] : [key]
+}
+
+function receiptVaultResolver(wallet: Wallet, client: arkade.Arkade, keys: string[], localOnly: boolean) {
+  const archives = keys.map(key => key + ':vault')
   const current = table.get(wallet)
   const candidatesFor = (descriptor?: PoolGameDescriptor) => descriptor ? wagerDescriptors(descriptor) : []
-  const candidates = [current, cachedVault(localStorage.getItem(key + ':vault')),
-    ...Object.keys(localStorage).filter(entry => entry.startsWith(archive)).map(entry => cachedVault(localStorage.getItem(entry)))]
+  const candidates = [current, ...archives.map(key => cachedVault(localStorage.getItem(key))),
+    ...Object.keys(localStorage).filter(entry => archives.some(archive => entry.startsWith(archive + ':'))).map(entry => cachedVault(localStorage.getItem(entry)))]
     .flatMap(descriptor => {
       try { return candidatesFor(descriptor) } catch { return [] }
     })
@@ -752,14 +758,14 @@ function receiptVaultResolver(wallet: Wallet, client: arkade.Arkade, key: string
     }
     let descriptor = candidates.find(matchesOrder)
     if (!descriptor) {
-      const originalVault = saved(key)?.descriptor
+      const originalVault = saved(keys[0])?.descriptor
       if (matchesOrder(originalVault)) descriptor = originalVault
     }
     if (!descriptor && !current && !localOnly) {
       await readTable(wallet)
       descriptor = candidatesFor(table.get(wallet)).find(matchesOrder)
     }
-    if (!descriptor && !localOnly && directOnly && !archivedPool) {
+    if (!descriptor && !localOnly && hostedArcade && !archivedPool) {
       const { readWalletPools } = await import('./walletPools')
       const history = await readWalletPools(wallet.network.name)
       descriptor = history.flatMap(row => candidatesFor(row.descriptor)).find(matchesOrder)
@@ -790,7 +796,7 @@ export async function indexedTableReceipt(wallet: Wallet, orderTxid: string, onA
   observe?: (evidence: BeaconReceiptEvidence) => void) {
   const client = await connect(wallet)
   try {
-    const resolve = receiptVaultResolver(wallet, client, await orderKey(wallet), false)
+    const resolve = receiptVaultResolver(wallet, client, await receiptKeys(wallet), false)
     return checkedReceipt(orderTxid, await createBeaconReceiptReader(client)(resolve, orderTxid, onAdmission ? event => {
       if (event.admission?.orderTxid === orderTxid) onAdmission(event.admission)
     } : undefined, observe))
@@ -798,17 +804,17 @@ export async function indexedTableReceipt(wallet: Wallet, orderTxid: string, onA
 }
 
 export async function savedWagerIds(wallet: Wallet) {
-  const key = await orderKey(wallet)
-  return { storageKey: wagerHistoryKey(key), ids: readWagerHistory(key) }
+  const keys = await receiptKeys(wallet)
+  return { storageKey: wagerHistoryKey(keys[0]), ids: [...new Set(keys.flatMap(readWagerHistory))].slice(0, 12) }
 }
 
 export type WagerHistoryEntry = { orderTxid: string; result?: FlipReceipt | 'refunded' }
 export async function readWagerPage(wallet: Wallet, ids: string[]): Promise<WagerHistoryEntry[]> {
   if (!ids.length || ids.length > 3) throw new Error('Expected one to three wagers')
-  const [key, scripts] = await Promise.all([orderKey(wallet), ownedPayoutScripts(wallet)])
+  const [keys, scripts] = await Promise.all([receiptKeys(wallet), ownedPayoutScripts(wallet)])
   const client = await connect(wallet)
   try {
-    const resolve = receiptVaultResolver(wallet, client, key, true)
+    const resolve = receiptVaultResolver(wallet, client, keys, true)
     const read = createBeaconReceiptReader(client, scripts)
     const results = await Promise.allSettled(ids.map(async id => checkedReceipt(id, await read(resolve, id))))
     return results.map((entry, i) => ({ orderTxid: ids[i], result: entry.status === 'fulfilled' ? entry.value : undefined }))

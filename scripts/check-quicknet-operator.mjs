@@ -9,14 +9,16 @@ const [mode = 'inspect', raw, ...extra] = process.argv.slice(2)
 assert(['inspect', 'check', 'refund'].includes(mode) && !extra.length)
 assert((mode === 'inspect' && raw === undefined) || /^[a-f0-9]{64}:(?:0|[1-9][0-9]{0,9})$/.test(raw),
   'Use inspect, check or refund with the exact funding transaction ID and output number separated by a colon')
-const response = await fetch(mutinynetApp + mutinynetBeaconPath('primary'), {
+const response = await fetch(mutinynetApp + mutinynetBeaconPath, {
   signal: AbortSignal.timeout(10000), redirect: 'error',
 })
 assert(response.ok, 'Pool unavailable')
 const { descriptor } = await response.json()
 assert.equal(descriptor.network, 'mutinynet')
 assert.equal(descriptor.operatorUrl.replace(/\/$/, ''), operator)
-assert.equal(descriptor.bootstrapTxid, policy.activations.primary)
+assert.equal(descriptor.bootstrapTxid, policy.activations.elastic)
+assert.equal(descriptor.beacon?.elasticDirect, 1)
+assert.equal(descriptor.beacon.drand, 'evmnet')
 const indexer = new RestIndexerProvider(operator)
 const client = await arkade.Arkade.connect({ arkade: new RestOperatorProvider(operator), indexer, network: networks.mutinynet })
 try {

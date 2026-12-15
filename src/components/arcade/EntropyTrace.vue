@@ -39,7 +39,7 @@
         <div v-if="!practice"><dt>Slot · 1 byte</dt><dd><code>00</code></dd></div>
         <div v-if="digest"><dt>SHA-256 · 32 bytes</dt><dd><code><mark>{{ digest.slice(0, 2) }}</mark>{{ digest.slice(2) }}</code></dd></div>
       </dl>
-      <p v-if="!practice">The ticket packs the payout key (32 bytes), stake (4), game code (1), scheduled time (5) and ID (16). Direct uses slot zero. Live hashes the signature itself, before the separate hash used for drand’s public randomness field.</p>
+      <p v-if="!practice">The ticket packs the payout key (32 bytes), stake (4), game code (1), scheduled time (5) and ID (16). Each vault admits one ticket at a time, so its slot is zero. Live hashes the signature itself, before the separate hash used for drand’s public randomness field.</p>
       <p>A byte has 256 possible values. Dividing by 64 gives four ways to get each remainder, so this step adds no bias. Coinflip uses even remainders for heads and odd ones for tails. The display adds one to the remainder.</p>
       <div class="links">
         <a :href="settlement" target="_blank" rel="noopener noreferrer">Settlement contract ↗</a>

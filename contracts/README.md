@@ -2,9 +2,13 @@
 
 ## Beacon
 
-The MutinyNet pair uses [beacon_arcade_paired.ark](beacon_arcade_paired.ark) with `beacon.drand = "evmnet"` and `beacon.pairedDirect = 1`. Its two control assets and one LP share asset share a genesis. [evmnet_check.ark](evmnet_check.ark) tests the fixed-return path with the same BN254 pairing. Both vaults use the same compiled program with different control IDs and input roles for liquidity fills. Each admits and settles one game at a time without spending its peer.
+On MutinyNet, Elastic uses one [treasury](beacon_elastic_bank.ark), four [game vaults](beacon_elastic_game.ark) and one LP token. A split or merge spends the treasury and one idle game control. The intake key authorizes allocating equity to a game. Anyone can submit a valid merge returning idle equity. Each game admits and settles independently with the pinned drand evmnet key. [evmnet_check.ark](evmnet_check.ark) verifies a published proof with the same BN254 pairing.
 
-The [paired liquidity order](beacon_paired_liquidity.ark) fixes the LP’s payout destination, requested amount, minimum return and deadline. In an ordinary fill, inputs 0 and 2 spend the idle control outputs and input 1 spends the order. The continued vaults use outputs 0 and 2, and the LP receives output 1. Both vault scripts enforce the same share supply and balanced split of the new equity. A final fill sends all equity and the LP order’s carrier to output 1, returns both vault carriers in output 0 and burns both controls and the last shares.
+An [Elastic liquidity order](beacon_elastic_liquidity.ark) fixes the LP destination, minimum, amount, deadline and pricing method. Standard fills require all games parked. A partial cash-only withdrawal uses the treasury balance and relinquishes claims on funds still in games. The last withdrawal also consumes the four parked game outputs, burns all controls and shares and returns 1,650 reserve sats to the designated operator output.
+
+### Earlier vaults
+
+CoinFlip accepts only withdrawals on the earlier Direct pair. Its [paired liquidity order](beacon_paired_liquidity.ark) fixes the LP’s payout destination, requested amount, minimum return and deadline. In an ordinary fill, inputs 0 and 2 spend the idle control outputs and input 1 spends the order. The continued vaults use outputs 0 and 2, and the LP receives output 1. Both vault scripts enforce the same share supply and balanced split of the new equity. A final fill sends all equity and the LP order’s carrier to output 1, returns both vault carriers in output 0 and burns both controls and the last shares.
 
 Earlier contracts include the [evmnet batch vault](beacon_arcade_evmnet.ark) and the original Quicknet vaults. Setting both `beacon.admissionProof` and `beacon.atomicLiquidity` to `1` on a Quicknet descriptor selects [atomic LP batches](../docs/BEACON.md#atomic-liquidity-and-wager-admission) in `beacon_arcade_atomic.ark`, `beacon_wager.ark` and `beacon_liquidity.ark`. The admission path verifies a fixed published signature, and settlement verifies the selected future round. Earlier vaults still use their original code hashes. The mixed-batch vault defines the game rules and exposure cap and uses these Arkade sources from `@arkade-os/spellbook`.
 
@@ -16,11 +20,13 @@ Earlier contracts include the [evmnet batch vault](beacon_arcade_evmnet.ark) and
 | `contracts/beacon_member.ark` | Owner-authorized staged wallet inputs |
 | `contracts/beacon_order.ark` | Independent funded tickets and refunds after the deadline |
 
+### Admission and settlement
+
 `quicknet_check.ark` tests a published Quicknet signature on a separate, fixed-return output. Both paths pay the entire value to the same script. Only the checked path may publish packet 45. See the [MutinyNet compatibility check](../docs/BEACON.md#mutinynet-compatibility-check).
 
 The same Arkade operator key authorizes script execution and cosigns spends. Direct programs add the pool wallet’s intake signature to the `direct` leaf. That leaf spends one idle vault together with fully signed player inputs and commits one ticket. See the [Direct transaction layout and signing rules](../docs/BEACON.md#direct-wager-admission).
 
-[BeaconArcadeFast](beacon_arcade_fast.ark) adds an optional one-call settlement leaf for new paired vaults. Both settlement leaves verify the proof for the round stored on the funded vault, enforce exact winner payments and return the remainder to the same vault with its control token. The public leaf is available to any keeper. The fast leaf uses the pool intake key to presign the checkpoint so Arkade can finalize in the submit call.
+[Elastic](beacon_elastic_game.ark) and [BeaconArcadeFast](beacon_arcade_fast.ark) support one-call settlement. Both settlement leaves verify the proof for the round stored on the funded vault, enforce exact winner payments and return the remainder to the same vault with its control token. The public leaf is available to any keeper. The fast leaf uses the pool intake key to presign the checkpoint so Arkade can finalize in the submit call.
 
 ```mermaid
 flowchart LR

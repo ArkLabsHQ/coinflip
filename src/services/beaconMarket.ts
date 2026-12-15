@@ -93,6 +93,7 @@ export interface TableStatus {
   liquidityRevision?: string | null
 }
 export interface PublicState {
+  withdrawalsOnly?: boolean
   admissionPause?: TableStatus['admissionPause']
   admissionRejectedAt?: number
   admissionRecovery?: AdmissionRecovery
@@ -319,7 +320,7 @@ function projectLane(state: PublicState, snapshot: PoolGameSnapshot | null, acco
   const rejectedBatch = reportedRejection(state.rejectedBatch)
   if (!approved && !direct) return { ...unavailable, pending, reason: 'This vault does not match the approved pool.' }
   if (approved && !direct && remember) rememberHistoryVault(lane, descriptor)
-  const recoveryOnly = archivedPool || direct || isRecoveryOnlyVault(descriptor)
+  const recoveryOnly = archivedPool || state.withdrawalsOnly || direct || isRecoveryOnlyVault(descriptor)
   const admissionPause = recoveryOnly || state.admissionPause === 'recovery-only' ? 'recovery-only'
     : rejectedBatch || state.admissionPause === 'unsupported-proof' ? 'unsupported-proof'
       : state.admissionPause === 'keeper-delayed' ? 'keeper-delayed' : state.status === 'paused' ? 'recovery-only' : undefined

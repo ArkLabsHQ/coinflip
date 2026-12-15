@@ -12,14 +12,12 @@ try {
   const faucetUrl = 'https://faucet.mutinynet.com/'
   const faucetCalls = []
   const northCalls = []
-  const directCalls = []
-  const pairedCalls = []
+  let lanes = ['primary', 'north']
   const elasticCalls = []
   let elasticBalance = 100000
   let elasticState = { status: 'unprovisioned', canCreate: true }
   const retirementCalls = []
-  let pairedActive = false
-  const retirement = { status: 'ready', supply: '20000000000', equity: '20010', address: 'operator-direct-address', revision: 'ab'.repeat(32) }
+  const retirement = { status: 'unavailable', reason: 'The founder wallet must hold all shares in one fresh output.' }
   const setupCalls = []
   const resumeCalls = []
   const quicknetCalls = []
@@ -39,8 +37,8 @@ try {
     quicknet = { status, drand: quicknet.drand, address: quicknet.address, round: quicknet.round, amount: quicknet.amount, revision: revision.repeat(64), ...fields }
   }
   const northWallet = { network: 'regtest', address: 'operator-north-address', balance: { available: 200660, boarding: { confirmed: 500, total: 500 } } }
-  const directWallet = { ...northWallet, network: 'mutinynet', address: 'operator-direct-address' }
-  const directCheck = { ...quicknet, status: 'verified', outpoint: 'df'.repeat(32) + ':0', fundedAt: Date.now(), expiresAt: Date.now() + 900_000 }
+  const elasticWallet = { network: 'mutinynet', address: 'operator-elastic-address' }
+  const elasticCheck = { ...quicknet, status: 'verified', outpoint: 'df'.repeat(32) + ':0', fundedAt: Date.now(), expiresAt: Date.now() + 900_000 }
   page.on('pageerror', error => errors.push(error.message))
   await page.addInitScript(() => {
     Object.defineProperty(navigator, 'clipboard', { value: { writeText: async value => { window.lastCopied = value } } })
@@ -48,15 +46,17 @@ try {
   // Context routing also intercepts the first request from the faucet tab.
   await page.context().route('**/*', route => {
     const request = route.request()
-    if ([origin + '/', origin + '/lanes/north/', origin + '/lanes/direct/', origin + '/lanes/paired/', origin + '/lanes/elastic/'].includes(request.url())) return route.fulfill({ contentType: 'text/html', body: dashboard })
-    if (request.method() === 'GET' && request.url() === origin + '/api/lanes') return route.fulfill({ json: { lanes: ['primary', 'north', 'direct', 'paired', 'elastic'] } })
+    if ([origin + '/', origin + '/lanes/north/', origin + '/lanes/paired/', origin + '/lanes/elastic/'].includes(request.url())) return route.fulfill({ contentType: 'text/html', body: dashboard })
+    if (request.method() === 'GET' && request.url() === origin + '/api/lanes') return route.fulfill({ json: { lanes } })
     if (request.url().startsWith(origin + '/lanes/elastic/api/')) {
       const path = new URL(request.url()).pathname.slice('/lanes/elastic'.length)
       if (request.method() === 'GET') {
         if (path === '/api/wallet') return elasticState.status === 'unprovisioned' ? route.fulfill({ status: 503, json: {} })
-          : route.fulfill({ json: { ...directWallet, balance: { available: elasticBalance, boarding: { total: 0 } } } })
+          : route.fulfill({ json: { ...elasticWallet, balance: { available: elasticBalance, boarding: { total: 0 } } } })
         if (path === '/api/admin/beacon') return route.fulfill({ json: elasticState })
-        if (path === '/api/admin/quicknet') return route.fulfill({ json: directCheck })
+        if (path === '/api/admin/quicknet' && new URL(request.url()).searchParams.get('drand') === 'evmnet') {
+          return route.fulfill({ json: elasticCheck })
+        }
       } else {
         const body = request.postDataJSON()
         elasticCalls.push([path, body])
@@ -70,18 +70,9 @@ try {
           elasticState.scale.auto = body.mode === 'auto'
           if (!elasticState.scale.auto) elasticState.scale.desired[body.lane] = body.mode === 'open'
         }
+        if (path === '/api/admin/beacon/resume') elasticState.games[2].status = 'ready'
         return route.fulfill({ json: elasticState })
       }
-    }
-    if (request.method() === 'GET' && request.url() === origin + '/lanes/paired/api/wallet') {
-      return route.fulfill({ json: { ...directWallet, balance: { ...directWallet.balance, available: 200990 } } })
-    }
-    if (request.method() === 'GET' && request.url() === origin + '/lanes/paired/api/admin/beacon') {
-      return route.fulfill({ json: pairedActive ? {
-        status: 'ready', descriptor: { name: 'Direct', beacon: { pairedDirect: 1, drand: 'evmnet' } },
-        snapshot: { phase: 'idle', navSats: '10000', supply: retirement.supply },
-        peer: { status: 'ready', snapshot: { phase: 'idle', navSats: '10010', supply: retirement.supply } },
-      } : { status: 'unconfigured' } })
     }
     if (request.url() === origin + '/lanes/paired/api/admin/beacon/retirement') {
       if (request.method() === 'POST') {
@@ -89,11 +80,6 @@ try {
         Object.assign(retirement, { status: 'retired', recorded: retirementCalls.length > 1, txid: 'bc'.repeat(32) })
       }
       return route.fulfill({ json: retirement })
-    }
-    if (request.method() === 'GET' && request.url() === origin + '/lanes/paired/api/admin/quicknet?drand=evmnet') return route.fulfill({ json: directCheck })
-    if (request.method() === 'POST' && request.url() === origin + '/lanes/paired/api/admin/beacon/bootstrap') {
-      pairedCalls.push(request.postDataJSON())
-      return route.fulfill({ json: { snapshot: {} } })
     }
     if (request.method() === 'GET' && request.url() === origin + '/api/wallet') return route.fulfill({ json: wallet })
     if (request.method() === 'GET' && request.url() === origin + '/api/admin/beacon') return route.fulfill({ json: state })
@@ -139,15 +125,6 @@ try {
     }
     if (request.method() === 'POST' && request.url() === origin + '/lanes/north/api/admin/beacon/bootstrap') {
       northCalls.push({ action: 'bootstrap', body: request.postDataJSON() })
-      return route.fulfill({ json: { snapshot: {} } })
-    }
-    if (request.method() === 'GET' && request.url() === origin + '/lanes/direct/api/wallet') return route.fulfill({ json: directWallet })
-    if (request.method() === 'GET' && request.url() === origin + '/lanes/direct/api/admin/beacon') return route.fulfill({ json: { status: 'unconfigured' } })
-    if (request.method() === 'GET' && request.url() === origin + '/lanes/direct/api/admin/quicknet?drand=evmnet') {
-      return route.fulfill({ json: directCheck })
-    }
-    if (request.method() === 'POST' && request.url() === origin + '/lanes/direct/api/admin/beacon/bootstrap') {
-      directCalls.push(request.postDataJSON())
       return route.fulfill({ json: { snapshot: {} } })
     }
     if (request.method() === 'GET' && request.url() === faucetUrl) {
@@ -598,43 +575,14 @@ try {
       beacon: { depositFeeBps: 50, withdrawalFeeBps: 75, games: 2, admissionProof: 1, atomicLiquidity: 1, drand: 'evmnet' },
     } },
   ])
-  await page.getByRole('link', { name: 'Direct pool' }).click()
-  await page.waitForURL(origin + '/lanes/direct/')
-  await page.getByText(directWallet.address, { exact: true }).waitFor()
-  await page.locator('#equity').fill('200000')
-  await review.click()
-  assert.match(await page.locator('#review-summary').innerText(), /funded and admitted in a single transaction/)
-  await page.getByRole('button', { name: 'Fund vault' }).click()
-  await page.getByText('Vault setup confirmed.').waitFor()
-  assert.deepEqual(directCalls, [{
-    name: 'Beacon Arcade', initialNavSats: '200000', quicknetCheck: directCheck.outpoint,
-    beacon: { depositFeeBps: 50, withdrawalFeeBps: 75, games: 2, admissionProof: 1, atomicLiquidity: 1, drand: 'evmnet', directAdmission: 1 },
-  }])
-  await page.getByRole('link', { name: 'Direct · 2 vaults' }).click()
-  await page.getByText(directWallet.address, { exact: true }).waitFor()
-  await page.locator('#equity').fill('200000')
-  await review.click()
-  assert.match(await page.locator('#review-summary').innerText(), /settle in one call/)
-  await page.getByRole('button', { name: 'Fund vault' }).click()
-  await page.getByText('Vault setup confirmed.').waitFor()
-  assert.deepEqual(pairedCalls, [{
-    name: 'Direct', initialNavSats: '200000', quicknetCheck: directCheck.outpoint,
-    beacon: { depositFeeBps: 50, withdrawalFeeBps: 75, games: 2, admissionProof: 1, atomicLiquidity: 1,
-      drand: 'evmnet', directAdmission: 1, pairedDirect: 1, fastSettlement: 1 },
-  }])
-  pairedActive = true
-  await page.reload()
-  await page.getByRole('button', { name: 'Review retirement' }).click()
-  await page.getByRole('dialog', { name: 'Confirm full withdrawal' }).waitFor()
-  assert.match(await page.locator('#retirement-review').innerText(), /20,010 sats.*operator-direct-address.*20,000,000,000/)
-  assert.deepEqual(retirementCalls, [])
-  await page.getByRole('button', { name: 'Withdraw and retire' }).click()
-  await page.getByRole('button', { name: 'Check saved withdrawal' }).click()
-  await page.getByText('Both withdrawal outputs are confirmed.', { exact: false }).waitFor()
-  assert.deepEqual(retirementCalls, ['retire', 'resume'].map(action => ({ action, revision: retirement.revision })))
-  await page.getByRole('link', { name: 'Elastic · 4 vaults' }).click()
+
+  lanes = ['elastic']
+  await page.goto(origin + '/lanes/elastic/')
+  assert.equal(await page.locator('#pools a').count(), 0)
   await page.getByRole('button', { name: 'Create Elastic wallet' }).waitFor()
+  assert.equal(await page.locator('#overview').isVisible(), false)
   assert.equal(await faucet.isVisible(), false)
+  assert.deepEqual(elasticCalls, [])
   await page.getByRole('button', { name: 'Create Elastic wallet' }).click()
   await page.getByText('101,980 sats required', { exact: false }).waitFor()
   await faucet.waitFor()
@@ -643,29 +591,61 @@ try {
   elasticBalance = 101980
   await page.locator('#refresh').click()
   await review.click()
-  assert.match(await page.locator('#review-summary').innerText(), /Four Direct vaults.*1,980 sats/)
+  assert.match(await page.locator('#review-summary').innerText(), /Four game vaults.*1,980 sats.*funded and admitted in one transaction/)
   await page.getByRole('button', { name: 'Fund vault' }).click()
   await page.getByText('100,000 sats combined equity', { exact: false }).waitFor()
   await page.getByRole('button', { name: 'Close vault D' }).click()
   await page.getByRole('button', { name: 'Open vault D' }).click()
   await page.getByRole('button', { name: 'Resume automatic scaling' }).click()
   await page.getByText('Automatic', { exact: true }).waitFor()
+  const controlAssetId = 'c0'.repeat(34)
+  Object.assign(elasticState.games[2], {
+    status: 'paused', admissionPause: 'unsupported-proof', descriptor: { controlAssetId },
+    snapshot: { phase: 'idle', navSats: '20000', readyForOperations: true },
+  })
+  await page.locator('#refresh').click()
+  await page.getByRole('button', { name: 'Verify and resume vault C' }).click()
+  await page.getByText('Proof verified. This vault can accept wagers again.').waitFor()
   assert.deepEqual(elasticCalls, [
     ['/api/admin/provision', { confirm: 'elastic' }],
-    ['/api/admin/beacon/bootstrap', { name: 'Elastic', initialNavSats: '100000', quicknetCheck: directCheck.outpoint,
-      beacon: { ...pairedCalls[0].beacon, elasticDirect: 1 } }],
+    ['/api/admin/beacon/bootstrap', { name: 'Elastic', initialNavSats: '100000', quicknetCheck: elasticCheck.outpoint,
+      beacon: { depositFeeBps: 50, withdrawalFeeBps: 75, games: 2, admissionProof: 1, atomicLiquidity: 1,
+        drand: 'evmnet', directAdmission: 1, pairedDirect: 1, fastSettlement: 1, elasticDirect: 1 } }],
     ['/api/admin/beacon/scale', { mode: 'close', lane: 3 }],
     ['/api/admin/beacon/scale', { mode: 'open', lane: 3 }],
     ['/api/admin/beacon/scale', { mode: 'auto' }],
+    ['/api/admin/beacon/resume', { quicknetCheck: elasticCheck.outpoint, controlAssetId }],
   ])
   assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth))
-  await primaryLink.click()
-  await page.waitForURL(origin + '/')
-  await page.getByText(wallet.address, { exact: true }).waitFor()
-  assert.equal(await page.locator('#pool-label').innerText(), 'Main pool')
+  assert.equal(await page.locator('#pools a').count(), 0)
+  assert.equal(await page.locator('#address').innerText(), elasticWallet.address)
+
+  lanes = ['elastic', 'paired']
+  await page.reload()
+  await page.getByRole('link', { name: 'Finish Direct withdrawals' }).click()
+  await page.getByText(retirement.reason).waitFor()
+  assert.equal(await page.getByRole('button', { name: 'Review retirement' }).isVisible(), false)
+  assert.deepEqual(await page.locator('section:visible').evaluateAll(nodes => nodes.map(node => node.id)), ['retirement'])
+  assert.deepEqual(await page.locator('button:visible').allInnerTexts(), ['Refresh status'])
+  Object.assign(retirement, { status: 'ready', supply: '20000000000', equity: '20010', address: 'operator-direct-address', revision: 'ab'.repeat(32) })
+  await page.locator('#refresh').click()
+  await page.getByRole('button', { name: 'Review retirement' }).click()
+  await page.getByRole('dialog', { name: 'Confirm full withdrawal' }).waitFor()
+  assert.match(await page.locator('#retirement-review').innerText(), /20,010 sats.*operator-direct-address.*20,000,000,000/)
+  await page.getByRole('button', { name: 'Go back' }).click()
+  assert.deepEqual(retirementCalls, [])
+  await page.getByRole('button', { name: 'Review retirement' }).click()
+  await page.getByRole('button', { name: 'Withdraw and retire' }).click()
+  await page.getByRole('button', { name: 'Check saved withdrawal' }).click()
+  await page.getByText('Both withdrawal outputs are confirmed.', { exact: false }).waitFor()
+  assert.deepEqual(retirementCalls, ['retire', 'resume'].map(action => ({ action, revision: retirement.revision })))
+  assert.deepEqual(await page.locator('button:visible').allInnerTexts(), ['Refresh status'])
+  await page.getByRole('link', { name: 'Back to Elastic' }).click()
+  await page.waitForURL(origin + '/lanes/elastic/')
+  await page.getByText(elasticWallet.address, { exact: true }).waitFor()
   assert.equal(faucetCalls.length, 1)
   assert.deepEqual(errors, [])
-  console.log('Verified EVMNET setup, proof selection by chain, retries, refunds, historical Quicknet resumption and operator dashboard controls with intercepted requests.')
+  console.log('Verified Elastic setup, scaling, isolated final withdrawal, proof selection by chain, retries, refunds and historical Quicknet resumption with intercepted requests.')
 } finally {
   await browser.close()
 }

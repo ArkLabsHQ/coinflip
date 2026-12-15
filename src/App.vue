@@ -2,12 +2,13 @@
   <div class="app casino-site">
     <header class="casino-nav">
       <div class="casino-nav-inner">
-        <RouterLink class="casino-logo" to="/" aria-label="CoinFlip home"><svg viewBox="0 0 42 38" fill="none" aria-hidden="true"><path d="M37 9a15 15 0 1 0-5 24l-4-7a8 8 0 1 1 3-12z" fill="#ffb331"/><path d="M36 5a15 15 0 1 0-5 24l-4-7a8 8 0 1 1 3-12z" fill="#ffe59a"/><path d="M26 3 14 21h8l-3 15 15-22h-9l7-11z" fill="#ffbc42" stroke="#13172b" stroke-width="1.8" stroke-linejoin="round"/></svg>CoinFlip</RouterLink>
+        <a class="casino-logo" :href="archivedPool ? '/' : arcadeBase" aria-label="CoinFlip home"><svg viewBox="0 0 42 38" fill="none" aria-hidden="true"><path d="M37 9a15 15 0 1 0-5 24l-4-7a8 8 0 1 1 3-12z" fill="#ffb331"/><path d="M36 5a15 15 0 1 0-5 24l-4-7a8 8 0 1 1 3-12z" fill="#ffe59a"/><path d="M26 3 14 21h8l-3 15 15-22h-9l7-11z" fill="#ffbc42" stroke="#13172b" stroke-width="1.8" stroke-linejoin="round"/></svg>CoinFlip</a>
         <nav class="casino-nav-links" aria-label="Casino">
           <a v-if="archivedPool" href="/">Games</a>
           <RouterLink v-else to="/">Games</RouterLink>
           <RouterLink to="/pool">Liquidity pool</RouterLink>
-          <RouterLink to="/how-it-works">How it works</RouterLink>
+          <a v-if="archivedPool" href="/how-it-works">How it works</a>
+          <RouterLink v-else to="/how-it-works">How it works</RouterLink>
         </nav>
         <button v-if="isInitialized" type="button" class="casino-wallet-button" @click="walletOpen = true" :title="connTitle" aria-label="Open wallet">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M20 8H5a2 2 0 0 1 0-4h13v4M3 6v12a2 2 0 0 0 2 2h15V8m0 4h-5a2 2 0 0 0 0 4h5" stroke-linejoin="round" /><path d="M15 14h.01" stroke-linecap="round" /></svg>
@@ -18,8 +19,7 @@
       </div>
     </header>
 
-    <PoolSwitcher v-if="!archivedPool && (route.path === '/' || route.path === '/pool' ||
-      (directOnly && route.path === '/how-it-works'))" />
+    <PoolSwitcher v-if="!hostedArcade && (route.path === '/' || route.path === '/pool')" />
     <router-view v-slot="{ Component }">
       <transition name="fade" @leave="leaveImmediately">
         <component :is="Component" @open-wallet="walletOpen = true" />
@@ -42,13 +42,13 @@ import { computed, defineAsyncComponent, provide, ref, shallowReactive, watch } 
 import { useStore } from 'vuex'
 import { useRoute, useRouter } from 'vue-router'
 import { otherPoolsKey, type OtherPools } from '@/services/otherPools'
-import { archivedPool, directOnly } from '@/services/arcadeLane'
-import PoolSwitcher from '@/components/arcade/PoolSwitcher.vue'
+import { arcadeBase, archivedPool, hostedArcade } from '@/services/arcadeLane'
 import '@fontsource-variable/outfit'
 import '@fontsource/barlow-condensed/latin-800-italic.css'
 import '@/assets/styles/beacon-casino.css'
 import '@/assets/styles/arcade.css'
 
+const PoolSwitcher = defineAsyncComponent(() => import('@/components/arcade/PoolSwitcher.vue'))
 const WalletDrawer = defineAsyncComponent(() => import('@/components/WalletDrawer.vue').then(module => module.default))
 provide(otherPoolsKey, shallowReactive<OtherPools>({}))
 const store = useStore()

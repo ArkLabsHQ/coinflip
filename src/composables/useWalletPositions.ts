@@ -1,8 +1,9 @@
 import { onScopeDispose, ref, shallowRef, watch, type Ref } from 'vue'
 import { arkade, type Wallet } from '@arkade-os/sdk'
 import { quoteVaultPosition } from '@arkade-os/spellbook/token-vault'
-import { poolDisplayName, poolLink } from '@/services/arcadeLane'
-import { discoverWalletPools, readWalletPool } from '@/services/walletPools'
+import { hostedArcade, poolDisplayName, poolLink } from '@/services/arcadeLane'
+import { shareAssets } from '@/services/mutinynet.json'
+import { discoverWalletPools, readWalletPool, rememberHistoryVault } from '@/services/walletPools'
 import { displayOperatorInfo } from '@/services/displayOperator'
 import { elasticEvidence } from '@/services/elasticPool'
 import { requestPositionCosts, type PoolEvidence, type PositionCosts } from '@/services/poolCheck'
@@ -14,7 +15,8 @@ export interface WalletPoolPosition {
   id: string
   name: string
   href: string
-  state: 'held' | 'empty' | 'unavailable'
+  state: 'held' | 'empty' | 'unavailable' | 'pending'
+  withdrawOnly?: boolean
   shareUnits?: bigint
   heldSats?: bigint
   netSats?: bigint
@@ -48,6 +50,7 @@ async function loadPoolPosition(wallet: Wallet, id: string, modules: () => Retur
   const descriptor = state?.descriptor
   const endpoint = operatorEndpoint(descriptor?.operatorUrl)
   if (!descriptor || !endpoint || !('serverUrl' in wallet.arkProvider) ||
+      hostedArcade && descriptor.shareAssetId !== (id === 'paired' ? shareAssets.paired : shareAssets.elastic) ||
       endpoint !== operatorEndpoint(wallet.arkProvider.serverUrl)) {
     throw new Error('Pool does not match the connected wallet')
   }
@@ -60,6 +63,7 @@ async function loadPoolPosition(wallet: Wallet, id: string, modules: () => Retur
     liquidity.vaultLiquidityCoins(wallet, client, descriptor, readCoins),
     vault.verifyPoolBootstrap(contract, descriptor, wallet.indexerProvider),
   ])
+  rememberHistoryVault(id, descriptor)
   // Use the same redemption order as the LP page, with renewable lots last.
   const lots: TableStatus['shareLots'] = []
   for (const [group, ready] of [[coins.shareCoins, true], [coins.agingShareCoins, false]] as const) {
@@ -133,26 +137,37 @@ export function useWalletPositions(wallet: Readonly<Ref<Wallet | null>>, enabled
     try {
       const { ids, complete } = await discoverWalletPools(signal)
       if (!current()) return
-      positions.value = ids.map(rowFor)
+      const rows = ids.map(rowFor)
+      positions.value = rows
       let modules: ReturnType<typeof loadPositionModules> | undefined
       const loadModules = () => modules ??= loadPositionModules()
       const readCoins = () => coins ??= loadModules().then(([, liquidity]) => liquidity.spendablePoolCoins(account))
-      // LP shares always carry an asset. A synced, asset-free wallet needs
-      // no current or historical vault lookups to establish an empty position.
       const spendable = await withTimeout(readCoins(), POSITION_READ_TIMEOUT_MS, 'Read wallet assets')
       if (!current()) return
-      if (!spendable.some(coin => coin.assets?.length)) {
-        positions.value = ids.map(id => ({ ...rowFor(id), state: 'empty', shareUnits: 0n }))
-        status.value = complete ? 'ready' : 'error'
-        return
+      const assets = new Set(spendable.flatMap(coin => coin.assets?.map(asset => asset.assetId) ?? []))
+      if (hostedArcade) {
+        if (account.network.name !== 'mutinynet') throw new Error('Unexpected wallet network')
+        const paired = { ...rowFor('paired'), withdrawOnly: true }
+        if (assets.has(shareAssets.paired)) positions.value = [...rows, paired]
+        else {
+          const [, liquidity] = await loadModules()
+          const pending = await withTimeout(liquidity.pendingVaultLiquidity(account, {
+            network: 'mutinynet', controlAssetId: shareAssets.paired.slice(0, 64) + '0000',
+          }), POSITION_READ_TIMEOUT_MS, 'Read saved transfer')
+          if (!current()) return
+          if (pending) positions.value = [...rows, { ...paired, state: 'pending' }]
+        }
       }
-      await Promise.all(ids.map(async id => {
-        const row = rowFor(id)
+      await Promise.all(positions.value.map(async row => {
+        if (row.state === 'pending') return
+        if (!assets.size || hostedArcade && !row.withdrawOnly && !assets.has(shareAssets.elastic)) {
+          return publish({ ...row, state: 'empty', shareUnits: 0n })
+        }
         try {
-          const { lots, evidence } = await withTimeout(loadPoolPosition(account, id, loadModules, connect, readCoins, signal), POSITION_READ_TIMEOUT_MS,
+          const { lots, evidence } = await withTimeout(loadPoolPosition(account, row.id, loadModules, connect, readCoins, signal), POSITION_READ_TIMEOUT_MS,
             'Read wallet pool position')
           if (!current()) return
-          if (!lots.length) return publish({ ...row, state: 'empty', shareUnits: 0n })
+          if (!lots.length) return publish(hostedArcade ? row : { ...row, state: 'empty', shareUnits: 0n })
           const estimate = quote(evidence, lots)
           const held: WalletPoolPosition = {
             ...row, state: 'held', shareUnits: lots.reduce((total, lot) => total + lot.shares, 0n),

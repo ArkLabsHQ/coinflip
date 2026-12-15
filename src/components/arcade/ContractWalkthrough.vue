@@ -1,11 +1,11 @@
 <template>
-  <section class="walkthrough" aria-label="Direct contract walkthrough">
+  <section class="walkthrough" aria-label="Elastic contract walkthrough">
     <div class="top">
       <div role="group" aria-label="Transaction flow" class="choices">
         <button v-for="name in flows" :key="name" type="button" :aria-pressed="flow === name"
           @click="flow = name">{{ name }}</button>
       </div>
-      <span class="example">MutinyNet Direct · Worked example</span>
+      <span class="example">MutinyNet Elastic · Worked example</span>
     </div>
 
     <div class="map" aria-live="polite">
@@ -68,14 +68,14 @@
         {{ lost ? 'The pool gains your stake.' : '500 × 1.98 = 990 sats back, including your stake.' }}
       </p>
       <p v-else-if="flow === 'Deposit'"><strong>50 sats stay in the pool</strong>Shares minted = 9,950 × existing supply ÷ 100,000.</p>
-      <p v-else-if="final && flow === 'Withdraw'"><strong>Zero shares left</strong>Both controls burn. The two 330-sat reserves go to their fixed destination.</p>
+      <p v-else-if="final && flow === 'Withdraw'"><strong>Zero shares left</strong>All five controls burn. The five 330-sat reserves return to the operator.</p>
       <p v-else-if="flow === 'Withdraw'"><strong>75 sats stay in the pool</strong>10,000 sats of equity − 75 sats in fees = 9,925 sats.</p>
       <p v-else><strong>Same stake, same round</strong>Renewal extends the output’s lifetime. It cannot change a draw or settle a wager.</p>
-      <a :href="source + currentCode.lines" target="_blank" rel="noopener noreferrer">{{ currentCode.label }} ↗</a>
+      <a :href="currentCode.href" target="_blank" rel="noopener noreferrer">{{ currentCode.label }} ↗</a>
     </div>
     <details class="trace">
       <summary>Trace the transaction inputs and outputs</summary>
-      <p>Each vault starts with 50,000 sats of equity and a 330-sat reserve. These examples show all outputs carrying sats.</p>
+      <p>These independent examples start with 100,000 sats of equity. For games, each vault and the treasury hold 20,000 sats. For transfers, the treasury holds all equity. Each contract also holds a 330-sat reserve.</p>
       <div v-for="tx in transactions" :key="tx.name" class="transaction">
         <h4>{{ tx.name }}</h4>
         <div class="sides">
@@ -95,46 +95,49 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
 
-defineProps<{ source: string }>()
+const props = defineProps<{ game: string; bank: string }>()
 const flows = ['Wager', 'Deposit', 'Withdraw', 'Renew'] as const
 const flow = ref<typeof flows[number]>('Wager')
 const lost = ref(false)
 const final = ref(false)
 const currentCode = computed(() => ({
-  Wager: { label: 'direct() → settleDraw()', lines: '#L143-L222' },
-  Deposit: { label: 'liquidity()', lines: '#L38-L82' },
-  Withdraw: { label: 'liquidity()', lines: '#L83-L120' },
-  Renew: { label: 'renew()', lines: '#L224-L233' },
+  Wager: { label: 'direct() → settleDraw()', href: props.game + '#L95-L174' },
+  Deposit: { label: 'liquidity()', href: props.bank + '#L74-L99' },
+  Withdraw: { label: 'liquidity()', href: props.bank + '#L99-L136' },
+  Renew: { label: 'renew()', href: props.game + '#L176' },
 }[flow.value]))
 
 type Coin = [name: string, sats: number]
 type ExampleTx = { name: string; inputs: Coin[]; outputs: Coin[]; rule: string }
 const transactions = computed<ExampleTx[]>(() => {
-  const a: Coin = ['Vault A', 50_330], b: Coin = ['Vault B', 50_330]
-  const funded: Coin = ['Vault A · funded', 50_830]
+  const a: Coin = ['Vault A', 20_330]
+  const funded: Coin = ['Vault A · funded', 20_830]
+  const bank: Coin = ['Treasury', 100_330]
+  const reserves: Coin[] = Array.from('ABCD', id => ['Parked vault ' + id, 330])
   const order: Coin = ['Order + LP shares', 330]
   switch (flow.value) {
     case 'Wager': return [
       { name: '1 · Admission', inputs: [a, ['Wallet', 500]], outputs: [funded],
-        rule: 'Vault B stays idle. Packet 35 marks A as funded. Packets 36 and 37 commit the ticket and round.' },
+        rule: 'Vaults B–D stay independent. Packet 35 marks A as funded. Packets 36 and 37 commit the ticket and round.' },
       { name: '2 · Settlement', inputs: [funded],
-        outputs: lost.value ? [['Vault A · idle', 50_830]] : [['Vault A · idle', 49_840], ['Winner', 990]],
+        outputs: lost.value ? [['Vault A · idle', 20_830]] : [['Vault A · idle', 19_840], ['Winner', 990]],
         rule: 'Packet 45 publishes the signature. Settlement clears the ticket and round, returns Control A and keeps the LP supply unchanged.' },
     ]
     case 'Deposit': return [{
-      name: 'Fill deposit', inputs: [a, ['Deposit order', 10_330], b],
-      outputs: [['Vault A', 55_330], ['Wallet + new shares', 330], ['Vault B', 55_330]],
-      rule: 'The order includes 330 sats for the share output and enforces a minimum return. Both vaults record the same new share supply in packet 32.',
+      name: 'Fill deposit', inputs: [bank, ['Deposit order', 10_330]],
+      outputs: [['Treasury', 110_330], ['Wallet + new shares', 330]],
+      rule: 'The order includes 330 sats for the share output and enforces a minimum return. The treasury records the new share supply in packet 32.',
     }]
     case 'Withdraw': return [{
-      name: final.value ? 'Final redemption' : 'Partial redemption', inputs: [a, order, b],
-      outputs: final.value ? [['Reserve destination', 660], ['Wallet', 100_330]]
-        : [['Vault A', 45_367], ['Wallet', 10_255], ['Vault B', 45_368]],
+      name: final.value ? 'Final redemption' : 'Partial redemption',
+      inputs: final.value ? [bank, order, ...reserves] : [bank, order],
+      outputs: final.value ? [['Reserve destination', 1_650], ['Wallet', 100_330]]
+        : [['Treasury', 90_405], ['Wallet', 10_255]],
       rule: final.value ? 'The last LP gets all equity plus the order’s 330 sats. No vault continues.'
-        : 'The wallet gets 9,925 sats plus the order’s 330 sats. Vault B takes the extra sat when the remaining equity is odd.',
+        : 'The wallet gets 9,925 sats plus the order’s 330 sats. The treasury keeps the fee.',
     }]
     default: return [{
-      name: 'Renew a funded vault', inputs: [funded], outputs: [['Replacement A', 50_830]],
+      name: 'Renew a funded vault', inputs: [funded], outputs: [['Replacement A', 20_830]],
       rule: 'The output ID and expiry change. The script, control, accounting and packets 36 and 37 carry over intact.',
     }]
   }
@@ -144,18 +147,18 @@ const steps = computed(() => {
   switch (flow.value) {
     case 'Wager': return [
       { icon: 'wallet', title: 'Choose heads', value: '500 sats at 1.98×', body: 'Your wallet signs the pick, stake and payout address. Coinflip wins on 32 of 64 rolls. The example uses a 1% edge.' },
-      { icon: 'vault', title: 'Lock the ticket', value: 'Wallet + Vault A', body: 'One offchain transaction spends an idle vault and your inputs, adds the stake and fixes a future drand round. Vault B stays independent.' },
+      { icon: 'vault', title: 'Lock the ticket', value: 'Wallet + Vault A', body: 'One offchain transaction spends an idle vault and your inputs, adds the stake and fixes a future drand round. Vaults B–D remain independent.' },
       { icon: 'draw', title: 'Settle the draw', value: lost.value ? 'Tails · 0 sats back' : 'Heads · 990 sats back', body: 'The contract verifies the evmnet proof and calculates the roll. Settlement pays any prize and returns the rest to the same vault.' },
     ]
     case 'Deposit': return [
       { icon: 'wallet', title: 'Fund an order', value: '10,000 sats', body: 'Set a minimum number of shares, a receiving address and a deadline. Your order locks funds until the fill or a refund.' },
-      { icon: 'vault', title: 'Price both vaults', value: '100,000 sats of equity', body: 'With both vaults idle, a keeper spends them and your order together. Both vaults must agree on the outstanding share supply.' },
-      { icon: 'shares', title: 'Receive shares', value: '9,950 sats toward shares', body: 'A 0.5% deposit fee stays in the pool. Your shares represent a stake in both vaults. Their combined equity rises to 110,000 sats.' },
+      { icon: 'vault', title: 'Price the pool', value: '100,000 sats of equity', body: 'The keeper returns idle funds to the treasury. Once all four vaults are parked, the treasury and your order can be spent together.' },
+      { icon: 'shares', title: 'Receive shares', value: '9,950 sats toward shares', body: 'A 0.5% deposit fee stays in the pool. Your shares cover all four vaults. Pool equity rises to 110,000 sats.' },
     ]
     case 'Withdraw': return [
       { icon: 'shares', title: 'Lock your shares', value: final.value ? '100% of all shares' : '10% of all shares', body: 'Choose a spendable lot. The order fixes how many shares to redeem, your minimum payout, destination and deadline.' },
-      { icon: 'vault', title: 'Redeem together', value: '100,000 sats of equity', body: 'Both idle vaults and the order enter one transaction. Each vault checks the same price and the exact number of shares burned.' },
-      { icon: 'wallet', title: final.value ? 'Close the pool' : 'Receive sats', value: final.value ? '100,000 sats' : '9,925 sats', body: final.value ? 'Redeeming the entire outstanding supply pays all remaining equity with no withdrawal fee.' : 'A partial redemption leaves the 0.75% fee in the pool. Remaining equity is split across the two vaults.' },
+      { icon: 'vault', title: 'Redeem together', value: '100,000 sats of equity', body: 'With all vaults parked, the treasury contract checks the price and the exact number of shares burned. The final redemption also spends the four parked vaults.' },
+      { icon: 'wallet', title: final.value ? 'Close the pool' : 'Receive sats', value: final.value ? '100,000 sats' : '9,925 sats', body: final.value ? 'Redeeming the entire outstanding supply pays all remaining equity with no withdrawal fee.' : 'A partial redemption leaves the 0.75% fee in the pool. The treasury holds the remaining equity.' },
     ]
     default: return [
       { icon: 'vault', title: 'Watch expiry', value: 'A funded vault', body: 'Each virtual transaction output (VTXO) has a lifetime. The Executor watches for the renewal window, even while a wager is pending.' },

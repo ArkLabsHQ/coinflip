@@ -208,10 +208,7 @@ it.each(['unsupported-proof', 'settled'] as const)('saves a late %s after shutdo
 
 it('provisions an independent Elastic wallet only from the admin console and reopens its four journals', async () => {
   jest.replaceProperty(wallets, 'operatorUrl', 'https://mutinynet.arkade.sh')
-  const paired = storage.openLaneDb('paired')
-  try {
-    await paired.executor.run('INSERT INTO house_wallet(id,private_key_hex,public_key_hex) VALUES(1,?,?)', ['key', 'paired'])
-  } finally { paired.close() }
+  process.env.REQUIRE_EXISTING_WALLET = '0'
   const connect = jest.spyOn(wallets, 'openWallet').mockImplementation(async db => {
     await db.run('INSERT OR IGNORE INTO house_wallet(id,private_key_hex,public_key_hex) VALUES(1,?,?)', ['key', 'elastic'])
     return fakeWallet().wallet
@@ -219,27 +216,31 @@ it('provisions an independent Elastic wallet only from the admin console and reo
   const path = '/lanes/elastic/api/admin/provision'
   const runtime = await server.bootstrap()
   try {
-    expect((await readWhenReady(runtime.api, '/api/beacon')).status).toBe(200)
-    await request(runtime.api).get('/api/lanes').expect(200, { lanes: ['paired'] })
-    await request(runtime.admin).get('/api/lanes').auth(adminUser, adminPassword).expect(200, { lanes: ['paired', 'elastic'] })
-    expect(connect).toHaveBeenCalledTimes(1)
+    await request(runtime.api).get('/api/beacon').expect(503)
+    await request(runtime.api).get('/api/lanes').expect(200, { lanes: [] })
+    await request(runtime.admin).get('/api/lanes').auth(adminUser, adminPassword).expect(200, { lanes: ['elastic'] })
+    await request(runtime.admin).get('/lanes/elastic/api/admin/beacon').auth(adminUser, adminPassword)
+      .expect(200, { status: 'unprovisioned', canCreate: true })
+    expect(connect).not.toHaveBeenCalled()
     const body = { confirm: 'elastic' }
     await request(runtime.admin).post(path).send(body).expect(401)
     await request(runtime.admin).post(path).auth(adminUser, adminPassword).send({}).expect(409)
     expect(storage.canProvisionElastic()).toBe(true)
     await request(runtime.admin).post(path).auth(adminUser, adminPassword).send(body).expect(201)
     await request(runtime.admin).post(path).auth(adminUser, adminPassword).send(body).expect(409)
-    expect(connect).toHaveBeenCalledTimes(2)
+    expect(connect).toHaveBeenCalledTimes(1)
     expect(storage.canProvisionElastic()).toBe(false)
+    expect(existsSync(join(directory, 'lanes', 'lane-paired'))).toBe(false)
     for (let index = 0; index < 4; index++) expect(existsSync(join(directory, 'lanes', 'lane-elastic', 'game-' + index + '.db'))).toBe(true)
-    const repo = new server.SQLitePoolRepository(connect.mock.calls[1][0])
+    const repo = new server.SQLitePoolRepository(connect.mock.calls[0][0])
     await repo.saveScalePolicy([false, true, true, true])
     await expect(repo.saveScalePolicy([true])).rejects.toThrow('Invalid vault targets')
   } finally { await runtime.stop() }
   const restarted = await server.bootstrap()
   try {
     expect((await readWhenReady(restarted.api, '/lanes/elastic/api/network')).status).toBe(200)
-    await request(restarted.api).get('/api/lanes').expect(200, { lanes: ['paired', 'elastic'] })
+    await request(restarted.api).get('/api/lanes').expect(200, { lanes: ['elastic'] })
+    await request(restarted.api).get('/api/beacon').expect(200)
     const db = storage.openLaneDb('elastic', false)
     try {
       const repo = new server.SQLitePoolRepository(db.executor)

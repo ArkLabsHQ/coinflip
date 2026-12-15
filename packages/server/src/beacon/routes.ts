@@ -6,11 +6,47 @@ import type { BeaconService } from './service.js'
 import { TABLE_RESPONSE_TIMEOUT_MS, INDEX_RESPONSE_TIMEOUT_MS, waitForRead } from '../pool/reads.js'
 import { directRouting, type BeaconRoutePool } from './direct-routing.js'
 
-export function createBeaconRoutes(beacon: BeaconRoutePool, peer?: BeaconRoutePool, games?: BeaconService[]): Router {
+export function createBeaconRoutes(beacon: BeaconRoutePool, peer?: BeaconRoutePool, games?: BeaconService[], withdrawalsOnly = false): Router {
   const router = Router()
   const direct = directRouting(beacon, peer, games)
-  // Both vaults use the same arkd. Only shorten after three recent, clean
-  // acknowledgements. A single slow or ambiguous submit clears the hint.
+  if (withdrawalsOnly) {
+    router.post('/api/beacon/direct', (_req, res) => res.status(409).json({ status: 'not-submitted' }))
+    router.post('/api/beacon/route', (_req, res) => res.status(409).json({ error: 'This pool only accepts withdrawals.' }))
+  } else mountGames(router, direct)
+  router.get('/api/beacon', async (_req, res) => {
+    res.set('Cache-Control', 'no-store')
+    try {
+      const { primary, peer, games } = await waitForRead(direct.table(), TABLE_RESPONSE_TIMEOUT_MS)
+      res.json({ ...primary, peer, games, ...(withdrawalsOnly && { withdrawalsOnly: true }) })
+    } catch {
+      res.status(503).json({ error: 'Beacon table is unavailable' })
+    }
+  })
+  router.get('/api/beacon/activity', async (_req, res) => {
+    res.set('Cache-Control', 'no-store')
+    try {
+      res.json(await waitForRead(beacon.activity(), INDEX_RESPONSE_TIMEOUT_MS))
+    } catch {
+      res.status(503).json({ error: 'Pool history is incomplete. Retry after the index updates.' })
+    }
+  })
+  router.get('/api/beacon/retirement', async (_req, res) => {
+    res.set('Cache-Control', 'no-store')
+    try {
+      const report = await waitForRead(beacon.retirement(), INDEX_RESPONSE_TIMEOUT_MS)
+      if (report) res.json(report)
+      else res.status(404).json({ error: 'Pool is not retired' })
+    } catch {
+      res.status(503).json({ error: 'Pool retirement has not been verified' })
+    }
+  })
+  router.get('/api/beacon/receipts/:orderTxid', createReceiptRoute(direct.receipt))
+  return router
+}
+
+function mountGames(router: Router, direct: ReturnType<typeof directRouting>) {
+  router.use(createDuelRoutes())
+  // All game vaults use the same arkd. One slow or ambiguous submit clears the hint.
   const fastAdmissions: number[] = []
   const now = () => performance.now()
   router.post('/api/beacon/route', json({ limit: '1kb', inflate: false }), async (req, res) => {
@@ -56,36 +92,6 @@ export function createBeaconRoutes(beacon: BeaconRoutePool, peer?: BeaconRoutePo
       else res.status(409).json({ status: 'not-submitted' })
     }
   })
-  router.use(createDuelRoutes())
-  router.get('/api/beacon', async (_req, res) => {
-    res.set('Cache-Control', 'no-store')
-    try {
-      const { primary, peer, games } = await waitForRead(direct.table(), TABLE_RESPONSE_TIMEOUT_MS)
-      res.json(games ? { ...primary, games } : peer ? { ...primary, peer } : primary)
-    } catch {
-      res.status(503).json({ error: 'Beacon table is unavailable' })
-    }
-  })
-  router.get('/api/beacon/activity', async (_req, res) => {
-    res.set('Cache-Control', 'no-store')
-    try {
-      res.json(await waitForRead(beacon.activity(), INDEX_RESPONSE_TIMEOUT_MS))
-    } catch {
-      res.status(503).json({ error: 'Pool history is incomplete. Retry after the index updates.' })
-    }
-  })
-  router.get('/api/beacon/retirement', async (_req, res) => {
-    res.set('Cache-Control', 'no-store')
-    try {
-      const report = await waitForRead(beacon.retirement(), INDEX_RESPONSE_TIMEOUT_MS)
-      if (report) res.json(report)
-      else res.status(404).json({ error: 'Pool is not retired' })
-    } catch {
-      res.status(503).json({ error: 'Pool retirement has not been verified' })
-    }
-  })
-  router.get('/api/beacon/receipts/:orderTxid', createReceiptRoute(direct.receipt))
-  return router
 }
 
 export function createReceiptRoute(lookup: BeaconService['receipt']): RequestHandler<{ orderTxid: string }> {
@@ -173,7 +179,7 @@ export function createBeaconAdminRoutes(pool: Pick<PoolService, 'bootstrap' | 'b
     try {
       const setup = req.body?.beacon
       if (!!games !== (setup?.elasticDirect === 1)) {
-        res.status(409).json({ error: 'Use the Elastic dashboard for four Direct vaults.' })
+        res.status(409).json({ error: 'Use the Elastic dashboard for four game vaults.' })
         return
       }
       if ((!games && !peer && setup?.pairedDirect === 1) ||

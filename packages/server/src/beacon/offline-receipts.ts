@@ -70,7 +70,7 @@ export class OfflineReceipts {
     return { status: 'settled', receipt: savedReceipt(row, orderTxid, receiptVault), receiptVault }
   }
 
-  async savedPair(primary: SQLExecutor, peer: SQLExecutor, orderTxid: string) {
+  async savedPair(primary: Pick<SQLExecutor, 'get'>, peer: Pick<SQLExecutor, 'get'>, orderTxid: string) {
     const main = await this.saved(primary, orderTxid)
     if (main) return main
     const row = await peer.get<RecordRow>('SELECT receipt_json AS receipt, txid, round, slot FROM beacon_receipts WHERE order_txid = ?', [orderTxid])

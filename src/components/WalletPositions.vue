@@ -6,15 +6,16 @@
     </div>
     <p v-if="!wallet">Connect your wallet to check your shares.</p>
     <template v-else>
-      <p v-if="status === 'error'" role="status">Couldn’t load every pool. Refresh to try again.</p>
+      <p v-if="status === 'error'" role="status">Couldn’t check your positions. Refresh to try again.</p>
       <p v-else-if="status === 'loading'" role="status">Checking your shares…</p>
-      <p v-else-if="positions.length && positions.every(p => p.state === 'empty')">You don’t hold any shares yet. Open a pool to review its terms and deposit.</p>
+      <p v-else-if="positions.length && positions.every(p => p.state === 'empty')">You don’t hold any shares yet. Open the pool to review its terms and deposit.</p>
       <p v-else>Pool shares are separate from your available balance.</p>
-      <article v-for="row in visible" :key="row.id" :data-position="row.id">
+      <article v-for="row in positions" :key="row.id" :data-position="row.id">
         <div class="position-head">
           <h3>{{ row.name }} pool</h3>
-          <a :href="row.href" target="_blank" rel="noopener noreferrer">{{ row.state === 'held' ? 'Manage' : 'View pool' }} ↗</a>
+          <a :href="row.href" target="_blank" rel="noopener noreferrer">{{ actionLabel(row) }} ↗</a>
         </div>
+        <p v-if="row.withdrawOnly">Withdrawals only. These shares are separate from Elastic.</p>
         <template v-if="row.state === 'held'">
           <div class="net">
             <span>Estimated proceeds from pool</span>
@@ -44,13 +45,16 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 import type { Wallet } from '@arkade-os/sdk'
-import { useWalletPositions } from '@/composables/useWalletPositions'
-import { directOnly, hostedPools } from '@/services/arcadeLane'
+import { useWalletPositions, type WalletPoolPosition } from '@/composables/useWalletPositions'
 import { formatShares } from '@/utils/formatShares'
 
 const props = defineProps<{ wallet: Wallet | null }>()
 const { positions, status, refresh } = useWalletPositions(computed(() => props.wallet), computed(() => !!props.wallet))
-const visible = computed(() => positions.value.filter(row => !directOnly || hostedPools.includes(row.id) || row.state === 'held'))
+function actionLabel(row: WalletPoolPosition) {
+  if (row.state === 'pending') return 'Resume transfer'
+  if (row.withdrawOnly) return 'Withdraw'
+  return row.state === 'held' ? 'Manage' : 'View pool'
+}
 function sats(amount?: bigint, signed = false) {
   return amount === undefined ? '—' : (signed && amount > 0n ? '+' : '') + amount.toLocaleString() + ' sats'
 }

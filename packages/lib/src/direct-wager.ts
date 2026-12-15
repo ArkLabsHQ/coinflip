@@ -5,7 +5,8 @@ import {
 } from '@arkade-os/sdk'
 import { tapLeafHash } from '@scure/btc-signer/payment.js'
 import { base64, hex } from '@scure/base'
-import { futureBeaconRound, MAX_DIRECT_WAGER_INPUTS, quoteBeaconBatch, selectBeaconFunding, timeOfBeaconRound } from './beacon-market'
+import { drandFundingWindow } from '@arkade-os/spellbook/drand-clock'
+import { MAX_DIRECT_WAGER_INPUTS, quoteBeaconBatch, selectBeaconFunding, timeOfBeaconRound } from './beacon-market'
 import { betCode, type Side } from './beacon-games'
 import { decodeArcadeTicket, encodeTicket, MIN_STAKE } from './beacon-ticket'
 import { variantCode, variantTicketId, type ArcadeVariant } from './beacon-variant'
@@ -16,6 +17,7 @@ import {
 import { assertVaultFundingAllowed, isElasticGame, POOL_RESERVE_SATS } from './pool-protocol'
 
 export { MAX_DIRECT_WAGER_INPUTS } from './beacon-market'
+export const DIRECT_ADMISSION = Object.freeze({ minLeadMs: 1100, maxLeadMs: 12_000, expiryBufferSeconds: 60 })
 
 /** Wallet signatures only. The relay adds its vault signatures before sending. */
 export interface DirectStage extends PoolBootstrapStage {
@@ -33,10 +35,9 @@ export function directFundingWindow(nowMs: number, minTtl: number, fastRouteElap
   // A hint cannot pick the round or relax the relay's cutoff. Use the earlier
   // draw only when the local route, wallet and indexed checks were also fast.
   const fast = fastRouteElapsedMs !== undefined && fastRouteElapsedMs >= 0 && fastRouteElapsedMs <= 1000
-  const after = nowMs + (fast ? 2250 : 3000)
-  const round = futureBeaconRound(Math.floor(after / 1000), 0, 'evmnet')
-  const expires = timeOfBeaconRound(round, 'evmnet')
-  return { round, expires, minExpiryMs: (expires + minTtl + 60) * 1000 }
+  return drandFundingWindow('evmnet', nowMs, {
+    leadMs: fast ? 2250 : 3000, minLifetimeSeconds: minTtl + DIRECT_ADMISSION.expiryBufferSeconds,
+  })
 }
 
 function assertDirectVault(descriptor: PoolGameDescriptor, network?: string) {
@@ -159,7 +160,7 @@ export async function stageDirectWager(wallet: Wallet, client: arkade.Arkade, de
       ...built.checkpoints.slice(1).map(checkpoint => wallet.identity.sign(checkpoint.clone(), [0])
         .then(signed => walletSignatures(checkpoint, signed, ownerPubkey, [0]))),
     ])
-    if (Date.now() >= expires * 1000 - 1100) throw new Error('The direct wager draw is too close. Try again.')
+    if (Date.now() >= expires * 1000 - DIRECT_ADMISSION.minLeadMs) throw new Error('The direct wager draw is too close. Try again.')
     const stage: DirectStage = {
       arkTxid: arkTx.id, arkTx: base64.encode(arkTx.toPSBT()), checkpointTxs: checkpoints.map(tx => base64.encode(tx.toPSBT())),
       inputOutpoints, submitted: false,

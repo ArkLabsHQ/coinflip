@@ -2,8 +2,8 @@ import { assertSubmittedArkTxid, isVtxoSpent, scriptFromTapLeafScript, Transacti
   type Wallet, type arkade } from '@arkade-os/sdk'
 import { tapLeafHash } from '@scure/btc-signer/payment.js'
 import { base64, hex } from '@scure/base'
-import { buildDirectWager, directWalletScript, MAX_DIRECT_WAGER_INPUTS, type DirectStage } from './direct-wager'
-import { timeOfBeaconRound } from './beacon-market'
+import { drandAdmissionWindow } from '@arkade-os/spellbook/drand-clock'
+import { buildDirectWager, DIRECT_ADMISSION, directWalletScript, MAX_DIRECT_WAGER_INPUTS, type DirectStage } from './direct-wager'
 import { waitForRead } from './pool-reads'
 import { createPoolGameVault, isElasticGame, poolGameSnapshot, poolInputPolicy, readPoolGamePosition, type PoolGameDescriptor } from './pool-game-vault'
 
@@ -57,12 +57,13 @@ export type DirectPhase = 'inputs' | 'verify' | 'sign' | 'arkd'
 export async function relayDirectWager(wallet: Wallet, client: arkade.Arkade, descriptor: PoolGameDescriptor,
   body: unknown, beforeSubmit?: () => void, finishPhase?: (phase: DirectPhase) => void): Promise<string> {
   if (!isElasticGame(descriptor) || !valid(body) || body.controlAssetId !== descriptor.controlAssetId) throw new Error('Invalid direct wager')
-  const scheduled = timeOfBeaconRound(body.round, 'evmnet')
+  const { round } = body
   function checkTime() {
-    const remaining = scheduled * 1000 - Date.now()
-    if (remaining <= 1100 || remaining > 12_000) throw new Error('Draw window closed')
+    const window = drandAdmissionWindow('evmnet', round, Date.now(), DIRECT_ADMISSION)
+    if (!window.open) throw new Error('Draw window closed')
+    return window
   }
-  checkTime()
+  const { expires, closesAtMs } = checkTime()
   const vault = createPoolGameVault(client, descriptor)
   const outpoints = body.inputs.map(({ txid, vout }) => ({ txid, vout }))
   // Bound preflight work by the draw deadline. A late index response cannot
@@ -71,14 +72,14 @@ export async function relayDirectWager(wallet: Wallet, client: arkade.Arkade, de
     readPoolGamePosition(vault, descriptor, wallet.indexerProvider),
     wallet.indexerProvider.getVtxos({ outpoints, spendableOnly: true }),
     wallet.getArkadeInfo(), wallet.identity.xOnlyPublicKey(),
-  ]), Math.min(6000, scheduled * 1000 - Date.now() - 1100))
+  ]), Math.min(6000, closesAtMs - Date.now()))
   finishPhase?.('inputs')
   if (!position || position.coin.txid !== body.headTxid ||
       !poolGameSnapshot(position).readyForOperations || position.state.phase !== 'idle' ||
       hex.encode(intake) !== descriptor.operatorPubkey || body.ownerPubkey === descriptor.operatorPubkey ||
       info.network !== descriptor.network) throw new Error('Game vault changed')
   const script = directWalletScript(hex.decode(body.ownerPubkey), client.operatorKey, info.unilateralExitDelay)
-  const minimum = (scheduled + poolInputPolicy(client).minTTL + 60) * 1000
+  const minimum = (expires + poolInputPolicy(client).minTTL + DIRECT_ADMISSION.expiryBufferSeconds) * 1000
   const inputs = outpoints.map(point => {
     const coins = vtxos.filter(c => c.txid === point.txid && c.vout === point.vout)
     const coin = coins[0]

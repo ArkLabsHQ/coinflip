@@ -101,7 +101,10 @@ it('explains Elastic isolation, opt-in cash pricing and recursive controls', asy
   expect(host.textContent).toContain('all four slots are parked')
   expect(host.textContent).toContain('explicitly accept a discounted withdrawal')
   expect(host.textContent).toContain('Cash-only exits must leave shares outstanding')
-  expect(host.querySelector('a[href$="beacon_elastic_bank.ark"]')).toBeTruthy()
+  for (const name of ['bank', 'liquidity']) {
+    const source = host.querySelector('a[href$="beacon_elastic_' + name + '.ark"]')?.getAttribute('href')
+    expect(source).toMatch(/^https:\/\/github\.com\/arkade-os\/ts-sdk\/blob\/[0-9a-f]{40}\/packages\/spellbook\/lib\//)
+  }
   expect(host.querySelector('#entropy a[href$="beacon_elastic_game.ark#L148-L174"]')).toBeTruthy()
   expect(host.querySelector('#recovery a[href*="beacon_elastic_liquidity.ark#"]')).toBeTruthy()
   expect(host.querySelector('a[href*="beacon_arcade_fast.ark"], a[href*="beacon_paired_liquidity.ark"]')).toBeNull()

@@ -7,7 +7,7 @@ import { readWalletPool, rememberHistoryVault } from '@/services/walletPools'
 import { endpoint } from '@/services/walletNetwork'
 import { displayOperatorInfo } from '@/services/displayOperator'
 import { elasticEvidence } from '@/services/elasticPool'
-import { requestPositionCosts, type PoolEvidence, type PositionCosts } from '@/services/poolCheck'
+import { requestPositionCosts, type PositionCosts } from '@/services/poolCheck'
 import type { TableStatus } from '@/services/beaconMarket'
 import { totalShareLotSats } from '@/utils/shareLotSats'
 import { withTimeout } from '@/utils/withTimeout'
@@ -60,17 +60,15 @@ async function loadPoolPosition(wallet: Wallet, signal: AbortSignal) {
     }
     if (!lots.length) throw new Error('No verified share lots')
     const [bank, ...games] = await vault.readElasticPoolSnapshots(client, descriptor, wallet.indexerProvider).catch(() => [])
-    return { lots, evidence: elasticEvidence(descriptor, bank, games) }
+    return { lots, pool: elasticEvidence(descriptor, bank, games) }
   } finally { client.dispose() }
 }
 
-function quote(evidence: PoolEvidence | undefined, lots: TableStatus['shareLots'], costs?: PositionCosts) {
-  if (!evidence) return
-  const { descriptor, snapshot } = evidence
+function quote(pool: ReturnType<typeof elasticEvidence>, lots: TableStatus['shareLots'], costs?: PositionCosts) {
+  if (!pool) return
+  const { evidence: { descriptor }, equity } = pool
   try {
-    const equity = BigInt(snapshot.navSats) +
-      (evidence.gameSnapshots ?? []).reduce((total, game) => total + BigInt(game.navSats), 0n)
-    return quoteVaultPosition(equity, BigInt(snapshot.supply), lots.map(({ shares }, index) => ({
+    return quoteVaultPosition(equity.navSats, equity.supply, lots.map(({ shares }, index) => ({
       shares, costSats: Array.isArray(costs) ? costs[index] : undefined,
     })), descriptor.beacon.withdrawalFeeBps)
   } catch { /* Indexed share lots can catch up before the head. Wait for a matching read. */ }
@@ -96,20 +94,20 @@ export function useWalletPositions(wallet: Readonly<Ref<Wallet | null>>) {
     const { signal } = reading
     status.value = 'loading'
     try {
-      const { lots, evidence } = await withTimeout(loadPoolPosition(account, signal), POSITION_READ_TIMEOUT_MS, 'Read wallet pool position')
+      const { lots, pool } = await withTimeout(loadPoolPosition(account, signal), POSITION_READ_TIMEOUT_MS, 'Read wallet pool position')
       if (signal.aborted) return
       status.value = 'ready'
       if (!lots.length) return
       const held: WalletPoolPosition = {
         shareUnits: lots.reduce((total, lot) => total + lot.shares, 0n),
         heldSats: totalShareLotSats(lots),
-        netSats: quote(evidence, lots)?.payoutSats, returnStatus: evidence ? 'checking' : 'unknown',
+        netSats: quote(pool, lots)?.payoutSats, returnStatus: pool ? 'checking' : 'unknown',
       }
       position.value = held
-      if (!evidence) return
-      const cancel = requestPositionCosts(evidence, lots, costs => {
+      if (!pool) return
+      const cancel = requestPositionCosts(pool.evidence, lots, costs => {
         if (signal.aborted) return
-        const checked = quote(evidence, lots, costs)
+        const checked = quote(pool, lots, costs)
         position.value = {
           ...held, netSats: costs === 'changed' ? undefined : held.netSats,
           costSats: checked?.costSats, pnlSats: checked?.pnlSats,

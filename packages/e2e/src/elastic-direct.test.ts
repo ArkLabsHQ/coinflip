@@ -1,5 +1,5 @@
 import { arkade, isVtxoSpent, SingleKey, type Wallet } from '@arkade-os/sdk'
-import { EvmnetProofUnavailableError } from '@arkade-os/spellbook/evmnet'
+import { EvmnetProofUnavailableError } from '@arkade-os/spellbook/drand'
 import { readArcadeRound } from 'arkade-coinflip/dist/beacon-receipt.js'
 import {
   createBeaconReceiptReader, executeBeaconStep, recoverCheckedAdmission, recoverIndexedBeaconBatch,

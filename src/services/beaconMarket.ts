@@ -210,7 +210,7 @@ function projectElastic(state: PublicState, main: TableStatus, bank: PoolGameDes
     heads.push(checked)
     return projectVault(view, checked, account, false)
   })
-  const evidence = elasticEvidence(bank, snapshot, heads)
+  const { evidence, equity } = elasticEvidence(bank, snapshot, heads) ?? {}
   const bankReady = elasticHead(bank, snapshot) && main.available && main.supply > 0n
   const active = games.filter(game => game.navSats > 0)
   const usable = active.filter(game => game.available && !game.admissionPause)
@@ -231,7 +231,7 @@ function projectElastic(state: PublicState, main: TableStatus, bank: PoolGameDes
   return {
     ...main, poolEvidence: evidence, missingSnapshot: evidence ? undefined : 'indexing',
     bankCashSats: elasticHead(bank, snapshot) ? main.navSats : undefined, activeCount: snapshot?.activeCount,
-    navSats: evidence ? main.navSats + active.reduce((sum, game) => sum + game.navSats, 0) : 0,
+    navSats: equity ? Number(equity.navSats) : 0,
     shareLots: account?.shareLots ?? [], funding: account?.funding,
     liquidityReady, liquidityBusy, finalWithdrawalReady: liquidityReady && games.every(game => game.available),
     cashOnlyReady: bankReady && stalled && snapshot.activeCount! > 0 && main.supply > 1n,

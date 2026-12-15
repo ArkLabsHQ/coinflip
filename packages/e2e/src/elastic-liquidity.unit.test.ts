@@ -16,15 +16,15 @@ describe('elastic vaults', () => {
   it('moves equity into four games and returns their full net results to the same treasury', () => {
     let bank = initial
     for (let lane = 1; lane <= 4; lane++) {
-      const { bankNav, activeCount, gameNav } = quoteElasticScale(bank, parked, 20_000n)
+      const { bankNav, activeCount, slotNav } = quoteElasticScale(bank, parked, 20_000n)
       expect(activeCount).toBe(lane)
-      expect(bankNav + gameNav).toBe(bank.navSats)
+      expect(bankNav + slotNav).toBe(bank.navSats)
       bank = { ...bank, activeCount, navSats: bankNav }
     }
     expect(() => quoteElasticScale(bank, parked, 2500n)).toThrow(/parked/)
     for (const net of [500n, -490n, 500n, -490n]) {
-      const { bankNav, activeCount, gameNav } = quoteElasticScale(bank, { ...parked, navSats: 20_000n + net }, 0n)
-      expect(gameNav).toBe(0n)
+      const { bankNav, activeCount, slotNav } = quoteElasticScale(bank, { ...parked, navSats: 20_000n + net }, 0n)
+      expect(slotNav).toBe(0n)
       bank = { ...bank, activeCount, navSats: bankNav }
     }
     expect(bank).toEqual({ ...initial, navSats: 100_020n })
@@ -40,7 +40,7 @@ describe('elastic vaults', () => {
     expect(() => quoteElasticScale(active, parked, 0n)).toThrow(/active/)
     const large = { ...initial, navSats: 5_000_000n }
     expect(() => quoteElasticScale(large, parked, 999_999n)).toThrow(/headroom/)
-    expect(quoteElasticScale(large, parked, 1_000_000n)).toEqual({ bankNav: 4_000_000n, gameNav: 1_000_000n, activeCount: 1 })
+    expect(quoteElasticScale(large, parked, 1_000_000n)).toEqual({ bankNav: 4_000_000n, slotNav: 1_000_000n, activeCount: 1 })
   })
 
   it('binds cash-only consent to the order independently of its payout minimum', () => {

@@ -4,9 +4,8 @@ import {
 } from '@arkade-os/sdk'
 import { tapLeafHash } from '@scure/btc-signer/payment.js'
 import { base64, hex } from '@scure/base'
-import { QuicknetProofUnavailableError } from '@arkade-os/spellbook/quicknet'
+import { EvmnetProofUnavailableError, QuicknetProofUnavailableError } from '@arkade-os/spellbook/drand'
 import { quicknetOrderTiming } from '@arkade-os/spellbook/quicknet-clock'
-import { EvmnetProofUnavailableError } from '@arkade-os/spellbook/evmnet'
 import { evmnetOrderTiming } from '@arkade-os/spellbook/evmnet-clock'
 import { assertBeaconSettlement, createTxidBatchReader, encodeBeaconBatch, decodeBeaconBatch, identifyBeaconAdmission, planBeaconSettlement } from '@arkade-os/spellbook/beacon-order'
 import { withTxidPrefetch } from '@arkade-os/spellbook/txid-reader'
@@ -23,11 +22,10 @@ import {
   type PoolGameDescriptor, type PoolGamePosition, type PoolGameSnapshot,
 } from './pool-game-vault'
 import { BeaconOrderRetries, matchesRejectedAdmission, rejectedAdmission, rejectedSettlement, unsupportedQuicknet, type RefundQueue, type RejectedSettlement } from './beacon-recovery'
-import { liquidityOrderContract, discoverLiquidityOrders, buildLiquidityRefund, requireFundedLiquidityOrder, type FundedLiquidityOrder } from './liquidity-input'
-import { buildElasticLiquidityFill, buildElasticScale } from './elastic-liquidity'
-import { quoteElasticLiquidityOrder } from './liquidity-order'
+import { liquidityOrderContract, discoverLiquidityOrders, buildLiquidityRefund, type FundedLiquidityOrder } from './liquidity-input'
+import { buildElasticLiquidityFill, buildElasticScale, checkedElasticOrder } from './elastic-liquidity'
 import { elasticDescriptors, isElasticBank, isElasticGame } from './pool-protocol'
-import { encodeLiquidityOrder, quoteLiquidityOrder, LIQUIDITY_ORDER_PACKET } from './liquidity-order'
+import { encodeLiquidityOrder, quoteLiquidityOrder, planElasticVault, LIQUIDITY_ORDER_PACKET } from './liquidity-order'
 import { prepareFastSettlement } from './fast-settlement'
 import { assertVaultFundingAllowed, isRecoveryOnlyVault, POOL_RESERVE_SATS } from './pool-protocol'
 import { createOrderSourceReader, createPoolInputReader, PoolSpendConflict } from './pool-transactions'
@@ -956,51 +954,40 @@ async function elasticStep(client: Client, descriptor: PoolGameDescriptor, bank:
   }
   const slots = elasticDescriptors(descriptor).slice(1)
   // A missing game must never block the other games or a cash-only fill.
-  const games = await Promise.all(slots.map(d => readPoolGamePosition(createPoolGameVault(client, d), d, index(client),
-    { includeExpired: true }).catch(() => undefined)))
+  const scripts = new Set<string>()
+  if (usable.length) scripts.add(hex.encode(createPoolGameVault(client, descriptor).pkScript))
+  const games = await Promise.all(slots.map(d => {
+    const vault = createPoolGameVault(client, d)
+    if (usable.length) scripts.add(hex.encode(vault.pkScript))
+    return readPoolGamePosition(vault, d, index(client), { includeExpired: true }).catch(() => undefined)
+  }))
   signal?.throwIfAborted()
   if (retries?.spends.draining) return waiting
-  const idle = games.map(g => !!g && g.state.phase === 'idle' && poolGameSnapshot(g).readyForOperations)
-  const movable = games.map((g, i) => idle[i] && !!g?.state.navSats)
-  const free = games.reduce((sum, g, i) => sum + (movable[i] ? g!.state.navSats : 0n), bank.state.navSats)
-  const remaining = count - movable.filter(Boolean).length
-  if (remaining < 0) return waiting
-  const candidate = usable.find(lp => {
-    if (!lp.order.cashOnly && remaining) return false
-    try {
-      const { held } = requireFundedLiquidityOrder(client, descriptor, lp)
-      quoteElasticLiquidityOrder(descriptor.beacon, { ...bank.state, activeCount: remaining, navSats: free },
-        lp.order, { value: BigInt(lp.coin.value), shares: held })
-      return true
-    } catch { return false }
+  const plan = planElasticVault(bank.state, games.map(g => g && ({
+    phase: g.state.phase, navSats: g.state.navSats, ready: poolGameSnapshot(g).readyForOperations,
+  })), wanted, {
+    fees: descriptor.beacon, orders: usable,
+    member(lp) {
+      try {
+        const { held } = checkedElasticOrder(client, descriptor, lp, scripts)
+        return { value: BigInt(lp.coin.value), shares: held }
+      } catch { return undefined }
+    },
   })
-  keeper.drain(!!candidate)
-  if (candidate && !movable.some(Boolean)) {
-    const fill = buildElasticLiquidityFill(client, descriptor, bank, candidate, games.filter((g): g is PoolGamePosition => !!g))
+  keeper.drain(plan.action === 'fill' || (plan.action === 'scale' && plan.draining))
+  if (plan.action === 'wait') {
+    keeper.report(plan.reason === 'stable' ? 'Capacity stable' : plan.reason === 'insufficient'
+      ? 'Insufficient liquid equity to open another vault' : 'Waiting for an idle vault')
+    return waiting
+  }
+  if (plan.action === 'fill') {
+    const fill = buildElasticLiquidityFill(client, descriptor, bank, plan.order, games.filter((g): g is PoolGamePosition => !!g))
     keeper.report('Processing liquidity order')
-    return submitLiquidity(client, fill, candidate, retries)
+    return submitLiquidity(client, fill, plan.order, retries)
   }
-  let lane = movable.findIndex((open, i) => open && (candidate || !wanted[i]))
-  let amount = 0n
-  if (lane < 0) {
-    const parked = games.map((g, i) => wanted[i] && idle[i] && g?.state.navSats === 0n)
-    lane = parked.findIndex(Boolean)
-    if (lane < 0) {
-      keeper.report(wanted.filter(Boolean).length === count ? 'Capacity stable' : 'Waiting for an idle vault')
-      return waiting
-    }
-    const portion = bank.state.navSats / BigInt(parked.filter(Boolean).length + 1)
-    amount = portion > 1_000_000n ? 1_000_000n : portion
-    if (amount < 2500n) {
-      if (bank.state.navSats < 5000n) {
-        keeper.report('Insufficient liquid equity to open another vault')
-        return waiting
-      }
-      amount = 2500n
-    }
-  }
+  const { lane, amount } = plan
   const change = buildElasticScale(client, descriptor, bank, games[lane]!, lane, amount)
-  keeper.report(candidate ? 'Returning idle equity for a liquidity order' : amount ? 'Opening vault' : 'Closing vault')
+  keeper.report(plan.draining ? 'Returning idle equity for a liquidity order' : amount ? 'Opening vault' : 'Closing vault')
   const result = await (retries ? retries.spends.send(change, index(client)) : change.send())
   keeper.report(amount ? 'Vault opened' : 'Vault closed', lane)
   return { action: 'liquidity', txid: result.txid }

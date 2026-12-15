@@ -1,11 +1,12 @@
 import { Extension, getAllNormalizedVtxos, isVtxoSpent, P2A, type arkade, type Transaction, type VirtualCoin } from '@arkade-os/sdk'
 import { assertBeaconSettlement } from '@arkade-os/spellbook/beacon-order'
+import { elasticEquity, orderElasticMoves, quoteElasticScale, type ElasticMove } from '@arkade-os/spellbook/elastic-vault'
 import { traceVaultLineage } from '@arkade-os/spellbook/token-vault'
 import { hex } from '@scure/base'
 import { MAX_DIRECT_WAGER_INPUTS, quoteBeaconBatch, timeOfBeaconRound } from './beacon-market'
 import { decodeArcadeTicket, drawFlip, MAX_BATCH, verifyArcadeRound } from './beacon-receipt'
 import { requireFundedLiquidityOrder } from './liquidity-input'
-import { decodeLiquidityOrder, LIQUIDITY_ORDER_PACKET, quoteElasticLiquidityOrder, quoteElasticScale } from './liquidity-order'
+import { decodeLiquidityOrder, LIQUIDITY_ORDER_PACKET, quoteElasticLiquidityOrder } from './liquidity-order'
 import {
   checkCheckpoint, checkGroup, currentHead, event, finalHead, independent, PoolHeadChanged, PoolReportMismatch,
   sameBytes, sameSnapshot, type PoolHistoryPoint, type ReportEvent,
@@ -19,7 +20,7 @@ import { createPoolInputReader, createPoolTransactionReader } from './pool-trans
 type Indexer = NonNullable<arkade.Arkade['indexer']>
 type SourceReader = ReturnType<typeof createPoolTransactionReader>
 type Entry = { coin: VirtualCoin; point: PoolHistoryPoint; event?: ReportEvent }
-type Move = { lane: number; before: Entry; after: Entry }
+type Move = ElasticMove<Entry>
 type Vault = ReturnType<typeof createPoolGameVault>
 const verified = new WeakMap<Indexer, { policy: string; lanes: Entry[][] }>()
 const last = <T>(entries: T[]) => entries[entries.length - 1]
@@ -60,36 +61,6 @@ async function appendHistory(indexer: Indexer, lanes: Entry[][]) {
   }
 }
 
-function orderedMoves(lanes: Entry[][]) {
-  const steps = new Map<string, Move[]>()
-  for (const [lane, entries] of lanes.entries()) {
-    for (let i = 1; i < entries.length; i++) {
-      const after = entries[i], id = after.coin.txid
-      const step = steps.get(id) ?? []
-      step.push({ lane, before: entries[i - 1], after })
-      steps.set(id, step)
-    }
-  }
-  // Splits and merges are barriers on precisely two branches. Do not let a
-  // timestamp tie move an admission ahead of its funding or past its merge.
-  const cursor = lanes.map(() => 1)
-  const ordered: Move[][] = []
-  while (ordered.length < steps.size) {
-    const candidates = lanes.flatMap((entries, i) => {
-      const next = entries[cursor[i]]
-      if (!next) return []
-      const step = steps.get(next.coin.txid)!
-      return step[0].lane === i && step.every(({ lane, after }) => lanes[lane][cursor[lane]] === after) ? [step] : []
-    })
-    if (!candidates.length) throw new PoolReportMismatch('Elastic vault histories disagree on spend order')
-    const step = candidates.sort(([a], [b]) => (a.after.coin.createdAt?.getTime() ?? 0) - (b.after.coin.createdAt?.getTime() ?? 0) ||
-      (a.after.coin.txid < b.after.coin.txid ? -1 : 1))[0]
-    ordered.push(step)
-    for (const move of step) cursor[move.lane]++
-  }
-  return ordered
-}
-
 function checkedExtension(tx: Transaction) {
   const at = tx.outputsLength - 2
   if (at < 1 || tx.getOutput(at).amount !== 0n || !Extension.isExtension(tx.getOutput(at).script!) ||
@@ -117,7 +88,7 @@ async function scale(tx: Transaction, bank: Move, slot: Move, descriptors: PoolG
   }
   const game = vaults[slot.lane]
   requireLeaf(ext, 0, vaults[0].unlock.scale().fn.arkadeScript)
-  requireLeaf(ext, 1, (next.gameNav ? game.unlock.split() : game.unlock.scale()).fn.arkadeScript)
+  requireLeaf(ext, 1, (next.slotNav ? game.unlock.split() : game.unlock.scale()).fn.arkadeScript)
   await Promise.all([bank, slot].map(async ({ lane, before, after }, i) => {
     if (after.coin.vout !== i || after.point.phase !== 'idle' || after.point.supply !== bank.before.point.supply) {
       throw new PoolReportMismatch('Elastic allocation changed supply, phase or output order')
@@ -247,9 +218,10 @@ export async function readElasticPoolHistory(client: arkade.Arkade, descriptor: 
   })
   if (!retired) sameSnapshot({ entries: lanes[local] }, snapshot, client)
   const end = lanes.map(last)
-  if (end[0].point.activeCount !== end.slice(1).filter(slot => slot.point.navSats > 0n).length) {
-    throw new PoolHeadChanged('Treasury allocation count differs from the indexed game heads')
-  }
+  const [bank, ...slots] = end
+  const position = elasticEquity({ outpoint: bank.coin, ...bank.point },
+    slots.map(({ coin, point }) => ({ outpoint: coin, navSats: point.navSats })), descriptors.length - 1)
+  if (!position) throw new PoolHeadChanged('Incomplete or inconsistent elastic vault heads')
   const first = lanes[0][0].point, initial = first.navSats, initialSupply = first.supply
   if (bootstrap) {
     const founder = bootstrap.activation.getOutput(1)
@@ -260,7 +232,9 @@ export async function readElasticPoolHistory(client: arkade.Arkade, descriptor: 
     }
     first.deposit = { shares: initialSupply, costSats: initial, script: hex.encode(founder.script), value: founder.amount }
   }
-  const steps = orderedMoves(lanes)
+  let steps: Move[][]
+  try { steps = orderElasticMoves(lanes, entry => entry.coin) }
+  catch { throw new PoolReportMismatch('Elastic vault histories disagree on spend order') }
   // Finish the index reads already in flight before a failed replay can be retried.
   const checks = await Promise.allSettled(steps.map(async step => {
     const [move, other] = step
@@ -279,7 +253,7 @@ export async function readElasticPoolHistory(client: arkade.Arkade, descriptor: 
   const failed = checks.find(result => result.status === 'rejected')
   if (failed) throw failed.reason
   const locked = end.reduce((sum, entry) => sum + entry.point.lockedStakeSats, 0n)
-  const equity = end.reduce((sum, entry) => sum + entry.point.navSats, 0n)
+  const { navSats: equity, supply } = position
   if (retired) {
     const burn = end[0].coin.arkTxId
     if (!burn || locked || end.some(entry => entry.coin.arkTxId !== burn)) throw new PoolReportMismatch('Missing atomic retirement')
@@ -306,7 +280,7 @@ export async function readElasticPoolHistory(client: arkade.Arkade, descriptor: 
   return {
     report: {
       head: end[0].coin.txid, gameHeads: end.slice(1).map(slot => slot.coin.txid), equitySats: String(equity),
-      initialSupply: String(initialSupply), supply: String(end[0].point.supply), initialSats: String(initial),
+      initialSupply: String(initialSupply), supply: String(supply), initialSats: String(initial),
       depositsSats: String(deposits), withdrawalsSats: String(withdrawals), feesSats: String(fees),
       stakedSats: String(staked), paidSats: String(paid), gamePnlSats: String(staked - paid), lockedStakeSats: String(locked),
       events: selected.reverse().map(row => ({ ...row })),

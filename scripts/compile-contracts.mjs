@@ -6,6 +6,13 @@ import { fileURLToPath } from 'node:url'
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const compilerCommit = 'e8a463b13e907c86359873f19dd9a1ebb0b1df5e'
+const spellbook = 'node_modules/@arkade-os/spellbook'
+const spellbookSources = {
+  beacon_elastic_bank: `${spellbook}/lib`,
+  beacon_elastic_liquidity: `${spellbook}/lib`,
+  beacon_member: `${spellbook}/contracts`,
+  beacon_order: `${spellbook}/contracts`,
+}
 // Changes to a funded program require a new version and a recovery path.
 const fundedPrograms = {
   beacon_elastic_bank: 'sha256:545ca6f4fc92f0fcae3eab18451849a1c10adab6a8342a46007a3a0c4a869336',
@@ -43,7 +50,7 @@ function compile(source) {
   try {
     for (const [name, codeHash] of Object.entries(fundedPrograms)) {
       const output = join(temporary, `${name}.json`)
-      const base = name === 'beacon_member' || name === 'beacon_order' ? 'node_modules/@arkade-os/spellbook/contracts' : 'contracts'
+      const base = spellbookSources[name] ?? 'contracts'
       run('cargo', ['run', '--locked', '--quiet', '--manifest-path', join(compiler, 'Cargo.toml'), '--', '--include-path', 'node_modules', `${base}/${name}.ark`, '-o', output, '--deny', 'warnings'])
       const artifact = JSON.parse(readFileSync(output, 'utf8'))
       if (artifact.codeHash !== codeHash) {

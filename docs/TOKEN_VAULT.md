@@ -1,6 +1,6 @@
 # Beacon liquidity vault
 
-The Beacon table at `/` takes wagers against a shared Bitcoin pool. Liquidity providers add Bitcoin and receive one Arkade share token at `/pool`. Each share represents a fraction of the combined equity. Other applications can use the abstract `TokenVault` contract and the TypeScript quotes in `@arkade-os/spellbook`. A concrete vault defines its own spends and constraints. See the [contract layout](../contracts/README.md#beacon).
+The Beacon table at `/` takes wagers against a shared Bitcoin pool. Liquidity providers add Bitcoin and receive one Arkade share token at `/pool`. Each share represents a fraction of the combined equity. The [Spellbook vault module](https://github.com/arkade-os/ts-sdk/blob/709dd7eedb65c903ffd59a8b9c5e970ab6f1933f/packages/spellbook/src/elastic-vault.ts) supplies the funded order codec, share quotes and split and merge planner. The [history module](https://github.com/arkade-os/ts-sdk/blob/709dd7eedb65c903ffd59a8b9c5e970ab6f1933f/packages/spellbook/src/elastic-history.ts) groups shared transactions and checks combined equity. Applications supply their own slot contract and verify each spend. See the [contract layout](../contracts/README.md#beacon).
 
 ## What a share represents
 
@@ -24,7 +24,7 @@ Fees are immutable whole basis points between 0 and 1,000 per operation. One bas
 
 Opening a game vault splits treasury cash into one parked game output. Closing an idle vault merges its equity back into the treasury. Neither changes total NAV or issues shares. A funded game can only renew or settle against its committed round before merging.
 
-The [liquidity order](../contracts/beacon_elastic_liquidity.ark) fixes the destination, amount, minimum return, deadline and pricing method. The keeper collects idle equity first. Standard deposits and withdrawals require all game vaults parked. The [fill](../packages/lib/src/elastic-liquidity.ts) spends the treasury and the order atomically. A final withdrawal also consumes the four game control outputs.
+The [liquidity order](https://github.com/arkade-os/ts-sdk/blob/709dd7eedb65c903ffd59a8b9c5e970ab6f1933f/packages/spellbook/lib/beacon_elastic_liquidity.ark) fixes the destination, amount, minimum return, deadline and pricing method. The keeper collects idle equity first. Standard deposits and withdrawals require all game vaults parked. The [fill](../packages/lib/src/elastic-liquidity.ts) spends the treasury and the order atomically. A final withdrawal also consumes the four game control outputs.
 
 A **cash-only withdrawal** uses the same partial burn formula with treasury cash in place of total NAV. With 100,000 sats of total equity, 80,000 sats in the treasury and a 0.75% fee, burning 10% of supply returns 7,940 sats. A standard burn at the same total equity would return 9,925 sats. The remaining LPs keep the claim on game funds. Cash-only pricing requires explicit approval and cannot retire the pool.
 

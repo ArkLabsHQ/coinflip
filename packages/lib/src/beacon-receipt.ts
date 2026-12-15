@@ -1,24 +1,15 @@
 import { hex } from '@scure/base'
 import { MAX_BATCH, decodeArcadeTicket } from './beacon-ticket'
-import { createQuicknetVerifier, deriveQuicknetDraw, quicknetRandomness, type QuicknetFetchOptions, type QuicknetReadOptions } from '@arkade-os/spellbook/quicknet'
-import { createEvmnetVerifier, deriveEvmnetDraw, evmnetRandomness, type EvmnetFetchOptions, type EvmnetReadOptions } from '@arkade-os/spellbook/evmnet'
+import { createDrandVerifier, type DrandFetchOptions, type DrandReadOptions } from '@arkade-os/spellbook/drand'
 import type { BeaconDrand } from './beacon-market'
 import { quoteBeaconBet, winsBeaconBet, type Side } from './beacon-games'
 
 export { MAX_BATCH, MIN_STAKE, decodeArcadeTicket, encodeTicket } from './beacon-ticket'
-const quicknet = {
-  ...createQuicknetVerifier(),
-  derive: deriveQuicknetDraw, randomness: quicknetRandomness,
-  domain: new TextEncoder().encode('coinflip/quicknet/v1'), proofBytes: 48,
-}
-const evmnet = {
-  ...createEvmnetVerifier(),
-  derive: deriveEvmnetDraw, randomness: evmnetRandomness,
-  domain: new TextEncoder().encode('coinflip/evmnet/v1'), proofBytes: 64,
-}
+const quicknet = { ...createDrandVerifier('quicknet'), domain: new TextEncoder().encode('coinflip/quicknet/v1') }
+const evmnet = { ...createDrandVerifier('evmnet'), domain: new TextEncoder().encode('coinflip/evmnet/v1') }
 
-export type BeaconFetchOptions = QuicknetFetchOptions & EvmnetFetchOptions
-export type BeaconReadOptions = QuicknetReadOptions & EvmnetReadOptions
+export type BeaconFetchOptions = DrandFetchOptions
+export type BeaconReadOptions = DrandReadOptions
 
 function verifier(drand?: BeaconDrand) {
   if (drand === undefined) return quicknet
@@ -62,11 +53,11 @@ export interface FlipReceipt {
 
 /** Derive a draw from a proof already verified for its round. */
 export function drawFlip(signature: Uint8Array, ticket: Uint8Array, slot: number, edgeBps: number, drand?: BeaconDrand) {
-  const { derive, domain, proofBytes } = verifier(drand)
+  const { deriveDraw, domain, signatureBytes } = verifier(drand)
   if (!Number.isInteger(slot) || slot < 0 || slot >= MAX_BATCH || !Number.isInteger(edgeBps) || edgeBps < 0 ||
-    edgeBps > 1000 || signature.length !== proofBytes) throw new Error('Invalid draw parameters')
+    edgeBps > 1000 || signature.length !== signatureBytes) throw new Error('Invalid draw parameters')
   const { code, stakeSats, script } = decodeArcadeTicket(ticket)
-  const roll = derive(signature, domain, ticket, slot)[0] % 64
+  const roll = deriveDraw(signature, domain, ticket, slot)[0] % 64
   const side = (value: number): Side => value % 2 ? 'tails' : 'heads'
   const coin = code < 2 ? { side: side(code), result: side(roll) } : {}
   const quote = quoteBeaconBet(stakeSats, code, edgeBps)

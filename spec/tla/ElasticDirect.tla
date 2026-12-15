@@ -6,7 +6,7 @@ EXTENDS Integers, FiniteSets
   Renew            -> beacon_elastic_game.ark renew
   Queue / Refund   -> liquidity-input.ts stageLiquidityOrder, refundLiquidityOrder
   Fill             -> elastic-liquidity.ts buildElasticLiquidityFill, beacon_elastic_bank.ark liquidity
-  Draining         -> beacon-vault.ts elasticStep
+  Draining         -> Spellbook planElasticVault via beacon-vault.ts elasticStep
   Final redemption -> beacon_elastic_game.ark close
 
   Each spend consumes the current bank and/or slot output atomically. Duplicate

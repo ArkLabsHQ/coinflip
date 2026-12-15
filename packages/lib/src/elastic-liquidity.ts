@@ -39,7 +39,7 @@ export function buildElasticScale(client: arkade.Arkade, descriptor: PoolGameDes
     .withPacket(Packet.create([control(treasury.controlAssetId, 0), control(slot.controlAssetId, 1)]))
     .to([
       { script: cash.contract.pkScript, amount: next.bankNav + POOL_RESERVE_SATS },
-      { script: target.contract.pkScript, amount: next.gameNav + POOL_RESERVE_SATS },
+      { script: target.contract.pkScript, amount: next.slotNav + POOL_RESERVE_SATS },
     ])
   for (const packet of poolStatePackets({ supply: cash.state.supply, phase: 'idle', activeCount: next.activeCount })) {
     tx.withPacket(packet)
@@ -47,18 +47,25 @@ export function buildElasticScale(client: arkade.Arkade, descriptor: PoolGameDes
   return tx
 }
 
-export function buildElasticLiquidityFill(client: arkade.Arkade, descriptor: PoolGameDescriptor, bank: PoolGamePosition,
-  order: FundedLiquidityOrder, parked?: readonly PoolGamePosition[]): arkade.ArkadeTransactionBuilder {
-  const [treasury, ...games] = elasticDescriptors(descriptor)
+/** Run before draining any slots and again against the actual fill inputs. */
+export function checkedElasticOrder(client: arkade.Arkade, treasury: PoolGameDescriptor,
+  order: FundedLiquidityOrder, vaultScripts: ReadonlySet<string>) {
   if (order.order.kind === 'deposit') assertVaultFundingAllowed(treasury, client.network?.name)
-  const cash = checkedHead(client, treasury, bank)
   const { contract, script, held } = requireFundedLiquidityOrder(client, treasury, order)
   const payout = hex.encode(script)
   if (order.order.expires <= Math.floor(Date.now() / 1000) ||
-      payout === hex.encode(cash.contract.pkScript) || payout === hex.encode(contract.pkScript) ||
-      games.some(game => payout === hex.encode(createPoolGameVault(client, game).pkScript))) {
+      vaultScripts.has(payout) || payout === hex.encode(contract.pkScript)) {
     throw new Error('Elastic liquidity terms expired or pay a vault')
   }
+  return { contract, script, held }
+}
+
+export function buildElasticLiquidityFill(client: arkade.Arkade, descriptor: PoolGameDescriptor, bank: PoolGamePosition,
+  order: FundedLiquidityOrder, parked?: readonly PoolGamePosition[]): arkade.ArkadeTransactionBuilder {
+  const [treasury, ...games] = elasticDescriptors(descriptor)
+  const cash = checkedHead(client, treasury, bank)
+  const scripts = new Set([hex.encode(cash.contract.pkScript), ...games.map(d => hex.encode(createPoolGameVault(client, d).pkScript))])
+  const { contract, script, held } = checkedElasticOrder(client, treasury, order, scripts)
   const next = quoteElasticLiquidityOrder(treasury.beacon, cash.state, order.order,
     { value: BigInt(order.coin.value), shares: held })
   const retired = next.nextSupply === 0n

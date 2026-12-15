@@ -7,6 +7,13 @@ const require = createRequire(import.meta.url)
 const receiptModule = 'arkade-coinflip/beacon-receipt'
 const beforeReceipt = new Set(Object.keys(require.cache))
 const clockModule = '@arkade-os/spellbook/quicknet-clock'
+const drandClock = '@arkade-os/spellbook/drand-clock'
+for (const api of [await import(drandClock), require(drandClock)]) {
+  assert.equal(api.drandClock('evmnet').signatureBytes, 64)
+  assert.equal(api.drandClock('quicknet').signatureBytes, 48)
+  assert.equal(api.drandFundingWindow('quicknet', 1797074746000, { leadMs: 3000, minLifetimeSeconds: 0 }).round, 34757129)
+}
+assert.deepEqual(Object.keys(require.cache).filter(path => /bls12-381|bn254/.test(path)), [])
 const marketModule = 'arkade-coinflip/beacon-market'
 for (const clock of [await import(clockModule), require(clockModule)]) {
   assert.equal(clock.futureRound(1797074746, 3), 34757129)
@@ -56,6 +63,9 @@ assert.equal(require('arkade-coinflip/beacon-vault').verifyFlipReceipt, receiptA
 
 const name = '@arkade-os/spellbook'
 const entrypoints = {
+  drand: ['createDrandVerifier', 'verifyStoredDrandProof'],
+  'drand-clock': ['drandClock', 'drandProofUrl', 'drandFundingWindow', 'drandAdmissionWindow', 'parseDrandProofRecord'],
+  'elastic-vault': ['encodeLiquidityOrder', 'decodeLiquidityOrder', 'quoteElasticLiquidityOrder', 'quoteElasticScale', 'planElasticVault', 'orderElasticMoves', 'elasticEquity'],
   quicknet: ['verifyQuicknet', 'verifyStoredQuicknetProof', 'createQuicknetVerifier', 'deriveQuicknetDraw', 'fetchRound', 'QuicknetProofUnavailableError', 'quicknetOrderTiming', 'waitForQuicknetRound'],
   'txid-reader': ['createTxidBatchReader', 'withTxidPrefetch'],
   'token-vault': ['quoteVaultDeposit', 'quoteVaultWithdrawal', 'summarizeVaultActivity', 'assertVaultActivityTotals', 'vaultSharePerformance', 'traceVaultLineage', 'pinVaultLineage', 'quoteVaultPosition'],
@@ -68,6 +78,17 @@ for (const [path, primitives] of Object.entries(entrypoints)) {
   const id = name + '/' + path
   for (const api of [await import(id), require(id)]) {
     for (const key of primitives) assert.equal(typeof api[key], 'function', id + '.' + key)
+    if (path === 'drand') {
+      assert.equal(api.createDrandVerifier('quicknet').verify(receipt.round, receipt.signature), true)
+      assert.equal(api.createDrandVerifier('evmnet').verify(receipt.round, receipt.signature), false)
+    }
+    if (path === 'elastic-vault') {
+      const bank = { phase: 'idle', navSats: 100_000n, supply: 100_000n, activeCount: 0 }
+      const slots = Array.from({ length: 4 }, () => ({ phase: 'idle', ready: true, navSats: 0n }))
+      const plan = api.planElasticVault(bank, slots, [true, true, true, true])
+      assert.deepEqual(plan, { action: 'scale', lane: 0, amount: 20_000n, draining: false })
+      assert.deepEqual(api.quoteElasticScale(bank, slots[plan.lane], plan.amount), { bankNav: 80_000n, slotNav: 20_000n, activeCount: 1 })
+    }
     if (path === 'txid-reader') {
       const ids = Array.from({ length: 11 }, (_, i) => i.toString(16).repeat(64))
       let active = 0, peak = 0, batches = 0
@@ -261,7 +282,7 @@ for (const { createQuicknetVerifier, verifyStoredQuicknetProof, fetchRound: fetc
 
 const book = await import(name)
 const common = require(name)
-for (const key of ['DIA', 'Quicknet', 'TokenVault', 'BeaconBatch', 'BeaconMember', 'BeaconOrder']) {
+for (const key of ['DIA', 'Quicknet', 'Evmnet', 'TokenVault', 'ElasticBank', 'ElasticLiquidity', 'BeaconBatch', 'BeaconMember', 'BeaconOrder']) {
   const { path, files } = book[key]
   assert.deepEqual(book[key], common[key])
   const source = readFileSync(new URL('../node_modules/' + path, import.meta.url), 'utf8').replaceAll('\r\n', '\n')
@@ -458,4 +479,4 @@ for (const select of [selectPagesEsm, selectPagesCjs]) {
   assert.deepEqual(await select([pagedQueue.slice(0, 4)], pageLimits), [pagedQueue[0], ...pagedQueue.slice(2, 4)])
   assert.deepEqual(await select([pagedQueue.slice(0, 4), pagedQueue.slice(4)], pageLimits), preferred)
 }
-console.log('Verified standalone Arcade receipts, Spellbook ESM and CommonJS, Quicknet proofs, tickets, settlement outputs, batched index reads, renewal history, fixed-odds capacity, paged batch selection and six compiler sources')
+console.log('Verified standalone Arcade receipts, Spellbook ESM and CommonJS, drand, Elastic vaults, tickets, settlement outputs, batched index reads, renewal history, fixed-odds capacity, paged batch selection and nine compiler sources')

@@ -510,8 +510,12 @@ async function playVariants() {
       if (label === 'Wheel') await button(page.locator('.pockets'), '8').click()
       if (label === 'Lottery') await page.getByLabel('Starting ball').selectOption({ label: '63' })
       assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth))
-      await button(page, action + ' · 1,000 sats').click()
-      const id = await settledWager(page)
+      const [submitted] = await Promise.all([
+        page.waitForRequest(app + '/api/beacon/direct'),
+        button(page, action + ' · 1,000 sats').click(),
+      ])
+      // Earlier receipts can remain open when the player switches games.
+      const id = await settledWager(page, submitted.postDataJSON().txid)
       const { receipt } = await api('beacon/receipts/' + id)
       const pick = { game: label.toLowerCase(), wins, start }
       assert.equal(receipt.code, variantCode(pick))

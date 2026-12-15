@@ -150,11 +150,18 @@ export function spendablePoolCoins(wallet: Wallet) {
   return wallet.getSpendableVtxos({ withRecoverable: false, requireSynced: true, genericallySpendableOnly: true })
 }
 
+// Elastic may need four successive merges before the final LP transaction.
+// The signed deadline bounds the wait even if a game never settles.
+export function liquidityWindowSeconds(descriptor: PoolGameDescriptor) {
+  return descriptor.beacon.elasticDirect === 1 ? 120 : 30
+}
+
 export async function vaultLiquidityCoins(wallet: Wallet, client: arkade.Arkade, descriptor: PoolGameDescriptor,
   readCoins = () => spendablePoolCoins(wallet)) {
   const available = await readCoins()
   const now = Date.now()
-  const horizon = now + (poolInputPolicy(client).minTTL + 120) * 1000
+  // stageLiquidityOrder requires an extra minute of input lifetime past expiry.
+  const horizon = now + (poolInputPolicy(client).minTTL + Math.max(120, liquidityWindowSeconds(descriptor) + 60)) * 1000
   const timed = available.filter(coin => !isVtxoSpent(coin) && !coin.isSwept && !coin.isUnrolled &&
     coin.expiresAtHeight === undefined && coin.expiresAt && coin.expiresAt.getTime() > now)
   const fresh = timed.filter(coin => coin.expiresAt!.getTime() >= horizon)
@@ -403,7 +410,8 @@ export async function queueVaultLiquidity(wallet: Wallet, client: arkade.Arkade,
     })
     try {
       await stageWithWalletHold(wallet, key, () =>
-        stageLiquidityOrder(wallet, client, descriptor, kind, amount, minimum, persist, 30, shareLot, record.assertCurrent, available, cashOnly))
+        stageLiquidityOrder(wallet, client, descriptor, kind, amount, minimum, persist,
+          liquidityWindowSeconds(descriptor), shareLot, record.assertCurrent, available, cashOnly))
       if (!saved) throw new Error('Missing liquidity funding transaction')
       return summary(saved, await revisionOf(key, JSON.stringify(saved)))
     } finally {

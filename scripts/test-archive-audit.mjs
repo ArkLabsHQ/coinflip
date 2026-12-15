@@ -7,6 +7,7 @@ import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { RestIndexerProvider, RestOperatorProvider } from '@arkade-os/sdk'
 import { inspectLiveWager, originalWager, readArchivedPrimary } from './inspect-live-wager.mjs'
+import { reconcileElasticPool } from './audit-elastic.mjs'
 import { ledgerForVault, mutinynet as policy, mutinynetBeaconPath, poolVaults } from './mutinynet-pools.mjs'
 
 const descriptor = {
@@ -153,4 +154,105 @@ test('uses the shared activity endpoint to select an admission from either funde
   report.siblingHead = 'fa'.repeat(32)
   await assert.rejects(inspectLiveWager(undefined, { lane: 'paired' }), /Pool peer head changed/)
   assert.equal(info.mock.callCount(), 1, 'No index lookup should follow an inconsistent public read')
+})
+
+function elastic() {
+  const genesis = 'ea'.repeat(32), activation = policy.activations.elastic
+  const now = Date.now()
+  const common = { ...descriptor, bootstrapTxid: activation, shareAssetId: genesis + '0100',
+    minHouseEdgeBps: 100, maxStakeBps: 2000, operatorFeeBps: 0,
+    beacon: { games: 2, pairedDirect: 1, directAdmission: 1, fastSettlement: 1, elasticDirect: 1,
+      atomicLiquidity: 1, admissionProof: 1, drand: 'evmnet', depositFeeBps: 50, withdrawalFeeBps: 75 } }
+  const slots = [0, 2, 3, 4, 5].map((id, i) => {
+    const nav = i === 0 ? 40000 : i === 4 ? 0 : 20000
+    const outpoint = { txid: i === 4 ? activation : String(i + 1).repeat(64), vout: i === 0 ? 0 : i === 4 ? 5 : 1 }
+    return {
+      descriptor: { ...common, controlAssetId: genesis + '0' + id + '00' }, status: 'ready',
+      snapshot: { outpoint, phase: 'idle', navSats: String(nav), valueSats: String(nav + 330),
+        supply: i ? '120000' : '100000', ...(!i && { activeCount: 3 }), readyForOperations: true,
+        admissionClosesAt: now + 6_000_000, expiresAt: now + 14_000_000, expiresAtHeight: null, recoveryMarginSeconds: 2400 },
+      renewalWatch: { version: 1, ...outpoint, phase: 'idle', status: 'registered', checkedAt: now },
+    }
+  })
+  const [bank, ...games] = slots
+  const scripts = slots.map(({ descriptor }) => descriptor.controlAssetId)
+  const report = { head: bank.snapshot.outpoint.txid, gameHeads: games.map(g => g.snapshot.outpoint.txid),
+    supply: bank.snapshot.supply, equitySats: '100000', lockedStakeSats: '0', events: [] }
+  const indexed = { ...report, ...bank.descriptor, script: scripts[0], blockers: [] }
+  return { state: { ...bank, games }, snapshots: structuredClone(slots.map(v => v.snapshot)), scripts, report, indexed, now }
+}
+
+test('binds all elastic slots, their order, treasury supply, equity and pinned activation', async t => {
+  const { state, report } = elastic()
+  const vaults = poolVaults(state)
+  assert.equal(vaults.length, 5)
+  for (const i of vaults.keys()) assert.equal(ledgerForVault(report, vaults, i), report)
+  for (const patch of [{ gameHeads: report.gameHeads.toReversed() }, { gameHeads: [] },
+    { supply: '120000' }, { equitySats: '99999' }, { siblingHead: report.gameHeads[0] }]) {
+    assert.throws(() => ledgerForVault({ ...report, ...patch }, vaults))
+  }
+  assert.throws(() => poolVaults({ ...state, games: state.games.slice(1) }))
+  assert.throws(() => poolVaults({ ...state, games: state.games.toReversed() }))
+  const other = structuredClone(state)
+  other.games[2].descriptor.bootstrapTxid = policy.activations.paired
+  assert.throws(() => poolVaults(other), /pinned treasury/)
+  const path = mutinynetBeaconPath('elastic')
+  const reads = t.mock.method(globalThis, 'fetch', async url => {
+    assert.equal(new URL(url).pathname, path)
+    return Response.json({ ...state, descriptor: { ...state.descriptor, bootstrapTxid: policy.activations.paired } })
+  })
+  await assert.rejects(inspectLiveWager(undefined, { lane: 'elastic' }), /pinned MutinyNet elastic/)
+  assert.equal(reads.mock.callCount(), 1)
+})
+
+test('reports only single-game limits, binds the parked renewal and rejects inconsistent indexed heads', () => {
+  const { state, snapshots, indexed, scripts, now } = elastic()
+  const vaults = poolVaults(state)
+  const inspect = () => reconcileElasticPool(vaults, indexed, snapshots, scripts, now)
+  const result = inspect()
+  assert.equal(result.vaults.length, 5)
+  assert.equal(result.totalSats, '101650')
+  assert.equal(result.activeCount, 3)
+  assert.deepEqual(result.blockers, [])
+  assert.deepEqual(result.vaults[0].limitsIfIdle, [])
+  assert.deepEqual(result.limitsIfIdle, result.vaults[1].limitsIfIdle)
+  assert(result.vaults[4].limitsIfIdle.every(item => item.maxStakeSats === 0))
+  assert.equal(result.limitsIfIdle.find(limit => limit.code === 0).maxStakeSats, 4000)
+  assert(result.limitsIfIdle.find(limit => limit.code === 134).maxStakeSats < 500)
+  state.games[3].renewalWatch.checkedAt -= 600_000
+  assert.deepEqual(inspect().blockers, ['renewal-unconfirmed'])
+  state.games[1].admissionPause = 'keeper-delayed'
+  assert(inspect().blockers.includes('keeper-not-ready'))
+  assert.throws(() => reconcileElasticPool(vaults, indexed, snapshots, scripts.map(() => scripts[0]), now), /distinct/)
+  const stale = structuredClone(snapshots)
+  stale[2].outpoint.vout = 0
+  assert.throws(() => reconcileElasticPool(vaults, indexed, stale, scripts, now), /moved/)
+  assert.throws(() => reconcileElasticPool(vaults, { ...indexed, lockedStakeSats: '500' }, snapshots, scripts, now))
+  state.games[2].snapshot.navSats = '25000'
+  assert.throws(inspect, /differs from its indexed state/)
+})
+
+test('discovers a pending elastic game from the shared ledger even while the bank is idle', async t => {
+  const { state, report } = elastic()
+  const path = mutinynetBeaconPath('elastic')
+  const game = state.games[2].snapshot
+  game.phase = 'funded'
+  game.outpoint.vout = 0
+  game.batch = { round: 23800001 }
+  game.valueSats = '20830'
+  report.lockedStakeSats = '500'
+  report.events.push({ kind: 'admission', txid: game.outpoint.txid, round: game.batch.round })
+  const reads = t.mock.method(globalThis, 'fetch', async url => {
+    const observed = new URL(url).pathname
+    if (observed === path) return Response.json(state)
+    assert.equal(observed, path + '/activity')
+    return Response.json(report)
+  })
+  const stop = new Error('Abort before index reads')
+  const info = t.mock.method(RestOperatorProvider.prototype, 'getInfo', async () => { throw stop })
+  await assert.rejects(inspectLiveWager(undefined, { lane: 'elastic' }), stop)
+  assert.deepEqual(reads.mock.calls.map(call => new URL(call.arguments[0]).pathname), [path, path + '/activity'])
+  report.gameHeads[2] = 'fa'.repeat(32)
+  await assert.rejects(inspectLiveWager(undefined, { lane: 'elastic' }), /Pool game heads changed/)
+  assert.equal(info.mock.callCount(), 1)
 })

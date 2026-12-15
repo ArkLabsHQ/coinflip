@@ -45,13 +45,12 @@
 import { computed } from 'vue'
 import type { Wallet } from '@arkade-os/sdk'
 import { useWalletPositions } from '@/composables/useWalletPositions'
-import { directOnly } from '@/services/arcadeLane'
-import policy from '@/services/mutinynet.json'
+import { directOnly, hostedPools } from '@/services/arcadeLane'
 import { formatShares } from '@/utils/formatShares'
 
 const props = defineProps<{ wallet: Wallet | null }>()
 const { positions, status, refresh } = useWalletPositions(computed(() => props.wallet), computed(() => !!props.wallet))
-const visible = computed(() => positions.value.filter(row => !directOnly || row.id === policy.defaultPool || row.state === 'held'))
+const visible = computed(() => positions.value.filter(row => !directOnly || hostedPools.includes(row.id) || row.state === 'held'))
 function sats(amount?: bigint, signed = false) {
   return amount === undefined ? '—' : (signed && amount > 0n ? '+' : '') + amount.toLocaleString() + ' sats'
 }

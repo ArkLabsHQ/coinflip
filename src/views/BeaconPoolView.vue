@@ -182,6 +182,9 @@
           </p>
           <p v-if="withdrawing && quote?.outcome === 0n" class="casino-muted">Increase the share amount to reach a whole-sat payout.</p>
           <p v-if="quoteChanged" class="casino-message" role="status">The pool quote changed. Review it before signing.</p>
+          <p v-if="elastic && review" class="casino-muted">
+            The treasury collects funds from idle vaults. If your minimum isn't met within two minutes, you can reclaim your {{ withdrawing ? 'shares' : 'deposit' }}.
+          </p>
           <button type="submit" class="casino-primary" :disabled="button.disabled">{{ button.label }}</button>
           <button v-if="review" type="button" class="casino-secondary" :disabled="pending" @click="review = undefined">Cancel review</button>
         </form>

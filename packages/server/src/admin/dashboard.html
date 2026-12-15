@@ -24,7 +24,7 @@
     .brand { color: var(--green); font-size: .75rem; font-weight: 750; letter-spacing: .15em; text-transform: uppercase }
     #pools { display: flex; flex-wrap: wrap; gap: .5rem; margin-top: 1rem }
     #pools:empty { display: none }
-    #pools a { color: var(--green) }
+    #pools a, #faucet { color: var(--green) }
     #pools a[aria-current="page"] { color: inherit; text-decoration: none }
     h1 { font-size: clamp(1.7rem, 5vw, 2.45rem); letter-spacing: -.04em; margin: .25rem 0 0 }
     h2 { font-size: 1.15rem; margin: 0 }
@@ -221,7 +221,16 @@
       </div>
       <p class="muted" id="funding" role="status"></p>
       <p class="muted" id="capacity"></p>
-      <button type="button" id="faucet" hidden></button>
+      <div id="faucet-guide" class="quicknet" hidden>
+        <h3>Fund the operator wallet</h3>
+        <p>Choose <strong>Arkade</strong> on the faucet site, paste this address and request the remaining <strong id="faucet-amount" class="amount"></strong>.</p>
+        <code id="faucet-address"></code>
+        <div class="actions">
+          <button type="button" data-copy="address" disabled>Copy Arkade address</button>
+          <a id="faucet" href="https://faucet.mutinynet.com/" target="_blank" rel="noopener noreferrer">Open MutinyNet faucet ↗</a>
+        </div>
+        <p class="muted">Return here and select <strong>Refresh status</strong> to check the balance before requesting more.</p>
+      </div>
       <button id="review" type="submit" class="primary">Review terms</button>
     </form>
   </section>
@@ -518,10 +527,6 @@
     return Math.max(0, equity.valueAsNumber + carriers - wallet.balance.available)
   }
 
-  function faucetKey() {
-    return 'arcade:mutinynet:faucet:' + wallet.address
-  }
-
   async function request(url, body, prefix = lane === 'primary' ? '' : '/lanes/' + lane) {
     if (!lane) throw new Error('Open the operator console from a configured pool URL.')
     const options = { cache: 'no-store', signal: AbortSignal.timeout(body === undefined ? 10000 : 120000) }
@@ -635,25 +640,31 @@
     const creating = state?.status === 'unconfigured'
     byId('review').disabled = busy || refreshing || !state || (creating && gap !== 0) ||
       (needsQuicknetCheck() && !selectedCheck())
-    const faucet = byId('faucet')
+    const faucet = byId('faucet-guide')
     faucet.hidden = true
+    set('faucet-address', '')
     set('funding', '')
     set('capacity', '')
     if (!creating || gap === undefined) return
     const equity = byId('equity').valueAsNumber
     const requirement = sats(equity + carriers) + ' required, including ' + carriers + ' sats for the vault and share outputs.'
-    set('funding', requirement + (gap ? ' Add ' + sats(gap) + ' to the operator wallet.' : ' Check that the funds are fresh and free of assets.'))
+    set('funding', requirement + (gap ? '' : ' Check that the funds are fresh and free of assets.'))
     if (elastic) {
       set('capacity', 'Opening four vaults requires at least 12,500 sats. Higher payouts need more capital per vault.')
     } else if (paired ? equity < 311800 : equity < 155900 || equity > 999500) {
       set('capacity', paired ? 'For a 500-sat ticket in every game on both vaults, start with at least 311,800 sats of combined equity.'
         : 'For a 500-sat ticket in every game, start with 155,900 to 999,500 sats of equity.')
     }
-    if (!gap || wallet.network !== 'mutinynet' || !wallet.address || wallet.balance.boarding.total > 0) return
-    const waiting = Number(localStorage.getItem(faucetKey())) > Date.now()
+    if (!gap || busy || refreshing || readingQuicknet) return
+    if (wallet.network !== 'mutinynet') {
+      set('funding', requirement + ' Add ' + sats(gap) + ' to the operator wallet.')
+      return
+    }
+    if (!wallet.address || wallet.balance.boarding.total !== 0 ||
+        (!newCheckStatuses.includes(quicknet?.status) && quicknet?.status !== 'verified')) return
+    set('faucet-amount', sats(gap))
+    set('faucet-address', wallet.address)
     faucet.hidden = false
-    faucet.disabled = busy || refreshing || waiting
-    faucet.textContent = waiting ? 'Faucet requested · refresh status' : 'Request ' + sats(gap) + ' from the MutinyNet faucet'
   }
 
   function renderExecutor(executor) {
@@ -950,24 +961,6 @@
     })
   })
   byId('equity').addEventListener('input', updateButtons)
-  byId('faucet').addEventListener('click', () => {
-    const amount = fundingGap()
-    if (busy || refreshing || !amount || byId('faucet').hidden || byId('faucet').disabled) return
-    const address = wallet.address
-    const key = faucetKey()
-    if (Number(localStorage.getItem(key)) > Date.now()) return updateButtons()
-    // Keep an ambiguous response from causing another request on refresh.
-    localStorage.setItem(key, String(Date.now() + 120000))
-    void action(async () => {
-      notice('Requesting test sats for the operator wallet…')
-      const response = await fetch('https://faucet.mutinynet.arkade.sh/faucet', {
-        method: 'POST', credentials: 'omit', redirect: 'error', signal: AbortSignal.timeout(20000),
-        headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ address, amount }),
-      }).catch(() => undefined)
-      if (!response?.ok) throw new Error('Faucet request unconfirmed. Refresh the wallet balance before trying again in two minutes.')
-      return 'Faucet request sent. Refresh status until the balance arrives, then review the vault terms.'
-    })
-  })
   byId('refresh').addEventListener('click', () => {
     notice('')
     refresh().catch(error => notice(error.message, true))

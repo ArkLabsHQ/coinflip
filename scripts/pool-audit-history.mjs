@@ -50,15 +50,17 @@ export function auditProofHistory(initial, final, proofFundedAt) {
 }
 
 export function auditPoolSelection(summary, selected, deployment) {
-  const keep = id => selected.has(id) && (!deployment || id === deployment.defaultPool)
+  const expected = deployment && (deployment.expectedPools ?? [deployment.defaultPool])
+  const keep = id => selected.has(id) && (!deployment || expected.includes(id))
   const checkedIdle = summary.checkedIdle.filter(keep)
   const coverage = summary.coverage.map(game => ({ ...game, pools: game.pools.filter(keep) }))
   const blockers = []
   if (deployment) {
     const { defaultPool, registeredPools, publicPools } = deployment
-    const directOnly = lanes => Array.isArray(lanes) && lanes.length === 1 && lanes[0] === defaultPool
+    const directOnly = lanes => Array.isArray(lanes) && lanes.length === expected.length && expected.every(id => lanes.includes(id))
     if (!directOnly(publicPools) || !directOnly(registeredPools)) blockers.push('unexpected-public-pools')
-    if (!checkedIdle.length) blockers.push('default-pool-not-ready')
+    if (!checkedIdle.includes(defaultPool)) blockers.push('default-pool-not-ready')
+    for (const id of expected) if (id !== defaultPool && !checkedIdle.includes(id)) blockers.push(id + '-pool-not-ready')
   } else if (checkedIdle.length < 2) {
     blockers.push('fewer-than-two-independent-checked-vaults')
   }

@@ -9,11 +9,13 @@ const browser = await chromium.launch(process.env.CHROME_PATH ? { executablePath
 try {
   const page = await browser.newPage({ viewport: { width: 390, height: 844 }, locale: 'en-US' })
   page.setDefaultTimeout(5000)
-  const calls = []
+  const faucetUrl = 'https://faucet.mutinynet.com/'
+  const faucetCalls = []
   const northCalls = []
   const directCalls = []
   const pairedCalls = []
   const elasticCalls = []
+  let elasticBalance = 100000
   let elasticState = { status: 'unprovisioned', canCreate: true }
   const retirementCalls = []
   let pairedActive = false
@@ -40,14 +42,19 @@ try {
   const directWallet = { ...northWallet, network: 'mutinynet', address: 'operator-direct-address' }
   const directCheck = { ...quicknet, status: 'verified', outpoint: 'df'.repeat(32) + ':0', fundedAt: Date.now(), expiresAt: Date.now() + 900_000 }
   page.on('pageerror', error => errors.push(error.message))
-  await page.route('**/*', route => {
+  await page.addInitScript(() => {
+    Object.defineProperty(navigator, 'clipboard', { value: { writeText: async value => { window.lastCopied = value } } })
+  })
+  // Context routing also intercepts the first request from the faucet tab.
+  await page.context().route('**/*', route => {
     const request = route.request()
     if ([origin + '/', origin + '/lanes/north/', origin + '/lanes/direct/', origin + '/lanes/paired/', origin + '/lanes/elastic/'].includes(request.url())) return route.fulfill({ contentType: 'text/html', body: dashboard })
     if (request.method() === 'GET' && request.url() === origin + '/api/lanes') return route.fulfill({ json: { lanes: ['primary', 'north', 'direct', 'paired', 'elastic'] } })
     if (request.url().startsWith(origin + '/lanes/elastic/api/')) {
       const path = new URL(request.url()).pathname.slice('/lanes/elastic'.length)
       if (request.method() === 'GET') {
-        if (path === '/api/wallet') return elasticState.status === 'unprovisioned' ? route.fulfill({ status: 503, json: {} }) : route.fulfill({ json: directWallet })
+        if (path === '/api/wallet') return elasticState.status === 'unprovisioned' ? route.fulfill({ status: 503, json: {} })
+          : route.fulfill({ json: { ...directWallet, balance: { available: elasticBalance, boarding: { total: 0 } } } })
         if (path === '/api/admin/beacon') return route.fulfill({ json: elasticState })
         if (path === '/api/admin/quicknet') return route.fulfill({ json: directCheck })
       } else {
@@ -143,14 +150,15 @@ try {
       directCalls.push(request.postDataJSON())
       return route.fulfill({ json: { snapshot: {} } })
     }
-    if (request.method() === 'POST' && request.url() === 'https://faucet.mutinynet.arkade.sh/faucet') {
-      calls.push(request.postDataJSON())
-      return route.abort('timedout')
+    if (request.method() === 'GET' && request.url() === faucetUrl) {
+      faucetCalls.push({ body: request.postData(), referer: request.headers().referer })
+      return route.fulfill({ contentType: 'text/html', body: '<title>Simulated faucet</title>' })
     }
     errors.push(request.url())
     return route.abort()
   })
   const faucet = page.locator('#faucet')
+  const faucetAmount = page.locator('#faucet-amount')
   const review = page.locator('#review')
   const reviewDialog = page.locator('#confirm')
   const check = page.locator('#quicknet-check')
@@ -192,20 +200,33 @@ try {
   wallet.balance.boarding.total = 0
   wallet.balance.available = 10000
   await refresh()
-  assert.match(await faucet.innerText(), /190,660 sats/)
+  await faucet.waitFor()
+  assert.equal(await faucetAmount.innerText(), '190,660 sats')
+  assert.equal(await page.locator('#faucet-address').innerText(), wallet.address)
+  await page.getByRole('button', { name: 'Copy Arkade address' }).click()
+  assert.equal(await page.evaluate(() => window.lastCopied), wallet.address)
+  assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth))
   await page.locator('#equity').fill('100000')
+  assert.equal(await faucetAmount.innerText(), '90,660 sats')
   assert.match(await page.locator('#capacity').innerText(), /155,900/)
   await page.locator('#equity').fill('200000')
   assert.equal(await page.locator('#capacity').innerText(), '')
-  await faucet.click()
-  await page.getByText(/Faucet request unconfirmed/).waitFor()
-  await refresh()
-  assert.equal(await faucet.isEnabled(), false, 'An ambiguous faucet response must survive a refresh')
-  assert.deepEqual(calls, [{ address: wallet.address, amount: 190660 }])
+  assert.deepEqual(faucetCalls, [])
+  const [popup] = await Promise.all([page.waitForEvent('popup'), faucet.click()])
+  await popup.waitForLoadState()
+  assert.equal(popup.url(), faucetUrl)
+  assert.equal(await popup.evaluate(() => window.opener === null), true)
+  await popup.close()
+  assert.deepEqual(faucetCalls, [{ body: null, referer: undefined }])
+  assert.deepEqual(setupCalls, [])
+  wallet.balance.available = 110000
+  await page.locator('#refresh').click()
+  await faucetAmount.filter({ hasText: /^90,660 sats$/ }).waitFor()
   wallet.balance.available = 200660
-  await refresh()
+  await page.locator('#refresh').click()
+  await page.locator('#available').filter({ hasText: /^200,660 sats$/ }).waitFor()
+  await page.locator('#quicknet-run:enabled').waitFor()
   assert.equal(await faucet.isVisible(), false)
-  await runCheck.waitFor()
   assert.equal(await check.isVisible(), false)
   assert.deepEqual(quicknetCalls, [])
   const atomic = page.getByLabel('Batch liquidity transfers with wagers')
@@ -224,6 +245,9 @@ try {
   await retryCheck.waitFor()
   await refundCheck.waitFor()
   await checkStatus.getByText('Check funded.', { exact: false }).waitFor()
+  await page.locator('#equity').fill('201000')
+  assert.equal(await faucet.isVisible(), false, 'A funded check must be reconciled before requesting more')
+  await page.locator('#equity').fill('200000')
   const rejectionMessage = checkPanel.getByText(retryIssue)
   await rejectionMessage.waitFor()
   assert.match(await checkPanel.locator('h3').innerText(), /drand evmnet \(BN254\)/)
@@ -609,8 +633,15 @@ try {
   await page.getByText('Both withdrawal outputs are confirmed.', { exact: false }).waitFor()
   assert.deepEqual(retirementCalls, ['retire', 'resume'].map(action => ({ action, revision: retirement.revision })))
   await page.getByRole('link', { name: 'Elastic · 4 vaults' }).click()
+  await page.getByRole('button', { name: 'Create Elastic wallet' }).waitFor()
+  assert.equal(await faucet.isVisible(), false)
   await page.getByRole('button', { name: 'Create Elastic wallet' }).click()
   await page.getByText('101,980 sats required', { exact: false }).waitFor()
+  await faucet.waitFor()
+  assert.equal(await faucetAmount.innerText(), '1,980 sats')
+  assert.equal(await review.isEnabled(), false)
+  elasticBalance = 101980
+  await page.locator('#refresh').click()
   await review.click()
   assert.match(await page.locator('#review-summary').innerText(), /Four Direct vaults.*1,980 sats/)
   await page.getByRole('button', { name: 'Fund vault' }).click()
@@ -632,6 +663,7 @@ try {
   await page.waitForURL(origin + '/')
   await page.getByText(wallet.address, { exact: true }).waitFor()
   assert.equal(await page.locator('#pool-label').innerText(), 'Main pool')
+  assert.equal(faucetCalls.length, 1)
   assert.deepEqual(errors, [])
   console.log('Verified EVMNET setup, proof selection by chain, retries, refunds, historical Quicknet resumption and operator dashboard controls with intercepted requests.')
 } finally {

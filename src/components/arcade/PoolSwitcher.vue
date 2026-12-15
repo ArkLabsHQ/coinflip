@@ -1,24 +1,26 @@
 <template>
-  <nav v-if="ids.length > 1 || poolId !== 'primary'" class="pool-switch" aria-label="Independent pools">
-    <span>{{ route.path === '/pool' ? 'Separate balances and shares' : 'Game pool' }}</span>
+  <nav v-if="ids.length > 1 || (!directOnly && poolId !== 'primary')" class="pool-switch" :class="{ hosted: directOnly }" aria-label="Independent pools">
+    <span>{{ directOnly ? 'Pool' : route.path === '/pool' ? 'Separate balances and shares' : 'Game pool' }}</span>
     <a v-for="id in ids" :key="id" :aria-current="id === poolId ? 'true' : undefined"
       :href="id === poolId ? undefined : poolLink(id, route.path, route.query.game)" :data-pool="id">
-      {{ id === 'primary' ? 'Main' : id }}
-      <small v-if="id !== poolId">{{ label(id) }}</small>
+      {{ poolDisplayName(id) }}
+      <small v-if="directOnly">{{ id === 'elastic' ? '4 vaults' : '2 vaults' }}</small>
+      <small v-else-if="id !== poolId">{{ label(id) }}</small>
     </a>
+    <span v-if="directOnly && route.path === '/pool'" class="separate">Each pool issues its own shares.</span>
   </nav>
 </template>
 
 <script lang="ts" setup>
 import { inject, onMounted, onScopeDispose, reactive, ref } from 'vue'
 import { useRoute } from 'vue-router'
-import { apiRoot, poolId, poolLink, poolPrefix, validPool } from '@/services/arcadeLane'
+import { apiRoot, directOnly, hostedPools, poolDisplayName, poolId, poolLink, poolPrefix, validPool } from '@/services/arcadeLane'
 import { projectTable } from '@/services/beaconMarket'
 import { observePoolOperator, operatorRefused, otherPoolsKey } from '@/services/otherPools'
 
 const route = useRoute()
 const pools = inject(otherPoolsKey, {})
-const ids = ref([poolId])
+const ids = ref(directOnly ? hostedPools : [poolId])
 const states = reactive<Record<string, string>>({})
 const checking = new Map<string, AbortController>()
 let discovery: AbortController | undefined
@@ -106,6 +108,8 @@ function visibility() {
   void discover()
 }
 onMounted(() => {
+  // The hosted list is pinned in the build. Don't poll inactive pools.
+  if (directOnly) return
   document.addEventListener('visibilitychange', visibility)
   window.addEventListener('online', visibility)
   visibility()
@@ -143,8 +147,12 @@ onScopeDispose(() => {
 .pool-switch a[aria-current] { border-color: var(--brass); color: var(--brass); pointer-events: none; }
 .pool-switch a:hover { background: var(--surface-hover); }
 .pool-switch small { margin-left: 6px; color: var(--muted); }
+.hosted a { text-transform: none; font-weight: 600; }
+.hosted small { font-weight: 400; }
+.hosted .separate { margin-left: 6px; font-size: 13px; }
 @media (max-width: 580px) {
   .pool-switch { margin-top: 6px; flex-wrap: wrap; font-size: 13px; gap: 6px; }
   .pool-switch a { padding-inline: 10px; }
+  .hosted .separate { margin-left: 0; width: 100%; }
 }
 </style>

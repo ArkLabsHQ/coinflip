@@ -6,6 +6,7 @@ import { inspectPoolReadiness, inspectRetiredPool, reportedProofRejection, summa
 import { assertRecentQuicknetCheck } from 'arkade-coinflip/dist/quicknet-check.js'
 import { inspectLiveWager, originalWager, readArchivedPrimary } from './inspect-live-wager.mjs'
 import { auditPoolSelection, auditProofHistory, poolAuditRegistry } from './pool-audit-history.mjs'
+import { inspectElasticPool } from './audit-elastic.mjs'
 import { ledgerForVault, mutinynet, mutinynetApp, mutinynetBeaconPath, poolVaults } from './mutinynet-pools.mjs'
 
 const { values } = parseArgs({
@@ -62,7 +63,8 @@ async function inspect(id) {
     if (!descriptor) return result({ failure: state.status === 'unconfigured' ? 'unfunded' : 'no-snapshot' })
     if (descriptor.network !== network || typeof descriptor.operatorUrl !== 'string' ||
         descriptor.operatorUrl.replace(/\/$/, '') !== operator) return result({ failure: 'unexpected-operator' })
-    if (!values.regtest && descriptor.bootstrapTxid !== mutinynet.activations[id]) {
+    if (!values.regtest && (!Object.hasOwn(mutinynet.activations, id) || descriptor.bootstrapTxid !== mutinynet.activations[id] ||
+        (id === 'elastic') !== (descriptor.beacon?.elasticDirect === 1))) {
       return result({ failure: 'unapproved-activation' })
     }
     if (!values.regtest && id === 'paired' && descriptor.beacon?.pairedDirect !== 1) {
@@ -73,10 +75,11 @@ async function inspect(id) {
     if (poolDrand && claimedDrand !== poolDrand) return result({ failure: 'pool-drand-changed' })
     poolDrand = claimedDrand
     let vaults
-    try { vaults = poolVaults(state) } catch { return result({ failure: 'invalid-vault-pair' }) }
+    try { vaults = poolVaults(state) } catch { return result({ failure: 'invalid-vault-identity' }) }
     const rejection = values.regtest ? undefined : vaults.map(reportedProofRejection).find(Boolean)
     if (rejection) observedRejection = { ...observedRejection, ...rejection }
     if (!snapshot) {
+      if (vaults.some(vault => vault.snapshot)) return result({ failure: 'missing-treasury-snapshot' })
       if (state.status === 'unconfigured') return result({ failure: 'unfunded' })
       try {
         const retired = await withIndexer(client => inspectRetiredPool(client, descriptor))
@@ -85,6 +88,10 @@ async function inspect(id) {
     }
     try {
       if (vaults.length === 1) return result({ indexed: await withIndexer(client => inspectPoolReadiness(client, state, report)) })
+      if (vaults.length === 5) {
+        if (vaults.some(vault => !vault.snapshot)) return result({ failure: 'missing-game-snapshot' })
+        return result({ indexed: await withIndexer(client => inspectElasticPool(client, vaults, report)) })
+      }
       if (!vaults[1].snapshot) return result({ failure: 'missing-peer-snapshot' })
       let ledger
       try { ledger = vaults.map((_, slot) => ledgerForVault(report, vaults, slot)) }
@@ -128,6 +135,7 @@ const initialRegistry = await registry()
 const { lanes } = initialRegistry
 assert(lanes && (!values.regtest || lanes.includes('primary')), 'Invalid public pool registry')
 const active = values.regtest ? lanes : [mutinynet.defaultPool]
+if (!values.regtest && mutinynet.defaultPool === 'paired' && mutinynet.activations.elastic) active.push('elastic')
 const [rows, ticket, proofAt, publicPools] = await Promise.all([
   Promise.all(active.map(id => inspect(id).catch(() => ({ id, failure: 'unavailable' })))),
   !values.regtest && (archivedPrimary || drand === 'quicknet')
@@ -137,7 +145,7 @@ const [rows, ticket, proofAt, publicPools] = await Promise.all([
 ])
 const summary = summarizePoolReadiness(rows, Date.now(), values.regtest ? undefined : mutinynet.activations)
 const selected = new Set(rows.filter(row => row.drand === drand).map(row => row.id))
-const deployment = values.regtest ? undefined : { defaultPool: mutinynet.defaultPool, registeredPools: lanes, publicPools }
+const deployment = values.regtest ? undefined : { defaultPool: mutinynet.defaultPool, expectedPools: active, registeredPools: lanes, publicPools }
 const { checkedIdle, coverage, blockers } = auditPoolSelection(summary, selected, deployment)
 const history = values.regtest ? undefined : auditProofHistory(initialRegistry, await registry().catch(() => undefined), proofAt)
 blockers.push(...(history?.blockers ?? []))

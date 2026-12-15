@@ -20,6 +20,7 @@ function assertPinnedVault(descriptor, lane, historical = false) {
   const allowed = historical ? policy.historical : [policy.activations[lane]]
   assert(descriptor?.network === 'mutinynet' &&
     validId(descriptor.bootstrapTxid) && allowed.includes(descriptor.bootstrapTxid) &&
+    (lane === 'elastic') === (descriptor.beacon?.elasticDirect === 1) &&
     typeof descriptor.operatorUrl === 'string' &&
     descriptor.operatorUrl.replace(/\/$/, '') === operator, `Expected the pinned MutinyNet ${lane} vault descriptor`)
 }
@@ -61,7 +62,7 @@ async function chooseOrder(state, indexer, publicData) {
   return hex.encode(checkpoint.getInput(0).txid)
 }
 
-async function pairedOrders(vaults, publicData) {
+async function sharedOrders(vaults, publicData) {
   const rounds = new Set(vaults.filter(vault => vault.snapshot?.phase === 'funded').map(vault => vault.snapshot.batch?.round))
   const recent = vaults.flatMap(vault => vault.recent?.[0]?.orderTxid ?? [])
   if (!rounds.size || vaults.some(vault => !vault.snapshot)) return recent.filter(validId)
@@ -70,7 +71,7 @@ async function pairedOrders(vaults, publicData) {
   return [...new Set([...admissions.slice(0, vaults.length), ...recent])].filter(validId)
 }
 
-async function choosePairedVault(client, vaults, orderTxids) {
+async function chooseGameVault(client, vaults, orderTxids) {
   const byScript = new Map(vaults.map((state, slot) => {
     const vault = createPoolGameVault(client, state.descriptor)
     return [hex.encode(vault.pkScript), { state, slot }]
@@ -197,15 +198,15 @@ export async function inspectLiveWager(requested, { traceRejection = false, arch
   const vaults = poolVaults(state)
   const indexer = new RestIndexerProvider(operator)
   const explicit = requested?.trim().toLowerCase()
-  const candidates = explicit ? [explicit] : vaults.length === 2 ? await pairedOrders(vaults, publicData) :
+  const candidates = explicit ? [explicit] : vaults.length > 1 ? await sharedOrders(vaults, publicData) :
     [await chooseOrder(state, indexer, publicData)].filter(Boolean)
   if (!candidates.length) return
   assert(candidates.every(validId), 'Expected a live wager transaction ID')
   const client = await arkade.Arkade.connect({ arkade: new RestOperatorProvider(operator), indexer, network: networks.mutinynet })
   try {
     let orderTxid = candidates[0], slot
-    if (vaults.length === 2) {
-      const selected = await choosePairedVault(client, vaults, candidates)
+    if (vaults.length > 1) {
+      const selected = await chooseGameVault(client, state.games ?? vaults, candidates)
       if (selected) {
         ({ state, slot, orderTxid } = selected)
       } else if (explicit) {

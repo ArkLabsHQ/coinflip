@@ -96,6 +96,7 @@ it('offers the full combined value with the original withdrawal signature when t
   expect(view.querySelector('.cash-exit')).toBeNull()
   await amount('10000')
   await click('Review withdrawal')
+  expect(view.textContent).toContain('within two minutes, you can reclaim your shares')
   await click('Confirm withdrawal')
   expect(api.withdrawTable).toHaveBeenCalledExactlyOnceWith(wallet, 10_000_000_000n, 9925n, lot)
 })

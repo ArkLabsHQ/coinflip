@@ -18,7 +18,8 @@
       </div>
     </header>
 
-    <PoolSwitcher v-if="!directOnly && (route.path === '/' || route.path === '/pool')" />
+    <PoolSwitcher v-if="!archivedPool && (route.path === '/' || route.path === '/pool' ||
+      (directOnly && route.path === '/how-it-works'))" />
     <router-view v-slot="{ Component }">
       <transition name="fade" @leave="leaveImmediately">
         <component :is="Component" @open-wallet="walletOpen = true" />

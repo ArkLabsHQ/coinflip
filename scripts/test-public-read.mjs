@@ -36,6 +36,19 @@ test('requires a ready Direct pool without depending on historical vaults', () =
     ['default-pool-not-ready', 'missing-game-coverage'])
 })
 
+test('requires both pinned pools and uses their combined game coverage', () => {
+  const expectedPools = ['paired', 'elastic']
+  const deployment = { defaultPool: 'paired', expectedPools, registeredPools: expectedPools, publicPools: expectedPools }
+  const summary = { checkedIdle: expectedPools, coverage: [{ game: 'lottery', pools: ['paired'] }, { game: 'coin', pools: expectedPools }] }
+  const selected = new Set(expectedPools)
+  assert.deepEqual(auditPoolSelection(summary, selected, deployment).blockers, [])
+  assert.deepEqual(auditPoolSelection(summary, selected, { ...deployment, registeredPools: ['paired', 'paired'] }).blockers,
+    ['unexpected-public-pools'])
+  assert.deepEqual(auditPoolSelection(summary, selected, { ...deployment, publicPools: [...expectedPools, 'unapproved'] }).blockers,
+    ['unexpected-public-pools'])
+  assert.deepEqual(auditPoolSelection({ ...summary, checkedIdle: ['paired'] }, selected, deployment).blockers, ['elastic-pool-not-ready'])
+})
+
 test('accepts a stable single-pool proof registry', () => {
   const registry = auditRegistry({ lanes: ['direct'], drand: 'evmnet', expectedDrand: 'evmnet' })
   assert.deepEqual(registry.lanes, ['direct'])

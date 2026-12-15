@@ -1,7 +1,7 @@
 import { hex } from '@scure/base'
 import { MAX_BATCH, decodeArcadeTicket } from './beacon-ticket'
 import { createDrandVerifier, type DrandFetchOptions, type DrandReadOptions } from '@arkade-os/spellbook/drand'
-import type { BeaconDrand } from './beacon-market'
+import { beaconChain, type BeaconDrand } from './drand-chain'
 import { quoteBeaconBet, winsBeaconBet, type Side } from './beacon-games'
 
 export { MAX_BATCH, MIN_STAKE, decodeArcadeTicket, encodeTicket } from './beacon-ticket'
@@ -11,11 +11,8 @@ const evmnet = { ...createDrandVerifier('evmnet'), domain: new TextEncoder().enc
 export type BeaconFetchOptions = DrandFetchOptions
 export type BeaconReadOptions = DrandReadOptions
 
-function verifier(drand?: BeaconDrand) {
-  if (drand === undefined) return quicknet
-  if (drand === 'evmnet') return evmnet
-  throw new Error('Unsupported drand chain')
-}
+const verifiers = { evmnet, quicknet }
+const verifier = (drand?: BeaconDrand) => verifiers[beaconChain(drand)]
 
 export function verifyArcadeRound(round: number, signature: string | Uint8Array, drand?: BeaconDrand) {
   return verifier(drand).verify(round, signature)

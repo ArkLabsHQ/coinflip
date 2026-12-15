@@ -25,6 +25,19 @@ beforeEach(() => {
 afterEach(() => vi.unstubAllGlobals())
 
 describe('drand proofs in a tab', () => {
+  it('rejects malformed chains before looking up a cached Quicknet proof', async () => {
+    const { requestRoundProof } = await import('./roundProof')
+    requestRoundProof(round, vi.fn())
+    ProofWorker.instances[0].reply()
+    for (const chain of [null, 'quicknet', 'unknown', false]) {
+      const done = vi.fn()
+      expect(() => requestRoundProof(round, done, undefined, chain as never)).toThrow(/Unsupported drand chain/)
+      await Promise.resolve()
+      expect(done).not.toHaveBeenCalled()
+    }
+    expect(ProofWorker.instances).toHaveLength(1)
+  })
+
   it('sends a plain record to the worker without claimed results or reactive proxies', async () => {
     const { requestRoundProof } = await import('./roundProof')
     const record = { version: 1 as const, chainHash: QUICKNET.chainHash, round, signature: 'aa'.repeat(48) }

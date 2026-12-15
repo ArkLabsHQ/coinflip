@@ -31,6 +31,20 @@ afterEach(() => {
 })
 
 describe('pending proof lookup', () => {
+  it('clears a verified result if the refreshed chain is malformed', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(ticket.drawAt * 1000 + 5000)
+    const { proof, current, workers } = setup()
+    const round = ticket.round + 100
+    current.value = { ...ticket, round }
+    await nextTick()
+    workers.at(-1)!.onmessage?.({ data: { round, verified: true, randomness: 'ab'.repeat(32) } })
+    expect(proof.value).toBe('verified')
+    current.value = Object.assign({ ...ticket, round }, { drand: null })
+    await nextTick()
+    expect(proof.value).toBe('unavailable')
+  })
+
   it('only sends the public round, waits for its schedule and rejects a different round', async () => {
     vi.useFakeTimers()
     vi.setSystemTime(ticket.drawAt * 1000 - 20)

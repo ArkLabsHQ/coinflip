@@ -1,6 +1,7 @@
 // Shared by the read-only market and the signing path. Keep the wallet SDK out of this module.
 import { selectFunding, maxFundingAmount } from '@arkade-os/spellbook/funding'
 import { drandClock } from '@arkade-os/spellbook/drand-clock'
+import { beaconChain, type BeaconDrand } from './drand-chain'
 import { hex } from '@scure/base'
 import { BEACON_TICKET_SIZE, decodeBeaconBatch } from '@arkade-os/spellbook/beacon-order'
 import { summarizeWagerBatch } from '@arkade-os/spellbook/odds'
@@ -62,11 +63,10 @@ export function fundedBeaconExposure(policy: BatchPolicy, snapshot: Pick<PoolGam
   return batch
 }
 
-export type BeaconDrand = PoolGameDescriptor['beacon']['drand']
+export type { BeaconDrand } from './drand-chain'
 
-function beaconClock(drand?: BeaconDrand) {
-  if (drand !== undefined && drand !== 'evmnet') throw new Error('Unsupported drand chain')
-  return drandClock(drand ?? 'quicknet')
+export function beaconClock(drand?: BeaconDrand): ReturnType<typeof drandClock> {
+  return drandClock(beaconChain(drand))
 }
 
 export function timeOfBeaconRound(round: number, drand?: BeaconDrand) {

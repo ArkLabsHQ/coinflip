@@ -1,12 +1,13 @@
 import { onScopeDispose, ref, watch, type Ref } from 'vue'
-import type { QuicknetProofRecord } from '@arkade-os/spellbook/quicknet'
+import type { DrandProofRecord } from '@arkade-os/spellbook/drand-clock'
+import { beaconChain } from 'arkade-coinflip/dist/drand-chain.js'
 import { requestRoundProof } from '@/services/roundProof'
 import type { DrandChain } from '@/services/drandChain'
 
 type ProofState = 'scheduled' | 'checking' | 'verified' | 'unavailable'
 
 /** A proof is bound to the round. A refreshed snapshot or renewed head need not repeat the BLS check. */
-export function useWagerProof(timeline: Ref<{ round: number; drawAt: number; drawProof?: QuicknetProofRecord; drand?: DrandChain } | undefined>, open: Ref<boolean>, retry = ref(0)) {
+export function useWagerProof(timeline: Ref<{ round: number; drawAt: number; drawProof?: DrandProofRecord; drand?: DrandChain } | undefined>, open: Ref<boolean>, retry = ref(0)) {
   const proof = ref<ProofState>('scheduled')
   const visible = ref(!document.hidden)
   const update = () => { visible.value = !document.hidden }
@@ -19,7 +20,12 @@ export function useWagerProof(timeline: Ref<{ round: number; drawAt: number; dra
   watch(sources, ([round, drawAt, expanded, foreground, drand], _, cleanup) => {
     proof.value = 'scheduled'
     if (round === undefined || drawAt === undefined || !expanded || !foreground) return
-    const key = `${drand ?? 'quicknet'}/${round}`
+    let key: string
+    try { key = `${beaconChain(drand)}/${round}` }
+    catch {
+      proof.value = 'unavailable'
+      return
+    }
     if (verified === key) {
       proof.value = 'verified'
       return

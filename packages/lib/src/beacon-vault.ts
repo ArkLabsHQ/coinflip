@@ -5,15 +5,13 @@ import {
 import { tapLeafHash } from '@scure/btc-signer/payment.js'
 import { base64, hex } from '@scure/base'
 import { EvmnetProofUnavailableError, QuicknetProofUnavailableError } from '@arkade-os/spellbook/drand'
-import { quicknetOrderTiming } from '@arkade-os/spellbook/quicknet-clock'
-import { evmnetOrderTiming } from '@arkade-os/spellbook/evmnet-clock'
 import { assertBeaconSettlement, createTxidBatchReader, encodeBeaconBatch, decodeBeaconBatch, identifyBeaconAdmission, planBeaconSettlement } from '@arkade-os/spellbook/beacon-order'
 import { withTxidPrefetch } from '@arkade-os/spellbook/txid-reader'
 import { settledBatchSources, withCurrentPoolHistory } from './pool-activity'
 import { traceRenewalChain, traceRenewalOrigin } from '@arkade-os/spellbook/renewal'
 import { selectWagerBatch, selectWagerBatchFromPages, type WagerCandidate } from '@arkade-os/spellbook/odds'
 import {
-  beaconBatchLimits, fundedBeaconExposure, futureBeaconRound, quoteBeaconBatch, selectBeaconFunding,
+  beaconBatchLimits, beaconClock, fundedBeaconExposure, futureBeaconRound, quoteBeaconBatch, selectBeaconFunding,
   MAX_DIRECT_WAGER_INPUTS, settlementDelayed, sameFlipReceipt, timeOfBeaconRound, type BeaconDrand,
 } from './beacon-market'
 import {
@@ -550,7 +548,7 @@ export type BeaconAdmission = Pick<FlipReceipt, 'orderTxid' | 'round' | 'slot' |
 export type BeaconReceiptProgress = { phase: 'accepted' | 'admitted' | 'verifying'; round: number; drand?: BeaconDrand; admission?: BeaconAdmission; headTxid?: string; ticketHex?: string }
 
 /** One proof read. Renewal changes the current head, never the original admission time. */
-export type BeaconReceiptEvidence = BeaconAdmission & ReturnType<typeof quicknetOrderTiming> & {
+export type BeaconReceiptEvidence = BeaconAdmission & ReturnType<ReturnType<typeof beaconClock>['orderTiming']> & {
   admissionTxid: string
   headTxid: string
   settlementTxid: string | null
@@ -715,7 +713,7 @@ async function indexedDirectReceipt(client: Client, descriptor: PoolGameDescript
   const spent = head.coin as VirtualCoin, ticketHex = hex.encode(ticket)
   const evidence = (settlement?: VirtualCoin): BeaconReceiptEvidence => ({
     ...details, admissionTxid: admission.id, headTxid: head.coin.txid, settlementTxid: settlement?.txid ?? null,
-    ...evmnetOrderTiming(details.round, { order: first.createdAt, admission: first.createdAt, settlement: settlement?.createdAt }),
+    ...beaconClock('evmnet').orderTiming(details.round, { order: first.createdAt, admission: first.createdAt, settlement: settlement?.createdAt }),
   })
   observe?.(evidence())
   report?.({ phase: spent.arkTxId ? 'verifying' : 'admitted', round: details.round, drand: 'evmnet',
@@ -753,7 +751,7 @@ async function indexedReceipt(client: Client, resolve: ReceiptVault, orderTxid: 
   }
   const { drand } = descriptor.beacon
   const chain = drand ? { drand } : {}
-  const orderTiming = drand === 'evmnet' ? evmnetOrderTiming : quicknetOrderTiming
+  const { orderTiming } = beaconClock(drand)
   const script = beaconOrderContract(client, descriptor).pkScript
   if (first.script !== hex.encode(script)) throw new Error('Not a vault order')
   const order = first.settledBy && !first.arkTxId ? await followBeaconRenewals(client, { txid: orderTxid, vout: 0 }, script, [44]) : first

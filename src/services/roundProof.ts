@@ -1,4 +1,5 @@
-import type { QuicknetProofRecord } from '@arkade-os/spellbook/quicknet'
+import type { DrandProofRecord } from '@arkade-os/spellbook/drand-clock'
+import { beaconChain } from 'arkade-coinflip/dist/drand-chain.js'
 import { drawProofFor } from './drawProof'
 import type { DrandChain } from './drandChain'
 
@@ -19,8 +20,8 @@ function remember(key: string, randomness: string) {
 }
 
 /** Only a public round and an optional signature record go to the verifier. */
-export function requestRoundProof(round: number, done: Listener, proofRecord?: QuicknetProofRecord, drand?: DrandChain) {
-  const key = `${drand ?? 'quicknet'}/${round}`
+export function requestRoundProof(round: number, done: Listener, proofRecord?: DrandProofRecord, drand?: DrandChain) {
+  const key = `${beaconChain(drand)}/${round}`
   let active = true
   const notify: Listener = randomness => {
     if (!active) return
@@ -49,7 +50,7 @@ export function requestRoundProof(round: number, done: Listener, proofRecord?: Q
 }
 
 function startRoundProof(key: string, round: number, listeners: Set<Listener>,
-  proofRecord: QuicknetProofRecord | undefined, drand: DrandChain): PendingProof {
+  proofRecord: DrandProofRecord | undefined, drand: DrandChain): PendingProof {
   let worker: Worker | undefined
   const request = { listeners, stop }
   pending.set(key, request)

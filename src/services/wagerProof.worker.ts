@@ -1,9 +1,10 @@
 import type { DrandChain } from './drandChain'
+import { beaconChain } from 'arkade-coinflip/dist/drand-chain.js'
 
 self.onmessage = async ({ data }: MessageEvent<number | { round: number; proofRecord?: unknown; drand?: DrandChain }>) => {
   const { round, proofRecord, drand } = typeof data === 'number' ? { round: data, proofRecord: undefined, drand: undefined } : data
   try {
-    const wait = drand === 'evmnet'
+    const wait = beaconChain(drand) === 'evmnet'
       ? (await import('@arkade-os/spellbook/evmnet')).waitForEvmnetRound
       : (await import('@arkade-os/spellbook/quicknet')).waitForQuicknetRound
     const proof = await wait(round, { proofRecord, timeoutMs: 6000 })

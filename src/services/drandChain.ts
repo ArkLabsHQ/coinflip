@@ -1,11 +1,12 @@
 import { drandProofUrl as proofUrl } from '@arkade-os/spellbook/drand-clock'
+import { beaconChain, type BeaconDrand } from 'arkade-coinflip/dist/drand-chain.js'
 
-export type DrandChain = 'evmnet' | undefined
+export type DrandChain = BeaconDrand
 
 export function drandLabel(drand: DrandChain) {
-  return drand === 'evmnet' ? 'evmnet' : 'Quicknet'
+  return beaconChain(drand) === 'evmnet' ? 'evmnet' : 'Quicknet'
 }
 
 export function drandProofUrl(round: number, drand: DrandChain) {
-  return proofUrl(drand ?? 'quicknet', round)
+  return proofUrl(beaconChain(drand), round)
 }

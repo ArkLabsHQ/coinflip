@@ -7,16 +7,18 @@ import { matchesPendingTicket } from './pendingTicket'
 import { fundedBeaconExposure } from 'arkade-coinflip/beacon-market'
 import type { PoolCheckRequest, PoolCheckResult, PositionCosts, RetirementCheck, SettlementCheck, VerifiedBatchCheck } from './poolCheck'
 import { poolIndexTarget } from './poolIndexTarget'
+import { elasticEvidence, elasticHead } from './elasticPool'
 
 let provider: { url: string; indexer: PoolIndexer } | undefined
 
 async function verify(request: PoolCheckRequest): Promise<PoolCheckResult | PositionCosts | SettlementCheck | VerifiedBatchCheck | RetirementCheck> {
   const { descriptor } = request
   const url = poolIndexTarget(descriptor, self.location.hostname)
-  if (!url || descriptor.beacon.games !== 2 || ('snapshot' in request && request.snapshot.outpoint.vout !== 0 &&
-      !(request.snapshot.outpoint.vout === 2 && isSecondaryVault(descriptor))) ||
+  if (!url || descriptor.beacon.games !== 2 || ('snapshot' in request && (descriptor.beacon.elasticDirect === 1
+      ? !elasticHead(descriptor, request.snapshot)
+      : request.snapshot.outpoint.vout !== 0 && !(request.snapshot.outpoint.vout === 2 && isSecondaryVault(descriptor)))) ||
       ('retirement' in request && request.retirement !== true) ||
-      ('rejectedBatch' in request && !canReplayRejectedBatch(request.snapshot, request.rejectedBatch)) ||
+      ('rejectedBatch' in request && !canReplayRejectedBatch(request.snapshot, request.rejectedBatch, descriptor)) ||
       ('retiredBatch' in request && (typeof request.retiredBatch?.txid !== 'string' || request.retiredBatch.txid.length !== 64 ||
         !/^[a-f0-9]{64}$/.test(request.retiredBatch.txid) || !Number.isSafeInteger(request.retiredBatch.round) ||
         request.retiredBatch.round < 1 || request.retiredBatch.round > 0xffffffff)) ||
@@ -26,6 +28,14 @@ async function verify(request: PoolCheckRequest): Promise<PoolCheckResult | Posi
       ('checkedAdmissionAfter' in request && (!request.snapshot.readyForOperations ||
         !Number.isSafeInteger(request.checkedAdmissionAfter) || request.checkedAdmissionAfter <= 0)) ||
       ('activity' in request && request.activity.head !== request.snapshot.outpoint.txid)) return 'mismatch'
+  if (descriptor.beacon.elasticDirect && ('activity' in request || 'lots' in request)) {
+    const games = request.gameSnapshots
+    if (!games || !elasticEvidence(descriptor, request.snapshot, games)) return 'mismatch'
+    if ('activity' in request) {
+      const ids = request.activity.gameHeads
+      if (!Array.isArray(ids) || ids.length !== games.length || games.some((game, i) => ids[i] !== game.outpoint.txid)) return 'mismatch'
+    }
+  }
   const info = await new RestOperatorProvider(url).getInfo()
   if (info.network !== descriptor.network) return 'mismatch'
   if (provider?.url !== url) provider = { url, indexer: new PoolIndexer(url) }

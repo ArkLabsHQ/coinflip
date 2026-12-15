@@ -133,7 +133,9 @@ it('starts only paired Direct on MutinyNet and leaves old wallets closed when re
       expect((await request(api).get('/api/lanes' + suffix).expect(200)).body.lanes).toEqual(['paired'])
     }
     await request(admin).get('/').auth(adminUser, adminPassword).expect(302).expect('location', '/lanes/paired/')
-    await request(admin).get('/api/lanes').auth(adminUser, adminPassword).expect({ lanes: ['paired'] })
+    await request(admin).get('/api/lanes').auth(adminUser, adminPassword).expect({ lanes: ['paired', 'elastic'] })
+    await request(api).get('/lanes/elastic/api/beacon').expect(503)
+    expect(existsSync(join(directory, 'lanes', 'lane-elastic'))).toBe(false)
     await request(admin).get('/lanes/north/').auth(adminUser, adminPassword).expect(404)
     for (const base of ['', '/lanes/paired']) {
       await request(api).get(base + '/api/beacon').expect(200).expect({ status: 'unconfigured', descriptor: null, snapshot: null, recent: [] })

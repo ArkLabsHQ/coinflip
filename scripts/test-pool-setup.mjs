@@ -13,6 +13,8 @@ try {
   const northCalls = []
   const directCalls = []
   const pairedCalls = []
+  const elasticCalls = []
+  let elasticState = { status: 'unprovisioned', canCreate: true }
   const retirementCalls = []
   let pairedActive = false
   const retirement = { status: 'ready', supply: '20000000000', equity: '20010', address: 'operator-direct-address', revision: 'ab'.repeat(32) }
@@ -40,8 +42,30 @@ try {
   page.on('pageerror', error => errors.push(error.message))
   await page.route('**/*', route => {
     const request = route.request()
-    if ([origin + '/', origin + '/lanes/north/', origin + '/lanes/direct/', origin + '/lanes/paired/'].includes(request.url())) return route.fulfill({ contentType: 'text/html', body: dashboard })
-    if (request.method() === 'GET' && request.url() === origin + '/api/lanes') return route.fulfill({ json: { lanes: ['primary', 'north', 'direct', 'paired'] } })
+    if ([origin + '/', origin + '/lanes/north/', origin + '/lanes/direct/', origin + '/lanes/paired/', origin + '/lanes/elastic/'].includes(request.url())) return route.fulfill({ contentType: 'text/html', body: dashboard })
+    if (request.method() === 'GET' && request.url() === origin + '/api/lanes') return route.fulfill({ json: { lanes: ['primary', 'north', 'direct', 'paired', 'elastic'] } })
+    if (request.url().startsWith(origin + '/lanes/elastic/api/')) {
+      const path = new URL(request.url()).pathname.slice('/lanes/elastic'.length)
+      if (request.method() === 'GET') {
+        if (path === '/api/wallet') return elasticState.status === 'unprovisioned' ? route.fulfill({ status: 503, json: {} }) : route.fulfill({ json: directWallet })
+        if (path === '/api/admin/beacon') return route.fulfill({ json: elasticState })
+        if (path === '/api/admin/quicknet') return route.fulfill({ json: directCheck })
+      } else {
+        const body = request.postDataJSON()
+        elasticCalls.push([path, body])
+        if (path === '/api/admin/provision') elasticState = { status: 'unconfigured' }
+        if (path === '/api/admin/beacon/bootstrap') elasticState = {
+          status: 'ready', descriptor: body, snapshot: { phase: 'idle', navSats: '20000', activeCount: 4, supply: '100000000000' },
+          games: Array.from({ length: 4 }, () => ({ status: 'ready', snapshot: { phase: 'idle', navSats: '20000' } })),
+          scale: { auto: true, desired: [true, true, true, true] },
+        }
+        if (path === '/api/admin/beacon/scale') {
+          elasticState.scale.auto = body.mode === 'auto'
+          if (!elasticState.scale.auto) elasticState.scale.desired[body.lane] = body.mode === 'open'
+        }
+        return route.fulfill({ json: elasticState })
+      }
+    }
     if (request.method() === 'GET' && request.url() === origin + '/lanes/paired/api/wallet') {
       return route.fulfill({ json: { ...directWallet, balance: { ...directWallet.balance, available: 200990 } } })
     }
@@ -584,6 +608,26 @@ try {
   await page.getByRole('button', { name: 'Check saved withdrawal' }).click()
   await page.getByText('Both withdrawal outputs are confirmed.', { exact: false }).waitFor()
   assert.deepEqual(retirementCalls, ['retire', 'resume'].map(action => ({ action, revision: retirement.revision })))
+  await page.getByRole('link', { name: 'Elastic · 4 vaults' }).click()
+  await page.getByRole('button', { name: 'Create Elastic wallet' }).click()
+  await page.getByText('101,980 sats required', { exact: false }).waitFor()
+  await review.click()
+  assert.match(await page.locator('#review-summary').innerText(), /Four Direct vaults.*1,980 sats/)
+  await page.getByRole('button', { name: 'Fund vault' }).click()
+  await page.getByText('100,000 sats combined equity', { exact: false }).waitFor()
+  await page.getByRole('button', { name: 'Close vault D' }).click()
+  await page.getByRole('button', { name: 'Open vault D' }).click()
+  await page.getByRole('button', { name: 'Resume automatic scaling' }).click()
+  await page.getByText('Automatic', { exact: true }).waitFor()
+  assert.deepEqual(elasticCalls, [
+    ['/api/admin/provision', { confirm: 'elastic' }],
+    ['/api/admin/beacon/bootstrap', { name: 'Elastic', initialNavSats: '100000', quicknetCheck: directCheck.outpoint,
+      beacon: { ...pairedCalls[0].beacon, elasticDirect: 1 } }],
+    ['/api/admin/beacon/scale', { mode: 'close', lane: 3 }],
+    ['/api/admin/beacon/scale', { mode: 'open', lane: 3 }],
+    ['/api/admin/beacon/scale', { mode: 'auto' }],
+  ])
+  assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth))
   await primaryLink.click()
   await page.waitForURL(origin + '/')
   await page.getByText(wallet.address, { exact: true }).waitFor()

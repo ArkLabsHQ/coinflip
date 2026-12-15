@@ -6,7 +6,7 @@ import { gameForBet, ticketVariant, type ArcadeGame } from 'arkade-coinflip/beac
 import { liquidityOrderContract, recoverLiquidityOutcome } from 'arkade-coinflip/liquidity-input'
 import { decodeLiquidityOrder, LIQUIDITY_ORDER_PACKET } from 'arkade-coinflip/liquidity-order'
 import { readPoolActivity } from 'arkade-coinflip/dist/pool-activity.js'
-import { pairedDescriptors } from 'arkade-coinflip/dist/pool-protocol.js'
+import { elasticDescriptors, pairedDescriptors } from 'arkade-coinflip/dist/pool-protocol.js'
 import { createPoolGameVault, createPoolTransactionReader, readPoolSnapshot, readPoolBootstrapSources, type PoolGameDescriptor,
   type PoolGameSnapshot } from 'arkade-coinflip/dist/pool-game-vault.js'
 import { games } from '@/components/arcade/games'
@@ -84,7 +84,8 @@ async function indexedPools(client: Client, signal?: AbortSignal) {
   return states.flatMap((state): IndexedPool[] => {
     const { descriptor } = state
     try {
-      const lanes = descriptor.beacon.pairedDirect === 1 ? pairedDescriptors(descriptor) : [descriptor]
+      const lanes = descriptor.beacon.elasticDirect === 1 ? elasticDescriptors(descriptor)
+        : descriptor.beacon.pairedDirect === 1 ? pairedDescriptors(descriptor) : [descriptor]
       return lanes.map((lane, i) => ({
         id: state.id, descriptor: lane, snapshot: i === 0 ? state.snapshot : null,
         vault: createPoolGameVault(client, lane),
@@ -203,7 +204,7 @@ export async function readWalletActivity(wallet: Wallet, history: readonly Activ
       await verify(pool)
       const detail: WalletActivityDetails = {
         kind: isDeposit ? 'pool-deposit' : 'pool-withdrawal',
-        label: isDeposit ? 'Pool deposit' : 'Shares sent for withdrawal',
+        label: isDeposit ? 'Pool deposit' : terms.cashOnly ? 'Shares sent for cash-only withdrawal' : 'Shares sent for withdrawal',
         poolId: pool.id, outcome: 'pending',
       }
       addMatch(matches, source.id, TxType.TxSent, sent.amount, detail)
@@ -212,7 +213,8 @@ export async function readWalletActivity(wallet: Wallet, history: readonly Activ
       detail.outcome = result.refunded ? 'refunded' : undefined
       addMatch(matches, result.txid, TxType.TxReceived, Number(result.memberSats), {
         ...detail, kind: result.refunded ? 'refund' : detail.kind,
-        label: result.refunded ? 'Pool transfer refund' : isDeposit ? 'Pool shares issued' : 'Pool withdrawal',
+        label: result.refunded ? 'Pool transfer refund' : isDeposit ? 'Pool shares issued'
+          : terms.cashOnly ? 'Cash-only withdrawal' : 'Pool withdrawal',
         fundingTxid: source.id,
       })
     }

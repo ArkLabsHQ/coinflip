@@ -9,6 +9,7 @@ const mocks = vi.hoisted(() => ({
   verifyPoolBootstrap: vi.fn(),
   readPoolSnapshot: vi.fn(),
   readPairedPoolSnapshots: vi.fn(),
+  readElasticPoolSnapshots: vi.fn(),
   spendablePoolCoins: vi.fn(),
   vaultLiquidityCoins: vi.fn(),
   requestPositionCosts: vi.fn<typeof import('@/services/poolCheck').requestPositionCosts>(),
@@ -19,6 +20,7 @@ vi.mock('arkade-coinflip/dist/pool-game-vault.js', () => ({
   verifyPoolBootstrap: mocks.verifyPoolBootstrap,
   readPoolSnapshot: mocks.readPoolSnapshot,
   readPairedPoolSnapshots: mocks.readPairedPoolSnapshots,
+  readElasticPoolSnapshots: mocks.readElasticPoolSnapshots,
 }))
 vi.mock('@/services/beaconLiquidity', () => ({
   spendablePoolCoins: mocks.spendablePoolCoins, vaultLiquidityCoins: mocks.vaultLiquidityCoins,
@@ -111,6 +113,30 @@ describe('Wallet pool positions', () => {
     await view.refresh()
     expect(mocks.connect).toHaveBeenCalledTimes(2)
     expect(mocks.spendablePoolCoins).toHaveBeenCalledTimes(2)
+  })
+
+  it.each([true, false])('uses one bank supply and all indexed game equity for an elastic position (complete %s)', async complete => {
+    const genesis = '2a'.repeat(32)
+    const descriptor = { ...main, controlAssetId: genesis + '0000', shareAssetId: genesis + '0100',
+      beacon: { ...main.beacon, directAdmission: 1, pairedDirect: 1, fastSettlement: 1, elasticDirect: 1 } }
+    const bank = { ...snapshot, phase: 'idle', activeCount: 3 }
+    const games = [100, 0, 100, 300].map((cash, i) => ({ ...snapshot, phase: 'idle', supply: '1',
+      outpoint: { txid: (i + 1).toString().repeat(64), vout: 1 }, navSats: String(cash) }))
+    fetchPool.mockImplementation(async url => url === '/api/lanes' ? Response.json({ lanes: ['primary'] })
+      : Response.json({ descriptor, snapshot: { navSats: '999999' } }))
+    mocks.vaultLiquidityCoins.mockResolvedValue({ shareCoins: [coin(50n)], agingShareCoins: [] })
+    mocks.readElasticPoolSnapshots.mockResolvedValue([bank, ...games.slice(0, complete ? 4 : 3)])
+    const view = mount()
+    await vi.waitFor(() => expect(view.status.value).toBe('ready'))
+    expect(view.positions.value).toHaveLength(1)
+    expect(view.positions.value[0]).toMatchObject({ state: 'held', shareUnits: 50n, netSats: complete ? 744n : undefined })
+    if (complete) {
+      expect(mocks.requestPositionCosts).toHaveBeenCalledExactlyOnceWith({ descriptor, snapshot: bank, gameSnapshots: games },
+        expect.any(Array), expect.any(Function))
+      mocks.requestPositionCosts.mock.calls[0][2]([701n])
+      expect(view.positions.value[0]).toMatchObject({ pnlSats: 43n, returnStatus: 'known' })
+    } else expect(mocks.requestPositionCosts).not.toHaveBeenCalled()
+    expect(mocks.readPairedPoolSnapshots).not.toHaveBeenCalled()
   })
 
   it.each([true, false])('prices a shared token once from both indexed vaults (matching supply %s)', async complete => {

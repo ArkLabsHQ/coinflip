@@ -1,7 +1,7 @@
 import { SettlementEventType as EventType } from '@arkade-os/sdk'
 import { poolBatchFinalizationId } from 'arkade-coinflip/dist/pool-batch-replay.js'
 import type { PoolGameDescriptor } from 'arkade-coinflip'
-import { pairedDescriptors } from 'arkade-coinflip/dist/pool-protocol.js'
+import { elasticDescriptors, pairedDescriptors } from 'arkade-coinflip/dist/pool-protocol.js'
 import type { PoolBootstrapJournal, PoolRenewalJournal, PoolRenewalReceipt } from 'arkade-coinflip/dist/pool-game-vault.js'
 import type { SQLExecutor } from '../db.js'
 
@@ -31,6 +31,10 @@ CREATE TABLE IF NOT EXISTS arcade_renewals (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS arcade_active_renewal ON arcade_renewals(head_txid,head_vout)
   WHERE status IN ('submitting','pending','unknown');
+CREATE TABLE IF NOT EXISTS arcade_scale_policy (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  desired TEXT NOT NULL CHECK (json_valid(desired))
+);
 `
 
 export async function migrateArcadePool(db: SQLExecutor): Promise<void> {
@@ -81,16 +85,37 @@ export interface PoolOperationRow {
 }
 
 export class SQLitePoolRepository {
-  constructor(private readonly db: SQLExecutor, private readonly primary?: SQLitePoolRepository) {}
+  constructor(private readonly db: SQLExecutor, private readonly primary?: SQLitePoolRepository,
+    private readonly gameIndex?: number) {}
+
+  async readScalePolicy(): Promise<boolean[] | undefined> {
+    const row = await this.db.get<{ desired: string }>('SELECT desired FROM arcade_scale_policy WHERE id=1')
+    if (!row) return
+    const desired = JSON.parse(row.desired)
+    if (!Array.isArray(desired) || desired.length !== 4 || desired.some(value => typeof value !== 'boolean')) {
+      throw new Error('Invalid saved vault targets')
+    }
+    return desired
+  }
+
+  async saveScalePolicy(desired: boolean[] | undefined): Promise<void> {
+    if (desired === undefined) {
+      await this.db.run('DELETE FROM arcade_scale_policy WHERE id=1')
+      return
+    }
+    if (desired.length !== 4 || [...desired].some(value => typeof value !== 'boolean')) throw new Error('Invalid vault targets')
+    await this.db.run('INSERT OR REPLACE INTO arcade_scale_policy(id,desired) VALUES(1,?)', [JSON.stringify(desired)])
+  }
 
   async bootstrap(): Promise<PoolBootstrapRow | undefined> {
     if (this.primary) {
-      // Activation is a single transaction. Never persist an independently
-      // mutable second bootstrap or replay the founder's journal twice.
+      // Only the primary owns the bootstrap journal.
       const saved = await this.primary.bootstrap()
       if (saved?.status !== 'ready' || !saved.descriptor_json) return
       const descriptor: PoolGameDescriptor = JSON.parse(saved.descriptor_json)
-      const peer = pairedDescriptors(descriptor)[1]
+      const peer = this.gameIndex === undefined ? pairedDescriptors(descriptor)[1]
+        : elasticDescriptors(descriptor)[1 + this.gameIndex]
+      if (!peer) throw new Error('Unknown vault control')
       return { ...saved, journal_json: null, descriptor_json: JSON.stringify(peer) }
     }
     return this.db.get<PoolBootstrapRow>('SELECT * FROM arcade_bootstrap WHERE id = 1')

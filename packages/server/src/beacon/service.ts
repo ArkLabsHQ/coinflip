@@ -11,7 +11,8 @@ import { beaconChainHash, verifyBeaconProofRecord, type BeaconProofRecord, type 
 import { assertRecentQuicknetCheck, type AdmissionRecovery } from 'arkade-coinflip/dist/quicknet-check.js'
 import { readPoolActivity, readRetiredPoolActivity } from 'arkade-coinflip/dist/pool-activity.js'
 import { isRecoveryOnlyVault, poolKeeperPriorityAt, poolRenewalSchedule, WATCH_REFRESH_MS, type PoolRenewalWatch, type PoolGameDescriptor, type PoolGameSnapshot } from 'arkade-coinflip'
-import { canReplayRejectedBatch, isSecondaryVault } from 'arkade-coinflip/dist/pool-protocol.js'
+import { canReplayRejectedBatch, isElasticBank, isSecondaryVault } from 'arkade-coinflip/dist/pool-protocol.js'
+import { ElasticControl } from './elastic-control.js'
 import type { OperatorProofGate } from './operator-proof.js'
 import { BeaconOrderRetries, beaconOrderContract, executeBeaconStep, refundNextBeaconOrder, recoverCheckedAdmission, recoverIndexedBeaconBatch, recoverRetiredBeaconBatch, settlementDelayed, type BeaconSettlementAttempt, type FlipReceipt } from 'arkade-coinflip/dist/beacon-vault.js'
 import { liquidityOrderContract } from 'arkade-coinflip/dist/liquidity-input.js'
@@ -98,7 +99,8 @@ export class BeaconService {
 
   constructor(
     private readonly wallet: Wallet,
-    private readonly pool: Pick<SQLitePoolRepository, 'bootstrap' | 'activeRenewal'>,
+    private readonly pool: Pick<SQLitePoolRepository, 'bootstrap' | 'activeRenewal'> &
+      Partial<Pick<SQLitePoolRepository, 'readScalePolicy' | 'saveScalePolicy'>>,
     private readonly reader: Pick<PoolAdapter, 'read'>,
     private readonly receipts: Pick<SQLiteBeaconReceipts, 'receipt' | 'recent' | 'save'> & Partial<Pick<SQLiteBeaconReceipts, 'keeperFinalizations' | 'proofStore' | 'recordSettlementAttempt' | 'settlementAttempts' | 'rejectionHistory' | 'setAdmissionHeld' | 'rejectedBatch' | 'admissionHold' | 'clearReplayedAdmission' | 'clearReplayedBatch'>>,
     private readonly maintain: (canStart?: PoolRenewalGate) => Promise<void>,
@@ -125,10 +127,12 @@ export class BeaconService {
       getVtxos: opts => reads.run('coins', () => provider.getVtxos(opts)),
       getVirtualTxs: (ids, opts) => reads.run('transactions', () => provider.getVirtualTxs(ids, opts)),
     }
+    const identity = scope === 'keeper' && this.scale && this.lane === undefined ? this.wallet.identity : undefined
     const operator = scope === 'guest' ? this.wallet.arkProvider : this.finalizer?.providerFor(scope, scope === 'keeper' ? timing => {
       if (!this.closed) this.keeperTimings = [timing, ...this.keeperTimings.filter(sample => sample.txid !== timing.txid)].slice(0, 4)
-    } : undefined) ?? this.wallet.arkProvider
+    } : undefined, identity) ?? this.wallet.arkProvider
     this.clients[scope] ??= this.connecting[scope].run(scope, () => arkade.Arkade.connect({
+      ...(identity && { identity }),
       arkade: scope === 'keeper' ? observeKeeperSubmissions(operator,
         (send, capture) => traceKeeperSubmit(operatorUrl, send, capture)) : operator,
       indexer, network: this.wallet.network,
@@ -486,6 +490,28 @@ export class BeaconService {
   private readonly directWork = new Set<Promise<string>>()
   private directHead?: { txid: string; until: number }
   private retirementGate?: () => Promise<PairedFillGate>
+  private scale?: ElasticControl
+  private lane?: number
+
+  attachGames(games: BeaconService[]) {
+    if (games.length !== 4) throw new Error('Expected four Direct vaults')
+    const control = this.scale ??= new ElasticControl(
+      () => this.pool.readScalePolicy!(), policy => this.pool.saveScalePolicy!(policy),
+      index => {
+        this.view = undefined
+        this.wakeKeeper?.()
+        if (index !== undefined) {
+          games[index].view = undefined
+          games[index].wakeKeeper?.()
+        }
+      })
+    games.forEach((game, i) => { game.scale = control; game.lane = i })
+    return control
+  }
+
+  private canPlay() {
+    return !this.scale || (this.lane !== undefined && this.scale.allows(this.lane))
+  }
 
   async setRetirement(gate?: () => Promise<PairedFillGate>) {
     this.retirementGate = gate
@@ -496,14 +522,14 @@ export class BeaconService {
   }
 
   async canRouteDirect(head: string): Promise<boolean> {
-    return !this.retirementGate && !this.stopped && !this.closed && this.directWork.size < 8 &&
+    return this.canPlay() && !this.retirementGate && !this.stopped && !this.closed && this.directWork.size < 8 &&
       !(this.directHead?.txid === head && this.directHead.until > Date.now()) &&
       !await this.pool.activeRenewal()
   }
 
   async directAdmission(request: unknown, sending: () => void, finishPhase?: (phase: DirectPhase | 'prepare') => void): Promise<string> {
     const descriptor = await this.descriptor()
-    if (!descriptor?.beacon.directAdmission || this.retirementGate || this.stopped || this.closed || this.directWork.size >= 8 ||
+    if (!descriptor?.beacon.directAdmission || !this.canPlay() || isElasticBank(descriptor) || this.retirementGate || this.stopped || this.closed || this.directWork.size >= 8 ||
         await this.admissionPause(descriptor) || await this.pool.activeRenewal()) throw new Error('Pool unavailable')
     const client = await this.connect('guest')
     if (this.retirementGate || this.directWork.size >= 8 || this.stopped) throw new Error('Pool busy')
@@ -513,7 +539,7 @@ export class BeaconService {
       // Only a fully validated, signed spend competes for the head. No wait
       // for a player, and no global lock on settlement, renewals or LP exits.
       const { headTxid } = request as { headTxid: string }
-      if (this.retirementGate || this.stopped || this.admissionHold?.held ||
+      if (!this.canPlay() || this.retirementGate || this.stopped || this.admissionHold?.held ||
           (this.directHead?.txid === headTxid && Date.now() < this.directHead.until)) {
         throw new Error('Pool already advancing')
       }
@@ -521,7 +547,11 @@ export class BeaconService {
       sending()
     }, finishPhase)
     this.directWork.add(work)
-    try { return await work }
+    try {
+      const txid = await work
+      this.scale?.used()
+      return txid
+    }
     finally {
       this.directWork.delete(work)
       if (head) {
@@ -580,7 +610,7 @@ export class BeaconService {
     if (prior && head.phase === 'funded' && head.batch?.round === prior.round) return
     this.observedDirect = head.phase === 'funded' && head.batch
       ? { control, txid: head.outpoint.txid, round: head.batch.round } : undefined
-    if (!prior || !canReplayRejectedBatch(head, prior)) return
+    if (!prior || !canReplayRejectedBatch(head, prior, descriptor)) return
     // A Direct admission is itself the order. Reuse bounded, coalesced receipt
     // verification rather than walking both vault histories on a busy pool.
     this.trackWrite(this.receipt(prior.txid).then(result => {
@@ -629,6 +659,7 @@ export class BeaconService {
       const client = await this.connect()
       if (this.retries.spends.draining) return false
       const result = await executeBeaconStep(client, descriptor, {
+        elasticKeeper: isElasticBank(descriptor) ? await this.scale?.ready() : undefined,
         allowPairedFill: this.retirementGate ? await this.retirementGate() : undefined,
         ...(descriptor.beacon.fastSettlement === 1 && {
           settlementWallet: this.wallet,
@@ -644,7 +675,7 @@ export class BeaconService {
         onIdle: failed || pause === 'unsupported-proof' ? reconcile :
           observe ? snapshot => this.observeDirect(descriptor, snapshot) : undefined,
         onFunded: failed ? snapshot => {
-          if (canReplayRejectedBatch(snapshot, failed)) reconcile(snapshot)
+          if (canReplayRejectedBatch(snapshot, failed, descriptor)) reconcile(snapshot)
         } : observe ? snapshot => this.observeDirect(descriptor, snapshot) : undefined,
         retries: this.retries,
         onAdmissionProof: outcome => {

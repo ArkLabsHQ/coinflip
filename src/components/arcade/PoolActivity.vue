@@ -3,7 +3,7 @@
     <header class="casino-section-heading">
       <div>
         <h2>Pool performance</h2>
-        <p>Settled games and liquidity transfers since the pool opened.</p>
+        <p>{{ evidence?.gameSnapshots ? 'Combined results across all four game vaults and the treasury.' : 'Settled games and liquidity transfers since the pool opened.' }}</p>
       </div>
     </header>
 
@@ -166,6 +166,8 @@ function isActivity(value: unknown): value is Activity {
   const data = value as Partial<Activity> | null
   return !!data && typeof data.head === 'string' && /^[a-f0-9]{64}$/.test(data.head) &&
     (data.siblingHead === undefined || (typeof data.siblingHead === 'string' && /^[a-f0-9]{64}$/.test(data.siblingHead))) &&
+    (data.gameHeads === undefined || (Array.isArray(data.gameHeads) && data.gameHeads.length === 4 &&
+      data.gameHeads.every(id => typeof id === 'string' && /^[a-f0-9]{64}$/.test(id)))) &&
     isAmount(data.initialSupply) && BigInt(data.initialSupply) > 0n &&
     isAmount(data.supply) && BigInt(data.supply) > 0n && totals.every(key => isAmount(data[key], key === 'gamePnlSats')) &&
     Array.isArray(data.events) && data.events.length <= 60 && data.events.every(isEvent)
@@ -191,14 +193,15 @@ let initial = props.retired || props.head || cached?.url === historyUrl ? undefi
 onScopeDispose(() => first.abort())
 
 const vaultId = () => props.evidence?.descriptor.controlAssetId
-const peerHead = () => props.evidence?.peerSnapshot?.outpoint.txid
-watch([() => props.head, peerHead, () => props.navSats, () => props.supply, vaultId, retry], ([head, peer, nav, supply, vault, revision], _, cleanup) => {
+const peerHeads = () => JSON.stringify([props.evidence?.peerSnapshot?.outpoint.txid, props.evidence?.gameSnapshots?.map(s => s.outpoint.txid)])
+const reportHeads = (report: Activity) => JSON.stringify([report.siblingHead, report.gameHeads])
+watch([() => props.head, peerHeads, () => props.navSats, () => props.supply, vaultId, retry], ([head, peers, nav, supply, vault, revision], _, cleanup) => {
   activity.value = undefined
   failed.value = false
   loading.value = true
   visible.value = pageSize
   if (!head || nav === undefined || supply === undefined) return
-  if (cached?.url === historyUrl && cached.vault === vault && cached.report.head === head && cached.report.siblingHead === peer &&
+  if (cached?.url === historyUrl && cached.vault === vault && cached.report.head === head && reportHeads(cached.report) === peers &&
       cached.nav === nav && cached.supply === supply) {
     activity.value = cached.report
     loading.value = false
@@ -210,17 +213,17 @@ watch([() => props.head, peerHead, () => props.navSats, () => props.supply, vaul
   const controller = started ? first : new AbortController()
   let timer: ReturnType<typeof setTimeout> | undefined
   let queuedAttempt: number | undefined
-  const current = () => !controller.signal.aborted && props.head === head && peerHead() === peer && props.navSats === nav &&
+  const current = () => !controller.signal.aborted && props.head === head && peerHeads() === peers && props.navSats === nav &&
     props.supply === supply && vaultId() === vault && retry.value === revision
 
   const load = async (attempt: number, preloaded?: Promise<HistoryRead>) => {
     const result = await (preloaded ?? readHistory(controller.signal))
     if (!current()) return
     const report = 'data' in result && isActivity(result.data) ? result.data : undefined
-    if (report?.head === head && report.siblingHead === peer) {
+    if (report?.head === head && reportHeads(report) === peers) {
       try {
         if (!Number.isSafeInteger(nav) || report.supply !== String(supply) ||
-            (peer !== undefined && report.equitySats !== String(nav))) throw new Error('Pool history has changed')
+            ((report.siblingHead || report.gameHeads) && report.equitySats !== String(nav))) throw new Error('Pool history has changed')
         const amounts = Object.fromEntries(totals.map(key => [key, BigInt(report[key])])) as TokenVaultActivityTotals
         assertVaultActivityTotals(amounts, BigInt(nav))
         cached = { url: historyUrl, vault, nav, supply, report }
@@ -232,7 +235,7 @@ watch([() => props.head, peerHead, () => props.navSats, () => props.supply, vaul
     }
     failed.value = true
     loading.value = false
-    const transient = 'transient' in result ? result.transient : report && (report.head !== head || report.siblingHead !== peer)
+    const transient = 'transient' in result ? result.transient : report && (report.head !== head || reportHeads(report) !== peers)
     if (transient && attempt < retryDelays.length) {
       queuedAttempt = attempt + 1
       if (!document.hidden) timer = setTimeout(runQueued, retryDelays[attempt])

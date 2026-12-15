@@ -1,16 +1,16 @@
 import 'fake-indexeddb/auto'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { arkade, type Wallet } from '@arkade-os/sdk'
-import { checkSavedWager, playTable, readTable, resumeTable } from './beaconTable'
+import { checkSavedWager, depositTable, playTable, readTable, resumeTable, withdrawTable } from './beaconTable'
 import policy from './mutinynet.json'
 import { readWagerHistory } from './wagerHistory'
 import { projectTable } from './beaconMarket'
 import { tableWagerEquity } from './arcadeOdds'
-import { readPairedPoolSnapshots } from 'arkade-coinflip/dist/pool-game-vault.js'
+import { readElasticPoolSnapshots, readPairedPoolSnapshots, type PoolGameSnapshot } from 'arkade-coinflip/dist/pool-game-vault.js'
 
 const api = vi.hoisted(() => ({
   lane: 'primary', stageBeaconOrder: vi.fn(), recoverBeaconReceipt: vi.fn(), verifyFlipReceipt: vi.fn(),
-  submitPoolWalletStage: vi.fn(), stageDirectWager: vi.fn(), confirmDirectAdmission: vi.fn(),
+  submitPoolWalletStage: vi.fn(), stageDirectWager: vi.fn(), confirmDirectAdmission: vi.fn(), queueVaultLiquidity: vi.fn(),
 }))
 vi.mock('./directAdmission', async original => ({
   ...await original<object>(), confirmDirectAdmission: api.confirmDirectAdmission,
@@ -28,9 +28,10 @@ vi.mock('arkade-coinflip/beacon-vault', async original => ({
 }))
 vi.mock('arkade-coinflip/dist/pool-game-vault.js', async original => ({
   ...await original<object>(), ...api, createPoolGameVault: vi.fn(), verifyPoolBootstrap: vi.fn(), readPoolSnapshot: vi.fn(), readPairedPoolSnapshots: vi.fn(),
-  poolInputPolicy: () => ({ minTTL: 6000 }),
+  readElasticPoolSnapshots: vi.fn(), poolInputPolicy: () => ({ minTTL: 6000 }),
 }))
 vi.mock('./beaconLiquidity', () => ({
+  queueVaultLiquidity: api.queueVaultLiquidity,
   readLiquidityRequest: vi.fn(), pendingVaultLiquidity: vi.fn(), vaultLiquidityCoins: async () => ({ shareCoins: [], agingShareCoins: [], plainCoins: [], renewable: [] }),
 }))
 
@@ -141,6 +142,94 @@ function pairedState() {
       snapshot: { ...snapshot, outpoint: { txid: 'df'.repeat(32), vout: 2 }, navSats: '40000', valueSats: '40330' }, recent: [] },
   }
 }
+
+function elasticState() {
+  const { descriptor, snapshot } = pairedState()
+  const bank = { ...descriptor, beacon: { ...descriptor.beacon, elasticDirect: 1, fastSettlement: 1 } } as const
+  const game = (i: number, cash: number) => ({
+    descriptor: { ...bank, controlAssetId: bank.shareAssetId.slice(0, 64) + '0' + (i + 2) + '00' },
+    snapshot: { ...snapshot, navSats: String(cash), supply: '1000', valueSats: String(cash + 330),
+      outpoint: cash ? { txid: (i + 1).toString().repeat(64), vout: 1 } : { txid: bank.bootstrapTxid, vout: i + 2 } } as PoolGameSnapshot,
+    recent: [],
+  })
+  return { descriptor: bank, snapshot: { ...snapshot, activeCount: 3 }, recent: [],
+    games: [game(0, 15_000), game(1, 0), game(2, 20_000), game(3, 5_000)] }
+}
+
+function elasticWallet(state: ReturnType<typeof elasticState>) {
+  api.lane = 'elastic'
+  const wallet = Object.assign(tab(), { getOperatorInfo: async () => ({ unilateralExitDelay: 512n }) })
+  vi.mocked(readElasticPoolSnapshots).mockResolvedValue([state.snapshot, state.games[0].snapshot, state.games[1].snapshot,
+    state.games[2].snapshot, state.games[3].snapshot])
+  vi.stubGlobal('fetch', async () => Response.json(state))
+  return wallet
+}
+
+it('prices all four games and bank once, but only accepts wagers on ready nonparked games', () => {
+  const state = elasticState()
+  const table = projectTable(state)
+  expect(table).toMatchObject({ bankCashSats: 50_000, navSats: 90_000, supply: 90_000_000_000n,
+    activeCount: 3, liquidityReady: true, finalWithdrawalReady: true, cashOnlyReady: false,
+    wagerNavSats: [15_000, 20_000, 5_000], maxStakeSats: 4_000 })
+  expect(table.poolEvidence?.gameSnapshots).toEqual(state.games.map(game => game.snapshot))
+  expect(table.games?.map(game => game.renewal?.vout)).toEqual([1, 3, 1, 1])
+  state.games[1].snapshot.readyForOperations = false
+  expect(projectTable(state)).toMatchObject({ liquidityReady: true, finalWithdrawalReady: false })
+  state.games[2].snapshot.readyForOperations = false
+  expect(projectTable(state)).toMatchObject({ available: true, liquidityReady: false, cashOnlyReady: true,
+    navSats: 90_000, maxStakeSats: 3_000, wagerNavSats: [15_000, 5_000] })
+})
+
+it('fails closed on unpinned elastic activation and rejects substituted controls or stale counts for equity', () => {
+  const state = elasticState()
+  state.games[2].descriptor = state.games[0].descriptor
+  expect(projectTable(state)).toMatchObject({ available: true, maxStakeSats: 3_000, navSats: 0,
+    liquidityReady: false, missingSnapshot: 'indexing' })
+  const changed = elasticState()
+  changed.snapshot.activeCount = 2
+  expect(projectTable(changed).poolEvidence).toBeUndefined()
+  vi.stubGlobal('location', { hostname: policy.site })
+  const forged = { ...state, descriptor: { ...state.descriptor, network: 'mutinynet', operatorUrl: policy.operator,
+    bootstrapTxid: policy.activations.paired } }
+  for (const id of ['paired', 'elastic']) expect(projectTable(forged, forged.snapshot, undefined, id).available).toBe(false)
+})
+
+it('uses only indexed game snapshots and rejects routing to the bank', async () => {
+  const state = elasticState(), wallet = elasticWallet(state)
+  vi.stubGlobal('fetch', async (url: string) => url.endsWith('/route')
+    ? Response.json({ controlAssetId: state.descriptor.controlAssetId }) : Response.json(state))
+  vi.mocked(readElasticPoolSnapshots).mockResolvedValueOnce([state.snapshot, state.games[0].snapshot, state.games[1].snapshot,
+    undefined, state.games[3].snapshot])
+  expect(await readTable(wallet)).toMatchObject({ available: true, navSats: 0, liquidityReady: false, wagerNavSats: [15_000, 5_000] })
+  await expect(playTable(wallet, 500, 'heads', progress)).rejects.toThrow('selected vault changed')
+  expect(api.stageDirectWager).not.toHaveBeenCalled()
+})
+
+it('routes directly to the fourth game with its own immutable control and shared policy', async () => {
+  const state = elasticState(), wallet = elasticWallet(state)
+  vi.stubGlobal('fetch', async (url: string) => url.endsWith('/route')
+    ? Response.json({ controlAssetId: state.games[3].descriptor.controlAssetId }) : Response.json(state))
+  api.stageDirectWager.mockRejectedValueOnce(new Error('stop before signing'))
+  await readTable(wallet)
+  await expect(playTable(wallet, 500, 'heads', progress)).rejects.toThrow('stop before signing')
+  expect(api.stageDirectWager.mock.calls[0][2]).toEqual(state.games[3].descriptor)
+})
+
+it('requires explicit partial cash-only consent while a game cannot be merged', async () => {
+  const state = elasticState(), wallet = elasticWallet(state)
+  const lot = { txid: '22'.repeat(32), vout: 1 }
+  state.games[0].snapshot.readyForOperations = false
+  const table = await readTable(wallet)
+  await expect(depositTable(wallet, 1000, 500n)).rejects.toThrow('Refresh')
+  await expect(withdrawTable(wallet, table.supply / 2n, 24000n, lot)).rejects.toThrow('Refresh')
+  await expect(withdrawTable(wallet, table.supply, 24000n, lot, true)).rejects.toThrow('Refresh')
+  expect(api.queueVaultLiquidity).not.toHaveBeenCalled()
+  await withdrawTable(wallet, table.supply / 2n, 24000n, lot, true)
+  expect(api.queueVaultLiquidity).toHaveBeenCalledExactlyOnceWith(wallet, expect.anything(), state.descriptor, 'withdraw',
+    table.supply / 2n, 24000n, lot, true)
+  state.games[0].snapshot.readyForOperations = true
+  await expect(withdrawTable(wallet, table.supply / 2n, 24000n, lot, true)).rejects.toThrow('Refresh')
+})
 
 it('keeps the other vault open when a draw stalls and prices shares from both vaults', () => {
   const state = pairedState()

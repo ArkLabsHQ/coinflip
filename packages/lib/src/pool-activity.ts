@@ -2,6 +2,7 @@ import { asset, Extension, getAllNormalizedVtxos, isVtxoSpent, type arkade } fro
 import { canReplayRejectedBatch } from './pool-protocol'
 import { poolInputPolicy } from './fresh-pool-input'
 import { verifyPoolRetirement } from './pool-retirement'
+import { readElasticPoolHistory } from './elastic-pool-history'
 import { pinVaultLineage, summarizeVaultActivity, traceVaultLineage } from '@arkade-os/spellbook/token-vault'
 import { hex } from '@scure/base'
 import { PoolHeadChanged, PoolReportMismatch, readPairedPoolHistory, type PoolHistoryDeposit as Deposit, type PoolHistoryPoint as Point } from './paired-pool-history'
@@ -45,7 +46,7 @@ export async function settledBatchSources(client: arkade.Arkade, descriptor: Poo
   snapshot: PoolGameSnapshot | 'retired', target: { txid: string; round: number } | { admittedAfter: number }) {
   if (snapshot === 'retired') {
     if (!('txid' in target)) return
-  } else if ('txid' in target ? !canReplayRejectedBatch(snapshot, target) : snapshot.phase !== 'idle') return
+  } else if ('txid' in target ? !canReplayRejectedBatch(snapshot, target, descriptor) : snapshot.phase !== 'idle') return
   const { points, chain, read } = await poolHistory(client, descriptor, snapshot, { requireCurrent: true })
   const batch = settledRun(points, 'txid' in target ? target : undefined)
   if (!batch) return
@@ -77,11 +78,15 @@ function settledRun(points: Point[], target?: { txid: string; round: number }) {
 /** Reconcile the closing withdrawal, optionally binding a separately verified receipt to this history. */
 export async function readRetiredPoolActivity(client: arkade.Arkade, descriptor: PoolGameDescriptor,
   receipt?: { admissionTxid: string; headTxid: string; settlementTxid: string; round: number }) {
-  const { report, points, chain } = await poolHistory(client, descriptor, 'retired', {})
+  const history = await poolHistory(client, descriptor, 'retired', {})
+  const { report, points, chain } = history
   if (receipt) {
-    const run = settledRun(points, { txid: receipt.admissionTxid, round: receipt.round })
-    if (!run || points[run.first].txid !== receipt.admissionTxid || points[run.last].txid !== receipt.headTxid ||
-        points[run.last + 1].txid !== receipt.settlementTxid) throw new PoolReportMismatch('Receipt is outside the retired vault history')
+    const lanes = 'games' in history ? history.games : [points]
+    if (!lanes.some(lane => {
+      const run = settledRun(lane, { txid: receipt.admissionTxid, round: receipt.round })
+      return run && lane[run.first].txid === receipt.admissionTxid && lane[run.last].txid === receipt.headTxid &&
+        lane[run.last + 1].txid === receipt.settlementTxid
+    })) throw new PoolReportMismatch('Receipt is outside the retired vault history')
   }
   const last = points[points.length - 1], burnTxid = chain[chain.length - 1].arkTxId
   if (!burnTxid || report.lockedStakeSats !== '0') throw new PoolReportMismatch('Incomplete final redemption')
@@ -95,6 +100,7 @@ export async function readRetiredPoolActivity(client: arkade.Arkade, descriptor:
 
 async function poolHistory(client: arkade.Arkade, descriptor: PoolGameDescriptor, snapshot: PoolGameSnapshot | 'retired',
   options: ActivityOptions, shared?: SourceReader) {
+  if (descriptor.beacon.elasticDirect === 1) return readElasticPoolHistory(client, descriptor, snapshot, options.eventTxids, shared)
   if (descriptor.beacon.pairedDirect === 1) return readPairedPoolHistory(client, descriptor, snapshot, options.eventTxids, shared)
   return singlePoolHistory(client, descriptor, snapshot, options, shared)
 }
@@ -259,14 +265,19 @@ export async function readPoolLotCosts(client: arkade.Arkade, descriptor: PoolGa
   })
 }
 
-export type PoolActivityReport = Awaited<ReturnType<typeof singlePoolHistory>>['report'] & { siblingHead?: string; equitySats?: string }
+export type PoolActivityReport = Awaited<ReturnType<typeof singlePoolHistory>>['report'] & {
+  siblingHead?: string; gameHeads?: string[]; equitySats?: string
+}
 
 /** Compare the complete public report, including event order. JSON key order is irrelevant. */
 export function matchesPoolActivity(indexed: PoolActivityReport, reported: PoolActivityReport) {
   function sameFields<T extends object>(actual: T, claim: T) {
     return Object.keys(actual).every(key => actual[key as keyof T] === claim[key as keyof T])
   }
-  const { events, ...totals } = indexed
+  const { events, gameHeads, ...totals } = indexed
+  if (gameHeads === undefined ? reported.gameHeads !== undefined :
+    !Array.isArray(reported.gameHeads) || gameHeads.length !== reported.gameHeads.length ||
+    gameHeads.some((head, i) => head !== reported.gameHeads![i])) return false
   return indexed.siblingHead === reported.siblingHead && indexed.equitySats === reported.equitySats &&
     sameFields(totals, reported) && events.length === reported.events.length &&
     events.every((row, i) => !!reported.events[i] && sameFields(row, reported.events[i]))

@@ -3,7 +3,8 @@ import express from 'express'
 import cors from 'cors'
 import path from 'node:path'
 import { randomUUID } from 'node:crypto'
-import { archivedPool, openPeerJournals, openPrimaryDb, PrimaryDatabaseMissing, type PoolStorage, isLaneId, listLaneIds, openLaneDb, type SQLExecutor } from './db.js'
+import { archivedPool, canProvisionElastic, claimElasticProvision, openGameJournals, openPeerJournals,
+  openPrimaryDb, PrimaryDatabaseMissing, type PoolStorage, isLaneId, listLaneIds, openLaneDb, type SQLExecutor } from './db.js'
 import { openWallet, operatorUrl } from './wallet.js'
 import { createQuicknetRoutes, restoreCheckHold } from './admin/quicknet.js'
 import { confirmedRetirement, createRetirementRoutes, restoreRetirementHold, retirementGate } from './admin/retire.js'
@@ -28,6 +29,7 @@ export { PoolService, PoolError } from './pool/service.js'
 export { SQLitePoolRepository, POOL_SCHEMA } from './pool/repository.js'
 
 const adminHost = process.env.ADMIN_HOST || '127.0.0.1'
+const gameIds = ['elastic:a', 'elastic:b', 'elastic:c', 'elastic:d']
 
 async function restoreProofHistory(repo: SQLitePoolRepository, receipts: SQLiteBeaconReceipts,
   id: string, proofs: OperatorProofGate, lifetime: AbortSignal) {
@@ -62,8 +64,12 @@ async function openPool(db: SQLExecutor, close: () => void, id: string, proofs: 
   const repo = new SQLitePoolRepository(db)
   const receipts = new SQLiteBeaconReceipts(db)
   const stopHistory = await restoreProofHistory(repo, receipts, id, proofs, lifetime)
-  let journals: PoolStorage | undefined
-  let stopPeerHistory: (() => void) | undefined
+  const journals: PoolStorage[] = []
+  const stopHistories = [stopHistory]
+  function closeJournals() {
+    for (const stop of stopHistories) stop()
+    for (const journal of journals) journal.close()
+  }
   let wallet: Awaited<ReturnType<typeof openWallet>> | undefined
   try {
     wallet = await openWallet(walletDb, lifetime)
@@ -76,30 +82,34 @@ async function openPool(db: SQLExecutor, close: () => void, id: string, proofs: 
     const adminUrl = process.env.BEACON_EXECUTOR_ADMIN_URL?.trim()
     if (!!publicUrl !== !!adminUrl) console.warn('Configure both Executor endpoints to delegate renewals.')
     const executor = publicUrl && adminUrl ? { publicUrl, adminUrl } : undefined
-    const beacon = new BeaconService(wallet, repo, adapter, receipts, canStart => pool.maintain(canStart), executor, proofs, directOnly)
-    let peer: { pool: PoolService; beacon: BeaconService } | undefined
-    if (id === 'paired') {
-      journals = openPeerJournals(walletDb === db ? 'peer' : 'replacement-peer')
-      const peerRepo = new SQLitePoolRepository(journals.executor, repo)
-      const history = new SQLiteBeaconReceipts(journals.executor)
-      stopPeerHistory = await restoreProofHistory(peerRepo, history, 'paired:2', proofs, lifetime)
+    const beacon = new BeaconService(wallet, repo, adapter, receipts, canStart => pool.maintain(canStart), executor, proofs, directOnly || id === 'elastic')
+    const identity = wallet
+    const openControl = async (storage: PoolStorage, name: string, gameIndex?: number) => {
+      journals.push(storage)
+      const peerRepo = new SQLitePoolRepository(storage.executor, repo, gameIndex)
+      const history = new SQLiteBeaconReceipts(storage.executor)
+      stopHistories.push(await restoreProofHistory(peerRepo, history, name, proofs, lifetime))
       const secondary = new PoolService(peerRepo, adapter, proofs)
       await secondary.restoreStartupHolds()
-      peer = { pool: secondary, beacon: new BeaconService(wallet, peerRepo, adapter, history,
+      return { pool: secondary, beacon: new BeaconService(identity, peerRepo, adapter, history,
         canStart => secondary.maintain(canStart), executor, proofs, true) }
     }
+    const peer = id === 'paired' ? await openControl(openPeerJournals(walletDb === db ? 'peer' : 'replacement-peer'), 'paired:2') : undefined
+    const games = []
+    if (id === 'elastic') {
+      for (const [index, name] of gameIds.entries()) games.push(await openControl(openGameJournals(index), name, index))
+    }
+    const controls = [{ pool, beacon }, ...(peer ? [peer] : []), ...games]
     const fence = async (freeze: boolean) => {
       const gate = freeze ? () => retirementGate(db) : undefined
       await Promise.all([beacon.setRetirement(gate), peer?.beacon.setRetirement(gate)])
     }
     if (id === 'paired' && walletDb === db && directOnly && await restoreRetirementHold(wallet, db)) await fence(true)
-    return { wallet, pool, beacon, peer, fence, adminWork: new AdminWork(),
-      start() { beacon.start(); peer?.beacon.start() },
-      close() { stopPeerHistory?.(); journals?.close(); stopHistory(); close() } }
+    return { wallet, pool, beacon, peer, fence, controls, games: games.length ? games.map(game => game.beacon) : undefined, adminWork: new AdminWork(),
+      start() { for (const control of controls) control.beacon.start() },
+      close() { closeJournals(); close() } }
   } catch (error) {
-    stopPeerHistory?.()
-    journals?.close()
-    stopHistory()
+    closeJournals()
     await wallet?.dispose()
     throw error
   }
@@ -120,9 +130,16 @@ export async function bootstrap() {
     discoveryFailed = true
     console.error('Cannot list independent pools', error)
   }
-  const lanes = new Set([...discovered, ...requested])
-  const ids = directOnly ? ['paired'] : ['primary', ...[...lanes].sort()]
-  const proofs = new OperatorProofGate(ids.includes('paired') ? [...ids, 'paired:2'] : ids, discoveryFailed)
+  const lanes = new Set([...discovered.filter(id => id !== 'elastic'), ...requested])
+  const ids = directOnly ? ['paired', 'elastic'] : ['primary', ...[...lanes].sort()]
+  let provision = false
+  if (directOnly && !discoveryFailed && !discovered.includes('elastic')) {
+    try { provision = canProvisionElastic() }
+    catch (error) { console.error('Cannot inspect Elastic provisioning marker', error) }
+  }
+  const visibleIds = () => provision ? ids.filter(id => id !== 'elastic') : ids
+  const proofs = new OperatorProofGate(ids.filter(id => id !== 'elastic' || !directOnly || discovered.includes(id)).flatMap(id =>
+    id === 'paired' ? [id, 'paired:2'] : id === 'elastic' ? [id, ...gameIds] : [id]), discoveryFailed)
   const running = new Map<string, Lane>()
   const opening = new Map<string, PoolStorage>()
   const pending = new Set<Promise<void>>()
@@ -145,7 +162,7 @@ export async function bootstrap() {
   api.get('/live', (_req, res) => { res.status(204).end() })
   api.get('/health', (_req, res) => {
     if (!running.size) return res.status(503).json({ status: 'unavailable' })
-    const offline = ids.filter(id => !running.has(id))
+    const offline = visibleIds().filter(id => !running.has(id))
     res.json({ status: 'ok', ...(offline.length && { offline }), ...(discoveryFailed && { discoveryFailed }) })
   })
   const admin = express()
@@ -156,14 +173,15 @@ export async function bootstrap() {
       res.set('X-CoinFlip-Instance', instance)
       if (buildFingerprint) res.set('X-CoinFlip-Build', buildFingerprint)
       res.set('Cache-Control', 'no-store')
-      if (req.query.proofHistory !== 'true') { res.json({ lanes: ids }); return }
+      const lanes = app === admin ? ids : visibleIds()
+      if (req.query.proofHistory !== 'true') { res.json({ lanes }); return }
       const drand = req.query.drand
       if (drand !== undefined && drand !== 'quicknet' && drand !== 'evmnet') {
         res.status(400).json({ error: 'Unsupported drand chain' }); return
       }
       const proofHistory = drand === undefined ? proofs.status()
         : { ...proofs.chainStatus(drand === 'evmnet' ? drand : undefined), drand }
-      res.json({ lanes: ids, proofHistory })
+      res.json({ lanes, proofHistory })
     })
   }
   const offline = (res: express.Response) => res.status(503).set('Cache-Control', 'no-store').json({ error: 'Pool is offline' })
@@ -211,7 +229,7 @@ export async function bootstrap() {
   for (const id of ids) {
     const primary = id === 'primary'
     const base = primary ? '' : '/lanes/' + id
-    const publicPaths = directOnly ? [base, ''] : [base]
+    const publicPaths = directOnly && id === 'paired' ? [base, ''] : [base]
     const web = express.Router(), ops = express.Router()
     let startupError: PrimaryDatabaseMissing | undefined
     const ready: express.RequestHandler = (_req, res, next) => {
@@ -232,18 +250,41 @@ export async function bootstrap() {
     api.use(publicPaths.map(prefix => prefix + '/api'), ready)
     api.use(publicPaths.map(prefix => prefix || '/'), web)
     admin.get(base + '/', dashboard)
+    if (id === 'elastic' && provision) {
+      admin.get(base + '/api/admin/beacon', (_req, res, next) => {
+        if (provision) res.json({ status: 'unprovisioned', canCreate: running.has('paired') })
+        else next()
+      })
+      admin.post(base + '/api/admin/provision', async (req, res) => {
+        if (!provision || req.body?.confirm !== 'elastic' || lifetime.signal.aborted || !running.has('paired')) {
+          res.status(409).json({ error: 'Refresh the Elastic console and confirm the existing pool is online.' })
+          return
+        }
+        try { claimElasticProvision() }
+        catch {
+          res.status(409).json({ error: 'Cannot provision Elastic. Check the existing volume and restore missing data.' })
+          return
+        }
+        provision = false
+        allowNew = true
+        await begin()
+        if (running.has(id)) res.status(201).json({ provisioned: true })
+        else res.status(202).json({ provisioning: true })
+      })
+    }
     admin.use(base + '/api', (req, res, next) => {
       if (startupError && !lifetime.signal.aborted) {
         res.status(503).set('Cache-Control', 'no-store').json({ error: startupError.message, code: startupError.code })
       } else ready(req, res, next)
     })
     admin.use(base || '/', ops)
-    let allowNew = !discoveryFailed && !discovered.includes(id) && (!directOnly || process.env.REQUIRE_EXISTING_WALLET !== '1')
+    let allowNew = !discoveryFailed && !discovered.includes(id) && (!directOnly || (id !== 'elastic' && process.env.REQUIRE_EXISTING_WALLET !== '1'))
     let delay = 5000
     const begin = () => {
       const job = initialize()
       pending.add(job)
       void job.finally(() => pending.delete(job))
+      return job
     }
     const initialize = async () => {
       try {
@@ -292,11 +333,11 @@ export async function bootstrap() {
             res.set('Cache-Control', 'no-store').json(saved)
           })
         }
-        web.use(createBeaconRoutes(lane.beacon, lane.peer?.beacon))
+        web.use(createBeaconRoutes(lane.beacon, lane.peer?.beacon, lane.games))
         ops.use(createAdminRoutes(lane.wallet, lane.adminWork))
         ops.use(createQuicknetRoutes(lane.wallet, db, lane.adminWork, lane.beacon))
         if (paired && !replace) ops.use(createRetirementRoutes(lane.wallet, db, lane.beacon, lane.adminWork, lane.fence))
-        ops.use(createBeaconAdminRoutes(lane.pool, lane.beacon, lane.adminWork, directOnly, lane.peer?.beacon))
+        ops.use(createBeaconAdminRoutes(lane.pool, lane.beacon, lane.adminWork, directOnly, lane.peer?.beacon, lane.games))
         running.set(id, lane)
         if (started) lane.start()
         console.log('Pool online', id, lane.wallet.network.name)
@@ -313,6 +354,7 @@ export async function bootstrap() {
       }
     }
     // Known pools recover independently. Only provision new wallets on a working volume.
+    if (id === 'elastic' && provision) continue
     if (primary || directOnly || !allowNew) begin()
     else newPools.push(begin)
   }
@@ -334,9 +376,8 @@ export async function bootstrap() {
       lifetime.abort()
       for (const timer of retries.values()) clearTimeout(timer)
       const lanes = Array.from(running.values(), async lane => {
-        lane.pool.stopRenewals()
-        lane.peer?.pool.stopRenewals()
-        await Promise.all([lane.beacon.shutdown(), lane.peer?.beacon.shutdown(), lane.adminWork.drain(), requestsClosed])
+        for (const control of lane.controls) control.pool.stopRenewals()
+        await Promise.all([...lane.controls.map(control => control.beacon.shutdown()), lane.adminWork.drain(), requestsClosed])
         await dispose(lane)
       })
       return shutdown = Promise.allSettled([...pending, ...lanes, requestsClosed]).then(results => {

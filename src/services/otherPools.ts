@@ -1,8 +1,10 @@
 import { shallowReactive, watch, type InjectionKey, type Ref } from 'vue'
 import { canReplayRejectedBatch } from 'arkade-coinflip/dist/pool-protocol.js'
 import { maxBeaconStake } from 'arkade-coinflip/beacon-market'
+import { tableWagerEquity } from './arcadeOdds'
 import { poolId, validPool } from './arcadeLane'
 import { acceptsDeployment } from './mutinynet'
+import { elasticHead } from './elasticPool'
 import type { TableStatus } from './beaconMarket'
 import {
   requestAdmissionRecoveryCheck, requestBatchRecoveryCheck, requestCheckedAdmissionCheck, requestRetiredBatchRecoveryCheck,
@@ -83,7 +85,9 @@ function poolObservation(table: TableStatus) {
     poolEvidence.descriptor.bootstrapTxid === receiptVault.bootstrapTxid &&
     poolEvidence.descriptor.shareAssetId === receiptVault.shareAssetId ? poolEvidence : undefined
   const snapshot = evidence?.snapshot
-  const head = snapshot?.outpoint.vout === 0 && txidPattern.test(snapshot.outpoint.txid) ? snapshot.outpoint.txid : undefined
+  const head = snapshot && (snapshot.outpoint.vout === 0 ||
+    (snapshot.outpoint.vout === 1 && evidence && elasticHead(evidence.descriptor, snapshot))) &&
+    txidPattern.test(snapshot.outpoint.txid) ? snapshot.outpoint.txid : undefined
   const round = table.draw?.round
   const observed = head && snapshot?.phase === 'funded' && round !== undefined && round === snapshot.batch?.round &&
     table.draw?.issue === 'unsupported-proof' && Number.isSafeInteger(round) && round > 0 && round <= 0xffffffff
@@ -142,7 +146,7 @@ export function observePoolOperator(pools: OtherPools, table: TableStatus) {
   const retryAt = automatic === undefined ? prior.retryAt : prior.autoRetryAt ?? 0
   const retired = !!batch && prior.batchIdentity === identity && table.missingSnapshot === 'indexing' &&
     !table.poolEvidence && !table.poolHead && !table.available
-  const current = evidence && snapshot && (batch ? canReplayRejectedBatch(snapshot, batch) :
+  const current = evidence && snapshot && (batch ? canReplayRejectedBatch(snapshot, batch, evidence.descriptor) :
     snapshot.phase === 'idle' && (recovery || automatic !== undefined))
   const checkHead = retired ? 'retired' : head
   if (prior.checking && (prior.checking.head !== checkHead || prior.checking.marker !== marker)) cancelRecovery(prior)
@@ -203,7 +207,7 @@ function suitablePool(pools: OtherPools, source: TableStatus | undefined, pick: 
       if (assets.includes(other.controlAssetId) || assets.includes(other.shareAssetId)) continue
     }
     if (!pick) return { id, limit: table.maxStakeSats }
-    const limit = maxBeaconStake(table.navSats, table.maxStakeBps, pick.code, table.edgeBps)
+    const limit = maxBeaconStake(tableWagerEquity(table, pick.code), table.maxStakeBps, pick.code, table.edgeBps)
     const stake = pick.stake ?? table.minStakeSats
     if (stake >= table.minStakeSats && stake <= limit) return { id, limit }
   }

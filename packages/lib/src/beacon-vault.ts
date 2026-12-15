@@ -23,7 +23,10 @@ import {
   type PoolGameDescriptor, type PoolGamePosition, type PoolGameSnapshot,
 } from './pool-game-vault'
 import { BeaconOrderRetries, matchesRejectedAdmission, rejectedAdmission, rejectedSettlement, unsupportedQuicknet, type RefundQueue, type RejectedSettlement } from './beacon-recovery'
-import { liquidityOrderContract, discoverLiquidityOrders, buildLiquidityRefund, type FundedLiquidityOrder } from './liquidity-input'
+import { liquidityOrderContract, discoverLiquidityOrders, buildLiquidityRefund, requireFundedLiquidityOrder, type FundedLiquidityOrder } from './liquidity-input'
+import { buildElasticLiquidityFill, buildElasticScale } from './elastic-liquidity'
+import { quoteElasticLiquidityOrder } from './liquidity-order'
+import { elasticDescriptors, isElasticBank, isSecondaryVault } from './pool-protocol'
 import { encodeLiquidityOrder, quoteLiquidityOrder, LIQUIDITY_ORDER_PACKET } from './liquidity-order'
 import { buildPairedLiquidityFill } from './paired-liquidity'
 import { prepareFastSettlement } from './fast-settlement'
@@ -425,7 +428,8 @@ async function directAdmission(client: Client, descriptor: PoolGameDescriptor, a
       throw new Error('Direct admission differs from indexed spends')
     }
     if (vin === 0) {
-      if ((coin.vout !== 0 && !(descriptor.beacon.pairedDirect && descriptor.controlAssetId.endsWith('0200') && coin.vout === 2)) ||
+      if ((coin.vout !== 0 && !(descriptor.beacon.elasticDirect ? coin.vout === 1 :
+          descriptor.beacon.pairedDirect && descriptor.controlAssetId.endsWith('0200') && coin.vout === 2)) ||
           coin.script !== hex.encode(vault.pkScript) ||
           coin.assets?.length !== 1 || coin.assets[0].assetId !== descriptor.controlAssetId ||
           coin.assets[0].amount !== 1n || BigInt(position.coin.value) !== prev.amount + BigInt(stakeSats)) {
@@ -528,11 +532,14 @@ async function replaySettledBatch(client: Client, descriptor: PoolGameDescriptor
   if (!position.state.batch || position.state.batch.round !== round) return
   if ('admittedAfter' in target) {
     const draw = timeOfBeaconRound(round, descriptor.beacon.drand) * 1000
-    const entries = Extension.fromTx(admission).getEmulatorPacket()?.entries.filter(entry => entry.vin === 0)
-    const script = vault.unlock.admit({ arkadeScript: [round] }).fn.arkadeScript
-    const checkedLeaf = directTicket(descriptor, admission) ? isDirectLeaf(vault, admission, round)
-      : !!script && entries?.length === 1 && hex.encode(entries[0].script) === hex.encode(script)
-    if (admittedAt < draw - 12_000 || admittedAt >= draw || !checkedLeaf) return
+    if (admittedAt < draw - 12_000 || admittedAt >= draw) return
+    if (directTicket(descriptor, admission)) {
+      if (!isDirectLeaf(vault, admission, round)) return
+    } else {
+      const entries = Extension.fromTx(admission).getEmulatorPacket()?.entries.filter(entry => entry.vin === 0)
+      const script = vault.unlock.admit({ arkadeScript: [round] }).fn.arkadeScript
+      if (!script || entries?.length !== 1 || hex.encode(entries[0].script) !== hex.encode(script)) return
+    }
   }
   const count = decodeBeaconBatch(hex.decode(position.state.batch.ticketsHex), MAX_BATCH).length
   if (!count || settlement.inputsLength !== 1) return
@@ -897,7 +904,7 @@ const scanAdmission = candidateScan<Awaited<ReturnType<typeof chooseOrders>>>()
 
 async function liquidityCandidates(client: Client, descriptor: PoolGameDescriptor) {
   if (descriptor.beacon.atomicLiquidity !== 1) return []
-  if (descriptor.beacon.pairedDirect === 1 && pairedDescriptors(descriptor)[0].controlAssetId !== descriptor.controlAssetId) return []
+  if (isSecondaryVault(descriptor)) return []
   return await scanLiquidity(client, descriptor.bootstrapTxid, () => discoverLiquidityOrders(client, descriptor).catch(() => [])) ?? []
 }
 
@@ -930,6 +937,78 @@ async function submitLiquidity(client: Client, fill: arkade.ArkadeTransactionBui
 }
 
 export type PairedFillGate = (order: FundedLiquidityOrder, heads: [PoolGameSnapshot, PoolGameSnapshot]) => boolean
+
+export interface ElasticKeeper {
+  targets(): readonly boolean[]
+  drain(active: boolean): void
+  report(message: string, changedLane?: number): void
+}
+
+async function elasticStep(client: Client, descriptor: PoolGameDescriptor, bank: PoolGamePosition,
+  keeper: ElasticKeeper, retries?: BeaconOrderRetries, signal?: AbortSignal): Promise<Step> {
+  const waiting: Step = { action: 'waiting' }
+  const usable = (await liquidityCandidates(client, descriptor)).filter(lp => mayFillLiquidity(client, lp, retries))
+  const wanted = keeper.targets()
+  const count = bank.state.activeCount
+  if (wanted.length !== 4 || count === undefined) throw new Error('Invalid treasury policy')
+  if (!usable.length) {
+    keeper.drain(false)
+    if (count === 4 && wanted.every(Boolean)) {
+      keeper.report('Four vaults open')
+      return waiting
+    }
+  }
+  const slots = elasticDescriptors(descriptor).slice(1)
+  // A missing game must never block the other games or a cash-only fill.
+  const games = await Promise.all(slots.map(d => readPoolGamePosition(createPoolGameVault(client, d), d, index(client),
+    { includeExpired: true }).catch(() => undefined)))
+  signal?.throwIfAborted()
+  if (retries?.spends.draining) return waiting
+  const idle = games.map(g => !!g && g.state.phase === 'idle' && poolGameSnapshot(g).readyForOperations)
+  const movable = games.map((g, i) => idle[i] && !!g?.state.navSats)
+  const free = games.reduce((sum, g, i) => sum + (movable[i] ? g!.state.navSats : 0n), bank.state.navSats)
+  const remaining = count - movable.filter(Boolean).length
+  if (remaining < 0) return waiting
+  const candidate = usable.find(lp => {
+    if (!lp.order.cashOnly && remaining) return false
+    try {
+      const { held } = requireFundedLiquidityOrder(client, descriptor, lp)
+      quoteElasticLiquidityOrder(descriptor.beacon, { ...bank.state, activeCount: remaining, navSats: free },
+        lp.order, { value: BigInt(lp.coin.value), shares: held })
+      return true
+    } catch { return false }
+  })
+  keeper.drain(!!candidate)
+  if (candidate && !movable.some(Boolean)) {
+    const fill = buildElasticLiquidityFill(client, descriptor, bank, candidate, games.filter((g): g is PoolGamePosition => !!g))
+    keeper.report('Processing liquidity order')
+    return submitLiquidity(client, fill, candidate, retries)
+  }
+  let lane = movable.findIndex((open, i) => open && (candidate || !wanted[i]))
+  let amount = 0n
+  if (lane < 0) {
+    const parked = games.map((g, i) => wanted[i] && idle[i] && g?.state.navSats === 0n)
+    lane = parked.findIndex(Boolean)
+    if (lane < 0) {
+      keeper.report(wanted.filter(Boolean).length === count ? 'Capacity stable' : 'Waiting for an idle vault')
+      return waiting
+    }
+    const portion = bank.state.navSats / BigInt(parked.filter(Boolean).length + 1)
+    amount = portion > 1_000_000n ? 1_000_000n : portion
+    if (amount < 2500n) {
+      if (bank.state.navSats < 5000n) {
+        keeper.report('Insufficient liquid equity to open another vault')
+        return waiting
+      }
+      amount = 2500n
+    }
+  }
+  const change = buildElasticScale(client, descriptor, bank, games[lane]!, lane, amount)
+  keeper.report(candidate ? 'Returning idle equity for a liquidity order' : amount ? 'Opening vault' : 'Closing vault')
+  const result = await (retries ? retries.spends.send(change, index(client)) : change.send())
+  keeper.report(amount ? 'Vault opened' : 'Vault closed', lane)
+  return { action: 'liquidity', txid: result.txid }
+}
 
 async function pairedLiquidityStep(client: Client, descriptor: PoolGameDescriptor, head: PoolGamePosition,
   retries?: BeaconOrderRetries, signal?: AbortSignal, refundOrders?: boolean, allowFill?: PairedFillGate): Promise<Step> {
@@ -1025,6 +1104,7 @@ export interface BeaconSettlementAttempt {
 export async function executeBeaconStep(client: Client, descriptor: PoolGameDescriptor,
   relayOptions?: BeaconReadOptions & {
     settlementWallet?: Wallet
+    elasticKeeper?: ElasticKeeper
     allowPairedFill?: PairedFillGate
     onFastSettlement?: (txid: string, elapsedMs: number) => void
     expectedRound?: number
@@ -1106,6 +1186,12 @@ export async function executeBeaconStep(client: Client, descriptor: PoolGameDesc
   if (expected !== undefined) return { action: 'waiting', drawAtMs }
   if (!head) relayOptions?.onMissingHead?.()
   else if (!batch) relayOptions?.onIdle?.(poolGameSnapshot(head))
+  if (descriptor.beacon.elasticDirect === 1) {
+    if (isElasticBank(descriptor) && head && relayOptions?.elasticKeeper && poolGameSnapshot(head).readyForOperations) {
+      return elasticStep(client, descriptor, head, relayOptions.elasticKeeper, retries, relayOptions.signal)
+    }
+    return { action: 'waiting', drawAtMs }
+  }
   if (descriptor.beacon.pairedDirect === 1) {
     if (head && !batch && !relayOptions?.recoveryOnly && poolGameSnapshot(head).readyForOperations) {
       return pairedLiquidityStep(client, descriptor, head, retries, relayOptions?.signal, relayOptions?.refundOrders,

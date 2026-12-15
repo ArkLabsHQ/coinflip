@@ -13,6 +13,8 @@ const mocks = vi.hoisted(() => ({
   recoverIndexedBeaconBatch: vi.fn(),
   recoverRetiredBeaconBatch: vi.fn(),
   readRetiredPoolActivity: vi.fn(),
+  readPoolActivity: vi.fn(),
+  matchesPoolActivity: vi.fn(),
 }))
 vi.mock('@arkade-os/sdk', async original => ({
   ...await original<object>(),
@@ -24,6 +26,8 @@ vi.mock('@arkade-os/sdk', async original => ({
 }))
 vi.mock('arkade-coinflip/dist/pool-indexer.js', () => ({ PoolIndexer: class {} }))
 vi.mock('arkade-coinflip/dist/pool-activity.js', () => ({
+  readPoolActivity: mocks.readPoolActivity,
+  matchesPoolActivity: mocks.matchesPoolActivity,
   readRetiredPoolActivity: mocks.readRetiredPoolActivity,
   withCurrentPoolHistory: mocks.inspectIndex,
   PoolHeadChanged: class extends Error {},
@@ -79,6 +83,24 @@ async function check(value: PoolCheckRequest, result: unknown) {
   await worker.onmessage!({ data: { id: 1, request: value } })
   expect(worker.postMessage).toHaveBeenCalledExactlyOnceWith({ id: 1, result })
 }
+
+it.each([true, false])('pins activity verification to each elastic game in order (current %s)', async current => {
+  worker.location.hostname = 'localhost'
+  mocks.getInfo.mockResolvedValue({ network: 'regtest' })
+  const genesis = 'aa'.repeat(32)
+  const descriptor = { ...evidence.descriptor, network: 'regtest', operatorUrl: 'http://localhost:7070',
+    controlAssetId: genesis + '0000', shareAssetId: genesis + '0100',
+    beacon: { ...evidence.descriptor.beacon, directAdmission: 1, pairedDirect: 1, fastSettlement: 1, elasticDirect: 1 } } as const
+  const snapshot = { ...evidence.snapshot, activeCount: 2, navSats: '50000', supply: '1000000' }
+  const gameSnapshots = [1, 2, 3, 4].map(i => ({ ...snapshot, activeCount: undefined, navSats: i > 2 ? '0' : '10000',
+    outpoint: { txid: String(i).repeat(64), vout: 1 } }))
+  const ids = gameSnapshots.map(game => game.outpoint.txid)
+  const activity = { head: snapshot.outpoint.txid, gameHeads: current ? ids : ids.reverse() }
+  mocks.readPoolActivity.mockResolvedValue(activity)
+  mocks.matchesPoolActivity.mockReturnValue(true)
+  await check({ descriptor, snapshot, gameSnapshots, activity } as PoolCheckRequest, current ? 'verified' : 'mismatch')
+  expect(mocks.readPoolActivity).toHaveBeenCalledTimes(current ? 1 : 0)
+})
 
 it('verifies retirement and returns the indexed final withdrawal report without a snapshot', async () => {
   const retirement = { lastIdleTxid: outpoint.txid, burnTxid: 'b'.repeat(64), supply: '0', equitySats: '0' }

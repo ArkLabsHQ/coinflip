@@ -1,0 +1,314 @@
+import { Extension, getAllNormalizedVtxos, isVtxoSpent, P2A, type arkade, type Transaction, type VirtualCoin } from '@arkade-os/sdk'
+import { assertBeaconSettlement } from '@arkade-os/spellbook/beacon-order'
+import { traceVaultLineage } from '@arkade-os/spellbook/token-vault'
+import { hex } from '@scure/base'
+import { MAX_DIRECT_WAGER_INPUTS, quoteBeaconBatch, timeOfBeaconRound } from './beacon-market'
+import { decodeArcadeTicket, drawFlip, MAX_BATCH, verifyArcadeRound } from './beacon-receipt'
+import { requireFundedLiquidityOrder } from './liquidity-input'
+import { decodeLiquidityOrder, LIQUIDITY_ORDER_PACKET, quoteElasticLiquidityOrder, quoteElasticScale } from './liquidity-order'
+import {
+  checkCheckpoint, checkGroup, currentHead, event, finalHead, independent, PoolHeadChanged, PoolReportMismatch,
+  sameBytes, sameSnapshot, type PoolHistoryPoint, type ReportEvent,
+} from './paired-pool-history'
+import {
+  createPoolGameVault, createPoolSourceInspector, elasticDescriptors, POOL_RESERVE_SATS, readPoolBootstrapSources,
+  type PoolGameDescriptor, type PoolGameSnapshot,
+} from './pool-game-vault'
+import { createPoolInputReader, createPoolTransactionReader } from './pool-transactions'
+
+type Indexer = NonNullable<arkade.Arkade['indexer']>
+type SourceReader = ReturnType<typeof createPoolTransactionReader>
+type Entry = { coin: VirtualCoin; point: PoolHistoryPoint; event?: ReportEvent }
+type Move = { lane: number; before: Entry; after: Entry }
+type Vault = ReturnType<typeof createPoolGameVault>
+const verified = new WeakMap<Indexer, { policy: string; lanes: Entry[][] }>()
+const last = <T>(entries: T[]) => entries[entries.length - 1]
+const outpoint = ({ txid, vout }: VirtualCoin) => ({ txid, vout })
+const controls = (coin: VirtualCoin, id: string) =>
+  coin.assets?.length === 1 && coin.assets[0].assetId === id && coin.assets[0].amount === 1n
+
+async function rereadHeads(indexer: Indexer, heads: VirtualCoin[]) {
+  const { vtxos } = await indexer.getVtxos({ outpoints: heads.map(outpoint), spendableOnly: false })
+  return heads.map(head => {
+    const matches = vtxos.filter(coin => coin.txid === head.txid && coin.vout === head.vout)
+    const coin = matches[0]
+    if (matches.length !== 1 || coin.script !== head.script || coin.value !== head.value ||
+        !controls(coin, head.assets![0].assetId)) throw new PoolHeadChanged('Missing or inconsistent elastic vault head')
+    return coin
+  })
+}
+
+// Follow spent tips by exact outpoint. A batch renewal needs a commitment lookup,
+// and a long offline interval is cheaper to read in one paged script query.
+async function appendHistory(indexer: Indexer, lanes: Entry[][]) {
+  const tips = await rereadHeads(indexer, lanes.map(entries => last(entries).coin))
+  const tails = tips.map(coin => [coin])
+  for (let depth = 0; depth < 12; depth++) {
+    const spent = tails.filter(tail => isVtxoSpent(last(tail)))
+    if (!spent.length) return tails
+    if (spent.some(tail => !last(tail).arkTxId)) return
+    const ids = new Set(spent.map(tail => last(tail).arkTxId!))
+    const outpoints = [...ids].flatMap(txid => [{ txid, vout: 0 }, { txid, vout: 1 }])
+    const { vtxos } = await indexer.getVtxos({ outpoints, spendableOnly: false })
+    for (const tail of spent) {
+      const previous = last(tail)
+      const matches = vtxos.filter(coin => coin.txid === previous.arkTxId && coin.script === previous.script &&
+        controls(coin, previous.assets![0].assetId))
+      if (matches.length !== 1) throw new PoolHeadChanged('Waiting for the indexed elastic vault successor')
+      tail.push(matches[0])
+    }
+  }
+}
+
+function orderedMoves(lanes: Entry[][]) {
+  const steps = new Map<string, Move[]>()
+  for (const [lane, entries] of lanes.entries()) {
+    for (let i = 1; i < entries.length; i++) {
+      const after = entries[i], id = after.coin.txid
+      const step = steps.get(id) ?? []
+      step.push({ lane, before: entries[i - 1], after })
+      steps.set(id, step)
+    }
+  }
+  // Splits and merges are barriers on precisely two branches. Do not let a
+  // timestamp tie move an admission ahead of its funding or past its merge.
+  const cursor = lanes.map(() => 1)
+  const ordered: Move[][] = []
+  while (ordered.length < steps.size) {
+    const candidates = lanes.flatMap((entries, i) => {
+      const next = entries[cursor[i]]
+      if (!next) return []
+      const step = steps.get(next.coin.txid)!
+      return step[0].lane === i && step.every(({ lane, after }) => lanes[lane][cursor[lane]] === after) ? [step] : []
+    })
+    if (!candidates.length) throw new PoolReportMismatch('Elastic vault histories disagree on spend order')
+    const step = candidates.sort(([a], [b]) => (a.after.coin.createdAt?.getTime() ?? 0) - (b.after.coin.createdAt?.getTime() ?? 0) ||
+      (a.after.coin.txid < b.after.coin.txid ? -1 : 1))[0]
+    ordered.push(step)
+    for (const move of step) cursor[move.lane]++
+  }
+  return ordered
+}
+
+function checkedExtension(tx: Transaction) {
+  const at = tx.outputsLength - 2
+  if (at < 1 || tx.getOutput(at).amount !== 0n || !Extension.isExtension(tx.getOutput(at).script!) ||
+      tx.getOutput(at + 1).amount !== 0n || !sameBytes(tx.getOutput(at + 1).script, P2A.script)) {
+    throw new PoolReportMismatch('Malformed elastic vault extension or anchor')
+  }
+  const ext = Extension.fromTx(tx)
+  if (ext.getPacketByType(LIQUIDITY_ORDER_PACKET)) throw new PoolReportMismatch('Unexpected liquidity order in a vault spend')
+  return ext
+}
+
+function requireLeaf(ext: Extension, vin: number, expected?: Uint8Array) {
+  const entries = ext.getEmulatorPacket()?.entries.filter(entry => entry.vin === vin)
+  if (entries?.length !== 1 || !sameBytes(entries[0].script, expected)) {
+    throw new PoolReportMismatch('Vault action does not match the compiled contract')
+  }
+}
+
+async function scale(tx: Transaction, bank: Move, slot: Move, descriptors: PoolGameDescriptor[], vaults: Vault[], read: SourceReader) {
+  const ext = checkedExtension(tx), groups = ext.getAssetPacket()?.groups
+  const next = quoteElasticScale(bank.before.point, slot.before.point, slot.after.point.navSats)
+  if (bank.lane !== 0 || slot.lane === 0 || tx.inputsLength !== 2 || tx.outputsLength !== 4 || groups?.length !== 2 ||
+      bank.after.point.activeCount !== next.activeCount || bank.after.point.navSats !== next.bankNav) {
+    throw new PoolReportMismatch('Elastic vault allocation does not reconcile')
+  }
+  const game = vaults[slot.lane]
+  requireLeaf(ext, 0, vaults[0].unlock.scale().fn.arkadeScript)
+  requireLeaf(ext, 1, (next.gameNav ? game.unlock.split() : game.unlock.scale()).fn.arkadeScript)
+  await Promise.all([bank, slot].map(async ({ lane, before, after }, i) => {
+    if (after.coin.vout !== i || after.point.phase !== 'idle' || after.point.supply !== bank.before.point.supply) {
+      throw new PoolReportMismatch('Elastic allocation changed supply, phase or output order')
+    }
+    checkGroup(groups.find(group => group.assetId?.toString() === descriptors[lane].controlAssetId), i, 1n, i, 1n)
+    await checkCheckpoint(tx, i, before.coin, read)
+  }))
+}
+
+async function liquidity(client: arkade.Arkade, descriptors: PoolGameDescriptor[], tx: Transaction, read: SourceReader,
+  readCoin: ReturnType<typeof createPoolInputReader>, bank: Entry, after?: Entry, parked?: Entry[]) {
+  const [treasury] = descriptors
+  const ext = checkedExtension(tx), groups = ext.getAssetPacket()?.groups
+  const orderInput = tx.getInput(1)
+  if (tx.inputsLength !== (after ? 2 : 6) || tx.outputsLength !== 4 || !orderInput.txid || groups?.length !== tx.inputsLength) {
+    throw new PoolReportMismatch('Invalid treasury liquidity structure')
+  }
+  const [checkpoint] = await read.requireAll([hex.encode(orderInput.txid)])
+  const prior = checkpoint.getInput(0)
+  if (!prior.txid || prior.index === undefined) throw new PoolReportMismatch('Incomplete treasury order checkpoint')
+  const point = { txid: hex.encode(prior.txid), vout: prior.index }
+  const [member, [source]] = await Promise.all([readCoin(point), read.requireAll([point.txid])])
+  if (!member || !isVtxoSpent(member)) throw new PoolReportMismatch('Missing indexed treasury order')
+  const inputs = [bank.coin, member, ...(parked ?? []).map(entry => entry.coin)]
+  await Promise.all(inputs.map((coin, vin) => checkCheckpoint(tx, vin, coin, read)))
+  const terms = decodeLiquidityOrder(Extension.fromTx(source).getPacketByType(LIQUIDITY_ORDER_PACKET)?.serialize() ?? new Uint8Array())
+  const { script, held } = requireFundedLiquidityOrder(client, treasury, { coin: { ...member, sourceTx: source.toBytes() }, order: terms })
+  const quote = quoteElasticLiquidityOrder(treasury.beacon, bank.point, terms, { value: BigInt(member.value), shares: held })
+  const payout = tx.getOutput(1)
+  if (!sameBytes(payout.script, script) || payout.amount !== quote.memberSats || (quote.nextSupply > 0n) !== !!after) {
+    throw new PoolReportMismatch('Invalid treasury order payout or retirement')
+  }
+  const group = (id: string) => groups.find(candidate => candidate.assetId?.toString() === id)
+  checkGroup(group(treasury.controlAssetId), 0, 1n, 0, after ? 1n : 0n)
+  checkGroup(group(treasury.shareAssetId), 1, held, 1, quote.memberShares)
+  if (!after) {
+    const reserve = tx.getOutput(0)
+    if (parked?.length !== 4 || parked.some(slot => slot.point.phase !== 'idle' || slot.point.navSats !== 0n) ||
+        reserve.amount !== POOL_RESERVE_SATS * 5n || !sameBytes(reserve.script, hex.decode(treasury.operatorPayoutPkScript)) ||
+        [32, 33, 34, 35, 36, 37].some(type => ext.getPacketByType(type))) {
+      throw new PoolReportMismatch('Final redemption must close all four parked games and return all reserves')
+    }
+    for (const [i, game] of descriptors.slice(1).entries()) checkGroup(group(game.controlAssetId), i + 2, 1n, i + 2, 0n)
+    return
+  }
+  if (after.coin.vout !== 0 || after.point.phase !== 'idle' || after.point.supply !== quote.nextSupply ||
+      after.point.navSats !== quote.nextNavSats || after.point.activeCount !== bank.point.activeCount) {
+    throw new PoolReportMismatch('Treasury liquidity changes the quoted accounting')
+  }
+  const deposit = terms.kind === 'deposit'
+  const amount = deposit ? terms.amount : payout.amount - BigInt(member.value)
+  after.event = event(tx.id, deposit ? 'deposit' : 'withdrawal', amount, quote.feeSats)
+  if (deposit) after.point.deposit = { shares: quote.memberShares, costSats: amount, script: hex.encode(script), value: payout.amount }
+}
+
+function checkGame(vault: Vault, descriptor: PoolGameDescriptor, tx: Transaction, { before, after }: Move, row: ReportEvent) {
+  const ext = checkedExtension(tx), drand = descriptor.beacon.drand
+  const batch = (row.kind === 'admission' ? after : before).point.batch!
+  const ticket = hex.decode(batch.ticketsHex)
+  if (row.kind === 'admission') {
+    const { expires, stakeSats, script } = decodeArcadeTicket(ticket)
+    requireLeaf(ext, 0, vault.unlock.direct({ arkadeScript: [batch.round] }).fn.arkadeScript)
+    const change = tx.outputsLength === 4 ? tx.getOutput(1) : undefined
+    if (tx.inputsLength < 2 || tx.inputsLength > MAX_DIRECT_WAGER_INPUTS + 1 || ![3, 4].includes(tx.outputsLength) ||
+        (change && (!change.amount || !sameBytes(change.script, script))) || !sameBytes(ext.getPacketByType(44)?.serialize(), ticket) ||
+        expires !== timeOfBeaconRound(batch.round, drand) ||
+        BigInt(stakeSats) !== after.point.lockedStakeSats) {
+      throw new PoolReportMismatch('Invalid Direct wager admission')
+    }
+    quoteBeaconBatch(descriptor, Number(before.point.navSats), [ticket])
+  } else {
+    const signature = ext.getPacketByType(45)?.serialize()
+    if (tx.inputsLength !== 1 || !signature || !verifyArcadeRound(batch.round, signature, drand)) {
+      throw new PoolReportMismatch('Invalid settlement draw proof')
+    }
+    const { payoutSats } = drawFlip(signature, ticket, 0, descriptor.minHouseEdgeBps, drand)
+    assertBeaconSettlement({ script: vault.pkScript, amount: BigInt(before.coin.value) },
+      [{ ticket, payoutSats: BigInt(payoutSats) }], MAX_BATCH, Array.from({ length: tx.outputsLength - 2 }, (_, i) => tx.getOutput(i)))
+  }
+}
+
+export async function readElasticPoolHistory(client: arkade.Arkade, descriptor: PoolGameDescriptor,
+  snapshot: PoolGameSnapshot | 'retired', eventTxids?: ReadonlySet<string>, shared?: SourceReader) {
+  const indexer = client.indexer
+  if (!indexer) throw new Error('Missing pool index')
+  const descriptors = elasticDescriptors(descriptor)
+  const local = descriptors.findIndex(lane => lane.controlAssetId === descriptor.controlAssetId)
+  const vaults = descriptors.map(lane => createPoolGameVault(client, lane))
+  const scripts = vaults.map(vault => hex.encode(vault.pkScript))
+  const policy = JSON.stringify([descriptors, scripts]), prior = verified.get(indexer)
+  const read = shared ?? createPoolTransactionReader(indexer)
+  const readCoin = createPoolInputReader(indexer)
+  const retired = snapshot === 'retired'
+  const tails = !retired && prior?.policy === policy ? await appendHistory(indexer, prior.lanes) : undefined
+  const cache = tails && prior?.lanes
+  const [bootstrap, coins] = cache ? [undefined, []] : await Promise.all([
+    readPoolBootstrapSources(vaults[0], descriptors[0], read),
+    getAllNormalizedVtxos(indexer, scripts, { spendableOnly: false }),
+  ])
+  const chains = descriptors.map((lane, i) => {
+    const outputs = cache && tails ? [...cache[i].slice(0, -1).map(entry => entry.coin), ...tails[i]] :
+      coins.filter(coin => coin.script === scripts[i] && controls(coin, lane.controlAssetId))
+    const head = retired ? finalHead(outputs) : currentHead(outputs)
+    const chain = traceVaultLineage(outputs, descriptor.bootstrapTxid, head.txid)
+    if (chain.length !== outputs.length || chain.some((coin, n) => n + 1 < chain.length && !isVtxoSpent(coin))) {
+      throw new PoolReportMismatch('Inconsistent treasury or game lineage')
+    }
+    return chain
+  })
+  const ids = new Set(chains.flatMap((chain, i) => chain.slice(cache?.[i].length ?? 1).map(coin => coin.txid)))
+  const sources = new Map((await read.requireAll([...ids])).map(tx => [tx.id, tx]))
+  if (bootstrap) sources.set(descriptor.bootstrapTxid, bootstrap.activation)
+  const lanes = chains.map((chain, i): Entry[] => {
+    const inspect = createPoolSourceInspector(vaults[i], descriptors[i])
+    return chain.map((coin, n) => {
+      const known = cache?.[i][n]
+      if (known) {
+        if (known.coin.txid !== coin.txid || known.coin.vout !== coin.vout || ids.has(coin.txid)) {
+          throw new PoolReportMismatch('Previously checked vault lineage moved')
+        }
+        return { ...known, coin }
+      }
+      const { state } = inspect(sources.get(coin.txid)!, coin)
+      const point = { ...state, txid: coin.txid, lockedStakeSats: BigInt(coin.value) - POOL_RESERVE_SATS - state.navSats }
+      return { coin, point }
+    })
+  })
+  if (!retired) sameSnapshot({ entries: lanes[local] }, snapshot, client)
+  const end = lanes.map(last)
+  if (end[0].point.activeCount !== end.slice(1).filter(slot => slot.point.navSats > 0n).length) {
+    throw new PoolHeadChanged('Treasury allocation count differs from the indexed game heads')
+  }
+  const first = lanes[0][0].point, initial = first.navSats, initialSupply = first.supply
+  if (bootstrap) {
+    const founder = bootstrap.activation.getOutput(1)
+    if (!founder.script || !founder.amount || lanes.some(([{ coin, point }], i) =>
+      coin.vout !== (i === 0 ? 0 : i + 1) || point.supply !== bootstrap.supply ||
+      point.phase !== 'idle' || point.navSats !== (i === 0 ? bootstrap.navSats : 0n))) {
+      throw new PoolReportMismatch('Elastic history does not start with the verified activation')
+    }
+    first.deposit = { shares: initialSupply, costSats: initial, script: hex.encode(founder.script), value: founder.amount }
+  }
+  const steps = orderedMoves(lanes)
+  await Promise.all(steps.map(async step => {
+    const [move, other] = step
+    const { lane, before, after } = move
+    const tx = sources.get(after.coin.txid)
+    if (!tx) return
+    if (step.length > 2) throw new PoolReportMismatch('Unexpected shared vault spend')
+    if (other) return scale(tx, move, other, descriptors, vaults, read)
+    if (!lane && Extension.fromTx(tx).getAssetPacket()?.groups.length === 2) {
+      return liquidity(client, descriptors, tx, read, readCoin, before, after)
+    }
+    const row = await independent(descriptors[lane], before, { ...after, source: tx }, read)
+    if (row.kind !== 'renewal') checkGame(vaults[lane], descriptors[lane], tx, move, row)
+    after.event = row
+  }))
+  const locked = end.reduce((sum, entry) => sum + entry.point.lockedStakeSats, 0n)
+  const equity = end.reduce((sum, entry) => sum + entry.point.navSats, 0n)
+  if (retired) {
+    const burn = end[0].coin.arkTxId
+    if (!burn || locked || end.some(entry => entry.coin.arkTxId !== burn)) throw new PoolReportMismatch('Missing atomic retirement')
+    const [tx] = await read.requireAll([burn])
+    await liquidity(client, descriptors, tx, read, readCoin, end[0], undefined, end.slice(1))
+  } else if (!cache || ids.size) {
+    const latest = await rereadHeads(indexer, end.map(entry => entry.coin))
+    if (latest.some(isVtxoSpent)) throw new PoolHeadChanged('A vault moved during history verification')
+  }
+  const events = [event(descriptor.bootstrapTxid, 'seed', initial)]
+  let deposits = 0n, withdrawals = 0n, fees = 0n, staked = 0n, paid = 0n
+  for (const [move] of steps) {
+    const row = move.after.event
+    if (!row) continue
+    events.push(row)
+    if (row.kind === 'deposit') deposits += BigInt(row.amountSats)
+    if (row.kind === 'withdrawal') withdrawals += BigInt(row.amountSats)
+    if (row.kind === 'settlement') { staked += BigInt(row.stakeSats); paid += BigInt(row.payoutSats) }
+    fees += BigInt(row.feeSats)
+  }
+  if (equity !== initial + deposits - withdrawals + staked - paid) throw new PoolReportMismatch('Elastic pool equity does not reconcile')
+  if (!retired) verified.set(indexer, { policy, lanes })
+  const selected = eventTxids ? events.filter(row => eventTxids.has(row.txid)) : events.slice(-60)
+  return {
+    report: {
+      head: end[0].coin.txid, gameHeads: end.slice(1).map(slot => slot.coin.txid), equitySats: String(equity),
+      initialSupply: String(initialSupply), supply: String(end[0].point.supply), initialSats: String(initial),
+      depositsSats: String(deposits), withdrawalsSats: String(withdrawals), feesSats: String(fees),
+      stakedSats: String(staked), paidSats: String(paid), gamePnlSats: String(staked - paid), lockedStakeSats: String(locked),
+      events: selected.reverse().map(row => ({ ...row })),
+    },
+    games: lanes.slice(1).map(entries => entries.map(entry => entry.point)),
+    points: lanes[local].map(entry => entry.point), chain: chains[local], read,
+  }
+}

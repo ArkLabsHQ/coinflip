@@ -42,6 +42,7 @@ export type QueuedLiquidity = {
   queued: true
   revision: string
   kind: 'deposit' | 'withdraw'
+  cashOnly?: true
   orderTxid: string
   expires: number
   confirmed: boolean
@@ -369,8 +370,9 @@ function requestTerms(stage: PoolBootstrapStage) {
 }
 
 function summary(journal: BatchJournal, revision: string): QueuedLiquidity {
-  const { kind, expires, amount, minimum } = requestTerms(journal.stage)
+  const { kind, expires, amount, minimum, cashOnly } = requestTerms(journal.stage)
   return { queued: true, revision, kind, expires, amount: String(amount), minimum: String(minimum),
+    ...(cashOnly && { cashOnly }),
     orderTxid: journal.stage.arkTxid, confirmed: journal.stage.confirmed === true,
     ...(journal.collect ? { cashRelease: true } : {}) }
 }
@@ -385,7 +387,7 @@ export async function readLiquidityRequest(wallet: Wallet, descriptor: PoolGameD
 }
 
 export async function queueVaultLiquidity(wallet: Wallet, client: arkade.Arkade, descriptor: PoolGameDescriptor,
-  kind: QueuedLiquidity['kind'], amount: bigint, minimum: bigint, shareLot?: ShareLotOutpoint): Promise<QueuedLiquidity> {
+  kind: QueuedLiquidity['kind'], amount: bigint, minimum: bigint, shareLot?: ShareLotOutpoint, cashOnly?: true): Promise<QueuedLiquidity> {
   const key = await operationKey(wallet, descriptor)
   return exclusive(key, async () => {
     if (load(key)) throw new Error('Recover the pending liquidity operation before starting another')
@@ -401,7 +403,7 @@ export async function queueVaultLiquidity(wallet: Wallet, client: arkade.Arkade,
     })
     try {
       await stageWithWalletHold(wallet, key, () =>
-        stageLiquidityOrder(wallet, client, descriptor, kind, amount, minimum, persist, 30, shareLot, record.assertCurrent, available))
+        stageLiquidityOrder(wallet, client, descriptor, kind, amount, minimum, persist, 30, shareLot, record.assertCurrent, available, cashOnly))
       if (!saved) throw new Error('Missing liquidity funding transaction')
       return summary(saved, await revisionOf(key, JSON.stringify(saved)))
     } finally {

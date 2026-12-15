@@ -19,6 +19,7 @@
     </dl>
     <p v-if="quote && quote.payoutSats === undefined">At least one lot is too small to pay a whole sat after fees.</p>
     <p v-else-if="lotAdjustment">Each withdrawal leaves fees for the remaining shares. Each lot rounds down to whole sats. The estimate uses the listed order.</p>
+    <p v-else-if="quote && market.games">Based on combined equity across the treasury and all game vaults. Cash-only withdrawals can pay less.</p>
     <p v-else-if="quote">Based on current equity. Pool activity can change the final payout.</p>
     <div v-if="market.poolEvidence" class="position-return">
       <div aria-live="polite">
@@ -38,7 +39,7 @@
       </button>
     </div>
   </div>
-  <p v-if="readyCount && !market.busy">{{ readyCount }} redeemable {{ readyCount === 1 ? 'lot' : 'lots' }}. Withdraw one lot per transaction.</p>
+  <p v-if="readyCount && (market.liquidityReady ?? !market.busy)">{{ readyCount }} redeemable {{ readyCount === 1 ? 'lot' : 'lots' }}. Withdraw one lot per transaction.</p>
   <p v-if="agingLots.length">Renewal needed for {{ formatShares(agingShares) }} shares in {{ agingLots.length }} {{ agingLots.length === 1 ? 'lot' : 'lots' }}. Select Withdraw to review renewal.</p>
 </template>
 
@@ -61,6 +62,7 @@ const agingShares = computed(() => agingLots.value.reduce((sum, lot) => sum + lo
 
 const quote = computed(() => {
   const { navSats, supply, shareLots, withdrawalFeeBps } = props.market
+  if (props.market.games && !props.market.poolEvidence) return
   try {
     return quoteVaultPosition(BigInt(navSats), supply, shareLots.map(({ shares }, index) => ({
       shares, costSats: costs.value?.[index],

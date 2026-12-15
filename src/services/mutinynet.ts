@@ -11,9 +11,10 @@ function isMutinyNetVault(vault: PoolGameDescriptor) {
     vault.operatorUrl.replace(/\/$/, '') === MUTINYNET_OPERATOR
 }
 
-export function approvedActivation(vault: PoolGameDescriptor, lane?: string) {
+export function approvedActivation(vault: PoolGameDescriptor, lane?: string): boolean {
   if (!isMutinyNetVault(vault)) return false
-  if (lane === undefined) return [...activations.values()].includes(vault.bootstrapTxid)
+  if (lane === undefined) return [...activations.keys()].some(id => approvedActivation(vault, id))
+  if ((lane === 'elastic') !== (vault.beacon?.elasticDirect === 1)) return false
   return activations.has(lane) && activations.get(lane) === vault.bootstrapTxid
 }
 

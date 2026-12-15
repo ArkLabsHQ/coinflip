@@ -173,11 +173,11 @@ describe('wallet activity', () => {
     expect(mocks.receipt).toHaveBeenCalledTimes(3)
   })
 
-  it('labels a wager and payout from the second vault under the shared pool', async () => {
+  it.each([false, true])('labels a wager and payout from the last vault under the shared pool (elastic %s)', async elastic => {
     const genesis = 'ff'.repeat(32)
     const descriptor = { ...main, controlAssetId: genesis + '0000',
-      beacon: { ...main.beacon, directAdmission: 1, pairedDirect: 1 } }
-    const peer = genesis + '0200'
+      beacon: { ...main.beacon, directAdmission: 1, pairedDirect: 1, ...(elastic && { fastSettlement: 1, elasticDirect: 1 }) } }
+    const peer = genesis + (elastic ? '0500' : '0200')
     vi.mocked(fetch).mockImplementation(async path => path === '/api/lanes' ? Response.json({ lanes: ['primary'] }) :
       Response.json({ descriptor, snapshot: null }))
     mocks.created.mockImplementation((_, pool) => ({ pkScript: hex.decode(pool.controlAssetId === peer ? north.vault : main.vault) }))
@@ -194,6 +194,23 @@ describe('wallet activity', () => {
       ['payment', { kind: 'payout', label: 'Coinflip payout', poolId: 'primary', game: 'coin', outcome: 'won' }],
     ]))
     expect(mocks.receipt).toHaveBeenCalledOnce()
+  })
+
+  it('distinguishes a cash-only redemption from a full-price pool withdrawal', async () => {
+    const descriptor = { ...main, controlAssetId: 'ff'.repeat(32) + '0000',
+      beacon: { ...main.beacon, directAdmission: 1, pairedDirect: 1, fastSettlement: 1, elasticDirect: 1 } }
+    vi.mocked(fetch).mockImplementation(async path => path === '/api/lanes' ? Response.json({ lanes: ['primary'] }) :
+      Response.json({ descriptor, snapshot: null }))
+    const request = funding('2', main.liquidity, 330, LIQUIDITY_ORDER_PACKET, encodeLiquidityOrder({
+      kind: 'withdraw', cashOnly: true, payout: hex.decode(owner.slice(4)), amount: 5_000n,
+      minimum: 100n, expires: 1_798_000_000, nonce: new Uint8Array(16),
+    }))
+    mocks.source.mockImplementation(async id => id === request.id ? request : undefined)
+    mocks.liquidity.mockResolvedValue({ txid: '1'.repeat(64), memberSats: 4830n, refunded: false })
+    const rows = await readWalletActivity(wallet, [activity('withdrawal', '1', 4830), activity('request', '2', -330)])
+    expect(rows.get('request')?.label).toBe('Shares sent for cash-only withdrawal')
+    expect(rows.get('withdrawal')?.label).toBe('Cash-only withdrawal')
+    expect(mocks.liquidity).toHaveBeenCalledExactlyOnceWith(expect.anything(), descriptor, request.id)
   })
 
   it.each([true, false])('uses the verified redemption credit when member change is SENT (snapshot available %s)', async present => {

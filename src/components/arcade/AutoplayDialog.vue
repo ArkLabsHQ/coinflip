@@ -1,10 +1,35 @@
 <template>
-  <dialog ref="panel" class="auto-dialog" aria-labelledby="auto-title" @cancel.prevent="emit('close')"
-    @click.self="emit('close')">
+  <section v-if="!advanced" ref="quick" class="auto-inline" tabindex="-1" aria-labelledby="auto-title"
+    @keydown.esc.prevent="emit('close')">
+    <header>
+      <h2 id="auto-title">Autoplay</h2>
+      <button ref="advancedButton" type="button" class="advanced" aria-haspopup="dialog" @click="expand">
+        <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M2 6h3m5 0h8M2 14h8m5 0h3"/><circle cx="7.5" cy="6" r="2.5"/><circle cx="12.5" cy="14" r="2.5"/></svg>
+        Advanced
+      </button>
+      <button type="button" class="close" aria-label="Close autoplay" @click="emit('close')">×</button>
+    </header>
+    <div class="quick-fields">
+      <label>Rounds<input id="auto-rounds" v-model="rounds" inputmode="numeric" autocomplete="off" placeholder="1–100" /></label>
+      <label>Net loss limit <span>(sats)</span><input id="auto-loss" v-model="loss" inputmode="numeric" autocomplete="off" placeholder="Optional" /></label>
+    </div>
+    <p v-if="otherLimits" class="additional">{{ otherLimits }}</p>
+    <p v-if="!error" class="cap">
+      <span>{{ limits.rounds }} × {{ formatAmount(stake) }} sats</span>
+      <strong>Max staked {{ formatAmount(limits.rounds * stake) }} sats</strong>
+    </p>
+    <p v-if="error || blocked" class="issue" role="alert">{{ error || blocked }}</p>
+    <button type="button" class="casino-primary" :disabled="!!error || !!blocked" @click="emit('start', limits)">
+      Start {{ practice ? 'practice' : 'live' }} autoplay
+    </button>
+    <p class="notice">{{ practice ? 'Practice spends no wallet sats.' : 'Each round spends wallet sats. Stopping leaves the current wager in play.' }}</p>
+  </section>
+  <dialog v-else ref="panel" class="auto-dialog" aria-labelledby="auto-title" @cancel.prevent="collapse"
+    @click.self="collapse">
     <div class="auto-content">
       <header>
         <h2 id="auto-title">Autoplay</h2>
-        <button type="button" class="close" aria-label="Close autoplay" @click="emit('close')">×</button>
+        <button type="button" class="close" aria-label="Back to quick settings" @click="collapse">×</button>
       </header>
       <p class="selection"><b>{{ practice ? 'Practice' : 'Live' }}</b> · {{ game }} · {{ pick }}</p>
       <div class="count">
@@ -18,10 +43,10 @@
       <fieldset>
         <legend>Stop early <small>Optional</small></legend>
         <div class="thresholds">
-          <label>Net loss limit<input v-model="loss" inputmode="numeric" placeholder="sats" /></label>
-          <label>Profit target<input v-model="profit" inputmode="numeric" placeholder="sats" /></label>
-          <label>Loss streak<input v-model="losses" inputmode="numeric" placeholder="losses in a row" /></label>
-          <label>Win streak<input v-model="wins" inputmode="numeric" placeholder="wins in a row" /></label>
+          <label>Net loss limit<input id="auto-loss" v-model="loss" inputmode="numeric" placeholder="sats" /></label>
+          <label>Profit target<input id="auto-profit" v-model="profit" inputmode="numeric" placeholder="sats" /></label>
+          <label>Loss streak<input id="auto-losses" v-model="losses" inputmode="numeric" placeholder="losses in a row" /></label>
+          <label>Win streak<input id="auto-wins" v-model="wins" inputmode="numeric" placeholder="wins in a row" /></label>
         </div>
       </fieldset>
       <p class="hint">The first limit reached ends this run. A new round won’t start if losing it would exceed the loss limit.</p>
@@ -39,13 +64,16 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
 import { formatAmount, parseSats } from '@/composables/useBeaconTable'
 import { limitsError, type AutoplayLimits } from '@/services/autoplay'
 
 const props = defineProps<{ practice: boolean; game: string; pick: string; stake: number; blocked?: string }>()
 const emit = defineEmits<{ close: []; start: [limits: AutoplayLimits] }>()
 const panel = ref<HTMLDialogElement>()
+const quick = ref<HTMLElement>()
+const advancedButton = ref<HTMLButtonElement>()
+const advanced = ref(false)
 const rounds = ref('5')
 const loss = ref(''), profit = ref(''), wins = ref(''), losses = ref('')
 const optional = (value: string) => value.trim() ? parseSats(value) ?? NaN : undefined
@@ -55,7 +83,30 @@ const limits = computed(() => ({
   winStreak: optional(wins.value), lossStreak: optional(losses.value),
 }))
 const error = computed(() => limitsError(limits.value, props.stake))
-onMounted(() => panel.value?.showModal())
+const otherLimits = computed(() => {
+  const { profitTarget, winStreak, lossStreak } = limits.value
+  return [
+    profitTarget && 'Profit +' + formatAmount(profitTarget) + ' sats',
+    winStreak && winStreak + (winStreak === 1 ? ' win' : ' wins in a row'),
+    lossStreak && lossStreak + (lossStreak === 1 ? ' loss' : ' losses in a row'),
+  ].filter(Boolean).join(' · ')
+})
+async function expand() {
+  advanced.value = true
+  await nextTick()
+  panel.value?.showModal()
+}
+async function collapse() {
+  panel.value?.close()
+  advanced.value = false
+  await nextTick()
+  advancedButton.value?.focus({ preventScroll: true })
+  quick.value?.scrollIntoView?.({ block: 'nearest' })
+}
+onMounted(() => {
+  quick.value?.focus({ preventScroll: true })
+  quick.value?.scrollIntoView?.({ block: 'nearest' })
+})
 onBeforeUnmount(() => panel.value?.close())
 </script>
 
@@ -87,4 +138,22 @@ small { margin-left: 6px; }
 .review { display: grid; gap: 5px; padding-block: 12px; border-block: 1px solid #37405b; font-variant-numeric: tabular-nums; }
 .issue { color: #ff9dad; }
 .casino-primary { width: 100%; }
+.auto-inline { display: grid; gap: 9px; margin-top: 12px; border-top: 1px solid #3c4766; padding-top: 6px; outline: none; scroll-margin-block: 14px; }
+.auto-inline h2 { font-size: 1.03rem; letter-spacing: -.015em; }
+.auto-inline .close { border-radius: 8px; width: 34px; height: 34px; }
+.auto-inline .advanced {
+  margin-left: auto; display: flex; align-items: center; gap: 6px; padding: 6px;
+  min-height: 36px; border: 0; background: transparent; color: var(--mode); font-size: .88rem; font-weight: 600; cursor: pointer;
+}
+.advanced svg { width: 17px; height: 17px; fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; }
+.advanced:hover { text-decoration: underline; text-underline-offset: 3px; }
+.quick-fields { display: grid; gap: 10px; grid-template-columns: minmax(0, 2fr) minmax(0, 3fr); }
+.quick-fields label { font-size: .87rem; font-weight: 550; color: #dee4f7; }
+.quick-fields input { margin-top: 5px; font-size: 1rem; }
+.auto-inline p { margin: 0; font-size: .84rem; line-height: 1.35; overflow-wrap: anywhere; }
+.quick-fields span, .cap span, .notice { color: var(--muted); font-weight: 400; }
+.cap { display: flex; justify-content: space-between; gap: 3px 8px; flex-wrap: wrap; font-variant-numeric: tabular-nums; }
+.cap strong { color: var(--mode); font-weight: 600; }
+.auto-inline .notice { font-size: .8rem; text-align: center; }
+.additional { color: #dce5fc; }
 </style>

@@ -76,6 +76,24 @@ beforeEach(() => {
 afterEach(() => vi.useRealTimers())
 
 describe('shared operator recovery', () => {
+  it('replays a rejected Direct draw even after its settled game has merged into the treasury', () => {
+    const pools = { west: table('west') }
+    const refused = table('main', failed, round)
+    const descriptor = refused.receiptVault!
+    descriptor.controlAssetId = 'd'.repeat(64) + '0200'
+    descriptor.shareAssetId = 'd'.repeat(64) + '0100'
+    descriptor.beacon = { ...descriptor.beacon, directAdmission: 1, pairedDirect: 1, fastSettlement: 1, elasticDirect: 1,
+      atomicLiquidity: 1, admissionProof: 1, drand: 'evmnet' }
+    observePoolOperator(pools, refused)
+    const snapshot = { ...table('main').poolEvidence!.snapshot, navSats: '0', valueSats: '330', outpoint: { txid: successor, vout: 1 } }
+    const merged = { ...table('main'), receiptVault: descriptor, poolEvidence: { descriptor, snapshot }, available: false }
+    observePoolOperator(pools, merged)
+    expect(check).toHaveBeenCalledExactlyOnceWith(merged.poolEvidence, { txid: failed, round }, expect.any(Function))
+    expect(operatorRefused(pools, pools.west)).toBe(true)
+    attempts[0].done('verified', [failed])
+    expect(operatorRefused(pools, pools.west)).toBe(false)
+  })
+
   it('clears a retired vault refusal only after proving the exact batch and its final withdrawal', () => {
     const pools = { west: table('west') }
     const original = table('main', failed, round)

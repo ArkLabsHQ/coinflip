@@ -17,11 +17,11 @@ export interface PoolHistoryDeposit { shares: bigint; costSats: bigint; script: 
 export type PoolHistoryPoint = PoolGameState & { txid: string; lockedStakeSats: bigint; deposit?: PoolHistoryDeposit }
 type SourceReader = ReturnType<typeof createPoolTransactionReader>
 type HistoryIndex = NonNullable<arkade.Arkade['indexer']>
-type ReportEvent = {
+export type ReportEvent = {
   txid: string; kind: 'seed' | 'deposit' | 'withdrawal' | 'admission' | 'renewal' | 'settlement'
   amountSats: string; feeSats: string; stakeSats: string; payoutSats: string; round: number | undefined
 }
-type LocatedPoint = { point: PoolHistoryPoint; coin: VirtualCoin; source: Transaction }
+export type LocatedPoint = { point: PoolHistoryPoint; coin: VirtualCoin; source: Transaction }
 type LaneHistory = { chain: VirtualCoin[]; entries: LocatedPoint[]; bootstrap: Awaited<ReturnType<typeof readPoolBootstrapSources>> }
 type Paired<T> = [T, T]
 
@@ -52,14 +52,14 @@ function finalHead(coins: VirtualCoin[]) {
   return last[0]
 }
 
-function sameSnapshot(lane: LaneHistory, snapshot: PoolGameSnapshot, client: arkade.Arkade) {
+function sameSnapshot(lane: { entries: Omit<LocatedPoint, 'source'>[] }, snapshot: PoolGameSnapshot, client: arkade.Arkade) {
   const { coin, point } = lane.entries[lane.entries.length - 1]
   if (coin.txid !== snapshot.outpoint.txid || coin.vout !== snapshot.outpoint.vout) {
     throw new PoolHeadChanged('The indexed vault has moved')
   }
   const policy = poolInputPolicy(client)
   if (point.navSats.toString() !== snapshot.navSats || point.supply.toString() !== snapshot.supply ||
-      point.phase !== snapshot.phase || point.batch?.round !== snapshot.batch?.round ||
+      point.phase !== snapshot.phase || point.activeCount !== snapshot.activeCount || point.batch?.round !== snapshot.batch?.round ||
       point.batch?.ticketsHex !== snapshot.batch?.ticketsHex || String(coin.value) !== snapshot.valueSats ||
       (coin.expiresAt?.getTime() ?? null) !== snapshot.expiresAt ||
       (coin.expiresAtHeight ?? null) !== snapshot.expiresAtHeight ||
@@ -82,7 +82,7 @@ async function checkCheckpoint(next: Transaction, vin: number, previous: Virtual
   }
 }
 
-async function independent(lane: PoolGameDescriptor, before: LocatedPoint, after: LocatedPoint, read: SourceReader) {
+async function independent(lane: PoolGameDescriptor, before: Omit<LocatedPoint, 'source'>, after: LocatedPoint, read: SourceReader) {
   const previous = before.point, next = after.point
   const groups = Extension.fromTx(after.source).getAssetPacket()?.groups
   const control = groups?.[0]
@@ -94,7 +94,7 @@ async function independent(lane: PoolGameDescriptor, before: LocatedPoint, after
   const input = control.inputs[0]
   if (input.input.type === AssetInputType.Proof) {
     if (before.coin.arkTxId || input.vin !== 0 || input.amount !== 0n || next.phase !== previous.phase ||
-        next.navSats !== previous.navSats || next.lockedStakeSats !== previous.lockedStakeSats ||
+        next.navSats !== previous.navSats || next.activeCount !== previous.activeCount || next.lockedStakeSats !== previous.lockedStakeSats ||
         next.batch?.round !== previous.batch?.round || next.batch?.ticketsHex !== previous.batch?.ticketsHex) {
       throw new PoolReportMismatch('Paired pool renewal changes authenticated state')
     }
@@ -113,6 +113,7 @@ async function independent(lane: PoolGameDescriptor, before: LocatedPoint, after
 }
 
 type Groups = NonNullable<ReturnType<Extension['getAssetPacket']>>['groups']
+export { checkCheckpoint, checkGroup, currentHead, event, finalHead, independent, sameBytes, sameSnapshot }
 function checkGroup(group: Groups[number] | undefined, vin: number, input: bigint, vout: number, output: bigint) {
   if (!group || group.controlAsset ||
       group.inputs.length !== (input > 0n ? 1 : 0) || group.outputs.length !== (output > 0n ? 1 : 0) ||

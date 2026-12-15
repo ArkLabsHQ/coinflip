@@ -12,6 +12,7 @@ Run `npm run test:models` with Node 22+ and Java 21. It runs the same checks as 
 | [OrderRecovery](OrderRecovery.md) | 305,008 | Wallet crash and resume, delayed acknowledgments, stale and incomplete index results, refund or fill, explicit withdrawal collection. |
 | [LiquidityBatch](LiquidityBatch.md) | 56 | One LP and up to two wagers. Check minimum returns, fees, share supply, owner, exposure after the LP change and conservation across settlement. |
 | [PairedDirect](PairedDirect.tla) | 137,097 | Two independent wagers with one share supply. Check exact-head signatures, deposits and withdrawals against combined equity, fee-free final redemption, and progress on the healthy lane when its peer is delayed. |
+| [ElasticDirect](ElasticDirect.tla) | 90,623 | A treasury and four game vaults share one LP token. Check cash-only withdrawals during a stalled draw, idle merges, split limits, fees and final redemption. |
 | [MixedScheduling](MixedScheduling.tla) | 10,860 | Two busy vaults or one paused vault. Protect an LP transfer and a displaced wager when a full mixed admission would exceed capacity or exposure. |
 | [RefundScheduling](RefundScheduling.tla) | 35,016 | Either refund queue can keep working when the other stalls in discovery or submission. Restart preserves indexed priority for a manual turn. |
 | [SourceDiscovery](SourceDiscovery.tla) | 116,736 | Independent queues recover a readable target despite persistent failures in both halves of a 32-row page. |
@@ -39,6 +40,36 @@ Run `npm run test:models` with Node 22+ and Java 21. It runs the same checks as 
 | [WorkerConnect](WorkerConnect.tla) | 36,288 | Give each of four roles a connection retry despite a lost reply. Bound outstanding requests and discard obsolete replies. |
 
 These are separate abstractions. The counts measure each model independently. TLC checks every reachable state at these bounds. It does not execute the VM, a relay, browser storage, the enclave or real-time scheduling. Cryptography, the authoritative index, valid signatures, the funding inputs and the approved bootstrap identity are inputs to these models. The six games share the same admission and settlement machinery. The accounting fixture uses coin and dice tickets, with all subsets of winners. Separate [game tests](../../packages/e2e/src/beacon-games.unit.test.ts) exercise the payout rules.
+
+## Elastic Direct vaults
+
+Run `npm run test:models -- ElasticDirect` to check this model and its eleven guard mutations. The treasury starts with 25,000 sats of equity and control 0. Asset 1 is the shared LP token. Each of the four parked game outputs holds one control (2–5) and a 330-sat reserve. Four 5,000-sat splits leave 5,000 sats in the treasury. Opening and closing capacity move equity without minting shares.
+
+~~~mermaid
+stateDiagram-v2
+  state "Each game vault" as Game {
+    [*] --> Parked
+    Parked --> Idle: split at most half the treasury cash
+    Idle --> Parked: merge all idle equity
+    Idle --> Funded: accept stake and lock future draw
+    Funded --> Funded: renew without changing ticket
+    Funded --> Idle: verify proof and settle
+  }
+  state "LP request" as Order {
+    [*] --> Queued
+    Queued --> Draining: eligible at projected free cash
+    Draining --> Draining: return idle equity one vault at a time
+    Draining --> Paid: cash-only partial exit meets minimum
+    Draining --> Filled: all parked for ordinary LP changes
+    Filled --> Closed: final redemption burns all five controls
+    Queued --> Refunded: deadline
+    Draining --> Refunded: deadline
+  }
+~~~
+
+The check allows four wagers in any order, including simultaneous pending draws, and one LP request. Control 2 may stay funded indefinitely. With one 5,000-sat allocation stuck and unchanged healthy balances, the other three merges free 20,000 sats. An LP explicitly burning 10% at that cash price gets 1,985 sats after a 15-sat fee. Those burned shares forgo any later return from the stuck vault. An ordinary redemption cannot silently take this discount.
+
+Progress assumes eventual valid proofs on the three healthy vaults, fresh spendable outputs, a responsive operator and fair service for eligible requests. During a drain the model excludes sustained competing splits. Removing that priority or requiring the stuck vault to merge breaks cash progress. The check lets an order expire and refund independently, but never forces expiry to make progress pass. A higher minimum, a full-value exit or a final redemption can still require the missing draw. The wider simulation uses 16 wagers and checks safety only.
 
 ## Paired Direct vaults
 

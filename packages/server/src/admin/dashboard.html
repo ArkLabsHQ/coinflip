@@ -31,7 +31,13 @@
     p { margin: .5rem 0; line-height: 1.5 }
     .panels { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1rem; margin-top: 1.35rem }
     section, dialog { min-width: 0; padding: 1.15rem; border: 1px solid var(--line); border-radius: .8rem; background: var(--panel) }
-    #setup { margin-top: 1rem }
+    #setup, #provision, #scaling { margin-top: 1rem }
+    #games { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 12rem), 1fr)); gap: .75rem; margin-top: 1rem }
+    #games article { display: flex; flex-direction: column; min-width: 0; padding: .8rem; border-radius: .6rem; background: #101512 }
+    #games h3 { margin: 0; font-size: .94rem }
+    #games button { margin-top: auto }
+    #games .amount { font-variant-numeric: tabular-nums }
+    #games .muted { overflow-wrap: anywhere }
     dialog { color: inherit; max-width: min(32rem, calc(100vw - 2rem)) }
     dialog::backdrop { background: #060906cf }
     dl { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .9rem; margin: 1rem 0 }
@@ -73,12 +79,18 @@
   </header>
   <nav id="pools" aria-label="Operator pools"></nav>
   <p id="notice" role="status" aria-live="polite"></p>
-  <div class="panels">
+  <section id="provision" aria-labelledby="provision-title" hidden>
+    <h2 id="provision-title">New Elastic pool</h2>
+    <p>Start with a separate, empty operator wallet on MutinyNet. The existing Direct pool and its wallet stay in place.</p>
+    <p class="muted" id="provision-detail"></p>
+    <button id="provision-wallet" type="button" class="primary" disabled>Create Elastic wallet</button>
+  </section>
+  <div class="panels" id="overview">
     <section aria-labelledby="vault-title">
       <div class="section-head"><h2 id="vault-title">Arcade vault</h2><span class="badge" id="vault-status">Loading</span></div>
       <dl>
         <div><dt>Vault</dt><dd id="vault-name">—</dd></div>
-        <div><dt>Equity</dt><dd id="nav" class="amount">—</dd></div>
+        <div><dt id="nav-label">Equity</dt><dd id="nav" class="amount">—</dd></div>
         <div><dt>Share supply</dt><dd id="supply">—</dd></div>
         <div><dt>Executor renewal</dt><dd><span id="executor">—</span><small class="muted" id="executor-detail"></small></dd></div>
         <div><dt>Liquidity transfers</dt><dd id="liquidity-mode">—</dd></div>
@@ -137,6 +149,17 @@
     </section>
   </div>
 
+  <section id="scaling" aria-labelledby="scaling-title" hidden>
+    <div class="actions">
+      <h2 id="scaling-title">Direct game vaults</h2>
+      <span class="badge" id="scale-status"></span>
+      <button id="scale-auto" type="button">Resume automatic scaling</button>
+    </div>
+    <p id="scale-detail"></p>
+    <p class="muted">Opening a game vault splits capital from the bank. Closing returns its equity to the bank after settlement. Manual changes pause automatic scaling. All four vaults share one LP token.</p>
+    <div id="games"></div>
+    <p class="muted" role="status" id="scale-message"></p>
+  </section>
   <section id="retirement" aria-labelledby="retirement-title" hidden>
     <h2 id="retirement-title">Retire the original Direct pool</h2>
     <p class="muted">Both vaults must be idle and the operator wallet must hold all shares. The withdrawal returns the combined equity to this wallet without an exit fee.</p>
@@ -247,8 +270,10 @@
   const lane = location.pathname === '/' ? 'primary' :
     lanePath?.[0] === location.pathname && lanePath[1] !== 'primary' ? lanePath[1] : undefined
   const paired = lane === 'paired'
-  const carriers = paired ? 990 : 660
-  const poolName = id => id === 'primary' ? 'Main pool' : id === 'direct' ? 'Direct pool' : id === 'paired' ? 'Direct · 2 vaults' : 'Pool ' + id
+  const elastic = lane === 'elastic'
+  const carriers = elastic ? 1980 : paired ? 990 : 660
+  const poolName = id => id === 'primary' ? 'Main pool' : id === 'direct' ? 'Direct pool' :
+    id === 'paired' ? 'Direct · 2 vaults' : id === 'elastic' ? 'Elastic · 4 vaults' : 'Pool ' + id
   const sats = value => value == null ? '—' : BigInt(value).toLocaleString() + ' sats'
   const percent = value => Number(value) / 100 + '%'
   const statusNames = {
@@ -310,7 +335,7 @@
   }
 
   function resumeTarget() {
-    return [state, state?.peer].find(view => !view?.rejectedBatch && view?.status === 'paused' &&
+    return [state, state?.peer, ...(state?.games ?? [])].find(view => !view?.rejectedBatch && view?.status === 'paused' &&
       view.admissionPause === 'unsupported-proof' && view.snapshot?.readyForOperations)
   }
 
@@ -325,7 +350,7 @@
     if (['mutinynet', 'regtest'].includes(wallet?.network)) return 'evmnet'
   }
 
-  function directAdmission() { return (paired || lane === 'direct') && setupDrand() === 'evmnet' }
+  function directAdmission() { return (elastic || paired || lane === 'direct') && setupDrand() === 'evmnet' }
 
   function requestedDrand() {
     return quicknetContext() === 'resume' ? state?.descriptor?.beacon?.drand : setupDrand()
@@ -562,7 +587,44 @@
     }
   }
 
+  function renderScale() {
+    if (!elastic) return
+    const unconfigured = state?.status === 'unprovisioned'
+    byId('provision').hidden = !unconfigured
+    byId('overview').hidden = unconfigured
+    byId('provision-wallet').disabled = busy || refreshing || !state?.canCreate
+    set('provision-detail', state?.canCreate ? 'This creates a wallet only. Review and fund the pool separately.'
+      : 'Wait for Direct to come online, then refresh status.')
+    const scale = state?.scale
+    byId('scaling').hidden = !state?.descriptor
+    if (!state?.descriptor) return
+    const games = Array.from({ length: 4 }, (_, i) => state.games?.[i])
+    const active = games.filter(view => Number(view?.snapshot?.navSats) > 0).length
+    const complete = games.every(view => view?.snapshot) && active === state.snapshot?.activeCount
+    const total = complete ? games.reduce((sum, view) => sum + BigInt(view.snapshot.navSats), BigInt(state.snapshot.navSats)) : null
+    set('scale-detail', complete ? sats(total) + ' combined equity · ' + active + ' of 4 open' : 'Waiting for matching vault snapshots.')
+    set('scale-status', !scale ? 'Unavailable' : scale.draining ? 'Draining' : scale.auto ? 'Automatic' : 'Manual')
+    set('scale-message', scale?.message || '')
+    byId('scale-auto').disabled = busy || refreshing || !scale || scale.auto
+    for (const [index, view] of games.entries()) {
+      const card = byId('games').children[index]
+      const head = view?.snapshot
+      const open = Number(head?.navSats) > 0
+      const desired = scale?.desired?.[index]
+      const label = !head ? 'Unavailable' : head.batch ? 'In play' : !open ? 'Closed' : statusNames[view.status] || 'Unavailable'
+      const details = [label, executorNames[view?.executor?.status] || 'Watch unconfirmed']
+      if (head?.batch) details.push('Round ' + head.batch.round.toLocaleString())
+      if (head && typeof desired === 'boolean' && desired !== open) details.push(desired ? 'Opening requested' : 'Closing requested')
+      card.querySelector('.amount').textContent = sats(head?.navSats)
+      card.querySelector('.muted').textContent = details.join(' · ')
+      const button = card.querySelector('button')
+      button.textContent = (desired ? 'Close vault ' : 'Open vault ') + 'ABCD'[index]
+      button.disabled = busy || refreshing || typeof desired !== 'boolean'
+    }
+  }
+
   function updateButtons() {
+    renderScale()
     renderQuicknet()
     renderRetirement()
     byId('resume-button').disabled = refreshing || busy || !selectedCheck()
@@ -581,7 +643,9 @@
     const equity = byId('equity').valueAsNumber
     const requirement = sats(equity + carriers) + ' required, including ' + carriers + ' sats for the vault and share outputs.'
     set('funding', requirement + (gap ? ' Add ' + sats(gap) + ' to the operator wallet.' : ' Check that the funds are fresh and free of assets.'))
-    if (paired ? equity < 311800 : equity < 155900 || equity > 999500) {
+    if (elastic) {
+      set('capacity', 'Opening four vaults requires at least 12,500 sats. Higher payouts need more capital per vault.')
+    } else if (paired ? equity < 311800 : equity < 155900 || equity > 999500) {
       set('capacity', paired ? 'For a 500-sat ticket in every game on both vaults, start with at least 311,800 sats of combined equity.'
         : 'For a 500-sat ticket in every game, start with 155,900 to 999,500 sats of equity.')
     }
@@ -719,7 +783,8 @@
     }
     set('supply', snapshot ? (Number(snapshot.supply) / 1000000).toLocaleString(undefined, { maximumFractionDigits: 6 }) : null)
     renderExecutor(state?.executor)
-    set('liquidity-mode', descriptor ? (paired ? 'Shared LP token · both vaults idle' : descriptor.beacon.atomicLiquidity === 1 ? 'Batched with wagers' : 'Idle vault only') : null)
+    set('liquidity-mode', descriptor ? (elastic ? 'Shared LP token · bank and four vaults' :
+      paired ? 'Shared LP token · both vaults idle' : descriptor.beacon.atomicLiquidity === 1 ? 'Batched with wagers' : 'Idle vault only') : null)
     set('fees', descriptor ? percent(descriptor.beacon.depositFeeBps) + ' / ' + percent(descriptor.beacon.withdrawalFeeBps) : null)
     set('terms', descriptor ? percent(descriptor.minHouseEdgeBps) + ' / ' + percent(descriptor.maxStakeBps) : null)
     set('expiry', snapshot?.expiresAt ? new Date(snapshot.expiresAt).toLocaleString()
@@ -750,6 +815,7 @@
     const target = resumeTarget()
     byId('resume-admissions').hidden = !target
     if (paired && target) set('resume-button', 'Verify and resume vault ' + (target === state ? 1 : 2))
+    if (elastic && target) set('resume-button', 'Verify and resume ' + (target === state ? 'bank' : 'vault ' + 'ABCD'[state.games.indexOf(target)]))
     set('settlement-attempts', fundedRound ? settlementAttemptSummary(state.settlementAttempts, snapshot, proofLabel) : '')
     const resuming = state?.status === 'initializing'
     byId('setup').hidden = !state || !['unconfigured', 'initializing'].includes(state.status)
@@ -759,14 +825,14 @@
     const fixed = resuming ? state.batchedLiquidity : setupDrand() === 'evmnet' ? true : undefined
     atomic.disabled = typeof fixed === 'boolean'
     if (atomic.disabled) atomic.checked = fixed
-    byId('setup-title').textContent = resuming ? 'Resume vault setup' : 'Create Arcade vault'
+    byId('setup-title').textContent = resuming ? 'Resume vault setup' : elastic ? 'Create Elastic pool' : 'Create Arcade vault'
     if (resuming) {
       set('setup-detail', 'A setup attempt is pending. To resume an interrupted attempt, submit the original vault name, equity, fees and liquidity setting.')
     } else {
       set('setup-detail', 'The vault supports six games. Its 1% house edge, 20% exposure limit and zero operator fee are fixed. Set the liquidity fees before funding the vault.' +
         (setupDrand() === 'evmnet' ? ' Draws use drand evmnet mainnet (BN254). Use only test sats.' : '') +
         (directAdmission() ? ' This vault funds and admits wagers in a single transaction.' : '') +
-        (paired && directAdmission() ? ' The keeper settles in one call. Public settlement remains available.' : ''))
+        ((paired || elastic) && directAdmission() ? ' The keeper settles in one call. Public settlement remains available.' : ''))
     }
     set('network', wallet?.network ?? 'Unavailable')
     set('available', sats(wallet?.balance.available))
@@ -790,6 +856,7 @@
       ])
       state = nextState.status === 'fulfilled' ? nextState.value : undefined
       wallet = nextWallet.status === 'fulfilled' ? nextWallet.value : undefined
+      if (state?.status === 'unprovisioned') return
       if (retirement && lane === 'paired' && wallet?.network === 'mutinynet') {
         retirement = await request(retirementPath).catch(error => ({ status: 'unavailable', reason: error.message }))
       }
@@ -876,8 +943,8 @@
     if (!quicknetCheck) return notice('Verify a recent beacon check before resuming wagers.', true)
     void action(async () => {
       const controlAssetId = resumeTarget()?.descriptor?.controlAssetId
-      if (paired && !controlAssetId) throw new Error('Refresh the pool before resuming.')
-      await request('/api/admin/beacon/resume', { quicknetCheck, ...(paired && { controlAssetId }) })
+      if ((paired || elastic) && !controlAssetId) throw new Error('Refresh the pool before resuming.')
+      await request('/api/admin/beacon/resume', { quicknetCheck, ...((paired || elastic) && { controlAssetId }) })
       byId('resume-admissions').reset()
       return 'Proof verified. This pool can accept wagers again.'
     })
@@ -970,15 +1037,17 @@
     const drand = setupDrand()
     const direct = directAdmission()
     // Resuming must reconstruct the original program, including older pairs.
-    const fast = paired && direct && (state?.status !== 'initializing' || state.fastSettlement === true)
+    const fast = (paired || elastic) && direct && (state?.status !== 'initializing' || state.fastSettlement === true)
     reviewedPlan = { name, initialNavSats, beacon: { depositFeeBps, withdrawalFeeBps, games: 2,
       ...(atomic && { admissionProof: 1, atomicLiquidity: 1 }), ...(drand && { drand }),
-      ...(direct && { directAdmission: 1 }), ...(paired && { pairedDirect: 1 }), ...(fast && { fastSettlement: 1 }) },
+      ...(direct && { directAdmission: 1 }), ...((paired || elastic) && { pairedDirect: 1 }), ...(fast && { fastSettlement: 1 }),
+      ...(elastic && { elasticDirect: 1 }) },
       ...(quicknetCheck && { quicknetCheck }) }
     byId('review-quicknet').hidden = !quicknetCheck
     set('review-summary', name + ' · ' + sats(initialNavSats) + ' in equity · ' +
       percent(depositFeeBps) + ' deposit fee · ' + percent(withdrawalFeeBps) + ' withdrawal fee. ' +
-      (paired ? 'Two Direct vaults share one LP token. Transfers rebalance both idle vaults.' : atomic ? 'Liquidity transfers can join wager batches.' : 'Liquidity transfers require an idle vault.') +
+      (elastic ? 'Four Direct vaults share one LP token and start in automatic mode. The bank, game and share outputs require another 1,980 sats.'
+        : paired ? 'Two Direct vaults share one LP token. Transfers rebalance both idle vaults.' : atomic ? 'Liquidity transfers can join wager batches.' : 'Liquidity transfers require an idle vault.') +
       (direct ? ' Each wager is funded and admitted in a single transaction.' : '') +
       (fast ? ' The keeper can settle in one call. Anyone can still submit the proof and payouts.' : '') +
       (drand ? ' Draws use ' + beaconLabel(drand) + ' on drand mainnet. Use only test sats.' : ''))
@@ -997,7 +1066,35 @@
       })
     }
   })
+  function changeScale(body) {
+    if (refreshing || busy || !state?.scale) return
+    void action(async () => {
+      const result = await request('/api/admin/beacon/scale', body)
+      return result.message || 'Targets saved. Refresh status to check the indexed vaults.'
+    })
+  }
   if (lane) {
+    if (elastic) {
+      set('vault-title', 'Elastic bank')
+      set('nav-label', 'Bank equity')
+      set('liquidity-label', 'Share one LP token across four Direct vaults')
+      set('liquidity-detail', 'The bank funds each vault separately. Automatic scaling opens four vaults when wagers arrive and keeps two after ten quiet minutes. A pending game can delay full redemption. A cash-only partial withdrawal uses only bank equity and leaves the rest to remaining LPs.')
+      byId('plan').elements.namedItem('name').value = 'Elastic'
+      byId('equity').min = '12500'
+      byId('equity').value = '100000'
+      byId('provision-wallet').onclick = () => action(async () => {
+        const result = await request('/api/admin/provision', { confirm: 'elastic' })
+        return result.provisioned ? 'Elastic wallet ready.' : 'Wallet starting. Refresh status in a moment.'
+      })
+      byId('scale-auto').onclick = () => changeScale({ mode: 'auto' })
+      for (const [index, name] of Array.from('ABCD').entries()) {
+        const card = document.createElement('article')
+        card.innerHTML = '<h3></h3><p class="amount"></p><p class="muted"></p><button type="button" disabled></button>'
+        card.querySelector('h3').textContent = 'Vault ' + name
+        card.querySelector('button').onclick = () => changeScale({ mode: state.scale.desired[index] ? 'close' : 'open', lane: index })
+        byId('games').append(card)
+      }
+    }
     if (paired) {
       set('liquidity-label', 'Share one LP token across both Direct vaults')
       set('liquidity-detail', 'The initial equity is split equally. Each vault can play independently. Deposits and withdrawals use the combined equity and rebalance both vaults when idle. Unfilled requests are refundable after their deadline.')

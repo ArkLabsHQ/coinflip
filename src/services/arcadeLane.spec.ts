@@ -36,4 +36,12 @@ describe('hosted vault selection', () => {
     expect(lane.directOnly).toBe(false)
     expect(lane.poolLink('direct', '/pool')).toBe('/lanes/direct/pool')
   })
+
+  it('keeps elastic read-only on the hosted site until it has its own verified activation', async () => {
+    vi.stubGlobal('location', { hostname: policy.site, pathname: '/lanes/elastic/pool' })
+    const lane = await import('./arcadeLane')
+    expect(lane.arcadeApi).toBe('/lanes/elastic')
+    expect(lane.archivedPool).toBe(!Object.hasOwn(policy.activations, 'elastic'))
+    expect(lane.poolFromPath('/')).toBe('paired')
+  })
 })

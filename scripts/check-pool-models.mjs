@@ -58,8 +58,12 @@ function check(jar, name, cfg) {
 try {
   const jar = await tools()
   const files = readdirSync(directory)
-  const models = files.filter(f => f.endsWith('.tla')).map(f => f.slice(0, -4))
-  const configs = files.filter(f => f.endsWith('.cfg') && !f.endsWith('_Sim.cfg'))
+  const all = files.filter(f => f.endsWith('.tla')).map(f => f.slice(0, -4))
+  const selection = new Set(process.argv.slice(2))
+  for (const name of selection) if (!all.includes(name)) throw new Error('Unknown pool model ' + name)
+  const models = all.filter(name => !selection.size || selection.has(name))
+  const configs = files.filter(f => f.endsWith('.cfg') && !f.endsWith('_Sim.cfg') &&
+    (!selection.size || selection.has(f.split(/[_.]/)[0])))
   if (!models.length) throw new Error('No pool models')
   for (const name of models) {
     const faults = configs.filter(f => f.startsWith(name + '_'))
@@ -68,7 +72,8 @@ try {
     for (const config of faults) check(jar, name, config)
   }
   if (configs.some(f => !models.includes(f.split(/[_.]/)[0]))) throw new Error('Orphaned model configuration')
-  console.log(models.length, 'models passed with', configs.length - models.length, 'expected counterexamples')
+  console.log(models.length, models.length === 1 ? 'model' : 'models', 'passed with',
+    configs.length - models.length, 'expected counterexamples')
 } finally {
   rmSync(scratch, { recursive: true, force: true })
 }

@@ -222,9 +222,9 @@
             </div>
             <button type="button" class="stop-auto" @click="stopAuto()">Stop autoplay</button>
           </div>
-          <div v-else class="play-actions">
+          <div v-else-if="!autoOpen" class="play-actions">
             <button type="submit" class="casino-primary" :class="{ 'is-playing': flipping }" :disabled="button.disabled">{{ button.label }}</button>
-            <button type="button" class="auto-button" aria-haspopup="dialog" :disabled="locked || !validStake || !!status?.pending && !practice"
+            <button ref="autoButton" type="button" class="auto-button" :disabled="locked || !validStake || !!status?.pending && !practice"
               @click="autoOpen = true">
               <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m15 2 4 4-4 4M19 6H8a5 5 0 0 0-5 5m6 11-4-4 4-4m-4 4h11a5 5 0 0 0 5-5"/></svg>
               Autoplay
@@ -232,8 +232,8 @@
           </div>
         </form>
         <AutoplayDialog v-if="autoOpen" :practice="practice" :game="current.title" :pick="wagerLabel(code, variant)"
-          :stake="validStake ?? 0" :blocked="autoBlock" @close="autoOpen = false" @start="beginAuto" />
-        <p v-if="autoMessage" class="autoplay-note" role="status">Autoplay ended · {{ autoMessage }}<template v-if="flipping"> Current round still in play.</template></p>
+          :stake="validStake ?? 0" :blocked="autoBlock" @close="closeAuto" @start="beginAuto" />
+        <p v-else-if="autoMessage" class="autoplay-note" role="status">Autoplay ended · {{ autoMessage }}<template v-if="flipping"> Current round still in play.</template></p>
 
         <WalletRenewal v-if="wallet && !practice" :wallet="wallet" :needed="needsRenewal" :minimum-sats="renewalMinimum"
           :disabled="!!auto || flipping || pending || !!status?.pending || !!status?.liquidityPending" @busy="renewing = $event" @renewed="afterRenewal" />
@@ -266,8 +266,8 @@
         <p v-else-if="!practice && button.label === 'Adjust stake'" class="casino-message" role="status">Your wallet can’t fund this amount. Use Max or choose a different stake.</p>
         <p v-else-if="!practice && !livePaused && status?.reason" class="casino-message" role="status">{{ status.reason }}</p>
         <p v-else-if="!practice && !livePaused && status?.busy" class="casino-message" role="status">This pool is settling. {{ directAdmission ? 'Your stake stays in your wallet until admission.' : 'Unfilled wagers are refundable after 45 seconds.' }}</p>
-        <p v-else-if="!practice && !capacityNotice && directAdmission" class="casino-muted casino-form-note">One transaction funds and admits your wager.</p>
-        <p v-else-if="!capacityNotice" class="casino-muted casino-form-note">{{ practice ? 'Live evmnet draws. Practice spends no sats.' : 'Gross payout includes your stake.' }}</p>
+        <p v-else-if="!autoOpen && !practice && !capacityNotice && directAdmission" class="casino-muted casino-form-note">One transaction funds and admits your wager.</p>
+        <p v-else-if="!autoOpen && !capacityNotice" class="casino-muted casino-form-note">{{ practice ? 'Live evmnet draws. Practice spends no sats.' : 'Gross payout includes your stake.' }}</p>
         <p v-if="practice && statusError && !recoveryReview" class="casino-message" role="status">
           Live table unavailable.
           <button type="button" class="casino-text-button" @click="refresh">Retry</button>
@@ -487,7 +487,7 @@ const wheel = ref(3)
 const ball = ref(7)
 const defaultWins = { slots: 4, wheel: 8, lottery: 1 }
 // A 500-sat wager at 3.96× fits either opening Direct vault's 2,000-sat loss limit.
-const coverage = ref(poolId === 'paired' ? { slots: 16, wheel: 16, lottery: 16 } : { ...defaultWins })
+const coverage = ref(poolId === 'paired' || poolId === 'elastic' ? { slots: 16, wheel: 16, lottery: 16 } : { ...defaultWins })
 const variant = computed<ArcadeVariant | undefined>(() => {
   const kind = game.value
   if (kind !== 'slots' && kind !== 'wheel' && kind !== 'lottery') return
@@ -552,6 +552,7 @@ const renewalMinimum = computed(() => {
   return status.value?.funding?.renewable.some(value => value === wager) ? wager : wager + 330
 })
 const autoOpen = ref(false)
+const autoButton = ref<HTMLButtonElement>()
 const walletOpen = inject('walletOpen', ref(false))
 const { active: auto, start: startAuto, stop: stopAuto, message: autoMessage } = useAutoplay(playRound, () => autoBlock.value)
 const locked = computed(() => !!auto.value || flipping.value || (!practice.value && pending.value) || renewing.value)
@@ -626,7 +627,9 @@ const nextPool = computed(() => {
   const funded = fundedTicket.value
   if (funded) {
     const pick = ticket.value?.selection
-    if (!wallet.value || !pick || pick.code !== code.value || !sameVariant(pick.variant, variant.value) || funded.controlAssetId !== market.receiptVault.controlAssetId ||
+    const sameVault = funded.controlAssetId === market.receiptVault.controlAssetId ||
+      market.games?.some(slot => slot.evidence?.descriptor.controlAssetId === funded.controlAssetId)
+    if (!wallet.value || !pick || pick.code !== code.value || !sameVariant(pick.variant, variant.value) || !sameVault ||
         (market.pending && market.pending !== funded.orderTxid)) return
     return reviewPool(pick)
   }
@@ -765,12 +768,23 @@ const autoBlock = computed(() => {
 })
 
 // Keep the confirmed game, stake, odds, pool and wallet fixed for a run.
-watch([practice, game, code, variant, validStake, edge, wallet, table.owner, walletOpen, showDuel,
+watch([practice, game, code, variant, edge, wallet, table.owner, walletOpen, showDuel,
   () => practice.value ? '' : status.value?.shareAssetId, () => router.currentRoute.value.fullPath], () => {
   autoOpen.value = false
   if (auto.value) stopAuto('Table or wallet changed.')
   else autoMessage.value = ''
 }, { flush: 'sync' })
+
+watch(validStake, () => {
+  if (auto.value) stopAuto('Stake changed.')
+  else autoMessage.value = ''
+}, { flush: 'sync' })
+
+async function closeAuto() {
+  autoOpen.value = false
+  await nextTick()
+  autoButton.value?.focus()
+}
 
 function beginAuto(limits: AutoplayLimits) {
   if (!autoOpen.value || auto.value || autoBlock.value || !validStake.value) return
@@ -809,23 +823,25 @@ const inspectedVault = computed(() => {
   if (market.poolHead === headTxid && market.draw) {
     return { draw: market.draw, evidence: market.poolEvidence, renewal: market.renewal }
   }
-  return market.peer?.head === headTxid ? market.peer : undefined
+  return market.peer?.head === headTxid ? market.peer : market.games?.find(slot => slot.head === headTxid)
 })
 const receiptDraw = computed(() => {
   const draw = inspectedVault.value?.draw
   return !lookupStale.value && timeline.value && draw?.round === timeline.value.round &&
     draw.drand === timeline.value.drand ? draw : undefined
 })
-const receiptHeadChanged = computed(() => {
+const receiptHeads = computed(() => {
   const market = status.value
+  return market?.games?.map(slot => slot.head) ?? [market?.poolHead, market?.peer?.head]
+})
+const receiptHeadChanged = computed(() => {
   const head = timeline.value?.headTxid
-  return !!head && !!(market?.poolHead || market?.peer?.head) &&
-    head !== market?.poolHead && head !== market?.peer?.head
+  return !!head && receiptHeads.value.some(Boolean) && !receiptHeads.value.includes(head)
 })
 
 // Recheck on a new head, including renewal. Only a new receipt can replace
 // the pending state, even if the relay proof is already verified.
-watch([() => status.value?.poolHead, () => status.value?.peer?.head, inspecting], ([, , open]) => {
+watch([() => receiptHeads.value.join(','), inspecting], ([, open]) => {
   if (!open) cancelLookup()
   else if (receiptHeadChanged.value && !lookupBusy.value &&
       lookupTimer === undefined && (wallet.value || (guestLookup && !document.hidden))) void lookup()
@@ -967,12 +983,11 @@ async function lookup(attempt = 0) {
       details.code === previous.admission.code && details.slot === previous.admission.slot &&
       details.drand === previous.admission.drand)
   try {
-    const head = status.value?.poolHead
+    const heads = receiptHeads.value.join(',')
     let result = await lookupBeaconReceipt(orderTxid, connected, controller?.signal)
     if (!isCurrent()) return
-    const latest = status.value?.poolHead
-    if (inspecting.value && latest && latest !== head && result.status === 'pending' &&
-      result.timeline?.headTxid !== latest) {
+    if (inspecting.value && receiptHeads.value.some(Boolean) && receiptHeads.value.join(',') !== heads &&
+      result.status === 'pending' && (!result.timeline || !receiptHeads.value.includes(result.timeline.headTxid))) {
       result = await lookupBeaconReceipt(orderTxid, connected, controller?.signal)
       if (!isCurrent() || !inspecting.value) return
     }

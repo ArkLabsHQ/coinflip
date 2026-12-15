@@ -4,6 +4,7 @@ import { quoteVaultPosition } from '@arkade-os/spellbook/token-vault'
 import { poolDisplayName, poolLink } from '@/services/arcadeLane'
 import { discoverWalletPools, readWalletPool } from '@/services/walletPools'
 import { displayOperatorInfo } from '@/services/displayOperator'
+import { elasticEvidence } from '@/services/elasticPool'
 import { requestPositionCosts, type PoolEvidence, type PositionCosts } from '@/services/poolCheck'
 import type { TableStatus } from '@/services/beaconMarket'
 import { totalShareLotSats } from '@/utils/shareLotSats'
@@ -67,6 +68,10 @@ async function loadPoolPosition(wallet: Wallet, id: string, modules: () => Retur
   let evidence: PoolEvidence | undefined
   if (lots.length) {
     signal.throwIfAborted()
+    if (descriptor.beacon.elasticDirect === 1) {
+      const [bank, ...games] = await vault.readElasticPoolSnapshots(client, descriptor, wallet.indexerProvider)
+      return { lots, evidence: elasticEvidence(descriptor, bank, games) }
+    }
     const paired = descriptor.beacon.pairedDirect === 1
     const [snapshot, peerSnapshot] = paired
       ? await vault.readPairedPoolSnapshots(client, descriptor, wallet.indexerProvider)
@@ -82,7 +87,8 @@ function quote(evidence: PoolEvidence | undefined, lots: TableStatus['shareLots'
   if (!evidence) return
   const { descriptor, snapshot, peerSnapshot } = evidence
   try {
-    const equity = BigInt(snapshot.navSats) + BigInt(peerSnapshot?.navSats ?? 0)
+    const equity = BigInt(snapshot.navSats) + BigInt(peerSnapshot?.navSats ?? 0) +
+      (evidence.gameSnapshots ?? []).reduce((total, game) => total + BigInt(game.navSats), 0n)
     return quoteVaultPosition(equity, BigInt(snapshot.supply), lots.map(({ shares }, index) => ({
       shares, costSats: Array.isArray(costs) ? costs[index] : undefined,
     })), descriptor.beacon.withdrawalFeeBps)

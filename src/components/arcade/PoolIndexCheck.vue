@@ -35,7 +35,7 @@ function reset() {
 }
 
 // A poll can replace all three objects even when the underlying transactions are unchanged.
-watch(() => JSON.stringify([props.evidence.descriptor, props.evidence.snapshot, props.activity]), reset)
+watch(() => JSON.stringify([props.evidence, props.activity]), reset)
 onScopeDispose(reset)
 
 function check() {

@@ -10,6 +10,7 @@ export interface PoolEvidence {
   descriptor: PoolGameDescriptor
   snapshot: PoolGameSnapshot
   peerSnapshot?: PoolGameSnapshot
+  gameSnapshots?: PoolGameSnapshot[]
 }
 
 export type PoolCheckResult = 'verified' | 'mismatch' | 'changed' | 'unavailable'

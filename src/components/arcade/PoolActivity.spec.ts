@@ -21,13 +21,17 @@ const activity = (head: string) => ({
 })
 
 let dispose: (() => void) | undefined
-function mount(waiting = false, firstPeer?: string) {
+function mount(waiting = false, firstPeer?: string, heads?: string[]) {
   const head = ref(waiting ? undefined : firstHead)
   const peer = ref(firstPeer)
+  const games = ref(heads)
   const view = document.createElement('main')
   document.body.appendChild(view)
   const app = createApp({ render: () => {
-    const evidence = peer.value ? {
+    const evidence = games.value ? {
+      descriptor: { controlAssetId: 'aa'.repeat(34) },
+      gameSnapshots: games.value.map(txid => ({ outpoint: { txid, vout: 0 } })),
+    } as PoolEvidence : peer.value ? {
       descriptor: { controlAssetId: 'aa'.repeat(34) },
       peerSnapshot: { outpoint: { txid: peer.value, vout: 0 } },
     } as PoolEvidence : undefined
@@ -36,7 +40,7 @@ function mount(waiting = false, firstPeer?: string) {
   } })
   app.mount(view)
   dispose = () => { app.unmount(); view.remove() }
-  return { head, peer, view }
+  return { head, peer, games, view }
 }
 
 beforeEach(() => {
@@ -65,6 +69,26 @@ describe('Pool activity', () => {
     head.value = firstHead
     await vi.waitFor(() => expect(view.textContent).toContain('-250'))
     expect(fetch).toHaveBeenCalledOnce()
+  })
+
+  it('invalidates an elastic report when only a game head changes, even with identical NAV', async () => {
+    vi.useFakeTimers()
+    const initial = ['a', 'b', 'c', 'd'].map(char => char.repeat(64))
+    const changed = [...initial.slice(0, 3), 'e'.repeat(64)]
+    const report = { ...activity(firstHead), gameHeads: initial, equitySats: '99850' }
+    const fetch = vi.fn().mockResolvedValueOnce(Response.json(report))
+      .mockResolvedValueOnce(Response.json(report)).mockResolvedValueOnce(Response.json({ ...report, gameHeads: changed }))
+    vi.stubGlobal('fetch', fetch)
+    const { view, games } = mount(false, undefined, initial)
+    await vi.advanceTimersByTimeAsync(1)
+    expect(view.textContent).toContain('-250')
+    games.value = changed
+    await vi.advanceTimersByTimeAsync(1)
+    expect(view.textContent).not.toContain('-250')
+    expect(view.textContent).toContain('still syncing')
+    await vi.advanceTimersByTimeAsync(400)
+    expect(view.textContent).toContain('-250')
+    expect(fetch).toHaveBeenCalledTimes(3)
   })
 
   it('refetches once if the preloaded history is behind the snapshot', async () => {

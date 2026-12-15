@@ -1,8 +1,11 @@
 import { base64, hex } from '@scure/base'
-import { ArkAddress, CSVMultisigTapscript, DefaultVtxo, Extension, SingleKey, Transaction, asset, networks,
+import { ArkAddress, CSVMultisigTapscript, DefaultVtxo, Extension, SingleKey, Transaction, arkade, asset, networks,
   verifyTapscriptSignatures, type NormalizedExtendedVirtualCoin, type Wallet } from '@arkade-os/sdk'
-import { bootstrapPool, restorePoolBootstrapHolds, submitPoolWalletStage, verifyPoolWalletStage,
+import { bootstrapPool, createPoolGameVault, elasticDescriptors, readElasticPoolSnapshots, readPoolGamePosition, restorePoolBootstrapHolds,
+  submitPoolWalletStage, verifyPoolBootstrap, verifyPoolWalletStage,
   type PoolBootstrapJournal, type PoolBootstrapPersistence } from 'arkade-coinflip/dist/pool-game-vault'
+import { buildElasticScale } from 'arkade-coinflip/dist/elastic-liquidity'
+import { matchesPoolActivity, PoolHeadChanged, PoolReportMismatch, readPoolActivity, readPoolLotCosts } from 'arkade-coinflip/dist/pool-activity'
 
 const decode = (value: string) => Transaction.fromPSBT(base64.decode(value))
 const encode = (value: Transaction) => base64.encode(value.toPSBT())
@@ -44,17 +47,22 @@ async function fixture(network = 'regtest') {
   }) }
   const calls: Array<{ arkTx: string; checkpointTxs: string[] }> = []
   const pending = new Map<string, { arkTx: Transaction; checkpoints: Transaction[] }>()
-  const accept = (arkTx: Transaction, checkpoints: Transaction[]) => {
-    for (const [vin, cp] of checkpoints.entries()) {
+  const indexSpend = (arkTx: Transaction, checkpoints: Transaction[]) => {
+    for (const cp of checkpoints) {
       const input = cp.getInput(0), point = { txid: hex.encode(input.txid!), vout: input.index! }
       const coin = coins.get(key(point))!
       if (coin.isSpent && coin.arkTxId !== arkTx.id) throw new Error('input already spent')
-      verifyTapscriptSignatures(arkTx, vin, [hex.encode(ownerKey)])
-      verifyTapscriptSignatures(cp, 0, [hex.encode(ownerKey)])
       coin.isSpent = true; coin.spentBy = cp.id; coin.arkTxId = arkTx.id
       transactions.set(cp.id, cp)
     }
     add(arkTx)
+  }
+  const accept = (arkTx: Transaction, checkpoints: Transaction[]) => {
+    for (const [vin, cp] of checkpoints.entries()) {
+      verifyTapscriptSignatures(arkTx, vin, [hex.encode(ownerKey)])
+      verifyTapscriptSignatures(cp, 0, [hex.encode(ownerKey)])
+    }
+    indexSpend(arkTx, checkpoints)
   }
   const submitTx = jest.fn(async (arkTx: string, checkpointTxs: string[]) => {
     const actual = decode(arkTx), checkpoints = checkpointTxs.map(decode)
@@ -103,12 +111,97 @@ async function fixture(network = 'regtest') {
       } } as unknown as Wallet
     return { value, held, releases, reserveVtxos }
   }
-  return { wallet, persistence, submitTx, finalizeTx, calls, journal: () => saved!,
+  return { wallet, persistence, submitTx, finalizeTx, calls, journal: () => saved!, indexSpend,
     lose: (stage: string) => { lose = stage }, twoPhase: () => { twoPhase = true }, failFinalize: () => { failFinalize = true },
     failSave: (predicate: typeof failSave) => { failSave = predicate } }
 }
 
 describe('pool bootstrap durable exact transactions', () => {
+  it('replays treasury and slot splits incrementally, preserves LP cost and rejects a conflicting head', async () => {
+    const f = await fixture(), wallet = f.wallet().value
+    const request = { ...options, beacon: { ...options.beacon, admissionProof: 1, atomicLiquidity: 1, drand: 'evmnet',
+      directAdmission: 1, pairedDirect: 1, fastSettlement: 1, elasticDirect: 1 } } as const
+    const { descriptor, snapshot } = await bootstrapPool(wallet, request, f.persistence)
+    const indexer = wallet.indexerProvider
+    const client = await arkade.Arkade.connect({
+      arkade: { getInfo: () => wallet.getArkadeInfo({ requireLive: true }) }, indexer, network: wallet.network, identity: wallet.identity,
+    })
+    try {
+      const lanes = elasticDescriptors(descriptor)
+      const history = (snap = snapshot) => readPoolActivity(client, descriptor, snap, { requireCurrent: true })
+      const activation = await history()
+      expect(activation).toMatchObject({ equitySats: '10000', gamePnlSats: '0', lockedStakeSats: '0',
+        gameHeads: Array(4).fill(descriptor.bootstrapTxid), events: [{ kind: 'seed', amountSats: '10000' }] })
+      expect(matchesPoolActivity(activation, copy(activation))).toBe(true)
+      expect(matchesPoolActivity(activation, { ...activation, gameHeads: undefined })).toBe(false)
+      const outputs = jest.spyOn(indexer, 'getVtxos')
+      const transactions = jest.spyOn(indexer, 'getVirtualTxs')
+      const lots = [{ txid: descriptor.bootstrapTxid, vout: 1, shares: BigInt(snapshot.supply) }]
+      await expect(readPoolLotCosts(client, descriptor, snapshot, lots)).resolves.toEqual([10_000n])
+      expect(outputs).toHaveBeenCalledTimes(1)
+      expect(outputs.mock.calls[0][0]).toMatchObject({ outpoints: expect.any(Array) })
+      expect(transactions).not.toHaveBeenCalled()
+      const move = async (slot: number, amount: bigint) => {
+        const [cash, game] = await Promise.all([lanes[0], lanes[slot + 1]].map(lane =>
+          readPoolGamePosition(createPoolGameVault(client, lane), lane, indexer)))
+        const { arkTx, checkpoints } = await buildElasticScale(client, descriptor, cash!, game!, slot, amount).build()
+        f.indexSpend(arkTx, checkpoints)
+        const snapshots = await readElasticPoolSnapshots(client, descriptor, indexer)
+        outputs.mockClear()
+        transactions.mockClear()
+        const report = await history(snapshots[0]!)
+        expect(report.gameHeads).toEqual(snapshots.slice(1).map(s => s!.outpoint.txid))
+        expect(report).toMatchObject({ head: arkTx.id, equitySats: '10000', gamePnlSats: '0', events: activation.events })
+        expect(outputs.mock.calls.every(([query]) => query && 'outpoints' in query)).toBe(true)
+        expect(transactions.mock.calls.flatMap(([ids]) => ids).sort()).toEqual([arkTx.id, ...checkpoints.map(c => c.id)].sort())
+        expect(matchesPoolActivity(report, { ...report, gameHeads: report.gameHeads!.slice().reverse() })).toBe(false)
+        return snapshots[0]!
+      }
+      await move(0, 2500n)
+      const two = await move(1, 2500n)
+      await expect(history(snapshot)).rejects.toBeInstanceOf(PoolHeadChanged)
+      await expect(history({ ...two, activeCount: 1 })).rejects.toBeInstanceOf(PoolReportMismatch)
+      await move(0, 0n)
+      const parked = await move(1, 0n)
+      await expect(readPoolLotCosts(client, descriptor, parked, lots)).resolves.toEqual([10_000n])
+    } finally { await client.dispose() }
+  })
+
+  it('resumes one treasury and four parked controls with a single LP supply, verifying every sibling', async () => {
+    const f = await fixture(), wallet = f.wallet().value
+    const request = { ...options, beacon: { ...options.beacon, admissionProof: 1, atomicLiquidity: 1, drand: 'evmnet',
+      directAdmission: 1, pairedDirect: 1, fastSettlement: 1, elasticDirect: 1 } } as const
+    f.lose('activation')
+    await expect(bootstrapPool(wallet, request, f.persistence)).rejects.toThrow('submit response lost')
+    const { descriptor, snapshot } = await bootstrapPool(f.wallet().value, request, f.persistence)
+    expect(f.calls).toHaveLength(2)
+    expect(snapshot).toMatchObject({ activeCount: 0, navSats: '10000', supply: '10000000000', phase: 'idle' })
+    const indexer = wallet.indexerProvider
+    const client = await arkade.Arkade.connect({
+      arkade: { getInfo: () => wallet.getArkadeInfo({ requireLive: true }) }, indexer, network: wallet.network,
+    })
+    try {
+      const lanes = elasticDescriptors(descriptor)
+      const snapshots = await readElasticPoolSnapshots(client, lanes[4], indexer)
+      expect(snapshots.map(s => s?.outpoint.vout)).toEqual([0, 2, 3, 4, 5])
+      expect(snapshots.map(s => s?.valueSats)).toEqual(['10330', '330', '330', '330', '330'])
+      expect(snapshots.map(s => s?.activeCount)).toEqual([0, undefined, undefined, undefined, undefined])
+      for (const [i, lane] of lanes.entries()) {
+        expect(lane.shareAssetId).toBe(descriptor.shareAssetId)
+        const verified = await verifyPoolBootstrap(createPoolGameVault(client, lane), lane, indexer)
+        expect(verified).toEqual({ navSats: i ? 0n : 10000n, supply: 10_000_000_000n })
+      }
+      const source = decode(f.journal().activation!.arkTx)
+      const changed = Transaction.fromRaw(source.toBytes())
+      changed.updateOutput(5, { ...changed.getOutput(5), script: source.getOutput(2).script })
+      const altered = { ...descriptor, bootstrapTxid: changed.id }
+      await expect(verifyPoolBootstrap(createPoolGameVault(client, altered), altered, {
+        getVtxos: indexer.getVtxos,
+        getVirtualTxs: async ids => ({ txs: ids.map(id => id === changed.id ? encode(changed) : f.journal().genesis!.arkTx) }),
+      })).rejects.toThrow(/activation/)
+    } finally { await client.dispose() }
+  })
+
   it('refuses a new MutinyNet vault without mixed liquidity before signing or reserving funds', async () => {
     const f = await fixture('mutinynet'), owner = f.wallet()
     await expect(bootstrapPool(owner.value, { ...options, network: 'mutinynet',

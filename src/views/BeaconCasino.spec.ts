@@ -193,7 +193,47 @@ describe('Beacon casino', () => {
     expect(api.playTable).not.toHaveBeenCalled()
   })
 
-  it('requires a separate live confirmation and accounts for the settled loss before stopping', async () => {
+  it('offers a bounded practice run inline and never starts when a field is edited or the stake form submits', async () => {
+    // The previous practice play already used the current draw in this tab.
+    const time = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 60_000)
+    cleanups.push(() => time.mockRestore())
+    const table = await mount(BeaconTableView, false, '/?game=coin')
+    await table.submit('Autoplay')
+    const inline = table.view.querySelector('.game-wager .auto-inline')!
+    expect(inline.textContent).toContain('Max staked 2,500 sats')
+    expect(table.view.querySelector('dialog')).toBeNull()
+    table.amount('auto-rounds', '101')
+    await nextTick()
+    expect(table.button('Start practice autoplay')?.disabled).toBe(true)
+    table.amount('auto-rounds', '1')
+    table.amount('beacon-wager', '700')
+    await nextTick()
+    expect(inline.textContent).toContain('Max staked 700 sats')
+    table.view.querySelector('.casino-form')!.dispatchEvent(new Event('submit', { cancelable: true }))
+    expect(requestProof).not.toHaveBeenCalled()
+    await table.submit('Start practice autoplay')
+    await vi.waitFor(() => expect(table.text()).toContain('All rounds complete.'))
+    expect(requestProof).toHaveBeenCalledOnce()
+    expect(api.playTable).not.toHaveBeenCalled()
+  })
+
+  it('requires a fresh confirmation after switching modes and blocks an unfundable run', async () => {
+    const table = await mount(BeaconTableView, true, '/?game=coin')
+    await table.submit('Autoplay')
+    table.amount('auto-loss', '700')
+    await table.submit('Live')
+    expect(table.button('Start live autoplay')).toBeUndefined()
+    await table.submit('Autoplay')
+    expect(table.view.querySelector<HTMLInputElement>('#auto-loss')?.value).toBe('')
+    table.amount('beacon-wager', '26000')
+    await nextTick()
+    expect(table.button('Start live autoplay')?.disabled).toBe(true)
+    await table.submit('Close autoplay')
+    expect(table.button('Autoplay')).toBe(document.activeElement)
+    expect(api.playTable).not.toHaveBeenCalled()
+  })
+
+  it('shares all limits between the inline setup and advanced dialog without starting a wager', async () => {
     const table = await mount(BeaconTableView, true, '/?game=coin')
     for (const name of ['showModal', 'close'] as const) {
       if (name in HTMLDialogElement.prototype) continue
@@ -202,13 +242,38 @@ describe('Beacon casino', () => {
       })
       cleanups.push(() => Reflect.deleteProperty(HTMLDialogElement.prototype, name))
     }
+    await table.submit('Autoplay')
+    table.amount('auto-rounds', '9')
+    table.amount('auto-loss', '750')
+    await table.submit('Advanced')
+    expect(table.view.querySelector<HTMLInputElement>('dialog[open] #auto-rounds')?.value).toBe('9')
+    expect(table.view.querySelector<HTMLInputElement>('#auto-loss')?.value).toBe('750')
+    await table.submit('10')
+    table.amount('auto-loss', '1500')
+    table.amount('auto-profit', '2000')
+    table.amount('auto-wins', '3')
+    await table.submit('Back to quick settings')
+    expect(table.view.querySelector<HTMLInputElement>('#auto-rounds')?.value).toBe('10')
+    expect(table.view.querySelector<HTMLInputElement>('#auto-loss')?.value).toBe('1500')
+    expect(table.text()).toContain('Profit +2,000 sats · 3 wins in a row')
+    table.amount('auto-rounds', '2')
+    await nextTick()
+    expect(table.button('Start practice autoplay')?.disabled).toBe(true)
+    await table.submit('Advanced')
+    expect(table.view.querySelector<HTMLInputElement>('#auto-wins')?.value).toBe('3')
+    expect(requestProof).not.toHaveBeenCalled()
+    expect(api.playTable).not.toHaveBeenCalled()
+  })
+
+  it('requires a separate live confirmation and accounts for the settled loss before stopping', async () => {
+    const table = await mount(BeaconTableView, true, '/?game=coin')
     await table.submit('Live')
     table.view.querySelector<HTMLInputElement>('input[value="tails"]')!.click()
     table.amount('beacon-wager', '1000')
     await table.submit('Autoplay')
     expect(api.playTable).not.toHaveBeenCalled()
     expect(table.view.querySelector('.mode-badge')?.textContent).toBe('Live')
-    const loss = table.view.querySelector<HTMLInputElement>('.thresholds input')!
+    const loss = table.view.querySelector<HTMLInputElement>('.auto-inline #auto-loss')!
     loss.value = '999'
     loss.dispatchEvent(new Event('input'))
     await nextTick()

@@ -125,14 +125,36 @@ export function openLaneDb(id: string, allowNew = true): PoolStorage {
   return openDatabase(filename, !fresh, 'Existing Arcade lane wallet required for ' + id)
 }
 
-// A peer has its own finalization, receipt and renewal journals, but never
-// creates a second signing identity. Only the paired wallet can open it.
+// Outside lane-elastic so a missing directory cannot silently start a new wallet.
+const ELASTIC_MARKER = path.join(LANES_DIR, 'elastic-provisioned')
+export function canProvisionElastic(): boolean {
+  return !fs.lstatSync(ELASTIC_MARKER, { throwIfNoEntry: false }) &&
+    !fs.lstatSync(path.join(LANES_DIR, LANE_PREFIX + 'elastic'), { throwIfNoEntry: false })
+}
+
+export function claimElasticProvision(): void {
+  assertDirectory(LANES_DIR)
+  if (!canProvisionElastic()) throw new Error('Elastic storage already exists')
+  fs.writeFileSync(ELASTIC_MARKER, 'elastic\n', { flag: 'wx' })
+}
+
+// Each control has its own finalization, receipt and renewal journals, but
+// shares the operator identity of its pool.
 export function openPeerJournals(name: 'peer' | 'replacement' | 'replacement-peer' = 'peer'): PoolStorage {
-  const directory = path.join(LANES_DIR, LANE_PREFIX + 'paired')
+  return openJournals('paired', name)
+}
+
+export function openGameJournals(index: number): PoolStorage {
+  if (!Number.isInteger(index) || index < 0 || index > 3) throw new RangeError('Invalid Elastic game index')
+  return openJournals('elastic', 'game-' + index)
+}
+
+function openJournals(id: string, name: string): PoolStorage {
+  const directory = path.join(LANES_DIR, LANE_PREFIX + id)
   assertDirectory(directory)
   const file = path.join(directory, name + '.db')
   const info = fs.lstatSync(file, { throwIfNoEntry: false })
-  if (info && !info.isFile()) throw new Error('Invalid paired journal file')
+  if (info && !info.isFile()) throw new Error('Invalid vault journal file')
   return openDatabase(file, !!info, undefined)
 }
 

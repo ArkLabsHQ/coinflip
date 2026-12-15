@@ -5,7 +5,8 @@ import { drawProofFor } from './drawProof'
 import { drandLabel, type DrandChain } from './drandChain'
 import { guestRequest, PublicReadRateLimit } from './guestRequest'
 import { isRecoveryOnlyVault, poolRenewalSchedule, reportedPoolWatch, type PoolRenewalWatch } from 'arkade-coinflip'
-import { pairedDescriptors } from 'arkade-coinflip/dist/pool-protocol.js'
+import { elasticDescriptors, pairedDescriptors } from 'arkade-coinflip/dist/pool-protocol.js'
+import { elasticEvidence, elasticHead } from './elasticPool'
 import { fundedBeaconExposure, gameForBet, maxBeaconStake, MIN_STAKE, settlementDelayed, type FlipReceipt } from 'arkade-coinflip/beacon-market'
 import type { BeaconSettlementIssue } from 'arkade-coinflip/beacon-vault'
 import type { PoolGameDescriptor, PoolGameSnapshot } from 'arkade-coinflip/dist/pool-game-vault.js'
@@ -22,10 +23,12 @@ export interface VaultRenewalInfo {
 
 function renewalInfo(snapshot: PoolGameSnapshot, state: PublicState): VaultRenewalInfo | undefined {
   const { outpoint } = snapshot
-  if ((outpoint?.vout !== 0 && (state.descriptor?.beacon.pairedDirect !== 1 || outpoint?.vout !== 2)) ||
+  if (state.descriptor?.beacon.elasticDirect === 1) {
+    if (!elasticHead(state.descriptor, snapshot)) return
+  } else if ((outpoint?.vout !== 0 && (state.descriptor?.beacon.pairedDirect !== 1 || outpoint?.vout !== 2)) ||
       !/^[a-f0-9]{64}$/.test(outpoint.txid)) return
   const head = { txid: outpoint.txid, ...(outpoint.vout !== 0 && { vout: outpoint.vout }),
-    funded: snapshot.phase === 'funded', watch: reportedPoolWatch(state, snapshot) }
+    funded: snapshot.phase === 'funded', watch: reportedPoolWatch({ ...state, descriptor: state.descriptor ?? undefined }, snapshot) }
   try { return { ...head, schedule: poolRenewalSchedule(snapshot) } }
   catch { return { ...head, schedule: { kind: 'unknown' } } }
 }
@@ -62,7 +65,12 @@ export interface TableStatus {
   wagerNavSats?: number[]
   liquidityReady?: boolean
   liquidityBusy?: boolean
+  finalWithdrawalReady?: boolean
+  bankCashSats?: number
+  activeCount?: number
+  cashOnlyReady?: boolean
   peer?: { renewal?: VaultRenewalInfo; draw?: TableStatus['draw']; evidence?: PoolEvidence; head?: string }
+  games?: Array<NonNullable<TableStatus['peer']> & { navSats: number; available: boolean; busy: boolean }>
   supply: bigint
   shareLots: ShareLot[]
   minStakeSats: number
@@ -98,6 +106,7 @@ export interface PublicState {
   snapshot: PoolGameSnapshot | null
   recent: FlipReceipt[]
   peer?: PublicState
+  games?: PublicState[]
 }
 
 export const unavailable: TableStatus = { available: false, navSats: 0, supply: 0n, shareLots: [], minStakeSats: MIN_STAKE,
@@ -147,7 +156,7 @@ export function sameVaultDescriptor(a: PoolGameDescriptor, b: PoolGameDescriptor
 
 /** Match the sibling against the immutable constructor and activation of the pinned primary. */
 export function pairedPeer(state: PublicState): PublicState | undefined {
-  if (state.descriptor?.beacon?.pairedDirect !== 1 || !state.peer?.descriptor?.beacon) return
+  if (state.descriptor?.beacon?.pairedDirect !== 1 || state.descriptor.beacon.elasticDirect || !state.peer?.descriptor?.beacon) return
   try {
     const [primary, peer] = pairedDescriptors(state.descriptor)
     if (sameVaultDescriptor(primary, state.descriptor) && sameVaultDescriptor(peer, state.peer.descriptor)) {
@@ -194,9 +203,12 @@ type Account = {
 // Only the connected reader may supply an independently indexed head and wallet fields.
 // Keep the original API snapshot separate so stale keeper errors cannot cross batches.
 export function projectTable(state: PublicState, snapshot = state.snapshot, account?: Account,
-  lane = poolId, peerSnapshot?: PoolGameSnapshot | null): TableStatus {
+  lane = poolId, peerSnapshot?: PoolGameSnapshot | null, gameSnapshots?: readonly (PoolGameSnapshot | undefined)[]): TableStatus {
   const main = projectLane(state, snapshot, account, lane)
   if (main.receiptVault?.beacon.pairedDirect !== 1) return main
+  if (main.receiptVault.beacon.elasticDirect === 1) {
+    return projectElastic(state, main, main.receiptVault, snapshot, account, lane, gameSnapshots)
+  }
   const paired = pairedPeer(state)
   const indexedPeer = peerSnapshot === undefined ? paired?.snapshot : peerSnapshot
   const peer = paired && projectLane(paired, indexedPeer ?? null, account, lane, false)
@@ -234,6 +246,60 @@ export function projectTable(state: PublicState, snapshot = state.snapshot, acco
     maxStakeSats: Math.max(0, ...eligible.map(lane => lane.maxStakeSats)),
     peer: peer ? { renewal: peer.renewal, draw: peer.draw, evidence: peer.poolEvidence, head: peer.poolHead } : undefined,
     recent, receiptVaults,
+  }
+}
+
+function projectElastic(state: PublicState, main: TableStatus, bank: PoolGameDescriptor, snapshot: PublicState['snapshot'],
+  account: Account | undefined, lane: string, indexed?: readonly (PoolGameSnapshot | undefined)[]): TableStatus {
+  let descriptors: PoolGameDescriptor[]
+  try { descriptors = elasticDescriptors(bank) } catch { return { ...unavailable, pending: main.pending } }
+  if (!sameVaultDescriptor(bank, descriptors[0])) return { ...unavailable, pending: main.pending }
+  const heads: PublicState['snapshot'][] = []
+  const games = descriptors.slice(1).map((descriptor, i) => {
+    const reported = state.games?.[i]
+    // Never use a sibling's reported pause, receipts or head for another control asset.
+    const match = reported?.descriptor?.beacon && sameVaultDescriptor(descriptor, reported.descriptor)
+    const view = match ? { ...reported, descriptor } : { descriptor, snapshot: null, recent: [] }
+    const head = indexed ? indexed[i] : view.snapshot
+    const checked = elasticHead(descriptor, head) ? head : null
+    heads.push(checked)
+    return projectLane(view, checked, account, lane, false)
+  })
+  const evidence = elasticEvidence(bank, snapshot, heads)
+  const bankReady = elasticHead(bank, snapshot) && main.available && main.supply > 0n
+  const active = games.filter(game => game.navSats > 0)
+  const usable = active.filter(game => game.available && !game.admissionPause)
+  const eligible = usable.filter(game => !game.busy)
+  const liquidityBusy = games.some(game => game.busy)
+  const liquidityReady = !!evidence && bankReady && !liquidityBusy && active.every(game => game.available)
+  const stalled = active.some(game => !game.available || !!game.draw?.issue) ||
+    (snapshot?.activeCount ?? 0) > active.length
+  const receiptVaults = new Map<string, PoolGameDescriptor>()
+  const receipts = new Map<string, FlipReceipt>()
+  for (const game of games) {
+    for (const receipt of game.recent) {
+      if (!game.receiptVault) continue
+      receipts.set(receipt.orderTxid, receipt)
+      receiptVaults.set(receipt.orderTxid, game.receiptVault)
+    }
+  }
+  return {
+    ...main, poolEvidence: evidence, missingSnapshot: evidence ? undefined : 'indexing',
+    bankCashSats: elasticHead(bank, snapshot) ? main.navSats : undefined, activeCount: snapshot?.activeCount,
+    navSats: evidence ? main.navSats + active.reduce((sum, game) => sum + game.navSats, 0) : 0,
+    shareLots: account?.shareLots ?? [], funding: account?.funding,
+    liquidityReady, liquidityBusy, finalWithdrawalReady: liquidityReady && games.every(game => game.available),
+    cashOnlyReady: bankReady && stalled && snapshot.activeCount! > 0 && main.supply > 1n,
+    available: usable.length > 0, busy: !eligible.length && liquidityBusy,
+    wagerNavSats: eligible.map(game => game.navSats),
+    maxStakeSats: Math.max(0, ...eligible.map(game => game.maxStakeSats)),
+    settlementDelayed: !usable.length && active.some(game => game.settlementDelayed),
+    reason: usable.length ? undefined : main.reason ?? active.find(game => game.reason)?.reason ??
+      (evidence && !active.length ? 'Waiting for the pool to open a game vault.' : undefined),
+    games: games.map(game => ({ head: game.poolHead, draw: game.draw, renewal: game.renewal,
+      evidence: game.poolEvidence, navSats: game.navSats, busy: game.busy,
+      available: game.navSats > 0 && game.available && !game.admissionPause })),
+    recent: [...receipts.values()].sort((a, b) => b.round - a.round).slice(0, 30), receiptVaults,
   }
 }
 

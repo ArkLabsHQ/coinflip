@@ -6,9 +6,9 @@ import type { BeaconService } from './service.js'
 import { TABLE_RESPONSE_TIMEOUT_MS, INDEX_RESPONSE_TIMEOUT_MS, waitForRead } from '../pool/reads.js'
 import { directRouting, type BeaconRoutePool } from './direct-routing.js'
 
-export function createBeaconRoutes(beacon: BeaconRoutePool, peer?: BeaconRoutePool): Router {
+export function createBeaconRoutes(beacon: BeaconRoutePool, peer?: BeaconRoutePool, games?: BeaconService[]): Router {
   const router = Router()
-  const direct = directRouting(beacon, peer)
+  const direct = directRouting(beacon, peer, games)
   // Both vaults use the same arkd. Only shorten after three recent, clean
   // acknowledgements. A single slow or ambiguous submit clears the hint.
   const fastAdmissions: number[] = []
@@ -60,8 +60,8 @@ export function createBeaconRoutes(beacon: BeaconRoutePool, peer?: BeaconRoutePo
   router.get('/api/beacon', async (_req, res) => {
     res.set('Cache-Control', 'no-store')
     try {
-      const { primary, peer } = await waitForRead(direct.table(), TABLE_RESPONSE_TIMEOUT_MS)
-      res.json(peer ? { ...primary, peer } : primary)
+      const { primary, peer, games } = await waitForRead(direct.table(), TABLE_RESPONSE_TIMEOUT_MS)
+      res.json(games ? { ...primary, games } : peer ? { ...primary, peer } : primary)
     } catch {
       res.status(503).json({ error: 'Beacon table is unavailable' })
     }
@@ -107,8 +107,20 @@ export function createReceiptRoute(lookup: BeaconService['receipt']): RequestHan
 type AdminBeacon = Pick<BeaconService, 'state' | 'executorStatus' | 'proofRecovery' | 'settlementAttempts' | 'resumeAdmissions'>
 
 export function createBeaconAdminRoutes(pool: Pick<PoolService, 'bootstrap' | 'bootstrapStatus'> & Partial<Pick<PoolService, 'bootstrapReview'>>, beacon: AdminBeacon,
-  work = new AdminWork(), directOnly = false, peer?: AdminBeacon & Pick<BeaconService, 'descriptor'>): Router {
+  work = new AdminWork(), directOnly = false, peer?: AdminBeacon & Pick<BeaconService, 'descriptor'>, games?: BeaconService[]): Router {
   const router = Router()
+  const control = games && (beacon as BeaconService).attachGames(games)
+  if (control) router.post('/api/admin/beacon/scale', work.handle(async (req, res) => {
+    try {
+      if (await pool.bootstrapStatus() !== 'ready') {
+        res.status(409).json({ error: 'Activate a treasury before changing capacity.' })
+        return
+      }
+      res.json(await control.change(req.body?.mode, req.body?.lane))
+    } catch (error) {
+      res.status(error instanceof RangeError ? 400 : 409).json({ error: 'Capacity change unavailable.' })
+    }
+  }))
   router.get('/api/admin/beacon', work.handle(async (_req, res) => {
     res.set('Cache-Control', 'no-store')
     try {
@@ -121,7 +133,11 @@ export function createBeaconAdminRoutes(pool: Pick<PoolService, 'bootstrap' | 'b
         peerState?.catch(() => undefined),
       ])
       const review = status === 'initializing' ? await pool.bootstrapReview?.() : undefined
+      const slots = games && await Promise.all(games.map(async game => ({
+        ...await game.state(true).catch(() => ({ status: 'unavailable', snapshot: null })), executor: game.executorStatus(),
+      })))
       res.json({ ...state, status, bootstrapStatus, ...review, executor: beacon.executorStatus(), proofRecovery, settlementAttempts,
+        ...(control && { scale: (await control.ready()).status(), games: slots }),
         ...(secondary && peer && { peer: { ...secondary, executor: peer.executorStatus() } }) })
     } catch {
       res.status(503).json({ error: 'Beacon setup status is unavailable' })
@@ -136,7 +152,9 @@ export function createBeaconAdminRoutes(pool: Pick<PoolService, 'bootstrap' | 'b
           res.status(400).json({ error: 'Invalid vault control asset' })
           return
         }
-        if (peer && (await peer.descriptor())?.controlAssetId === control) target = peer
+        const index = games && (await Promise.all(games.map(g => g.descriptor()))).findIndex(d => d?.controlAssetId === control)
+        if (games && index !== undefined && index >= 0) target = games[index]
+        else if (peer && (await peer.descriptor())?.controlAssetId === control) target = peer
         else if ((await beacon.state()).descriptor?.controlAssetId !== control) {
           res.status(409).json({ error: 'Vault unavailable' })
           return
@@ -154,7 +172,11 @@ export function createBeaconAdminRoutes(pool: Pick<PoolService, 'bootstrap' | 'b
   router.post('/api/admin/beacon/bootstrap', work.handle(async (req, res) => {
     try {
       const setup = req.body?.beacon
-      if ((!peer && setup?.pairedDirect === 1) ||
+      if (!!games !== (setup?.elasticDirect === 1)) {
+        res.status(409).json({ error: 'Use the Elastic dashboard for four Direct vaults.' })
+        return
+      }
+      if ((!games && !peer && setup?.pairedDirect === 1) ||
           (peer && setup?.pairedDirect !== 1 && await pool.bootstrapStatus() === 'unconfigured')) {
         res.status(409).json({ error: 'Use the paired Direct dashboard to create a shared pool with two vaults.' })
         return

@@ -11,7 +11,7 @@ export function validPool(id: unknown): id is string {
 export function poolFromPath(path: string) {
   if (!path.startsWith(root + '/lanes/')) return defaultPool
   const id = path.slice(root.length + 7).split('/')[0]
-  if (!validPool(id) || (directOnly ? !Object.hasOwn(policy.activations, id) : id === 'primary')) throw new Error('Invalid pool address')
+  if (!validPool(id) || (directOnly ? id !== 'elastic' && !Object.hasOwn(policy.activations, id) : id === 'primary')) throw new Error('Invalid pool address')
   return id
 }
 
@@ -36,7 +36,8 @@ export function poolDisplayName(id: string) {
 // A full navigation selects a different vault. Never retarget an open transaction.
 const path = globalThis.location?.pathname ?? '/'
 export const poolId = poolFromPath(path)
-export const archivedPool = directOnly && poolId !== defaultPool
+export const archivedPool = directOnly && poolId !== defaultPool &&
+  !(poolId === 'elastic' && Object.hasOwn(policy.activations, poolId))
 const prefix = path.startsWith(root + '/lanes/') ? '/lanes/' + poolId : ''
 export const arcadeBase = root + prefix + '/'
 export const arcadeApi = apiRoot + prefix

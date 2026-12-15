@@ -24,6 +24,9 @@ function normalize(request: PoolBootstrapRequest): PoolBootstrapRequest {
     throw new PoolError('Arcade requires zero operator fees, a 1% house edge, and a 20% exposure limit')
   }
   if (request.beacon?.games !== 2) throw new PoolError('Arcade vault fee policy is required')
+  if (request.beacon.elasticDirect === 1 && +sats < 12500) {
+    throw new PoolError('Four Elastic game vaults require at least 12,500 sats of initial equity')
+  }
   try {
     return { name: request.name.trim(), initialNavSats: sats, operatorFeeBps, minHouseEdgeBps, maxStakeBps,
       beacon: validateBeaconVaultPolicy(request.beacon) }

@@ -17,8 +17,11 @@ import directArtifact from './artifact/beacon_arcade_direct.json'
 import pairedArtifact from './artifact/beacon_arcade_paired.json'
 import fastArtifact from './artifact/beacon_arcade_fast.json'
 import pairedLiquidityArtifact from './artifact/beacon_paired_liquidity.json'
-import { pairedDescriptors, isSecondaryVault } from './pool-protocol'
-export { pairedDescriptors, isSecondaryVault } from './pool-protocol'
+import elasticBankArtifact from './artifact/beacon_elastic_bank.json'
+import elasticGameArtifact from './artifact/beacon_elastic_game.json'
+import elasticLiquidityArtifact from './artifact/beacon_elastic_liquidity.json'
+import { elasticDescriptors, isElasticBank, pairedDescriptors, isSecondaryVault } from './pool-protocol'
+export { elasticDescriptors, isElasticBank, pairedDescriptors, isSecondaryVault } from './pool-protocol'
 import atomicArtifact from './artifact/beacon_arcade_atomic.json'
 import wagerArtifact from './artifact/beacon_wager.json'
 import liquidityArtifact from './artifact/beacon_liquidity.json'
@@ -55,6 +58,7 @@ export interface PoolGameDescriptor {
 export interface PoolGameState {
   supply: bigint
   navSats: bigint
+  activeCount?: number
   phase: 'idle' | 'funded'
   batch?: { round: number; ticketsHex: string }
 }
@@ -72,6 +76,7 @@ export interface PoolGameSnapshot {
   valueSats: string
   navSats: string
   supply: string
+  activeCount?: number
   phase: PoolGameState['phase']
   batch?: PoolGameState['batch']
   /** Indexed Unix seconds of the original admission, omitted for replacement heads. */
@@ -88,6 +93,7 @@ export interface PoolGameSnapshot {
 
 export { POOL_RESERVE_SATS } from './pool-protocol'
 const MAX_NAV = 1_000_000n
+const MAX_BANK_NAV = 5n * MAX_NAV
 const MAX_SUPPLY = 1_000_000_000_000n
 const MAX_MONEY = 2_100_000_000_000_000n
 const { AssetId, AssetRef, AssetRefType, AssetGroup, AssetInput, AssetOutput, Packet } = asset
@@ -133,9 +139,12 @@ const evmnetProgram = arkade.programFromArtifact(evmnetArtifact, atomicOptions)
 const directProgram = arkade.programFromArtifact(directArtifact, atomicOptions)
 const pairedProgram = arkade.programFromArtifact(pairedArtifact, { singleOperatorKey: true, contracts: [pairedLiquidityArtifact] })
 const fastProgram = arkade.programFromArtifact(fastArtifact, { singleOperatorKey: true, contracts: [pairedLiquidityArtifact] })
+const elasticBankProgram = arkade.programFromArtifact(elasticBankArtifact, { singleOperatorKey: true, contracts: [elasticLiquidityArtifact] })
+const elasticGameProgram = arkade.programFromArtifact(elasticGameArtifact, { singleOperatorKey: true })
 
-export function beaconVaultArtifact(policy: BeaconVaultPolicy) {
+export function beaconVaultArtifact(policy: BeaconVaultPolicy, bank = false) {
   validateBeaconVaultPolicy(policy)
+  if (policy.elasticDirect === 1) return bank ? elasticBankArtifact : elasticGameArtifact
   if (policy.fastSettlement === 1) return fastArtifact
   if (policy.pairedDirect === 1) return pairedArtifact
   if (policy.directAdmission === 1) return directArtifact
@@ -151,6 +160,28 @@ export function createPoolGameVault(client: arkade.Arkade, descriptor: PoolGameD
   if (descriptor.beacon.drand && !['mutinynet', 'regtest'].includes(descriptor.network)) {
     throw new Error('The BN254 vault is only available for MutinyNet and regtest')
   }
+  const common = {
+    operatorKey: client.operatorKey,
+    controlId: assetFields(descriptor.controlAssetId), shareId: assetFields(descriptor.shareAssetId),
+    reservePayout: { version: 1n, program: payout.slice(2) }, depositFeeBps, withdrawalFeeBps,
+    recoveryMargin: BigInt(poolInputPolicy(client).recoveryMarginSeconds),
+  }
+  const terms = {
+    ...(descriptor.beacon.directAdmission === 1 ? { intake: toXOnly(hex.decode(descriptor.operatorPubkey)) } : {}),
+    edgeBps: descriptor.minHouseEdgeBps, maxStakeBps: descriptor.maxStakeBps,
+  }
+  if (descriptor.beacon.elasticDirect === 1) {
+    const [bank, a, b, c, d] = elasticDescriptors(descriptor)
+    if (descriptor.controlAssetId === bank.controlAssetId) {
+      return new arkade.ArkadeContract(client, elasticBankProgram, {
+        ...common, gameA: assetFields(a.controlAssetId), gameB: assetFields(b.controlAssetId),
+        gameC: assetFields(c.controlAssetId), gameD: assetFields(d.controlAssetId),
+      })
+    }
+    return new arkade.ArkadeContract(client, elasticGameProgram, {
+      ...common, ...terms, treasuryId: assetFields(bank.controlAssetId),
+    })
+  }
   const pair = descriptor.beacon.pairedDirect && pairedDescriptors(descriptor)
   const second = isSecondaryVault(descriptor)
   const program = descriptor.beacon.fastSettlement === 1 ? fastProgram
@@ -158,13 +189,8 @@ export function createPoolGameVault(client: arkade.Arkade, descriptor: PoolGameD
     : descriptor.beacon.drand === 'evmnet' ? evmnetProgram
     : descriptor.beacon.atomicLiquidity === 1 ? atomicProgram : descriptor.beacon.admissionProof === 1 ? checkedProgram : arcadeProgram
   return new arkade.ArkadeContract(client, program, {
+    ...common, ...terms,
     ...(pair && { peerId: assetFields(pair[second ? 0 : 1].controlAssetId), lane: second ? 2n : 0n }),
-    ...(descriptor.beacon.directAdmission === 1 ? { intake: toXOnly(hex.decode(descriptor.operatorPubkey)) } : {}),
-    operatorKey: client.operatorKey,
-    controlId: assetFields(descriptor.controlAssetId), shareId: assetFields(descriptor.shareAssetId),
-    reservePayout: { version: 1n, program: payout.slice(2) }, depositFeeBps, withdrawalFeeBps,
-    recoveryMargin: BigInt(poolInputPolicy(client).recoveryMarginSeconds), edgeBps: descriptor.minHouseEdgeBps,
-    maxStakeBps: descriptor.maxStakeBps,
   })
 }
 
@@ -172,15 +198,17 @@ function assertContract(contract: Contract, descriptor: PoolGameDescriptor): voi
   if (!same(contract.pkScript, createPoolGameVault(contract.client, descriptor).pkScript)) throw new Error('Beacon policy differs from its address')
 }
 
-export function poolStatePackets(state: Pick<PoolGameState, 'supply' | 'phase'>): UnknownPacket[] {
+export function poolStatePackets(state: Pick<PoolGameState, 'supply' | 'phase' | 'activeCount'>): UnknownPacket[] {
   bound(state.supply, 1n, MAX_SUPPLY, 'supply')
   const phase = ['idle', 'funded'].indexOf(state.phase)
   if (phase < 0) throw new Error('Invalid pool phase')
-  return [packet(32, arkade.BigNum.encode(state.supply)), packet(33, new Uint8Array(4)),
+  const count = state.activeCount ?? 0
+  if (!Number.isInteger(count) || count < 0 || count > 4 || phase && count) throw new Error('Invalid active vault count')
+  return [packet(32, arkade.BigNum.encode(state.supply)), packet(33, Uint8Array.of(count, 0, 0, 0)),
     packet(34, new Uint8Array(4)), packet(35, Uint8Array.of(phase))]
 }
 
-function readState(tx: Transaction, value: bigint, ext = Extension.fromTx(tx)): PoolGameState {
+function readState(tx: Transaction, value: bigint, descriptor: PoolGameDescriptor, ext = Extension.fromTx(tx)): PoolGameState {
   const read = (type: number) => {
     const result = ext.getPacketByType(type)?.serialize()
     if (!result) throw new Error('Missing pool state packet ' + type)
@@ -190,18 +218,22 @@ function readState(tx: Transaction, value: bigint, ext = Extension.fromTx(tx)): 
   bound(supply, 1n, MAX_SUPPLY, 'supply')
   if (!same(issued, arkade.BigNum.encode(supply)) || issued.length > 6) throw new Error('Non-minimal pool supply')
   const phase = Number(readFixed(read(35), 1))
-  if (phase > 1 || readFixed(read(33), 4) || readFixed(read(34), 4)) throw new Error('Invalid Beacon vault accounting')
+  const elastic = descriptor.beacon.elasticDirect === 1, bank = isElasticBank(descriptor)
+  const activeCount = Number(readFixed(read(33), 4))
+  if (phase > 1 || (phase && bank) || activeCount > (elastic && !phase ? 4 : 0) || readFixed(read(34), 4)) {
+    throw new Error('Invalid Beacon vault accounting')
+  }
   let navSats = value - POOL_RESERVE_SATS
   if (phase === 1) {
     const tickets = read(36), round = Number(readFixed(read(37), 4))
-    if (round < 1 || !tickets.length || tickets.length > 348 || tickets.length % 58) throw new Error('Invalid funded orders')
+    if (round < 1 || !tickets.length || tickets.length > (elastic ? 58 : 348) || tickets.length % 58) throw new Error('Invalid funded orders')
     for (let i = 0; i < tickets.length; i += 58) navSats -= readFixed(tickets.slice(i + 32, i + 36), 4)
     bound(navSats, 1n, MAX_NAV, 'NAV')
     return { supply, navSats, phase: 'funded', batch: { round, ticketsHex: hex.encode(tickets) } }
   }
   if ([36, 37].some(type => ext.getPacketByType(type))) throw new Error('Idle pool retains batch fields')
-  bound(navSats, 1n, MAX_NAV, 'NAV')
-  return { supply, navSats, phase: 'idle' }
+  bound(navSats, elastic && !bank ? 0n : 1n, bank ? MAX_BANK_NAV : MAX_NAV, 'NAV')
+  return { supply, navSats, phase: 'idle', ...(bank && { activeCount }) }
 }
 
 type PoolSourceEvidence = {
@@ -213,9 +245,12 @@ type PoolSourceEvidence = {
 export function createPoolSourceInspector(contract: Contract, descriptor: PoolGameDescriptor) {
   assertContract(contract, descriptor)
   const script = Uint8Array.from(contract.pkScript), control = descriptor.controlAssetId
+  const slot = descriptor.beacon.elasticDirect ? ids(descriptor).control.groupIndex : undefined
   return (tx: Transaction, coin: { txid: string; vout: number; value: number }): PoolSourceEvidence => {
     const id = tx.id, output = tx.getOutput(coin.vout)
-    if ((coin.vout !== 0 && !(coin.vout === 2 && isSecondaryVault(descriptor))) || coin.txid !== id || !Number.isSafeInteger(coin.value) ||
+    const validOutput = coin.vout === 0 || (slot === undefined ? coin.vout === 2 && isSecondaryVault(descriptor)
+      : slot >= 2 && (coin.vout === 1 || (coin.vout === slot && id === descriptor.bootstrapTxid)))
+    if (!validOutput || coin.txid !== id || !Number.isSafeInteger(coin.value) ||
         output.amount !== BigInt(coin.value) || output.amount < 0n || output.amount > MAX_MONEY || !same(output.script, script)) {
       throw new Error('Pool position is not the canonical control output')
     }
@@ -225,7 +260,7 @@ export function createPoolSourceInspector(contract: Contract, descriptor: PoolGa
     if (assets.length !== 1 || assets[0].assetId !== control || assets[0].amount !== 1n) {
       throw new Error('Pool position is not the canonical control output')
     }
-    return { state: readState(tx, output.amount, ext), groups }
+    return { state: readState(tx, output.amount, descriptor, ext), groups }
   }
 }
 
@@ -239,6 +274,7 @@ function assertPosition(contract: Contract, descriptor: PoolGameDescriptor, posi
 
 function snapshotState(state: PoolGameState) {
   return { navSats: state.navSats.toString(), supply: state.supply.toString(), phase: state.phase,
+    ...(state.activeCount !== undefined && { activeCount: state.activeCount }),
     ...(state.batch ? { batch: state.batch } : {}) }
 }
 
@@ -276,7 +312,7 @@ export function poolGamePositionFromSource(contract: Contract, descriptor: PoolG
   if (output.amount === undefined || output.amount > MAX_MONEY || output.amount < 0n) throw new Error('Invalid historical pool amount')
   const sourceTx = tx.toBytes()
   const position: PoolGamePosition = { coin: { ...indexed, ...outpoint, value: Number(output.amount), script: hex.encode(contract.pkScript),
-    assets: [{ assetId: descriptor.controlAssetId, amount: 1n }], sourceTx }, sourceTx, state: readState(tx, output.amount),
+    assets: [{ assetId: descriptor.controlAssetId, amount: 1n }], sourceTx }, sourceTx, state: readState(tx, output.amount, descriptor),
     minimumInputLifetimeSeconds: poolInputPolicy(contract.client).minTTL, recoveryMarginSeconds: poolInputPolicy(contract.client).recoveryMarginSeconds }
   assertPosition(contract, descriptor, position)
   return position
@@ -304,7 +340,7 @@ export async function readPoolGamePosition(contract: Contract, descriptor: PoolG
     throw new Error('Pool control output is unavailable offchain; recovery is required')
   }
   const tx = await source(coin.txid, indexer), sourceTx = tx.toBytes()
-  const position = { coin: { ...coin, sourceTx }, sourceTx, state: readState(tx, BigInt(coin.value)),
+  const position = { coin: { ...coin, sourceTx }, sourceTx, state: readState(tx, BigInt(coin.value), descriptor),
     minimumInputLifetimeSeconds: poolInputPolicy(contract.client).minTTL, recoveryMarginSeconds: poolInputPolicy(contract.client).recoveryMarginSeconds }
   assertPosition(contract, descriptor, position)
   return position
@@ -315,7 +351,7 @@ export async function readPoolSnapshot(contract: Contract, descriptor: PoolGameD
   return position && poolGameSnapshot(position)
 }
 
-// Only retain the last pair of source transactions for display. The live
+// Only retain the last set of source transactions for display. The live
 // control outputs, scripts, amounts and expiry are checked on every read.
 const displaySources = new WeakMap<Indexer, Map<string, Transaction>>()
 function allowIndividualLookup(error: unknown) {
@@ -327,15 +363,24 @@ function allowIndividualLookup(error: unknown) {
 }
 
 export async function readPairedPoolSnapshots(client: arkade.Arkade, descriptor: PoolGameDescriptor, indexer: Indexer) {
-  const pair = pairedDescriptors(descriptor)
-  const contracts = pair.map(lane => createPoolGameVault(client, lane))
+  const [a, b] = await readPoolSnapshots(client, pairedDescriptors(descriptor), indexer)
+  return [a, b] as [typeof a, typeof b]
+}
+
+export async function readElasticPoolSnapshots(client: arkade.Arkade, descriptor: PoolGameDescriptor, indexer: Indexer) {
+  const [bank, a, b, c, d] = await readPoolSnapshots(client, elasticDescriptors(descriptor), indexer)
+  return [bank, a, b, c, d] as const
+}
+
+async function readPoolSnapshots(client: arkade.Arkade, lanes: PoolGameDescriptor[], indexer: Indexer) {
+  const contracts = lanes.map(lane => createPoolGameVault(client, lane))
   const scripts = contracts.map(contract => hex.encode(contract.pkScript))
   const live = await getAllNormalizedVtxos(indexer, scripts, { spendableOnly: true }).catch(allowIndividualLookup)
   const previous = displaySources.get(indexer)
   const sources = new Map<string, Transaction>()
   const read = createPoolTransactionReader(indexer)
-  async function snapshot(i: 0 | 1) {
-    const lane = pair[i], contract = contracts[i]
+  async function snapshot(i: number) {
+    const lane = lanes[i], contract = contracts[i]
     const coins = live && unspentControls(live, scripts[i], lane.controlAssetId)
     // Missing or expired outputs need the individual history lookup. A refused
     // aggregate request must not suppress a healthy sibling.
@@ -350,7 +395,7 @@ export async function readPairedPoolSnapshots(client: arkade.Arkade, descriptor:
     sources.set(coin.txid, tx)
     return result
   }
-  const result = await Promise.all([snapshot(0).catch(allowIndividualLookup), snapshot(1).catch(allowIndividualLookup)])
+  const result = await Promise.all(lanes.map((_, i) => snapshot(i).catch(allowIndividualLookup)))
   displaySources.set(indexer, sources)
   return result
 }
@@ -464,16 +509,16 @@ export async function readPoolBootstrapSources(contract: Contract, descriptor: P
   if (!cg?.isIssuance() || cg.controlAsset || cg.outputs.length !== 1 || cg.outputs[0].amount !== 1n ||
       !sg?.isIssuance() || sg.outputs.length !== 1 || sg.controlAsset?.ref.type !== AssetRefType.ByGroup ||
       sg.controlAsset.ref.groupIndex !== (descriptor.beacon.pairedDirect ? 0 : control.groupIndex)) throw new Error('Invalid pool genesis authority')
-  const pair = descriptor.beacon.pairedDirect && pairedDescriptors(descriptor)
-  const supply = total(sg.outputs)
-  if (pair) {
-    const other = groups?.[isSecondaryVault(descriptor) ? 0 : 2]
-    if (groups?.length !== 3 || !other?.isIssuance() || other.controlAsset || other.outputs.length !== 1 ||
-        other.outputs[0].amount !== 1n || other.outputs[0].vout !== 0 || cg.outputs[0].vout !== 0 ||
-        sg.outputs[0].vout !== 1 || supply % POOL_SHARE_UNITS_PER_SAT !== 0n) throw new Error('Invalid paired vault issuance')
+  const elastic = descriptor.beacon.elasticDirect === 1
+  const lanes = elastic ? elasticDescriptors(descriptor) : descriptor.beacon.pairedDirect && pairedDescriptors(descriptor)
+  const supply = total(sg.outputs), tail = lanes ? lanes.length + 1 : 2
+  if (lanes) {
+    if (groups?.length !== tail || sg.outputs[0].vout !== 1 || supply % POOL_SHARE_UNITS_PER_SAT !== 0n ||
+        groups.some((group, i) => i !== 1 && (!group.isIssuance() || group.controlAsset || group.outputs.length !== 1 ||
+          group.outputs[0].amount !== 1n || group.outputs[0].vout !== 0))) throw new Error('Invalid paired vault issuance')
   }
   const checkpoints = descriptor.checkpointPsbts.map(encoded => Transaction.fromPSBT(base64.decode(encoded)))
-  if (activation.inputsLength !== 2 || activation.outputsLength !== (pair ? 5 : 4) || checkpoints.length !== 2 || new Set(checkpoints.map(tx => tx.id)).size !== 2) throw new Error('Invalid pool activation shape')
+  if (activation.inputsLength !== 2 || activation.outputsLength !== tail + 2 || checkpoints.length !== 2 || new Set(checkpoints.map(tx => tx.id)).size !== 2) throw new Error('Invalid pool activation shape')
   for (const [vin, output] of [cg.outputs[0], sg.outputs[0]].entries()) {
     const input = activation.getInput(vin), checkpoint = checkpoints.find(tx => tx.id === hex.encode(input.txid!))
     if (!checkpoint || input.index !== 0 || checkpoint.inputsLength !== 1 || checkpoint.outputsLength !== 2 ||
@@ -481,19 +526,28 @@ export async function readPoolBootstrapSources(contract: Contract, descriptor: P
         checkpoint.getOutput(0).amount !== genesis.getOutput(output.vout).amount || checkpoint.getOutput(1).amount !== 0n || !same(checkpoint.getOutput(1).script, P2A.script)) throw new Error('Pool activation does not directly spend its genesis')
   }
   const transfer = Extension.fromTx(activation).getAssetPacket(), controlMoved = transfer?.groups.find(group => group.assetId?.toString() === control.toString()), sharesMoved = transfer?.groups.find(group => group.assetId?.toString() === shares.toString())
-  const slot = isSecondaryVault(descriptor) ? 2 : 0, tail = pair ? 3 : 2
-  const output = activation.getOutput(slot), state = readState(activation, output.amount!)
-  const siblingValue = pair ? activation.getOutput(2 - slot).amount! : 0n
-  if (pair) {
-    const sibling = pair[slot ? 0 : 1], other = transfer?.groups.find(g => g.assetId?.toString() === sibling.controlAssetId)
+  const slot = lanes ? control.groupIndex : 0
+  const output = activation.getOutput(slot), state = readState(activation, output.amount!, descriptor)
+  let siblingValue = 0n
+  if (lanes) {
     const nav = supply / POOL_SHARE_UNITS_PER_SAT
-    if (nav < 330n || nav > MAX_NAV || !same(activation.getOutput(2 - slot).script, createPoolGameVault(contract.client, sibling).pkScript) ||
-        activation.getOutput(0).amount !== nav / 2n + 330n || activation.getOutput(2).amount !== nav - nav / 2n + 330n ||
-        other?.inputs.length !== 1 || other.inputs[0].vin !== 0 || other.inputs[0].amount !== 1n ||
-        other.outputs.length !== 1 || other.outputs[0].vout !== 2 - slot || other.outputs[0].amount !== 1n ||
+    if (nav < 330n || nav > MAX_NAV || (elastic && readState(activation, activation.getOutput(0).amount!, lanes[0]).activeCount !== 0) ||
         activation.getOutput(1).amount !== genesis.getOutput(1).amount) throw new Error('Invalid paired Direct activation')
+    for (const lane of lanes) {
+      const index = ids(lane).control.groupIndex
+      const allocation = elastic ? index === 0 ? nav : 0n : index === 0 ? nav / 2n : nav - nav / 2n
+      const carried = transfer?.groups.find(group => group.assetId?.toString() === lane.controlAssetId)
+      const target = activation.getOutput(index)
+      const script = index === slot ? contract.pkScript : createPoolGameVault(contract.client, lane).pkScript
+      if (target.amount !== allocation + POOL_RESERVE_SATS || !same(target.script, script) ||
+          carried?.inputs.length !== 1 || carried.inputs[0].vin !== 0 || carried.inputs[0].amount !== 1n ||
+          carried.outputs.length !== 1 || carried.outputs[0].vout !== index || carried.outputs[0].amount !== 1n) {
+        throw new Error('Invalid paired Direct activation')
+      }
+      if (index !== slot) siblingValue += target.amount
+    }
   }
-  if (transfer?.groups.length !== (pair ? 3 : 2) || transfer.groups.some(group => group.isIssuance() || group.isReissuance()) ||
+  if (transfer?.groups.length !== tail || transfer.groups.some(group => group.isIssuance() || group.isReissuance()) ||
       controlMoved?.inputs.length !== 1 || controlMoved.inputs[0].vin !== 0 || controlMoved.inputs[0].amount !== 1n ||
       controlMoved.outputs.length !== 1 || controlMoved.outputs[0].vout !== slot || controlMoved.outputs[0].amount !== 1n ||
       sharesMoved?.inputs.length !== 1 || sharesMoved.inputs[0].vin !== 1 || sharesMoved.inputs[0].amount !== supply ||
@@ -669,8 +723,11 @@ export async function bootstrapPool(wallet: Wallet, options: PoolBootstrapReques
       minHouseEdgeBps: options.minHouseEdgeBps ?? 0, maxStakeBps: options.maxStakeBps ?? 2000, bootstrapTxid: '', checkpointPsbts: ['', ''],
       beacon: validateBeaconVaultPolicy(options.beacon) }
     const previewContract = createPoolGameVault(client, preview)
+    const elastic = preview.beacon.elasticDirect === 1
+    const games = elastic ? elasticDescriptors(preview).slice(1).map(lane => hex.encode(createPoolGameVault(client!, lane).pkScript)) : []
     optionsHash = hex.encode(sha256(new TextEncoder().encode(JSON.stringify({ initialNavSats: String(initialNavSats), descriptor: preview,
-      walletPubkey: hex.encode(await wallet.identity.xOnlyPublicKey()), memberScript: hex.encode(script), script: hex.encode(previewContract.pkScript), artifact: beaconVaultArtifact(preview.beacon) }))))
+      walletPubkey: hex.encode(await wallet.identity.xOnlyPublicKey()), memberScript: hex.encode(script), script: hex.encode(previewContract.pkScript),
+      artifact: beaconVaultArtifact(preview.beacon, elastic), ...(elastic && { games, gameArtifact: elasticGameArtifact }) }))))
     journal = await persistence.load()
     if (info.network === 'mutinynet' && !journal?.genesis && preview.beacon.atomicLiquidity !== 1) {
       throw new Error('New MutinyNet vaults require batched liquidity transfers')
@@ -738,7 +795,8 @@ export async function bootstrapPool(wallet: Wallet, options: PoolBootstrapReques
     }
     const supply = initialNavSats * POOL_SHARE_UNITS_PER_SAT
     const paired = preview.beacon.pairedDirect === 1
-    const capital = initialNavSats + (paired ? 660n : 330n)
+    const extraControls = elastic ? 4 : paired ? 1 : 0
+    const capital = initialNavSats + BigInt(1 + extraControls) * POOL_RESERVE_SATS
     if (!journal.genesis) {
       await checkFunding()
       const target = capital + 330n, coins: NormalizedExtendedVirtualCoin[] = []
@@ -749,13 +807,13 @@ export async function bootstrapPool(wallet: Wallet, options: PoolBootstrapReques
       for (const coin of available) { if (selected >= target) break; coins.push(coin); selected += BigInt(coin.value) }
       if (selected < target) {
         if (plain.reduce((sum, coin) => sum + BigInt(coin.value), 0n) >= target) throw new Error('Renew plain wallet capital before bootstrapping the pool; its lifetime must cover the recovery window')
-        throw new Error('Insufficient plain capital to bootstrap the pool and both carriers')
+        throw new Error('Insufficient plain capital to bootstrap the pool and its carriers')
       }
       bootstrapHold(wallet, `${optionsHash}:genesis`, coins.map(coin => ({ txid: coin.txid, vout: coin.vout })))
       const change = selected - target, founderCarrier = 330n + (change < 330n ? change : 0n)
       const singleton = () => AssetGroup.create(null, null, [], [AssetOutput.create(0, 1n)], [])
       const genesisPacket = Packet.create([singleton(), AssetGroup.create(null, AssetRef.fromGroupIndex(0), [], [AssetOutput.create(1, supply)], []),
-        ...(paired ? [singleton()] : [])])
+        ...Array.from({ length: extraControls }, singleton)])
       const outputs = [{ script, amount: capital }, { script, amount: founderCarrier }, ...(change >= 330n ? [{ script, amount: change }] : []), Extension.create([genesisPacket]).txOut()]
       const built = buildOffchainTx(coins.map(coin => ({ txid: coin.txid, vout: coin.vout, value: coin.value, tapTree: coin.tapTree, tapLeafScript: coin.forfeitTapLeafScript })), outputs, client.checkpoint)
       assertCurrent()
@@ -776,12 +834,12 @@ export async function bootstrapPool(wallet: Wallet, options: PoolBootstrapReques
         return control && shares ? [control, shares] as const : undefined
       }, 'pool genesis outputs')
       bootstrapHold(wallet, `${optionsHash}:activation`, genesisCoins.map(coin => ({ txid: coin.txid, vout: coin.vout })))
-      const peer = paired && pairedDescriptors(descriptor)[1]
-      const first = paired ? initialNavSats / 2n : initialNavSats
+      const peers = elastic ? elasticDescriptors(descriptor).slice(1) : paired ? [pairedDescriptors(descriptor)[1]] : []
+      const first = paired && !elastic ? initialNavSats / 2n : initialNavSats
       const outputs = [{ script: contract.pkScript, amount: first + 330n }, { script, amount: genesis.getOutput(1).amount! },
-        ...(peer ? [{ script: createPoolGameVault(client, peer).pkScript, amount: initialNavSats - first + 330n }] : []),
+        ...peers.map(peer => ({ script: createPoolGameVault(client!, peer).pkScript, amount: initialNavSats - first + 330n })),
         Extension.create([Packet.create([controlGroup(descriptor), AssetGroup.create(ids(descriptor).shares, null, [AssetInput.create(1, supply)], [AssetOutput.create(1, supply)], []),
-          ...(peer ? [AssetGroup.create(ids(peer).control, null, [AssetInput.create(0, 1n)], [AssetOutput.create(2, 1n)], [])] : [])]),
+          ...peers.map((peer, i) => AssetGroup.create(ids(peer).control, null, [AssetInput.create(0, 1n)], [AssetOutput.create(i + 2, 1n)], []))]),
           ...poolStatePackets({ supply, phase: 'idle' })]).txOut()]
       const built = buildOffchainTx(genesisCoins.map(coin => ({ txid: coin.txid, vout: coin.vout, value: coin.value, tapTree: coin.tapTree, tapLeafScript: coin.forfeitTapLeafScript })), outputs, client.checkpoint)
       const activation = await signBootstrapStage(wallet, built)

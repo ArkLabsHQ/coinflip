@@ -2,7 +2,9 @@ import {
   ArkError, assertSubmittedArkTxid, Transaction, type IndexerProvider, type Wallet,
 } from '@arkade-os/sdk'
 import { base64 } from '@scure/base'
-import { confirmedPoolReplacement, verifiedKeeperCheckpoints } from 'arkade-coinflip/dist/beacon-submit.js'
+import {
+  confirmedPoolReplacement, prepareKeeperCheckpoints, verifiedKeeperArkTx, verifiedKeeperCheckpoints, verifiedKeeperReply,
+} from 'arkade-coinflip/dist/beacon-submit.js'
 import { indexedPoolSpendProgress, PoolSpendConflict } from 'arkade-coinflip/dist/pool-transactions.js'
 import type { FinalizationScope, KeeperIntent, SQLiteFinalizations } from './finalization-store.js'
 
@@ -64,8 +66,8 @@ function queue(store: SQLiteFinalizations, capacity: number) {
 
 type Queue = ReturnType<typeof queue>
 
-/** One journal per vault. Only wrap the identity-free covenant clients.
- * Recovery has no authority to submit a spend, select a round or sign. */
+/** One journal per vault. Recovery has no authority to submit a spend,
+ * select a round or sign. Only the live treasury keeper can supply an identity. */
 export class KeeperFinalizer {
   readonly provider: Provider
   private readonly live = new Map<string, number>()
@@ -88,7 +90,9 @@ export class KeeperFinalizer {
     this.provider = this.providerFor('keeper')
   }
 
-  providerFor(scope: FinalizationScope, onPublished?: (timing: KeeperTiming) => void): Provider {
+  providerFor(scope: FinalizationScope, onPublished?: (timing: KeeperTiming) => void,
+    identity?: Pick<Wallet['identity'], 'sign' | 'xOnlyPublicKey'>): Provider {
+    if (identity && scope !== 'keeper') throw new Error('Only the treasury keeper can sign')
     const operator = this.operator
     // The lane runs one keeper publish at a time. This sample belongs to its provider,
     // separate from the admin check provider and the journal recovery workers.
@@ -99,8 +103,10 @@ export class KeeperFinalizer {
         const original = decode(arkTx), txid = original.id
         if (this.live.has(txid) || this.busy.has(txid)) throw new Error('Keeper transaction in progress')
         this.live.set(txid, Date.now())
-        const intent = { txid, arkTx, checkpoints: [...checkpoints] }
         try {
+          const local = checkpoints.map(decode)
+          const prepared = await prepareKeeperCheckpoints(original, local, identity)
+          const intent = { txid, arkTx, checkpoints: prepared?.map(cp => base64.encode(cp.toPSBT())) ?? [...checkpoints] }
           // Manual refunds and entries saved before queue isolation keep
           // their original owner. prepare still compares every original byte.
           const store = this.queues[await this.store.owner(txid) ?? scope].store
@@ -115,12 +121,25 @@ export class KeeperFinalizer {
           })
           const finishedAt = onPublished && performance.now()
           assertSubmittedArkTxid(reply, original, 'keeper')
-          // Save the response before control returns to the SDK. Even if this
-          // promotion fails, let the SDK finish the already accepted spend.
-          try {
-            verifiedKeeperCheckpoints(checkpoints.map(decode), reply.signedCheckpointTxs)
-            await store.accept(intent, reply.signedCheckpointTxs)
-          } catch { this.warning() }
+          if (prepared && !reply.finalArkTx) throw new Error('Missing keeper transaction signatures')
+          if (reply.finalArkTx) {
+            const finalArkTx = verifiedKeeperArkTx(original, decode(reply.finalArkTx))
+            const result = verifiedKeeperReply(prepared ?? local, reply.signedCheckpointTxs)
+            // Even if promotion fails, let the SDK finish the already accepted spend.
+            await store.accept(intent, result.complete).catch(() => this.warning())
+            const oneShot = prepared && result.echoed && local.every(cp => cp.getInput(0).tapScriptSig?.length)
+            if (oneShot) {
+              this.acknowledged.add(txid)
+              if (startedAt !== undefined && finishedAt !== undefined) {
+                const submitMs = Math.round(finishedAt - startedAt)
+                try { onPublished?.({ txid, oneShot: true, submitMs, betweenMs: 0, finalizeMs: 0, totalMs: submitMs }) }
+                catch { /* Diagnostics cannot change the confirmed result. */ }
+              }
+            } else if (startedAt !== undefined && finishedAt !== undefined) submitted = { txid, startedAt, finishedAt }
+            return { ...reply, finalArkTx, signedCheckpointTxs: result.returned }
+          }
+          try { await store.accept(intent, verifiedKeeperCheckpoints(local, reply.signedCheckpointTxs)) }
+          catch { this.warning() }
           if (startedAt !== undefined && finishedAt !== undefined) submitted = { txid, startedAt, finishedAt }
           return reply
         } finally { this.live.delete(txid) }

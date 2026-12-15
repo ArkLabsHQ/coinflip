@@ -29,14 +29,18 @@ describe('wallet pool rate limits', () => {
     rememberHistoryVault('primary', vault(policy.activations.primary))
     rememberHistoryVault('paired', vault(policy.activations.paired))
     request.mockImplementation(async path => {
+      if (path === '/lanes/elastic/api/beacon') return Response.json({
+        descriptor: { ...vault(policy.activations.elastic), beacon: { games: 2, elasticDirect: 1 } },
+        snapshot: { phase: 'idle', activeCount: 4 },
+      })
       if (path === '/lanes/direct/api/beacon') return Response.json({
         descriptor: vault(policy.activations.direct), snapshot: { phase: 'idle' },
       })
       return new Response(null, { status: 503 })
     })
     const first = await readWalletPools('mutinynet')
-    expect(first.map(row => row.id)).toEqual(['primary', 'direct', 'paired'])
-    expect(request).toHaveBeenCalledTimes(2)
+    expect(first.map(row => row.id)).toEqual(['primary', 'direct', 'paired', 'elastic'])
+    expect(request).toHaveBeenCalledTimes(3)
     request.mockReset().mockImplementation(async () => rateLimited('60'))
     const next = await readWalletPools('mutinynet')
     expect(next).toEqual(first.map(row => ({ ...row, snapshot: null })))

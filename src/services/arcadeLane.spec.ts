@@ -11,6 +11,7 @@ describe('hosted vault selection', () => {
     ['/', 'paired', '', false],
     ['/pool', 'paired', '', false],
     ['/lanes/paired/pool', 'paired', '/lanes/paired', false],
+    ['/lanes/elastic/pool', 'elastic', '/lanes/elastic', false],
     ['/lanes/direct/pool', 'direct', '/lanes/direct', true],
     ['/lanes/primary/pool', 'primary', '/lanes/primary', true],
     ['/lanes/north/', 'north', '/lanes/north', true],
@@ -26,7 +27,7 @@ describe('hosted vault selection', () => {
     expect(lane.poolLink('primary', '/pool')).toBe('/lanes/primary/pool')
     expect(() => lane.poolFromPath('/lanes/unpinned/')).toThrow()
     const { discoverWalletPools } = await import('./walletPools')
-    expect((await discoverWalletPools()).ids).toEqual(['paired', 'primary', 'north', 'direct'])
+    expect((await discoverWalletPools()).ids).toEqual(['paired', 'primary', 'north', 'direct', 'elastic'])
   })
 
   it('leaves other hosts multi-pool', async () => {
@@ -37,11 +38,15 @@ describe('hosted vault selection', () => {
     expect(lane.poolLink('direct', '/pool')).toBe('/lanes/direct/pool')
   })
 
-  it('keeps elastic read-only on the hosted site until it has its own verified activation', async () => {
+  it('keeps elastic read-only if its verified activation is removed', async () => {
+    const activations = { ...policy.activations } as Partial<typeof policy.activations>
+    delete activations.elastic
+    vi.doMock('./mutinynet.json', () => ({ default: { ...policy, activations } }))
     vi.stubGlobal('location', { hostname: policy.site, pathname: '/lanes/elastic/pool' })
     const lane = await import('./arcadeLane')
+    vi.doUnmock('./mutinynet.json')
     expect(lane.arcadeApi).toBe('/lanes/elastic')
-    expect(lane.archivedPool).toBe(!Object.hasOwn(policy.activations, 'elastic'))
+    expect(lane.archivedPool).toBe(true)
     expect(lane.poolFromPath('/')).toBe('paired')
   })
 })

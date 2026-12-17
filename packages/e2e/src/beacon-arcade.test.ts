@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import { ArkError, arkade, asset, isVtxoSpent, SingleKey, Transaction, UnknownPacket, type VirtualCoin, type Wallet } from '@arkade-os/sdk'
+import { ArkError, arkade, asset, Extension, isVtxoSpent, SingleKey, Transaction, UnknownPacket, type VirtualCoin, type Wallet } from '@arkade-os/sdk'
 import { base64, hex } from '@scure/base'
 import Database from 'better-sqlite3'
 import { BEACON_SCHEMA, BeaconService, OperatorProofGate, SQLiteBeaconReceipts } from 'arkade-coinflip-server'
@@ -478,7 +478,15 @@ it('settles six arcade games, isolates a stalled batch and recovers its original
     await expect(executeBeaconStep(keeper, descriptor, missing)).rejects.toThrow('No verified Quicknet proof')
     const attempted = { txid: queuedHead.coin.txid, vout: queuedHead.coin.vout, round: queuedRound }
     expect(onSettlement).toHaveBeenLastCalledWith({ ...attempted, issue: 'proof-unavailable', outcome: 'proof-unavailable' })
-    const rejection = 'INVALID_ARK_PSBT (1): input 0: failed to execute arkade script: script=1 opcode=OP_CHECKSIGFROMSTACK position=425: unsupported pubkey scheme'
+    // The operator reports a byte offset. Recover it from this vault's earlier indexed settlement.
+    const script = Extension.fromTx(payoutTx).getEmulatorPacket()!.entries.find(entry => entry.vin === 0)!.script
+    const ops = arkade.ArkadeScript.decode(script)
+    expect(ops.filter(op => op === 'CHECKSIGFROMSTACK')).toHaveLength(1)
+    const position = arkade.ArkadeScript.encode(ops.slice(0, ops.indexOf('CHECKSIGFROMSTACK'))).length
+    expect(script[position]).toBe(arkade.ARKADE_OP.CHECKSIGFROMSTACK)
+    const failure = (offset: number) => `script=1 opcode=OP_CHECKSIGFROMSTACK position=${offset}: unsupported pubkey scheme`
+    const prefix = 'INVALID_ARK_PSBT (1): input 0: failed to execute arkade script: '
+    const rejection = prefix + failure(position)
     const unrelated = jest.spyOn(founder.arkProvider, 'submitTx')
     try {
       for (const kind of ['transaction', 'context', 'position', 'ambiguous', 'malformed'] as const) {
@@ -489,8 +497,8 @@ it('settles six arcade games, isolates a stalled batch and recovers its original
             const witness = stale.getInput(0).witnessUtxo!
             stale.updateInput(0, { witnessUtxo: { ...witness, amount: witness.amount + 1n } }, true)
           }
-          const reason = kind === 'position' ? rejection.replace('425', '424')
-            : kind === 'ambiguous' ? rejection + ' script=1 opcode=OP_CHECKSIGFROMSTACK position=424: unsupported pubkey scheme' : rejection
+          const reason = kind === 'position' ? prefix + failure(position - 1)
+            : kind === 'ambiguous' ? rejection + ' ' + failure(position - 1) : rejection
           throw new ArkError(1, reason, 'INVALID_ARK_PSBT', { tx: kind === 'malformed' ? 'bad' : base64.encode(stale.toPSBT()) })
         })
         await expect(executeBeaconStep(keeper, descriptor, { expectedRound: queuedRound, onSettlement }))
@@ -530,7 +538,7 @@ it('settles six arcade games, isolates a stalled batch and recovers its original
       ...attempted, issue: 'unsupported-proof', outcome: 'unsupported-proof',
       rejectedSettlement: {
         candidateTxid: rejectedId, operatorEvidence: 'matched', emulationContext: 'matched',
-        failedCheck: { input: 0, script: 1, position: 425, opcode: 'OP_CHECKSIGFROMSTACK' },
+        failedCheck: { input: 0, script: 1, position, opcode: 'OP_CHECKSIGFROMSTACK' },
         attemptWindow: { startMs: expect.any(Number), endMs: expect.any(Number) },
       },
     })

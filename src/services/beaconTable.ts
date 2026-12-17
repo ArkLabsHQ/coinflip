@@ -1,7 +1,7 @@
-import { arkade, isRetryableProviderError, type Wallet } from '@arkade-os/sdk'
+import { arkade, isRetryableProviderError, Transaction, type Wallet } from '@arkade-os/sdk'
 import { ownedPayoutScripts } from './payoutScripts'
 import { displayOperatorInfo } from './displayOperator'
-import { hex } from '@scure/base'
+import { base64, hex } from '@scure/base'
 import { EvmnetProofUnavailableError, waitForEvmnetRound } from '@arkade-os/spellbook/evmnet'
 import { isRecoveryOnlyVault } from 'arkade-coinflip'
 import { ticketVariant, timeOfBeaconRound, type ArcadeVariant } from 'arkade-coinflip/beacon-market'
@@ -28,7 +28,8 @@ import { directFundingWindow, directWalletScript, stageDirectWager, type DirectS
 import { readWagerHistory, rememberWager, wagerHistoryKey } from './wagerHistory'
 import { holdSavedStage, refreshPoolHolds, releaseFundedPoolInput, stageId, stageWithWalletHold, type FundedPoolContext, type SavedStage } from './fundedPoolJournal'
 import { wagerJournalKey } from './arcadeLane'
-import { acceptsDeployment } from './mutinynet'
+import { acceptsDeployment, MUTINYNET_OPERATOR } from './mutinynet'
+import retiredElastic from './retiredElastic.json'
 import { PublicReadRateLimit, readRateLimit } from './guestRequest'
 import { publicState, publicTableState, projectTable, readGuestTable, sameVaultDescriptor, unavailable,
   type PublicState, type TableStatus } from './beaconMarket'
@@ -50,18 +51,50 @@ const liquidityPolicy = new WeakMap<Wallet, LiquidityPolicy>()
 async function orderKey(wallet: Wallet) {
   return wagerJournalKey(wallet.network.name, hex.encode(await wallet.identity.xOnlyPublicKey()))
 }
+// Read-only pins come from the four activation outputs and the final burn.
+// A Direct wager consumes its own game control atomically. Once all the
+// controls have burned there is no separate player escrow to resubmit.
+function retiredGameScript(vault: PoolGameDescriptor) {
+  if (vault.network !== 'mutinynet' || vault.operatorUrl?.replace(/\/$/, '') !== MUTINYNET_OPERATOR ||
+      vault.beacon?.games !== 2 || vault.beacon.elasticDirect !== 1 || vault.beacon.directAdmission !== 1 ||
+      vault.beacon.partialFill !== 1 || vault.beacon.drand !== 'evmnet') return
+  const pool = retiredElastic.find(row => row.activation === vault.bootstrapTxid && row.share === vault.shareAssetId)
+  if (!pool) return
+  const lane = pool.games.findIndex((_, i) => vault.controlAssetId === pool.share.slice(0, 64) + '0' + (i + 2) + '00')
+  return pool.games[lane]
+}
+
 function saved(key: string, raw = localStorage.getItem(key)): SavedOrder | undefined {
   if (!raw) return
   const order = JSON.parse(raw) as SavedOrder
   const inputs = order?.stage?.inputOutpoints
-  if (!order?.descriptor || !acceptsDeployment(order.descriptor) || !/^[0-9a-f]{64}$/.test(order.stage?.arkTxid) || !Array.isArray(inputs) ||
+  if (!order?.descriptor || !/^[0-9a-f]{64}$/.test(order.stage?.arkTxid) || !Array.isArray(inputs) ||
       !isDirectStage(order.stage) ||
       inputs.length < 1 || inputs.length > MAX_BEACON_FUNDING_INPUTS ||
       inputs.some(point => !point || !/^[0-9a-f]{64}$/.test(point.txid) || !Number.isSafeInteger(point.vout) || point.vout < 0) ||
       new Set(inputs.map(point => `${point.txid}:${point.vout}`)).size !== inputs.length) {
     throw new Error('Saved wager needs recovery. Keep this browser profile.')
   }
-  return order
+  if (acceptsDeployment(order.descriptor)) return order
+  const retired = retiredGameScript(order.descriptor)
+  if (!retired || !key.startsWith('coinflip:beacon-order:v1:mutinynet:') ||
+      order.stage.direct.controlAssetId !== order.descriptor.controlAssetId) {
+    throw new Error('Saved wager needs recovery. Keep this browser profile.')
+  }
+  const tx = Transaction.fromPSBT(base64.decode(order.stage.arkTx))
+  const output = tx.getOutput(0).script
+  if (tx.id !== order.stage.arkTxid || !output || hex.encode(output) !== retired) {
+    throw new Error('Saved wager needs recovery. Keep this browser profile.')
+  }
+  // Keep the entire receipt journal. Never erase a newer tab's operation or
+  // report a win/loss here. History still checks the indexed spend and draw.
+  const journal = guardJournal(key, raw, changedWager)
+  const archive = key + ':retired:' + order.stage.arkTxid
+  journal.assertCurrent()
+  if (localStorage.getItem(archive) === null) localStorage.setItem(archive, raw)
+  if (localStorage.getItem(archive) !== raw) throw new Error(changedWager)
+  rememberWager(key, order.stage.arkTxid)
+  journal.remove()
 }
 function cachedVault(raw: string | null): PoolGameDescriptor | undefined {
   try {
@@ -616,7 +649,7 @@ function receiptVaultResolver(wallet: Wallet, client: arkade.Arkade, key: string
   const candidatesFor = (descriptor?: PoolGameDescriptor) => descriptor ? elasticDescriptors(descriptor).slice(1) : []
   const candidates = candidatesFor(current ?? cachedVault(localStorage.getItem(entry)))
   const verified = new Map<string, Promise<PoolGameDescriptor>>()
-  async function resolve(script: string) {
+  async function resolve(script: string, orderTxid: string) {
     const matchesOrder = (descriptor: PoolGameDescriptor | undefined): descriptor is PoolGameDescriptor => {
       if (descriptor?.beacon?.games !== 2 || descriptor.network !== wallet.network.name) return false
       try {
@@ -629,6 +662,14 @@ function receiptVaultResolver(wallet: Wallet, client: arkade.Arkade, key: string
       const originalVault = saved(key)?.descriptor
       if (matchesOrder(originalVault)) descriptor = originalVault
     }
+    if (!descriptor && wallet.network.name === 'mutinynet') {
+      // The bank changed. For retired receipts authenticate the exact game
+      // output against its immutable pin, never against the new bank code.
+      const raw = localStorage.getItem(key + ':retired:' + orderTxid)
+      const prior = raw && JSON.parse(raw) as SavedOrder
+      if (prior && prior.stage.arkTxid === orderTxid && matchesOrder(prior.descriptor) &&
+          retiredGameScript(prior.descriptor) === script) return prior.descriptor
+    }
     if (!descriptor && !current && !localOnly) {
       await readTable(wallet)
       descriptor = candidatesFor(table.get(wallet)).find(matchesOrder)
@@ -639,11 +680,12 @@ function receiptVaultResolver(wallet: Wallet, client: arkade.Arkade, key: string
     }
     return descriptor
   }
-  return (script: string) => {
-    const existing = verified.get(script)
+  return (orderTxid: string) => (script: string) => {
+    const cacheKey = retiredElastic.some(row => row.games.includes(script)) ? script + ':' + orderTxid : script
+    const existing = verified.get(cacheKey)
     if (existing) return existing
-    const resolution = resolve(script)
-    verified.set(script, resolution)
+    const resolution = resolve(script, orderTxid)
+    verified.set(cacheKey, resolution)
     return resolution
   }
 }
@@ -660,7 +702,7 @@ export async function indexedTableReceipt(wallet: Wallet, orderTxid: string, onA
   const client = await connect(wallet)
   try {
     const resolve = receiptVaultResolver(wallet, client, await orderKey(wallet), false)
-    return checkedReceipt(orderTxid, await createBeaconReceiptReader(client)(resolve, orderTxid, onAdmission ? event => {
+    return checkedReceipt(orderTxid, await createBeaconReceiptReader(client)(resolve(orderTxid), orderTxid, onAdmission ? event => {
       if (event.admission?.orderTxid === orderTxid) onAdmission(event.admission)
     } : undefined, observe))
   } finally { client.dispose() }
@@ -679,7 +721,7 @@ export async function readWagerPage(wallet: Wallet, ids: string[]): Promise<Wage
   try {
     const resolve = receiptVaultResolver(wallet, client, key, true)
     const read = createBeaconReceiptReader(client, scripts)
-    const results = await Promise.allSettled(ids.map(async id => checkedReceipt(id, await read(resolve, id))))
+    const results = await Promise.allSettled(ids.map(async id => checkedReceipt(id, await read(resolve(id), id))))
     return results.map((entry, i) => ({ orderTxid: ids[i], result: entry.status === 'fulfilled' ? entry.value : undefined }))
   } finally { client.dispose() }
 }

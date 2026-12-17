@@ -1,9 +1,12 @@
 import { elasticState } from './elastic.fixture'
 import 'fake-indexeddb/auto'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
-import { arkade, type Wallet } from '@arkade-os/sdk'
-import { depositTable, playTable, readTable, resumeTable, withdrawTable } from './beaconTable'
+import { arkade, Transaction, type Wallet } from '@arkade-os/sdk'
+import { base64, hex } from '@scure/base'
+import { depositTable, playTable, readTable, resumeTable, savedWagerStages, withdrawTable } from './beaconTable'
 import policy from './mutinynet.json'
+import retiredElastic from './retiredElastic.json'
+import { wagerJournalKey } from './arcadeLane'
 import { readWagerHistory } from './wagerHistory'
 import { projectTable } from './beaconMarket'
 import { readElasticPoolSnapshots } from 'arkade-coinflip/dist/pool-game-vault.js'
@@ -103,6 +106,68 @@ it('shows saved wagers before public reads, bounds stalled reads and ignores lat
 const drawRound = 23225211
 const signature = '02b338055e58aa37fb4e36798dde01c2d662e711f9461b64c6d83384b377ad1d1ef32a8d559294e0983b0d9a0a7f912aa3d5c970d41310c7010f14a1ba4639e4'
 const ticketHex = '4d3f020effb61cf7f8eedbdddb9c04df5bece03e19974c30d6624e771b3435f9f401000000c70b1f6b007805d34ddd326157958eec3fc817b601'
+
+function mutinynetOrder({ activation, share }: { activation: string; share: string } = retiredElastic[0]) {
+  vi.stubGlobal('location', { hostname: policy.site })
+  const context = { network: 'mutinynet', operatorUrl: policy.operator, publicKey: 'aa'.repeat(32) }
+  const key = wagerJournalKey(context.network, context.publicKey)
+  const descriptor = { ...elasticState(true).games[0].descriptor, network: context.network, operatorUrl: context.operatorUrl,
+    bootstrapTxid: activation, shareAssetId: share, controlAssetId: share.slice(0, 64) + '0200' }
+  const tx = new Transaction({ version: 3 })
+  const input = first.stage.inputOutpoints[0]
+  tx.addInput({ txid: input.txid, index: input.vout })
+  tx.addOutput({ script: hex.decode(retiredElastic[0].games[0]), amount: 10_830n })
+  const stage = { ...first.stage, arkTx: base64.encode(tx.toPSBT()), arkTxid: tx.id,
+    direct: { ...first.stage.direct, controlAssetId: descriptor.controlAssetId } }
+  return { context, key, descriptor, stage }
+}
+
+it('archives a confirmed wager from a retired MutinyNet game once without resubmitting it', () => {
+  const { context, key, descriptor, stage } = mutinynetOrder()
+  const raw = JSON.stringify({ descriptor, stage }, null, 2)
+  localStorage.setItem(key, raw)
+  for (let pass = 0; pass < 2; pass++) {
+    expect(savedWagerStages(context)).toEqual([])
+    expect(localStorage.getItem(key)).toBeNull()
+    expect(localStorage.getItem(key + ':retired:' + stage.arkTxid)).toBe(raw)
+    expect(readWagerHistory(key)).toEqual([stage.arkTxid])
+  }
+  expect(api.stageDirectWager).not.toHaveBeenCalled()
+  expect(api.confirmDirectAdmission).not.toHaveBeenCalled()
+})
+
+it('keeps the active MutinyNet game reserved for recovery', () => {
+  const { context, key, descriptor } = mutinynetOrder({
+    activation: policy.activations.elastic, share: policy.shareAssets.elastic,
+  })
+  const stage = first.stage
+  const raw = JSON.stringify({ descriptor, stage })
+  localStorage.setItem(key, raw)
+  expect(savedWagerStages(context)).toEqual([{ key, stage }])
+  expect(localStorage.getItem(key)).toBe(raw)
+  expect(localStorage.getItem(key + ':retired:' + stage.arkTxid)).toBeNull()
+  expect(readWagerHistory(key)).toEqual([])
+})
+
+it.each([
+  'wrong control', 'wrong activation', 'malformed stage', 'wrong txid', 'substituted game script',
+])('leaves a retired wager with %s untouched for recovery', problem => {
+  const { context, key, descriptor, stage } = mutinynetOrder()
+  if (problem === 'wrong control') stage.direct.controlAssetId = 'cc'.repeat(32) + '0200'
+  if (problem === 'wrong activation') descriptor.bootstrapTxid = 'cc'.repeat(32)
+  if (problem === 'malformed stage') stage.inputOutpoints = []
+  if (problem === 'wrong txid') stage.arkTxid = 'dd'.repeat(32)
+  if (problem === 'substituted game script') {
+    descriptor.controlAssetId = descriptor.shareAssetId.slice(0, 64) + '0300'
+    stage.direct.controlAssetId = descriptor.controlAssetId
+  }
+  const raw = JSON.stringify({ descriptor, stage })
+  localStorage.setItem(key, raw)
+  expect(() => savedWagerStages(context)).toThrow('Saved wager needs recovery')
+  expect(localStorage.getItem(key)).toBe(raw)
+  expect(localStorage.getItem(key + ':retired:' + stage.arkTxid)).toBeNull()
+  expect(readWagerHistory(key)).toEqual([])
+})
 
 function elasticWallet(state: ReturnType<typeof elasticState>) {
   const wallet = Object.assign(tab(), { getOperatorInfo: async () => ({ unilateralExitDelay: 512n }) })

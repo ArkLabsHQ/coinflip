@@ -2,9 +2,9 @@
 
 ## Beacon
 
-On MutinyNet, Elastic uses one [treasury](https://github.com/arkade-os/ts-sdk/blob/8e3c4df7493db6f92de75dddf4224d522b0bad84/packages/spellbook/lib/beacon_elastic_partial_bank.ark), four [game vaults](beacon_elastic_partial_game.ark) and one LP token. A split or merge spends the treasury and one idle game control. The intake key authorizes allocating equity to a game. Anyone can submit a valid merge returning idle equity. Each game admits and settles independently with the pinned drand evmnet key. [evmnet_check.ark](evmnet_check.ark) verifies a published proof with the same BN254 pairing.
+On MutinyNet, Elastic uses one [treasury](https://github.com/arkade-os/ts-sdk/blob/6d790b3a176184505b9940cd9caee4671e59389a/packages/spellbook/lib/beacon_elastic_partial_bank.ark), four [game vaults](beacon_elastic_partial_game.ark) and one LP token. A split or merge spends the treasury and one idle game control. The intake key authorizes allocating equity to a game. Anyone can submit a valid merge returning idle equity. Each game admits and settles independently with the pinned drand evmnet key. [evmnet_check.ark](evmnet_check.ark) verifies a published proof with the same BN254 pairing.
 
-An [Elastic liquidity order](https://github.com/arkade-os/ts-sdk/blob/8e3c4df7493db6f92de75dddf4224d522b0bad84/packages/spellbook/lib/beacon_elastic_partial_liquidity.ark) fixes the LP destination, minimum, amount, deadline and pricing method. Partial withdrawals preserve all four game outputs while burning only shares the treasury can pay at full booked NAV. Deposits and final redemption require parked games. Final redemption burns all controls and shares and returns 1,650 reserve sats to the designated operator output.
+An [Elastic liquidity order](https://github.com/arkade-os/ts-sdk/blob/6d790b3a176184505b9940cd9caee4671e59389a/packages/spellbook/lib/beacon_elastic_partial_liquidity.ark) fixes the LP destination, minimum, amount, deadline and pricing method. Partial withdrawals preserve all four game outputs while burning only shares the treasury can pay at full booked NAV. Deposits and final redemption require parked games. Final redemption burns all controls and shares and returns 1,650 reserve sats to the designated operator output.
 
 ### Admission and settlement
 

@@ -9,7 +9,9 @@ Initial == 10000
 Reserve == 2000
 Nav == Initial + delta
 Burn(price) == IF (requested * price) \div Initial < Reserve THEN requested
-               ELSE ((Reserve - 1) * Initial) \div price
+               ELSE LET limit == (Reserve * Initial - 1) \div price
+                        gross == (limit * price) \div Initial
+                    IN (gross * Initial + price - 1) \div price
 Pay(b, price) == LET gross == (b * price) \div Initial IN gross - (gross * 75 + 9999) \div 10000
 Init ==
     /\ pending = 1..Slots /\ delta = 0 /\ state = "ready"

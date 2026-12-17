@@ -96,7 +96,8 @@ it('prices two partial burns at total NAV across four wagers, preserves the stal
       const before = await Promise.all(slots.map(async read => (await read())!))
       const request = 40_000n * POOL_SHARE_UNITS_PER_SAT
       const minimum = request * nav / supply * 99n / 100n
-      const burn = (bank.state.navSats - 1n) * supply / nav
+      const affordable = (bank.state.navSats * supply - 1n) / nav * nav / supply
+      const burn = (affordable * supply + nav - 1n) / nav
       const gross = burn * nav / supply, fee = (gross * 75n + 9999n) / 10000n, payout = gross - fee
       expect(burn).toBeGreaterThan(0n)
       expect(burn).toBeLessThan(request)

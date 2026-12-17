@@ -285,7 +285,11 @@ const book = await import(name)
 const common = require(name)
 for (const key of ['DIA', 'Quicknet', 'Evmnet', 'TokenVault', 'ElasticBank', 'ElasticLiquidity', 'ElasticPartialBank', 'ElasticPartialLiquidity', 'BeaconBatch', 'BeaconMember', 'BeaconOrder']) {
   const { path, files } = book[key]
-  assert.deepEqual(book[key], common[key])
+  assert.deepEqual(Object.keys(book[key]), Object.keys(common[key]))
+  for (const [field, value] of Object.entries(book[key])) {
+    if (typeof value === 'function') assert.equal(typeof common[key][field], 'function')
+    else assert.deepEqual(value, common[key][field])
+  }
   const source = readFileSync(new URL('../node_modules/' + path, import.meta.url), 'utf8').replaceAll('\r\n', '\n')
   assert.equal(files[path], source, key + ' source and compiler imports disagree')
 }

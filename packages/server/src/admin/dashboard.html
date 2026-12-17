@@ -143,7 +143,7 @@
     <h2 id="setup-title">Create Elastic pool</h2>
     <p class="muted" id="setup-detail"></p>
     <p class="muted">The house edge is 1%, the exposure limit is 20% and the operator fee is zero. Set the liquidity fees before funding. Automatic scaling opens up to four game vaults and keeps two after ten quiet minutes.</p>
-    <p class="muted">Pending games can delay full redemption. A cash-only partial withdrawal uses bank equity and leaves the rest to remaining LPs.</p>
+    <p class="muted">Pending games can delay full redemption. Partial withdrawals use the whole pool’s share price and pay what the bank can cover. Unredeemed shares return to the LP.</p>
     <form id="plan">
       <div class="field-grid">
         <label>Pool name<input name="name" required maxlength="80" value="Elastic"></label>

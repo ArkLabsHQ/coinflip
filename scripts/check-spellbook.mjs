@@ -63,6 +63,7 @@ assert.equal(require('arkade-coinflip/beacon-vault').verifyFlipReceipt, receiptA
 
 const name = '@arkade-os/spellbook'
 const entrypoints = {
+  vault: ['vaultBalance', 'vaultProRata', 'assertVaultControl', 'assertVaultSupply', 'composeVaultTransitions', 'advanceVaultSubmission'],
   drand: ['createDrandVerifier', 'verifyStoredDrandProof'],
   'drand-clock': ['drandClock', 'drandProofUrl', 'drandFundingWindow', 'drandAdmissionWindow', 'parseDrandProofRecord'],
   'elastic-vault': ['encodeLiquidityOrder', 'decodeLiquidityOrder', 'quoteElasticLiquidityOrder', 'quoteElasticScale', 'planElasticVault', 'orderElasticMoves', 'elasticEquity'],

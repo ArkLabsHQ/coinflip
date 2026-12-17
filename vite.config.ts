@@ -57,7 +57,7 @@ export default defineConfig(({ mode }) => {
         'arkade-coinflip/liquidity-order',
         'arkade-coinflip/token-vault',
         ...['pool-game-vault', 'pool-input-renewal', 'pool-activity', 'pool-protocol', 'pool-batch-replay', 'pool-indexer', 'quicknet-check',
-          'direct-wager', 'direct-relay', 'beacon-submit', 'pool-transactions']
+          'direct-wager', 'direct-relay', 'drand-chain', 'beacon-submit', 'pool-transactions']
           .map(name => `arkade-coinflip/dist/${name}.js`),
       ],
     },

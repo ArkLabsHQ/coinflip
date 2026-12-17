@@ -134,7 +134,7 @@ import { games, menu } from '@/components/arcade/games'
 
 const repo = 'https://github.com/ArkLabsHQ/coinflip/blob/master/'
 const vault = repo + 'contracts/beacon_elastic_game.ark'
-const spellbook = 'https://github.com/arkade-os/ts-sdk/blob/709dd7eedb65c903ffd59a8b9c5e970ab6f1933f/packages/spellbook/lib/'
+const spellbook = 'https://github.com/arkade-os/ts-sdk/blob/01932b4598facf6cbcb33ac8f684237defb725e3/packages/spellbook/lib/'
 const bank = spellbook + 'beacon_elastic_bank.ark'
 const liquidity = spellbook + 'beacon_elastic_liquidity.ark'
 const rules = {

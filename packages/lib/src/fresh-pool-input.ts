@@ -1,3 +1,4 @@
+import { assertRefundableFunding } from '@arkade-os/spellbook/funding'
 import {
   arkade, asset, EmulatorPacket, Extension, Transaction, UnknownPacket, VtxoScript,
   buildOffchainTx, isVtxoSpent, toXOnly,
@@ -90,6 +91,7 @@ export function buildPoolFreshStage(client: arkade.Arkade, descriptor: PoolGameD
     [asset.AssetInput.create(0, held.amount)], [asset.AssetOutput.create(0, held.amount)], [])])] : []), ...packets])
   const outputs = [{ script: gate.pkScript, amount: BigInt(member.value) }, extension.txOut()]
   const built = buildOffchainTx(inputs, outputs, client.checkpoint), sourceTx = built.arkTx.toBytes()
+  assertRefundableFunding(Extension.fromTx(built.arkTx).getAssetPacket(), 0, held)
   const leaf = gate.unlock.authorize({ arkadeScript: [owner, new Uint8Array(64), authorization.validUntil, authorization.minTTL] }).fn.tapLeafScript
   const stagedInput: PoolFreshInput = { ...member, txid: built.arkTx.id, vout: 0, script: hex.encode(gate.pkScript), sourceTx,
     tapTree: gate.tapTree, forfeitTapLeafScript: leaf, proofTapLeafScript: leaf, freshOwner: owner, freshPayout: payoutScript,

@@ -1,7 +1,7 @@
 import { Extension, getAllNormalizedVtxos, isVtxoSpent, P2A, type arkade, type Transaction, type VirtualCoin } from '@arkade-os/sdk'
 import { assertBeaconSettlement } from '@arkade-os/spellbook/beacon-order'
 import { elasticEquity, orderElasticMoves, quoteElasticScale, type ElasticMove } from '@arkade-os/spellbook/elastic-vault'
-import { traceVaultLineage } from '@arkade-os/spellbook/token-vault'
+import { composeVaultTransitions, traceVaultLineage, type VaultHead } from '@arkade-os/spellbook/vault'
 import { hex } from '@scure/base'
 import { MAX_DIRECT_WAGER_INPUTS, quoteBeaconBatch, timeOfBeaconRound } from './beacon-market'
 import { decodeArcadeTicket, drawFlip, MAX_BATCH, verifyArcadeRound } from './beacon-receipt'
@@ -19,7 +19,7 @@ import { createPoolInputReader, createPoolTransactionReader } from './pool-trans
 
 type Indexer = NonNullable<arkade.Arkade['indexer']>
 type SourceReader = ReturnType<typeof createPoolTransactionReader>
-type Entry = { coin: VirtualCoin; point: PoolHistoryPoint; event?: ReportEvent }
+type Entry = { coin: VirtualCoin; point: PoolHistoryPoint; participants: number[]; event?: ReportEvent }
 type Move = ElasticMove<Entry>
 type Vault = ReturnType<typeof createPoolGameVault>
 const verified = new WeakMap<Indexer, { policy: string; lanes: Entry[][] }>()
@@ -201,6 +201,17 @@ export async function readElasticPoolHistory(client: arkade.Arkade, descriptor: 
   const ids = new Set(chains.flatMap((chain, i) => chain.slice(cache?.[i].length ?? 1).map(coin => coin.txid)))
   const sources = new Map((await read.requireAll([...ids])).map(tx => [tx.id, tx]))
   if (bootstrap) sources.set(descriptor.bootstrapTxid, bootstrap.activation)
+  // Read the independently committed participant set once, even when the indexer
+  // still shows the previous head for one of the outputs of a split or merge.
+  const controlLane = new Map(descriptors.map((lane, i) => [lane.controlAssetId, i]))
+  const participants = new Map<string, number[]>()
+  for (const [txid, tx] of sources) {
+    const groups = Extension.fromTx(tx).getAssetPacket()?.groups ?? []
+    participants.set(txid, groups.flatMap(group => {
+      const lane = controlLane.get(group.assetId?.toString() ?? '')
+      return lane === undefined ? [] : [lane]
+    }))
+  }
   const lanes = chains.map((chain, i): Entry[] => {
     const inspect = createPoolSourceInspector(vaults[i], descriptors[i])
     return chain.map((coin, n) => {
@@ -213,7 +224,7 @@ export async function readElasticPoolHistory(client: arkade.Arkade, descriptor: 
       }
       const { state } = inspect(sources.get(coin.txid)!, coin)
       const point = { ...state, txid: coin.txid, lockedStakeSats: BigInt(coin.value) - POOL_RESERVE_SATS - state.navSats }
-      return { coin, point }
+      return { coin, point, participants: participants.get(coin.txid) ?? [] }
     })
   })
   if (!retired) sameSnapshot({ entries: lanes[local] }, snapshot, client)
@@ -233,7 +244,22 @@ export async function readElasticPoolHistory(client: arkade.Arkade, descriptor: 
     first.deposit = { shares: initialSupply, costSats: initial, script: hex.encode(founder.script), value: founder.amount }
   }
   let steps: Move[][]
-  try { steps = orderElasticMoves(lanes, entry => entry.coin) }
+  const head = (entry: Entry, lane: number): VaultHead => ({
+    controlId: descriptors[lane].controlAssetId, script: entry.coin.script, ...outpoint(entry.coin),
+  })
+  try {
+    steps = orderElasticMoves(lanes, entry => entry.coin, (_, entry) => entry.participants)
+    let current = lanes.map(([entry], i) => head(entry, i))
+    for (const step of steps) {
+      const { after } = step[0]
+      current = composeVaultTransitions(current, [{
+        txid: after.coin.txid,
+        participants: after.participants.map(lane => descriptors[lane].controlAssetId),
+        inputs: step.map(({ before, lane }) => head(before, lane)),
+        outputs: step.map(({ after, lane }) => head(after, lane)),
+      }])
+    }
+  }
   catch { throw new PoolReportMismatch('Elastic vault histories disagree on spend order') }
   // Finish the index reads already in flight before a failed replay can be retried.
   const checks = await Promise.allSettled(steps.map(async step => {

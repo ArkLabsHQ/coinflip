@@ -2,9 +2,9 @@
 
 ## Beacon
 
-On MutinyNet, Elastic uses one [treasury](https://github.com/arkade-os/ts-sdk/blob/709dd7eedb65c903ffd59a8b9c5e970ab6f1933f/packages/spellbook/lib/beacon_elastic_bank.ark), four [game vaults](beacon_elastic_game.ark) and one LP token. A split or merge spends the treasury and one idle game control. The intake key authorizes allocating equity to a game. Anyone can submit a valid merge returning idle equity. Each game admits and settles independently with the pinned drand evmnet key. [evmnet_check.ark](evmnet_check.ark) verifies a published proof with the same BN254 pairing.
+On MutinyNet, Elastic uses one [treasury](https://github.com/arkade-os/ts-sdk/blob/01932b4598facf6cbcb33ac8f684237defb725e3/packages/spellbook/lib/beacon_elastic_bank.ark), four [game vaults](beacon_elastic_game.ark) and one LP token. A split or merge spends the treasury and one idle game control. The intake key authorizes allocating equity to a game. Anyone can submit a valid merge returning idle equity. Each game admits and settles independently with the pinned drand evmnet key. [evmnet_check.ark](evmnet_check.ark) verifies a published proof with the same BN254 pairing.
 
-An [Elastic liquidity order](https://github.com/arkade-os/ts-sdk/blob/709dd7eedb65c903ffd59a8b9c5e970ab6f1933f/packages/spellbook/lib/beacon_elastic_liquidity.ark) fixes the LP destination, minimum, amount, deadline and pricing method. Standard fills require all games parked. A partial cash-only withdrawal uses the treasury balance and relinquishes claims on funds still in games. The last withdrawal also consumes the four parked game outputs, burns all controls and shares and returns 1,650 reserve sats to the designated operator output.
+An [Elastic liquidity order](https://github.com/arkade-os/ts-sdk/blob/01932b4598facf6cbcb33ac8f684237defb725e3/packages/spellbook/lib/beacon_elastic_liquidity.ark) fixes the LP destination, minimum, amount, deadline and pricing method. Standard fills require all games parked. A partial cash-only withdrawal uses the treasury balance and relinquishes claims on funds still in games. The last withdrawal also consumes the four parked game outputs, burns all controls and shares and returns 1,650 reserve sats to the designated operator output.
 
 ### Admission and settlement
 

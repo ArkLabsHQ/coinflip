@@ -4,7 +4,7 @@ import {
 } from '@arkade-os/sdk'
 import { hex } from '@scure/base'
 import { traceRenewalChain } from '@arkade-os/spellbook/renewal'
-import { selectFunding } from '@arkade-os/spellbook/funding'
+import { assertRefundableFunding, selectFunding } from '@arkade-os/spellbook/funding'
 import { BEACON_TICKET_SIZE } from '@arkade-os/spellbook/beacon-order'
 import { compareFunding } from './beacon-scheduling'
 import { MAX_BEACON_FUNDING_INPUTS, MAX_BATCH, fundedBeaconExposure } from './beacon-market'
@@ -129,7 +129,10 @@ export async function stageLiquidityOrder(wallet: Wallet, client: Client, descri
     ({ txid, vout, tapLeafScript: forfeitTapLeafScript, tapTree, value }))
   const lock = wallet.reserveVtxos(funding.map(({ txid, vout }) => ({ txid, vout })))
   try {
-    const stage = await signPoolWalletStage(wallet, buildOffchainTx(inputs, outputs, client.checkpoint))
+    const built = buildOffchainTx(inputs, outputs, client.checkpoint)
+    assertRefundableFunding(Extension.fromTx(built.arkTx).getAssetPacket(), 0,
+      held ? { assetId: descriptor.shareAssetId, amount: held } : undefined)
+    const stage = await signPoolWalletStage(wallet, built)
     await save(stage)
     return (await submitPoolWalletStage(wallet, stage, save, beforeSend)).arkTxid
   } finally { lock.release() }

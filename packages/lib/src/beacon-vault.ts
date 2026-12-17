@@ -1,3 +1,4 @@
+import { assertRefundableFunding } from '@arkade-os/spellbook/funding'
 import {
   arkade, asset, buildOffchainTx, Extension, getAllNormalizedVtxos, isVtxoSpent, Transaction, UnknownPacket,
   scriptFromTapLeafScript, verifyTapscriptSignatures, type VirtualCoin, type Wallet,
@@ -5,6 +6,7 @@ import {
 import { tapLeafHash } from '@scure/btc-signer/payment.js'
 import { base64, hex } from '@scure/base'
 import { EvmnetProofUnavailableError, QuicknetProofUnavailableError } from '@arkade-os/spellbook/drand'
+import { DRAW_PUBLICATION_TIMEOUT_MS } from './drand-chain'
 import { assertBeaconSettlement, createTxidBatchReader, encodeBeaconBatch, decodeBeaconBatch, identifyBeaconAdmission, planBeaconSettlement } from '@arkade-os/spellbook/beacon-order'
 import { withTxidPrefetch } from '@arkade-os/spellbook/txid-reader'
 import { settledBatchSources, withCurrentPoolHistory } from './pool-activity'
@@ -158,6 +160,7 @@ export async function stageBeaconOrder(wallet: Wallet, client: Client, descripto
     const inputs = funding.map(({ txid, vout, forfeitTapLeafScript, tapTree, value }) =>
       ({ txid, vout, tapLeafScript: forfeitTapLeafScript, tapTree, value }))
     const built = buildOffchainTx(inputs, outputs, client.checkpoint)
+    assertRefundableFunding(Extension.fromTx(built.arkTx).getAssetPacket(), 0)
     const stage = await signPoolWalletStage(wallet, built)
     await save(stage)
     return (await submitPoolWalletStage(wallet, stage, save, beforeSend)).arkTxid
@@ -1095,7 +1098,8 @@ export async function executeBeaconStep(client: Client, descriptor: PoolGameDesc
     try {
       const { relays, signal, fetch, timeoutMs, proofStore, retryNotFound = now - drawAtMs < 3000 } = relayOptions ?? {}
       const { signature } = await readArcadeRound(batch.round, {
-        relays, signal, fetch, timeoutMs, proofStore, retryNotFound,
+        relays, signal, fetch, proofStore, retryNotFound,
+        timeoutMs: timeoutMs ?? (retryNotFound ? DRAW_PUBLICATION_TIMEOUT_MS : undefined),
       }, drand)
       relayOptions?.signal?.throwIfAborted()
       if (retries?.spends.draining) return { action: 'waiting' }

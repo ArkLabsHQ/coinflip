@@ -89,6 +89,13 @@ for (const [path, primitives] of Object.entries(entrypoints)) {
       const plan = api.planElasticVault(bank, slots, [true, true, true, true])
       assert.deepEqual(plan, { action: 'scale', lane: 0, amount: 20_000n, draining: false })
       assert.deepEqual(api.quoteElasticScale(bank, slots[plan.lane], plan.amount), { bankNav: 80_000n, slotNav: 20_000n, activeCount: 1 })
+      // The pinned package must compare output indices even when activation created every head.
+      const tips = [0, 2, 3, 4, 5].map(vout => ({ txid: 'ab'.repeat(32), vout }))
+      const treasury = { ...bank, outpoint: tips[0] }
+      const games = slots.map((slot, i) => ({ ...slot, outpoint: tips[i + 1] }))
+      assert.deepEqual(api.elasticEquity(treasury, games, 4, tips), { navSats: bank.navSats, supply: bank.supply })
+      assert.equal(api.elasticEquity(treasury, games, 4, [...tips.slice(0, 4), tips[1]]), undefined)
+      assert.equal(api.elasticEquity(treasury, games, 4, [{ ...tips[0], txid: 'cd'.repeat(32) }, ...tips.slice(1)]), undefined)
     }
     if (path === 'txid-reader') {
       const ids = Array.from({ length: 11 }, (_, i) => i.toString(16).repeat(64))

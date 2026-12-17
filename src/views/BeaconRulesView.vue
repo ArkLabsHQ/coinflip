@@ -136,7 +136,7 @@ import { MUTINYNET_PARTIAL_FILL } from '@/services/mutinynet'
 
 const repo = 'https://github.com/ArkLabsHQ/coinflip/blob/master/'
 const vault = repo + 'contracts/beacon_elastic_partial_game.ark'
-const spellbook = 'https://github.com/arkade-os/ts-sdk/blob/6d790b3a176184505b9940cd9caee4671e59389a/packages/spellbook/lib/'
+const spellbook = 'https://github.com/arkade-os/ts-sdk/blob/07b40cbb944fb0130e6df13244560263f0085251/packages/spellbook/lib/'
 const bank = spellbook + 'beacon_elastic_partial_bank.ark'
 const liquidity = spellbook + 'beacon_elastic_partial_liquidity.ark'
 const rules = {

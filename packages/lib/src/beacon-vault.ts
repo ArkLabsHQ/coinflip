@@ -812,7 +812,7 @@ async function indexedReceipt(client: Client, resolve: ReceiptVault, orderTxid: 
   // Match the exact input even when two orders copied the same ticket bytes.
   const identify = (checkpoints: Transaction[]): BeaconAdmission => {
     if (checkpoints.some((_, slot) => admission.getInput(slot + 1).index !== 0)) throw new Error('Invalid admission inputs')
-    const fields = identifyBeaconAdmission(tickets, ticket, hex.decode(order.txid), script, checkpoints)
+    const fields = identifyBeaconAdmission(tickets, ticket, hex.decode(order.txid), script, checkpoints, order.vout)
     const output = original.getOutput(0)
     if (decodeArcadeTicket(ticket).stakeSats !== first.value || order.value !== first.value ||
         output.amount !== BigInt(first.value) || !output.script || hex.encode(output.script) !== first.script ||

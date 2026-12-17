@@ -246,9 +246,6 @@ export async function readElasticPoolHistory(client: arkade.Arkade, descriptor: 
   if (!retired) sameSnapshot({ entries: lanes[local] }, snapshot, client)
   const end = lanes.map(last)
   const [bank, ...slots] = end
-  const position = elasticEquity({ outpoint: bank.coin, ...bank.point },
-    slots.map(({ coin, point }) => ({ outpoint: coin, navSats: point.navSats })), descriptors.length - 1)
-  if (!position) throw new PoolHeadChanged('Incomplete or inconsistent elastic vault heads')
   const first = lanes[0][0].point, initial = first.navSats, initialSupply = first.supply
   if (bootstrap) {
     const founder = bootstrap.activation.getOutput(1)
@@ -301,16 +298,22 @@ export async function readElasticPoolHistory(client: arkade.Arkade, descriptor: 
   const failed = checks.find(result => result.status === 'rejected')
   if (failed) throw failed.reason
   const locked = end.reduce((sum, entry) => sum + entry.point.lockedStakeSats, 0n)
-  const { navSats: equity, supply } = position
+  // A cache hit already rechecked every tip. Replay of new moves needs a fresh
+  // index view. A retired pool instead proves the common spend of all five tips.
+  let latest: VirtualCoin[] | undefined
   if (retired) {
     const burn = end[0].coin.arkTxId
     if (!burn || locked || end.some(entry => entry.coin.arkTxId !== burn)) throw new PoolReportMismatch('Missing atomic retirement')
     const [tx] = await read.requireAll([burn])
     await liquidity(client, descriptors, vaults, tx, read, readCoin, end[0], undefined, end.slice(1))
-  } else if (!cache || ids.size) {
-    const latest = await rereadHeads(indexer, end.map(entry => entry.coin))
+  } else {
+    latest = tails && !ids.size ? tails.map(last) : await rereadHeads(indexer, end.map(entry => entry.coin))
     if (latest.some(isVtxoSpent)) throw new PoolHeadChanged('A vault moved during history verification')
   }
+  const position = elasticEquity({ outpoint: bank.coin, ...bank.point },
+    slots.map(({ coin, point }) => ({ outpoint: coin, navSats: point.navSats })), descriptors.length - 1, latest)
+  if (!position) throw new PoolHeadChanged('Incomplete or inconsistent elastic vault heads')
+  const { navSats: equity, supply } = position
   const events = [event(descriptor.bootstrapTxid, 'seed', initial)]
   let deposits = 0n, withdrawals = 0n, fees = 0n, staked = 0n, paid = 0n
   for (const [move] of steps) {

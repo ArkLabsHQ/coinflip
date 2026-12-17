@@ -64,14 +64,14 @@ async function renewals(client: arkade.Arkade, descriptor: PoolGameDescriptor, w
   return { artifacts, hashes, rules, templateBindings, result }
 }
 
-it('pins the deployed Arcade script addresses and registers their renewal templates', async () => {
+it('pins the compiled Arcade scripts and registers their renewal templates', async () => {
   const { client, descriptor } = await fixture()
   const member = createPoolFreshInput(client, descriptor)
   const order = beaconOrderContract(client, descriptor)
   const vault = createPoolGameVault(client, descriptor)
-  expect(hex.encode(vault.pkScript)).toBe('51200be3e14458fd6454f05f2dd3b471795e0ef4f751e5c777efc082a03447419ff1')
-  expect(hex.encode(member.pkScript)).toBe('5120140ef2cb29eb0a2b9573fe62ca2dfbe979a27ac225eb1f11a68941c4172201c8')
-  expect(hex.encode(order.pkScript)).toBe('51206d90dea51577a38fc06ee173896ea47176514c6d811185d9552fe48c08090a73')
+  expect(hex.encode(vault.pkScript)).toBe('51206dc0c2e58672b5aaabc7731e2d7b4eb860cdc06b35ef277a8127cd54c696b0e5')
+  expect(hex.encode(member.pkScript)).toBe('5120507e28ee68dcd2cdfcc07dde81a8003513c7446e77fd3dd90ab7ce52b83630e0')
+  expect(hex.encode(order.pkScript)).toBe('5120085dcdfa30652187db0127da45007796c399fd4de7ea2e88be6e2d948b7338c8')
   const watches = [vault, vault, order, member]
   const { artifacts, templateBindings, result } = await renewals(client, descriptor, watches)
   expect(artifacts).toEqual(['BeaconArcade', 'BeaconOrder', 'BeaconMember'])
@@ -121,6 +121,12 @@ it('guards carry renewals separately from idle and single-ticket renewals on all
     const vault = createPoolGameVault(client, lane)
     const treasury = lane === bank
     const third = treasury ? liquidityOrderContract(client, bank) : vault
+    if (treasury) {
+      expect(hex.encode(vault.pkScript)).toBe('51200e6021e9810eafd90ea4c0f09cde77c37f9522db17f1df28235ba69f1a81fc1b')
+      expect(hex.encode(third.pkScript)).toBe('512052a214599897f472b240e280897fc29edc7db70f9ea3e901d13c807a56b23e26')
+    } else if (lane === games[0]) {
+      expect(hex.encode(vault.pkScript)).toBe('5120c7d8b26ec0ce65c0004bc98fff3885414240d1862493e3202e20fc44117bc7e0')
+    }
     const { result, rules, hashes } = await renewals(client, lane, [vault, vault, third])
     const carry = rules[Number(result.carried!.id) - 1]
     expect(result.carried?.address).toBe(vault.address)

@@ -17,22 +17,22 @@ const spellbookSources = {
 }
 // Changes to a funded program require a new version and a recovery path.
 const fundedPrograms = {
-  beacon_elastic_partial_bank: 'sha256:130e0541d86cc382792eb30879a54ed4ee317e3c202fda6da3d66b156ec7b36e',
-  beacon_elastic_partial_liquidity: 'sha256:55505485c1f5ecb38a16c9d49fae1632b82f67023cd9e39f967cbd285560cd8f',
+  beacon_elastic_partial_bank: 'sha256:56194e50232fe60d4ed17ee9f0664729acb129dbf450b5263992e891cf154354',
+  beacon_elastic_partial_liquidity: 'sha256:61ae1e0ca77a67c9ff2cf9b406b3575766ff4698206df931579e21b98d7da1a6',
   beacon_elastic_partial_game: 'sha256:3a8c2569a3cd96845f691e9a5a14ee61e2f4b50d27ab7c5379ec0e6c8ed284ea',
-  beacon_elastic_bank: 'sha256:545ca6f4fc92f0fcae3eab18451849a1c10adab6a8342a46007a3a0c4a869336',
+  beacon_elastic_bank: 'sha256:e59a95c67fe3c693c9605ba560fb712d16d8d2a0df8b0d1191d5c068bdabc80d',
   beacon_elastic_game: 'sha256:ae794f2b29bada624ce626a61923877fbcea8908d94d487d8c2ce7ab66284887',
-  beacon_elastic_liquidity: 'sha256:cc47b843306c48e398a97264ea4e3d55e49ff539f7d5a7b1b3b2238fcc4ebef6',
+  beacon_elastic_liquidity: 'sha256:798d9cfd4deb19e007ddc3b5e76b97d61369b8df6ddf53cb888a15bbd2ab2e93',
   evmnet_check: 'sha256:e1d08757db751af597e53d23fdd3b0a92af116cee405bd79fac8ea95f2764e29',
-  beacon_arcade_evmnet: 'sha256:ba1afe1aa980112c630b7fc3607f152ff23848dc986f737baacaf5f60d892a56',
+  beacon_arcade_evmnet: 'sha256:00cbbafa7b5d0f801e8b67c18624766eba05a0aa035f177f7766cd21580ad396',
   beacon_liquidity: 'sha256:269043a9699259bb70b11e34ad547f47408b58b67f554ed18e77e6e49bd92849',
   beacon_wager: 'sha256:b6139ca88a9b5ad2435a8e70be1e784645707e55f58f68c52b6a0752c6bf3146',
-  beacon_arcade_atomic: 'sha256:ea2b45030088267d903f03f71dc6879a5ccaed0cff4857c41adb3daa383d4070',
+  beacon_arcade_atomic: 'sha256:2eca3d527b4b7ca422ab248c313bfcc7e8f1c86c06bb5af00f0a2744ce0aa6e3',
   quicknet_check: 'sha256:acbaadf4d98a5623842830ec4014e5f04296aea81ec228c1fe7275b832e6b4ce',
-  beacon_arcade_checked: 'sha256:00fa17975cdb33da2ac42b10289cb84213bba845db44c5080fd8227ef5d1dfc6',
-  beacon_member: 'sha256:ce7aece579755bbe59f4bcd491b70f89fc5ab2d3344cb00b1c444f819cd9a289',
-  beacon_order: 'sha256:583aaa19d6834632d79ce1d4ccddd5cd0abc18cf7027daf60aa7d731903d28a5',
-  beacon_arcade: 'sha256:c46fc948dbaff8116e1e64b12cc86d28c859db3baa94b3d13d4ef14aed1f194c',
+  beacon_arcade_checked: 'sha256:fb6cc4216595c88fb5cdc1b4eca899d1021739eba41374d1b8310aabe0f58331',
+  beacon_member: 'sha256:21151c7e7628e6f077574ab2d22b7aae2435fd1d8e9d7ca9bf661d85d4daaa1d',
+  beacon_order: 'sha256:07ff0e08d3bc65a23153bd55791832bb406402d85a03facb0d079c9cb90f8598',
+  beacon_arcade: 'sha256:fce91cede1a1d7fecb78bd701de31bf03a3658d64f60ba39dc46d4df6b994c11',
 }
 
 const run = (command, args, cwd = root) => execFileSync(command, args, { cwd, stdio: 'inherit' })

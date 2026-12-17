@@ -19,7 +19,7 @@ try {
   let state = { status: 'unprovisioned', canCreate: false }
   const terms = {
     depositFeeBps: 50, withdrawalFeeBps: 75, games: 2, admissionProof: 1, atomicLiquidity: 1, drand: 'evmnet',
-    directAdmission: 1, pairedDirect: 1, fastSettlement: 1, elasticDirect: 1,
+    directAdmission: 1, pairedDirect: 1, fastSettlement: 1, elasticDirect: 1, partialFill: 1,
   }
   const controlAssetId = 'c0'.repeat(34)
   const refundedOutpoint = 'bb'.repeat(32) + ':0'
@@ -285,6 +285,7 @@ try {
   assert.match(await page.locator('#review-summary').innerText(), /Four game vaults/)
   await page.getByRole('button', { name: 'Go back' }).click()
   state.status = 'initializing'
+  state.bootstrapPartialFill = true
   wallet.balance.available = 0
   await refresh()
   assert.equal(await faucet.isVisible(), false)
@@ -314,6 +315,7 @@ try {
   assert.equal(await page.locator('#review-evmnet').isVisible(), true)
   await page.getByRole('button', { name: 'Go back' }).click()
   delete state.reconcilingGenesis
+  delete state.bootstrapPartialFill
   state.status = 'unconfigured'
   wallet.balance.available = 201980
   reportEvmnet('verified', '7', {

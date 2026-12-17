@@ -18,6 +18,7 @@ test('reads wagers only from the pinned Elastic deployment', async t => {
     { network: 'regtest' }, { operatorUrl: policy.operator + '/other' }, { bootstrapTxid: '00'.repeat(32) },
     { shareAssetId: 'aa'.repeat(32) + '0100' },
     { beacon: { ...state.descriptor.beacon, elasticDirect: undefined } },
+    { beacon: { ...state.descriptor.beacon, partialFill: undefined } },
     { beacon: { ...state.descriptor.beacon, drand: undefined } },
   ]) {
     reads.mock.mockImplementation(async () => Response.json({ ...state, descriptor: { ...state.descriptor, ...change } }))
@@ -86,7 +87,7 @@ function elastic() {
   const common = { version: 1, network: 'mutinynet', operatorUrl: policy.operator,
     bootstrapTxid: activation, shareAssetId: policy.shareAssets.elastic,
     minHouseEdgeBps: 100, maxStakeBps: 2000, operatorFeeBps: 0,
-    beacon: { games: 2, pairedDirect: 1, directAdmission: 1, fastSettlement: 1, elasticDirect: 1,
+    beacon: { games: 2, pairedDirect: 1, directAdmission: 1, fastSettlement: 1, elasticDirect: 1, partialFill: 1,
       atomicLiquidity: 1, admissionProof: 1, drand: 'evmnet', depositFeeBps: 50, withdrawalFeeBps: 75 } }
   const slots = [0, 2, 3, 4, 5].map((id, i) => {
     const nav = i === 0 ? 40000 : i === 4 ? 0 : 20000

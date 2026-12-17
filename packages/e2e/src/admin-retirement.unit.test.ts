@@ -84,7 +84,7 @@ it('persists one original redemption per pool and rejects stale journal writers'
   } finally { db.close() }
 })
 
-it('rechecks the indexed queue, complete share lot and all five heads after review', async () => {
+it.each([undefined, 1] as const)('rechecks the queue, founder shares and all five heads for partialFill=%s', async partialFill => {
   const key = await SingleKey.fromRandomBytes().xOnlyPublicKey(), network = networks.regtest
   const address = new ArkAddress(key, key, 'tark')
   const bank = {
@@ -92,7 +92,7 @@ it('rechecks the indexed queue, complete share lot and all five heads after revi
     operatorPubkey: hex.encode(key), operatorPayoutPkScript: hex.encode(address.pkScript),
     operatorFeeBps: 0, minHouseEdgeBps: 100, maxStakeBps: 2000,
     beacon: { games: 2, depositFeeBps: 50, withdrawalFeeBps: 75, directAdmission: 1, pairedDirect: 1, fastSettlement: 1,
-      elasticDirect: 1, atomicLiquidity: 1, admissionProof: 1, drand: 'evmnet' },
+      elasticDirect: 1, atomicLiquidity: 1, admissionProof: 1, drand: 'evmnet', partialFill },
   } as PoolGameDescriptor
   const coin = { txid: revision, vout: 0, value: 330, script: bank.operatorPayoutPkScript, assets: [{ assetId: bank.shareAssetId, amount: 1000n }] }
   let queued = false
@@ -112,6 +112,7 @@ it('rechecks the indexed queue, complete share lot and all five heads after revi
     { load: async () => undefined, save: jest.fn() }, async () => {}, rev ? { confirm: 'retire', controlAssetId, revision: rev } : undefined)
   const view = await run()
   if (!('revision' in view)) throw new Error('Review missing')
+  expect(view).toMatchObject({ status: 'ready', navSats: '100000', supply: '1000' })
   queued = true
   await expect(run(view.revision)).rejects.toThrow('outstanding LP')
   queued = false
@@ -124,4 +125,10 @@ it('rechecks the indexed queue, complete share lot and all five heads after revi
   heads[2].outpoint.txid = revision
   await expect(run(view.revision)).rejects.toThrow('Review the current pool')
   expect(stageLiquidityOrder).not.toHaveBeenCalled()
+  heads[2].outpoint.txid = retirementTxid
+  jest.mocked(stageLiquidityOrder).mockResolvedValueOnce(revision)
+  await expect(run(view.revision)).resolves.toMatchObject({ status: 'pending', orderTxid: revision })
+  expect(stageLiquidityOrder).toHaveBeenCalledWith(wallet, client, bank, 'withdraw', 1000n, 100000n,
+    expect.any(Function), 120, { txid: coin.txid, vout: coin.vout }, expect.any(Function))
+  jest.mocked(stageLiquidityOrder).mockClear()
 })

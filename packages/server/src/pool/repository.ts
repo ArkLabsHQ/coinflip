@@ -118,7 +118,11 @@ export class SQLitePoolRepository {
     return !!await this.db.get(`INSERT INTO arcade_retired_pools
       SELECT ?,?,request_json,descriptor_json,journal_json,created_at,? FROM arcade_bootstrap
       WHERE id=1 AND status='ready' AND json_extract(descriptor_json,'$.controlAssetId')=?
-        AND json_extract(descriptor_json,'$.beacon.partialFill') IS NULL
+        AND json_extract(descriptor_json,'$.network') IN ('regtest','mutinynet')
+        AND json_extract(descriptor_json,'$.beacon.elasticDirect')=1
+        AND json_extract(descriptor_json,'$.beacon.atomicLiquidity')=1
+        AND (json_type(descriptor_json,'$.beacon.partialFill') IS NULL OR
+          (json_type(descriptor_json,'$.beacon.partialFill')='integer' AND json_extract(descriptor_json,'$.beacon.partialFill')=1))
         AND EXISTS(SELECT 1 FROM beacon_redemptions WHERE control_asset=?)
         AND EXISTS(SELECT 1 FROM arcade_scale_policy WHERE id=1 AND desired='[false,false,false,false]')
         AND NOT EXISTS(SELECT 1 FROM arcade_renewals WHERE status IN ('submitting','pending','unknown'))

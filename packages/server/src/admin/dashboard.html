@@ -464,8 +464,10 @@
     const scale = state?.scale
     byId('scaling').hidden = !state?.descriptor
     if (!state?.descriptor) return
-    byId('retirement').hidden = state.descriptor.beacon?.partialFill === 1 ||
-      !['regtest', 'mutinynet'].includes(wallet?.network)
+    const policy = state.descriptor.beacon
+    byId('retirement').hidden = policy?.elasticDirect !== 1 || policy.atomicLiquidity !== 1 ||
+      (policy.partialFill !== undefined && policy.partialFill !== 1) ||
+      !['regtest', 'mutinynet'].includes(wallet?.network) || state.descriptor.network !== wallet.network
     byId('review-retirement').disabled = busy || refreshing || !scale
     const games = Array.from({ length: 4 }, (_, i) => state.games?.[i])
     const active = games.filter(view => Number(view?.snapshot?.navSats) > 0).length

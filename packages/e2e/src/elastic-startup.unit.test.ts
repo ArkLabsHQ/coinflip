@@ -91,15 +91,15 @@ function deferred() {
   return { pending, resolve }
 }
 
-async function seedElastic() {
+async function seedElastic(descriptor = fundedVault) {
   process.env.REQUIRE_EXISTING_WALLET = '0'
   storage.claimElasticProvision()
   const bank = storage.openElasticDb(true)
   try {
     await bank.executor.run('INSERT INTO house_wallet(id,private_key_hex,public_key_hex) VALUES(1,?,?)', ['key', 'elastic'])
     const repository = new server.SQLitePoolRepository(bank.executor)
-    await repository.beginBootstrap({ name: fundedVault.name, initialNavSats: '100000', beacon: vaultTerms })
-    await repository.finishBootstrap(fundedVault)
+    await repository.beginBootstrap({ name: descriptor.name, initialNavSats: '100000', beacon: descriptor.beacon })
+    await repository.finishBootstrap(descriptor)
   } finally { bank.close() }
   process.env.REQUIRE_EXISTING_WALLET = '1'
   const { wallet, dispose } = fakeWallet()
@@ -580,8 +580,9 @@ it.each([false, true])('keeps every game offline during wallet startup and handl
   }
 }, 10_000)
 
-it('archives only a closed founder pool once and keeps its wallet and journal after restart', async () => {
-  await seedElastic()
+it.each([undefined, 1] as const)('archives a closed founder pool once and preserves its journal for partialFill=%s', async partialFill => {
+  const descriptor = { ...fundedVault, beacon: { ...vaultTerms, partialFill } }
+  await seedElastic(descriptor)
   const bank = storage.openElasticDb()
   const id = fundedVault.controlAssetId
   const txid = '11'.repeat(32)
@@ -595,6 +596,9 @@ it('archives only a closed founder pool once and keeps its wallet and journal af
     expect(await repo.archiveRetired(id, txid)).toBe(false)
     await repo.saveScalePolicy([false, false, false, false])
     expect(await repo.archiveRetired(gameControl, txid)).toBe(false)
+    await bank.executor.run("UPDATE arcade_bootstrap SET descriptor_json=json_set(descriptor_json,'$.beacon.partialFill',2)")
+    expect(await repo.archiveRetired(id, txid)).toBe(false)
+    await bank.executor.run("UPDATE arcade_bootstrap SET descriptor_json=?", [JSON.stringify(descriptor)])
     expect(await repo.archiveRetired(id, txid)).toBe(true)
     expect(await repo.bootstrap()).toBeUndefined()
     expect(await repo.beginBootstrap({ name: 'Next' })).toBe(true)
@@ -604,7 +608,7 @@ it('archives only a closed founder pool once and keeps its wallet and journal af
   try {
     expect(await restart.executor.get('SELECT public_key_hex FROM house_wallet')).toEqual({ public_key_hex: 'elastic' })
     expect(await restart.executor.get('SELECT * FROM arcade_retired_pools')).toMatchObject({
-      control_asset: id, retirement_txid: txid, descriptor_json: JSON.stringify(fundedVault), journal_json: '{}',
+      control_asset: id, retirement_txid: txid, descriptor_json: JSON.stringify(descriptor), journal_json: '{}',
     })
     expect((await new server.SQLitePoolRepository(restart.executor).bootstrap())?.status).toBe('creating')
   } finally { restart.close() }

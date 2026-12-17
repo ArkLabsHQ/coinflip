@@ -28,9 +28,10 @@ export async function founderRedemption(wallet: Wallet, client: arkade.Arkade, b
   journal: SQLiteBeaconReceipts['redemptions'], checkIdle: () => Promise<void>, action?: RetirementAction,
   archive?: (id: string, txid: string) => Promise<void>) {
   const { controlAssetId: id, network, operatorPayoutPkScript: payout } = bank
-  check(isElasticBank(bank) && bank.beacon.partialFill === undefined && bank.beacon.atomicLiquidity === 1 &&
+  check(isElasticBank(bank) && bank.beacon.atomicLiquidity === 1 &&
+    (bank.beacon.partialFill === undefined || bank.beacon.partialFill === 1) &&
     ['regtest', 'mutinynet'].includes(network) && network === wallet.network.name && network === client.network.name,
-    'Only original Elastic test pools can be retired here.')
+    'Only Elastic test pools can be retired here.')
   check(!action || action.controlAssetId === id, 'The pool changed. Review it again.')
   const [address, key, info] = await Promise.all([wallet.getAddress(), wallet.identity.xOnlyPublicKey(), wallet.getArkadeInfo({ requireLive: true })])
   check(info.network === network && hex.encode(key) === bank.operatorPubkey && hex.encode(ArkAddress.decode(address).pkScript) === payout,
@@ -129,6 +130,7 @@ export async function founderRedemption(wallet: Wallet, client: arkade.Arkade, b
     try { await submitPoolWalletStage(wallet, retry, save) } finally { hold.release() }
     return pending(retry.arkTxid)
   }
+  // Both Elastic contracts require an exact full-supply redemption with all game vaults parked.
   const orderTxid = await stageLiquidityOrder(wallet, client, bank, 'withdraw', BigInt(plan.supply), BigInt(plan.navSats),
     save, 120, plan.lot, () => check(sending, 'The transaction was not saved.'))
   return pending(orderTxid)

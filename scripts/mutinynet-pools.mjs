@@ -18,6 +18,7 @@ export function poolVaults(state, network = 'mutinynet', operator = mutinynet.op
   if (network === 'mutinynet') {
     assert.equal(descriptor.bootstrapTxid, mutinynet.activations.elastic, 'Unexpected Elastic activation')
     assert.equal(descriptor.shareAssetId, mutinynet.shareAssets.elastic, 'Unexpected Elastic share token')
+    assert.equal(descriptor.beacon.partialFill, mutinynet.partialFill, 'Unexpected Elastic contract series')
   }
   assert.equal(validateBeaconVaultPolicy(descriptor.beacon).elasticDirect, 1, 'Expected an Elastic pool')
   const [bank, ...games] = elasticDescriptors(state.descriptor)

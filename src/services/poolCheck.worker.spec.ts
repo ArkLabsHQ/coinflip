@@ -144,12 +144,18 @@ it.each([
   { ...request, descriptor: { ...evidence.descriptor, beacon: { ...evidence.descriptor.beacon, drand: 'evmnet' as const } } },
   { ...request, admissionRecovery: { ...admissionRecovery, drand: 'evmnet' as const } },
   { ...request, snapshot: { ...evidence.snapshot, phase: 'funded' as const } },
-  { ...request, snapshot: { ...evidence.snapshot, outpoint: { ...outpoint, vout: 2 } } },
+  { ...request, snapshot: { ...evidence.snapshot, outpoint: { ...outpoint, vout: 3 } } },
+  { ...request, descriptor: { ...evidence.descriptor, beacon: { ...evidence.descriptor.beacon, partialFill: undefined } } },
 ])('rejects unauthorized activation, network endpoint or vault state before connecting %#', async candidate => {
   await check(candidate, 'mismatch')
   expect(mocks.getInfo).not.toHaveBeenCalled()
   expect(mocks.inspectIndex).not.toHaveBeenCalled()
   expect(mocks.verifyProof).not.toHaveBeenCalled()
+})
+
+it('accepts a carried idle head on its own control output for recovery', async () => {
+  await check({ ...request, snapshot: { ...evidence.snapshot, outpoint: { ...outpoint, vout: 2 } } }, 'verified')
+  expect(mocks.inspectIndex).toHaveBeenCalledOnce()
 })
 
 it('reports a mismatch when the indexed compatibility proof is invalid', async () => {

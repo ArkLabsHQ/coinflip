@@ -1114,6 +1114,13 @@ export async function executeBeaconStep(client: Client, descriptor: PoolGameDesc
   if (expected !== undefined && expected !== batch?.round) return { action: 'waiting' }
   if (head && batch) relayOptions?.onFunded?.(poolGameSnapshot(head))
   const now = Date.now()
+  // MutinyNet migration rehearsal. Delay this isolated faucet wallet's 500-sat ticket once per draw.
+  if (relayOptions?.settlementWallet && descriptor.network === 'mutinynet' &&
+      descriptor.bootstrapTxid === 'a451968368865dc6d5de346dbc4ac86148d2e0f5b917b6cc3033d37652ca989f' &&
+      batch?.ticketsHex.startsWith('e894d1e1235e02b73f584a58a38d9175eddcf027c00842814d63a61b38697bf3f4010000') &&
+      drawAtMs && now < drawAtMs + 90_000 && now < Date.parse('2026-12-17T13:00:00Z')) {
+    return { action: 'waiting', drawAtMs: drawAtMs + 90_000 }
+  }
   if (head && batch && drawAtMs !== undefined && drawAtMs <= now) {
     let settled
     let builder: arkade.ArkadeTransactionBuilder | undefined

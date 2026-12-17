@@ -12,6 +12,7 @@ import BeaconPoolView from './BeaconPoolView.vue'
 import type { TableStatus } from '@/services/beaconTable'
 import { PublicReadRateLimit } from '@/services/guestRequest'
 import mutinynet from '@/services/mutinynet.json'
+import { MUTINYNET_PARTIAL_FILL } from '@/services/mutinynet'
 
 const api = vi.hoisted(() => ({
   readTable: vi.fn(),
@@ -82,7 +83,7 @@ const elasticDraw = {
 }
 const offlineReceiptVault = {
   ...guestPool('elastic').receiptVault, network: 'mutinynet', operatorUrl: mutinynet.operator,
-  bootstrapTxid: mutinynet.activations.elastic, beacon: { games: 2, elasticDirect: 1, pairedDirect: 1, directAdmission: 1, fastSettlement: 1, drand: 'evmnet' } as const, operatorPubkey: 'e'.repeat(64),
+  bootstrapTxid: mutinynet.activations.elastic, beacon: { games: 2, elasticDirect: 1, partialFill: MUTINYNET_PARTIAL_FILL, pairedDirect: 1, directAdmission: 1, fastSettlement: 1, drand: 'evmnet' } as const, operatorPubkey: 'e'.repeat(64),
   operatorPayoutPkScript: '5120' + 'f'.repeat(64), controlAssetId: mutinynet.shareAssets.elastic.slice(0, 64) + '0200',
   shareAssetId: mutinynet.shareAssets.elastic, checkpointPsbts: ['cHNidP8=', 'cHNidP9='],
 }

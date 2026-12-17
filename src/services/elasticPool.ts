@@ -4,7 +4,7 @@ import type { PoolGameDescriptor, PoolGameSnapshot } from 'arkade-coinflip/dist/
 
 type Head = PoolGameSnapshot | null | undefined
 
-/** Split/merge uses output 1. Only activation may use the original group index. */
+/** A partial withdrawal carries each game at its own control index, including funded games. */
 export function elasticHead(descriptor: PoolGameDescriptor, snapshot: Head): snapshot is PoolGameSnapshot {
   const point = snapshot?.outpoint
   if (!point || !/^[0-9a-f]{64}$/.test(point.txid) || !/^[1-9]\d{0,12}$/.test(snapshot.supply) ||
@@ -15,8 +15,9 @@ export function elasticHead(descriptor: PoolGameDescriptor, snapshot: Head): sna
     if (index === 0) return point.vout === 0 && snapshot.phase === 'idle' && nav > 0n && nav <= limits.maxTreasury &&
       active !== undefined && Number.isInteger(active) && active >= 0 && active <= limits.slotCount
     if (index < 1 || nav > limits.maxSlotNav || (snapshot.phase !== 'idle' && (snapshot.phase !== 'funded' || !nav))) return false
-    return point.vout === 0 || (snapshot.phase === 'idle' &&
-      (point.vout === 1 || point.txid === descriptor.bootstrapTxid && point.vout === index + 1))
+    if (point.vout === index + 1) return point.txid === descriptor.bootstrapTxid
+      ? snapshot.phase === 'idle' : descriptor.beacon.partialFill === 1
+    return point.vout === 0 || (snapshot.phase === 'idle' && point.vout === 1)
   } catch { return false }
 }
 

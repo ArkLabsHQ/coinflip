@@ -5,6 +5,7 @@ import { PoolError, type PoolService } from '../pool/service.js'
 import type { BeaconService } from './service.js'
 import { TABLE_RESPONSE_TIMEOUT_MS, INDEX_RESPONSE_TIMEOUT_MS, waitForRead } from '../pool/reads.js'
 import { directRouting, type BeaconRoutePool } from './direct-routing.js'
+import { RetirementError } from './retire.js'
 
 export function createBeaconRoutes(beacon: BeaconRoutePool, games?: BeaconRoutePool[]): Router {
   const router = Router()
@@ -109,11 +110,41 @@ export function createReceiptRoute(lookup: BeaconService['receipt']): RequestHan
 
 type AdminBeacon = Pick<BeaconService, 'state' | 'executorStatus' | 'proofRecovery' | 'settlementAttempts' | 'resumeAdmissions'>
 
-export function createBeaconAdminRoutes(pool: Pick<PoolService, 'bootstrap' | 'bootstrapStatus'> & Partial<Pick<PoolService, 'bootstrapReview'>>, beacon: AdminBeacon,
+export function createBeaconAdminRoutes(pool: Pick<PoolService, 'bootstrap' | 'bootstrapStatus'> & Partial<Pick<PoolService, 'bootstrapReview' | 'archiveRetired'>>, beacon: AdminBeacon,
   work = new AdminWork(), games?: BeaconService[]): Router {
   const router = Router()
   const control = games && (beacon as BeaconService).attachGames(games)
+  let changing = false
+  if (control && games) {
+    const retirement = (confirm?: 'retire' | 'archive') => work.handle(async (req, res) => {
+      res.set('Cache-Control', 'no-store')
+      if (changing) { res.status(409).json({ error: 'Pool change in progress.' }); return }
+      const { controlAssetId, revision, retirementTxid } = req.body ?? {}
+      const valid = (value: unknown) => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value)
+      if (confirm && (req.body?.confirm !== confirm || !valid(revision) ||
+          typeof controlAssetId !== 'string' || !/^[a-f0-9]{68}$/.test(controlAssetId) ||
+          (confirm === 'archive' && !valid(retirementTxid)))) {
+        res.status(400).json({ error: 'Review the current pool and confirm this action.' })
+        return
+      }
+      changing = true
+      try {
+        const action = confirm ? { confirm, controlAssetId, revision, retirementTxid } : undefined
+        const result = await (beacon as BeaconService).retireFounder(games, action, pool.archiveRetired?.bind(pool))
+        if (confirm === 'archive' && result.status !== 'archived') throw new RetirementError('Retirement is not confirmed.')
+        res.status(result.status === 'pending' ? 202 : 200).json(result)
+      } catch (error) {
+        if (error instanceof RetirementError) res.status(409).json({ error: error.message })
+        else res.status(503).json({ error: 'Could not verify retirement. Check the original order again before retrying.' })
+      } finally { changing = false }
+    })
+    router.get('/api/admin/beacon/retire', retirement())
+    router.post('/api/admin/beacon/retire', retirement('retire'))
+    router.post('/api/admin/beacon/archive', retirement('archive'))
+  }
   if (control) router.post('/api/admin/beacon/scale', work.handle(async (req, res) => {
+    if (changing) { res.status(409).json({ error: 'Pool change in progress.' }); return }
+    changing = true
     try {
       if (await pool.bootstrapStatus() !== 'ready') {
         res.status(409).json({ error: 'Activate a treasury before changing capacity.' })
@@ -122,7 +153,7 @@ export function createBeaconAdminRoutes(pool: Pick<PoolService, 'bootstrap' | 'b
       res.json(await control.change(req.body?.mode, req.body?.lane))
     } catch (error) {
       res.status(error instanceof RangeError ? 400 : 409).json({ error: 'Capacity change unavailable.' })
-    }
+    } finally { changing = false }
   }))
   router.get('/api/admin/beacon', work.handle(async (_req, res) => {
     res.set('Cache-Control', 'no-store')
@@ -177,8 +208,13 @@ export function createBeaconAdminRoutes(pool: Pick<PoolService, 'bootstrap' | 'b
     }
   }))
   router.post('/api/admin/beacon/bootstrap', work.handle(async (req, res) => {
+    if (changing) { res.status(409).json({ error: 'Pool change in progress.' }); return }
     try {
       const setup = req.body?.beacon
+      if (games && setup?.partialFill !== 1 && await pool.bootstrapStatus() === 'unconfigured') {
+        res.status(409).json({ error: 'New Elastic pools require the partial withdrawal covenant.' })
+        return
+      }
       if (games && (setup?.elasticDirect !== 1 || setup.drand !== 'evmnet')) {
         res.status(409).json({ error: 'Create an Elastic treasury with four game vaults and drand evmnet.' })
         return

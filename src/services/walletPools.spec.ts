@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { readWalletPool, readHistoryVault, rememberHistoryVault } from './walletPools'
 import type { PoolGameDescriptor } from 'arkade-coinflip/dist/pool-game-vault.js'
 import policy from './mutinynet.json'
+import { MUTINYNET_PARTIAL_FILL } from './mutinynet'
 
 const request = vi.fn<typeof fetch>()
 const descriptor = { network: 'regtest', beacon: { games: 2, elasticDirect: 1 } }
@@ -24,6 +25,7 @@ afterEach(() => {
 describe('wallet pool identity', () => {
   it('reuses the pinned identity for Activity without caching the current head', async () => {
     const vault = { ...descriptor, network: 'mutinynet', operatorUrl: policy.operator,
+      beacon: { ...descriptor.beacon, partialFill: MUTINYNET_PARTIAL_FILL },
       bootstrapTxid: policy.activations.elastic, shareAssetId: policy.shareAssets.elastic,
       controlAssetId: policy.shareAssets.elastic.slice(0, 64) + '0000' } as PoolGameDescriptor
     rememberHistoryVault({ ...vault, bootstrapTxid: '12'.repeat(32) })

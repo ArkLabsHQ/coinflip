@@ -87,7 +87,12 @@ describe('pending receipt lookup', () => {
     await expect(lookupBeaconReceipt(orderTxid)).rejects.toThrow('Invalid wager timeline')
   })
 
-  it.each([{ headTxid: 'wrong' }, { orderedAt: 0 }, { admittedAt: '100' }, { orderedAt: 1.5 }])(
+  it('retains the specific game output of a transaction that paid a withdrawal', async () => {
+    vi.stubGlobal('fetch', async () => Response.json({ status: 'pending', admission, timeline: { ...timeline, headVout: 4 } }))
+    await expect(lookupBeaconReceipt(orderTxid)).resolves.toMatchObject({ timeline: { headTxid: timeline.headTxid, headVout: 4 } })
+  })
+
+  it.each([{ headTxid: 'wrong' }, { headVout: 1 }, { headVout: 6 }, { headVout: '2' }, { orderedAt: 0 }, { admittedAt: '100' }, { orderedAt: 1.5 }])(
     'rejects malformed indexed dates and head IDs %j', async patch => {
       vi.stubGlobal('fetch', async () => Response.json({ status: 'pending', admission, timeline: { ...timeline, ...patch } }))
       await expect(lookupBeaconReceipt(orderTxid)).rejects.toThrow('Invalid wager timeline')

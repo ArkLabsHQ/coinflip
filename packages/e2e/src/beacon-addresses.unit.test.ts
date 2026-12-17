@@ -2,6 +2,7 @@ import { arkade, asset, networks, SingleKey } from '@arkade-os/sdk'
 import { hex } from '@scure/base'
 import { beaconOrderContract } from 'arkade-coinflip/dist/beacon-vault'
 import { registerBeaconRenewals } from 'arkade-coinflip/dist/beacon-executor'
+import partialLiquidityArtifact from 'arkade-coinflip/dist/artifact/beacon_elastic_partial_liquidity.json'
 import { liquidityOrderContract } from 'arkade-coinflip/dist/liquidity-input'
 import { createPoolFreshInput, createPoolGameVault, elasticDescriptors, type PoolGameDescriptor } from 'arkade-coinflip/dist/pool-game-vault'
 
@@ -29,6 +30,8 @@ async function fixture() {
 
 async function renewals(client: arkade.Arkade, descriptor: PoolGameDescriptor, watches: arkade.ArkadeContract[]) {
   const artifacts: string[] = []
+  const hashes: string[] = []
+  const rules: { type: number; action: string; data?: string }[][] = []
   const templateBindings: string[] = []
   const fetcher: typeof fetch = async (input, init) => {
     const url = new URL(String(input))
@@ -39,9 +42,11 @@ async function renewals(client: arkade.Arkade, descriptor: PoolGameDescriptor, w
           batchCosignerPubkey: '02' + hex.encode(client.operatorKey) })
       case '/v1/artifact':
         artifacts.push(JSON.parse(payload.document).contractName)
+        hashes.push(JSON.parse(payload.document).codeHash)
         return Response.json({ artifact: { document: payload.document, id: String(artifacts.length).repeat(64) } })
       case '/v1/template':
         templateBindings.push(JSON.parse(payload.document).inputs[0].contract.definition.artifact)
+        rules.push(JSON.parse(payload.document).packets.rules)
         return Response.json({ template: { document: payload.document, type: 'proof', id: String(templateBindings.length).repeat(64), status: 'active' } })
       case '/v1/delegation': {
         const id = Number(payload.templateId[0])
@@ -56,7 +61,7 @@ async function renewals(client: arkade.Arkade, descriptor: PoolGameDescriptor, w
   const urls = { adminUrl: 'http://admin.invalid', publicUrl: 'http://executor.invalid' }
   const mockFetch = jest.spyOn(globalThis, 'fetch').mockImplementation(fetcher)
   const result = await registerBeaconRenewals(client, descriptor, urls).finally(() => mockFetch.mockRestore())
-  return { artifacts, templateBindings, result }
+  return { artifacts, hashes, rules, templateBindings, result }
 }
 
 it('pins the deployed Arcade script addresses and registers their renewal templates', async () => {
@@ -103,4 +108,35 @@ it('registers one treasury, one LP order and four independent Elastic game scrip
     addresses.add(slot.address)
   }
   expect(addresses.size).toBe(6)
+})
+
+it('guards carry renewals separately from idle and single-ticket renewals on all five controls', async () => {
+  const { client, descriptor } = await fixture()
+  const [bank, ...games] = elasticDescriptors({ ...descriptor,
+    shareAssetId: asset.AssetId.create('01'.repeat(32), 1).toString(),
+    beacon: { ...descriptor.beacon, directAdmission: 1, pairedDirect: 1, fastSettlement: 1, elasticDirect: 1,
+      atomicLiquidity: 1, admissionProof: 1, drand: 'evmnet', partialFill: 1 },
+  })
+  for (const lane of [bank, ...games]) {
+    const vault = createPoolGameVault(client, lane)
+    const treasury = lane === bank
+    const third = treasury ? liquidityOrderContract(client, bank) : vault
+    const { result, rules, hashes } = await renewals(client, lane, [vault, vault, third])
+    const carry = rules[Number(result.carried!.id) - 1]
+    expect(result.carried?.address).toBe(vault.address)
+    expect(carry.map(rule => rule.type)).toEqual([32, 33, 34, 35, 47])
+    expect(carry[2].data).toContain('0x01000000 OP_EQUALVERIFY')
+    expect(carry[3].data).toContain('0x00 OP_EQUALVERIFY')
+    expect(carry[4].action).toBe('copy')
+    for (const watch of [result.idle, result.funded]) {
+      expect(rules[Number(watch.id) - 1][2].data).toContain('0x00000000 OP_EQUALVERIFY')
+    }
+    if (treasury) {
+      expect(hashes[1]).toBe(partialLiquidityArtifact.codeHash)
+      expect(rules[2]).toEqual([{ type: 46, action: 'copy', from: 'funds' }])
+    } else {
+      expect(vault.args['controlId.gidx']).toBe(BigInt(games.indexOf(lane) + 2))
+      expect(rules[Number(result.funded.id) - 1].map(rule => rule.type)).toEqual([32, 33, 34, 35, 36, 37])
+    }
+  }
 })

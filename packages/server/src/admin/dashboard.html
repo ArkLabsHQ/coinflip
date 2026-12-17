@@ -132,6 +132,12 @@
     <p class="muted">Opening a game vault splits capital from the bank. Closing returns its equity to the bank after settlement. Manual changes pause automatic scaling. All four vaults share one LP token.</p>
     <div id="games"></div>
     <p class="muted" role="status" id="scale-message"></p>
+    <details id="retirement" hidden>
+      <summary>Retire this test pool</summary>
+      <p>Close all four vaults first. The operator must hold every LP share and all transfers must have cleared.</p>
+      <button id="review-retirement" type="button">Check retirement status</button>
+      <p id="retirement-message" class="muted" role="status"></p>
+    </details>
   </section>
   <section id="setup" aria-labelledby="setup-title" hidden>
     <h2 id="setup-title">Create Elastic pool</h2>
@@ -190,6 +196,15 @@
     </form>
   </section>
 </main>
+<dialog id="retire-confirm" aria-labelledby="retire-title">
+  <h2 id="retire-title"></h2>
+  <p id="retire-summary"></p>
+  <code id="retire-id"></code>
+  <form method="dialog" class="actions">
+    <button value="cancel" autofocus>Go back</button>
+    <button value="approve" id="retire-action" class="primary"></button>
+  </form>
+</dialog>
 <dialog id="confirm" aria-labelledby="confirm-title">
   <h2 id="confirm-title">Confirm immutable terms</h2>
   <p id="review-summary"></p>
@@ -424,7 +439,7 @@
   }
 
   async function request(url, body) {
-    const options = { cache: 'no-store', signal: AbortSignal.timeout(body === undefined ? 10000 : 120000) }
+    const options = { cache: 'no-store', signal: AbortSignal.timeout(body === undefined && !url.endsWith('/retire') ? 10000 : 120000) }
     if (body !== undefined) Object.assign(options, {
       method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
     })
@@ -449,6 +464,9 @@
     const scale = state?.scale
     byId('scaling').hidden = !state?.descriptor
     if (!state?.descriptor) return
+    byId('retirement').hidden = state.descriptor.beacon?.partialFill === 1 ||
+      !['regtest', 'mutinynet'].includes(wallet?.network)
+    byId('review-retirement').disabled = busy || refreshing || !scale
     const games = Array.from({ length: 4 }, (_, i) => state.games?.[i])
     const active = games.filter(view => Number(view?.snapshot?.navSats) > 0).length
     const complete = games.every(view => view?.snapshot) && active === state.snapshot?.activeCount
@@ -618,7 +636,7 @@
     }
   }
 
-  async function action(run) {
+  async function action(run, reread = true) {
     if (busy) return
     busy = true
     updateButtons()
@@ -628,7 +646,7 @@
     } catch (error) {
       notice(error.message, true)
     } finally {
-      try { await refresh() } catch (error) {
+      try { if (reread) await refresh() } catch (error) {
         if (!byId('notice').textContent) notice(error.message, true)
       }
       busy = false
@@ -727,11 +745,12 @@
     reviewedPlan = { name, initialNavSats, beacon: {
       depositFeeBps, withdrawalFeeBps, games: 2, admissionProof: 1, atomicLiquidity: 1, drand: 'evmnet',
       directAdmission: 1, pairedDirect: 1, fastSettlement: 1, elasticDirect: 1,
+      ...(state.status !== 'initializing' || state.bootstrapPartialFill ? { partialFill: 1 } : {}),
     }, quicknetCheck: proofOutpoint }
     byId('review-evmnet').hidden = !proofOutpoint
     set('review-summary', name + ' · ' + sats(initialNavSats) + ' in equity · ' +
       percent(depositFeeBps) + ' deposit fee · ' + percent(withdrawalFeeBps) + ' withdrawal fee. ' +
-      'Four game vaults share one LP token and start in automatic mode. The bank, game and share outputs require another ' +
+      'Four game vaults share one LP token. Existing manual vault targets stay in effect after migration. The bank, game and share outputs require another ' +
       sats(carriers) + '. Each wager is funded and admitted in one transaction. Draws use drand evmnet mainnet (BN254). Use only test sats.')
     byId('confirm').returnValue = 'cancel'
     byId('confirm').showModal()
@@ -747,6 +766,44 @@
         return result.snapshot ? 'Pool setup confirmed.' : 'Pool setup submitted. The indexer is catching up.'
       })
     }
+  })
+  let retirementReview
+  byId('review-retirement').onclick = () => action(async () => {
+    retirementReview = undefined
+    const view = await request('/api/admin/beacon/retire')
+    if (view.status === 'pending') {
+      set('retirement-message', 'Waiting for the final withdrawal. Order ' + view.orderTxid)
+      return 'Check retirement status again after settlement.'
+    }
+    if (!['ready', 'retry', 'retired'].includes(view.status) || view.controlAssetId !== state?.descriptor?.controlAssetId) {
+      throw new Error('Pool changed. Refresh and review it again.')
+    }
+    retirementReview = view
+    const archive = view.status === 'retired'
+    set('retire-title', archive ? 'Archive the retired pool?' : 'Redeem every share and close this pool?')
+    set('retire-summary', archive
+      ? 'The operator redeemed ' + sats(view.navSats) + '. Archive its records to allow a replacement pool. All vaults stay closed until you reopen them. Final transaction'
+      : 'Redeem ' + BigInt(view.supply).toLocaleString() + ' share units for ' + sats(view.navSats) +
+        ' with no final withdrawal fee. The wallet also gets back ' + sats(view.carrier) +
+        ' already held with those shares, plus 1,650 sats of vault reserves. Settlement permanently closes this pool.')
+    set('retire-id', view.retirementTxid || view.controlAssetId)
+    set('retire-action', archive ? 'Archive pool' : view.status === 'retry' ? 'Retry original withdrawal' : 'Redeem and close')
+    const dialog = byId('retire-confirm')
+    dialog.returnValue = 'cancel'
+    dialog.showModal()
+    return ''
+  }, false)
+  byId('retire-confirm').addEventListener('close', event => {
+    if (event.currentTarget.returnValue !== 'approve' || !retirementReview) return
+    const { controlAssetId, revision, retirementTxid } = retirementReview
+    retirementReview = undefined
+    const confirm = retirementTxid ? 'archive' : 'retire'
+    void action(async () => {
+      const result = await request('/api/admin/beacon/' + confirm, { controlAssetId, revision, retirementTxid, confirm })
+      if (result.status === 'archived') return 'Pool archived. The next pool starts with all vaults closed.'
+      set('retirement-message', 'Withdrawal order ' + result.orderTxid)
+      return 'Check retirement status again to verify settlement and archive the pool.'
+    })
   })
   function changeScale(body) {
     if (refreshing || busy || !state?.scale) return

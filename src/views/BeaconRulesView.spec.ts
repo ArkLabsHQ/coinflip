@@ -57,7 +57,7 @@ it('replays a published evmnet proof with two sample tickets and the practice ro
 
 it('balances the displayed inputs and outputs for each branch of the contract walkthrough', async () => {
   await openGuide()
-  for (const action of ['Win', 'Loss', 'Deposit', 'Withdraw', 'All shares', 'Renew']) {
+  for (const action of ['Win', 'Loss', 'Deposit', 'Withdraw', 'All shares', 'Partial fill', 'Renew']) {
     await choose(action)
     const transactions = host.querySelectorAll('.transaction')
     expect(transactions).toHaveLength(action === 'Win' || action === 'Loss' ? 2 : 1)
@@ -84,28 +84,32 @@ it('explains a win, loss, deposit, partial redemption, final burn and renewal us
   expect(guide.textContent).toContain('9,925 sats')
   await choose('All shares')
   expect(guide.textContent).toContain('All five controls burn')
+  await choose('Partial fill')
+  expect(guide.textContent).toContain('20,001 shares returned')
+  expect(guide.textContent).toContain('19,849 sats after fees')
+  expect(guide.querySelectorAll('.sides .coin')).toHaveLength(12)
   await choose('Renew')
   expect(guide.textContent).toContain('Same stake, same round')
-  expect(guide.querySelector('a')?.href).toContain('/contracts/beacon_elastic_game.ark#L176')
-  expect(host.querySelector('a[href$="beacon_elastic_liquidity.ark"]')).toBeTruthy()
+  expect(guide.querySelector('a')?.href).toContain('/contracts/beacon_elastic_partial_game.ark#L206')
+  expect(host.querySelector('a[href$="beacon_elastic_partial_liquidity.ark"]')).toBeTruthy()
   expect(host.querySelectorAll('#games li')).toHaveLength(6)
   expect(host.querySelector('#queue')).toBeNull()
 })
 
-it('explains Elastic isolation, opt-in cash pricing and recursive controls', async () => {
+it('explains Elastic isolation, opt-in full NAV fills and recursive controls', async () => {
   await openGuide()
   expect(host.textContent).toContain('recursive covenant')
   expect(host.querySelectorAll('#contracts')).toHaveLength(1)
   expect(host.querySelectorAll('.slots > div')).toHaveLength(4)
   expect(host.textContent).toContain('No penalty for a delay')
   expect(host.textContent).toContain('all four slots are parked')
-  expect(host.textContent).toContain('explicitly accept a discounted withdrawal')
-  expect(host.textContent).toContain('Cash-only exits must leave shares outstanding')
+  expect(host.textContent).toContain('at full NAV')
+  expect(host.textContent).toContain('Gains and losses from unsettled games stay with the remaining shares')
   for (const name of ['bank', 'liquidity']) {
-    const source = host.querySelector('a[href$="beacon_elastic_' + name + '.ark"]')?.getAttribute('href')
+    const source = host.querySelector('a[href$="beacon_elastic_partial_' + name + '.ark"]')?.getAttribute('href')
     expect(source).toMatch(/^https:\/\/github\.com\/arkade-os\/ts-sdk\/blob\/[0-9a-f]{40}\/packages\/spellbook\/lib\//)
   }
-  expect(host.querySelector('#entropy a[href$="beacon_elastic_game.ark#L148-L174"]')).toBeTruthy()
-  expect(host.querySelector('#recovery a[href*="beacon_elastic_liquidity.ark#"]')).toBeTruthy()
+  expect(host.querySelector('#entropy a[href$="beacon_elastic_partial_game.ark#L177-L204"]')).toBeTruthy()
+  expect(host.querySelector('#recovery a[href*="beacon_elastic_partial_liquidity.ark#"]')).toBeTruthy()
   expect(host.querySelector('a[href*="beacon_arcade_fast.ark"], a[href*="beacon_paired_liquidity.ark"]')).toBeNull()
 })

@@ -58,6 +58,7 @@ export class PoolService {
     const unresolved = genesis && !genesis.confirmed && !genesis.finalizeCheckpointTxs && !activation
     return {
       batchedLiquidity: beacon.atomicLiquidity === 1,
+      ...(beacon.partialFill === 1 && { bootstrapPartialFill: true }),
       ...(beacon.fastSettlement === 1 && { fastSettlement: true }),
       ...(beacon.drand && { bootstrapDrand: beacon.drand }),
       ...(unresolved && (genesis.submitted ? { reconcilingGenesis: true } : { awaitingGenesisCheck: true })),
@@ -72,6 +73,12 @@ export class PoolService {
 
   async maintain(canStart?: PoolRenewalGate): Promise<void> {
     await this.renewal.tick(canStart)
+  }
+
+  async archiveRetired(control: string, retirementTxid: string): Promise<void> {
+    if (this.setup || !await this.repo.archiveRetired(control, retirementTxid)) {
+      throw new PoolError('The retired pool or its saved state changed. Refresh the retirement receipt.', 409)
+    }
   }
 
   async bootstrap(request: PoolBootstrapRequest): Promise<void> {

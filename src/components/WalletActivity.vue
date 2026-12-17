@@ -31,6 +31,9 @@
           </div>
         </summary>
         <div class="details">
+          <span v-if="detail?.partial">
+            {{ formatShares(detail.partial.burnShares) }} shares redeemed · {{ formatShares(detail.partial.returnedShares) }} shares returned
+          </span>
           <span>{{ new Date(act.createdAt).toLocaleString() }} · {{ act.settled ? 'Settled on Arkade' : 'Arkade settlement pending' }}</span>
           <div v-for="id in ids" :key="id" class="tx">
             <button type="button" :title="id" :aria-label="'Copy transaction ID ' + id" @click="$emit('copy', id)">
@@ -52,6 +55,7 @@ import type { activityPages, WalletActivityDetails } from '@/services/walletActi
 import { walletActivityRows } from '@/services/walletActivityRows'
 import { withTimeout } from '@/utils/withTimeout'
 import { explorerTxUrl } from '@/utils/explorerUrl'
+import { formatShares } from '@/utils/formatShares'
 import GameIcon from './arcade/GameIcon.vue'
 
 const props = defineProps<{ wallet: Wallet | null; history: Activity[]; network: string | null; status: string }>()

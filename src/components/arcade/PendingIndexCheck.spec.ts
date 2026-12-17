@@ -23,6 +23,10 @@ afterEach(() => { check.mockReset() })
 describe('Guest ticket checks', () => {
   it('matches the indexed ticket across a renewal and rejects a different order, head, timing or settlement', () => {
     expect(matchesPendingTicket({ timeline, admission }, indexed)).toBe(true)
+    const carried = { timeline: { ...timeline, headVout: 4 }, admission }
+    expect(matchesPendingTicket(carried, { ...indexed, headVout: 4 })).toBe(true)
+    expect(matchesPendingTicket(carried, { ...indexed, headVout: 2 })).toBe(false)
+    expect(matchesPendingTicket(carried, indexed)).toBe(false)
     for (const patch of [
       { slot: 0 }, { stakeSats: 1000 }, { code: 1 }, { orderTxid: indexed.admissionTxid },
       { headTxid: indexed.admissionTxid }, { round: indexed.round + 1 }, { orderedAt: null },

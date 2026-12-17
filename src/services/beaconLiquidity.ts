@@ -23,6 +23,7 @@ export type QueuedLiquidity = {
   revision: string
   kind: 'deposit' | 'withdraw'
   cashOnly?: true
+  partialFill?: true
   orderTxid: string
   expires: number
   confirmed: boolean
@@ -31,7 +32,11 @@ export type QueuedLiquidity = {
   cashRelease?: boolean
 }
 
-type LiquidityOutcome = { txid: string; refunded: boolean }
+export type LiquidityOutcome = {
+  txid: string
+  refunded: boolean
+  partial?: { burnShares: bigint; returnedShares: bigint; payoutSats: bigint }
+}
 type Context = { wallet: Wallet; client: arkade.Arkade; descriptor: PoolGameDescriptor; key: string; record: ReturnType<typeof guardJournal> }
 export type ShareLotOutpoint = { txid: string; vout: number }
 
@@ -179,9 +184,10 @@ function requestTerms(stage: PoolBootstrapStage) {
 }
 
 function summary(journal: Journal, revision: string): QueuedLiquidity {
-  const { kind, expires, amount, minimum, cashOnly } = requestTerms(journal.stage)
+  const { kind, expires, amount, minimum, cashOnly, partialFill } = requestTerms(journal.stage)
   return { revision, kind, expires, amount: String(amount), minimum: String(minimum),
     ...(cashOnly && { cashOnly }),
+    ...(partialFill && { partialFill }),
     orderTxid: journal.stage.arkTxid, confirmed: journal.stage.confirmed === true,
     ...(journal.collect ? { cashRelease: true } : {}) }
 }
@@ -196,7 +202,7 @@ export async function readLiquidityRequest(wallet: Wallet, descriptor: PoolGameD
 }
 
 export async function queueVaultLiquidity(wallet: Wallet, client: arkade.Arkade, descriptor: PoolGameDescriptor,
-  kind: QueuedLiquidity['kind'], amount: bigint, minimum: bigint, shareLot?: ShareLotOutpoint, cashOnly?: true): Promise<QueuedLiquidity> {
+  kind: QueuedLiquidity['kind'], amount: bigint, minimum: bigint, shareLot?: ShareLotOutpoint, mode?: true | 'partial'): Promise<QueuedLiquidity> {
   const key = await operationKey(wallet, descriptor)
   return exclusive(key, async () => {
     if (load(key)) throw new Error('Recover the pending liquidity operation before starting another')
@@ -213,7 +219,7 @@ export async function queueVaultLiquidity(wallet: Wallet, client: arkade.Arkade,
     try {
       await stageWithWalletHold(wallet, key, () =>
         stageLiquidityOrder(wallet, client, descriptor, kind, amount, minimum, persist,
-          LIQUIDITY_WINDOW_SECONDS, shareLot, record.assertCurrent, available, cashOnly))
+          LIQUIDITY_WINDOW_SECONDS, shareLot, record.assertCurrent, available, mode))
       if (!saved) throw new Error('Missing liquidity funding transaction')
       return summary(saved, await revisionOf(key, JSON.stringify(saved)))
     } finally {
@@ -260,6 +266,9 @@ async function resolveQueued(ctx: Context, journal: Journal, observation?: { raw
   const { txid, refunded, order, memberShares, memberSats } = result
   if (hex.encode(encodeLiquidityOrder(order)) !== hex.encode(encodeLiquidityOrder(terms))) throw new Error('Liquidity terms changed')
   const collect = !refunded && order.kind === 'withdraw' && memberShares > 0n && memberSats >= 660n
+  const partial = !refunded && order.partialFill && result.burnShares !== undefined
+    ? { burnShares: result.burnShares, returnedShares: memberShares, payoutSats: memberSats - tx.getOutput(0).amount! }
+    : undefined
   const finish = async () => {
     if (observation && (observation.signal.aborted || localStorage.getItem(key) !== observation.raw)) return
     ctx.record.assertCurrent()
@@ -273,7 +282,7 @@ async function resolveQueued(ctx: Context, journal: Journal, observation?: { raw
       await releaseShareCash(ctx, journal, txid)
     }
     ctx.record.remove()
-    return { txid, refunded }
+    return { txid, refunded, ...(partial && { partial }) }
   }
   return observation ? exclusive(key, finish) : finish()
 }

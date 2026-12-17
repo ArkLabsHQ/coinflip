@@ -40,6 +40,12 @@ describe('SettlementTimeline', () => {
       .toEqual([evidence.admissionTxid, evidence.headTxid])
   })
 
+  it('identifies the carried output of a multi-game transaction', () => {
+    const timeline = mount({ headVout: 4 })
+    expect(timeline.textContent).toContain('Carried vault output')
+    expect(timeline.textContent).toContain(evidence.headTxid + ':4')
+  })
+
   it('omits a repeated vault transaction and labels unavailable timing without creating dates', () => {
     const timeline = mount({
       headTxid: evidence.admissionTxid, orderedAt: null, admittedAt: -1,

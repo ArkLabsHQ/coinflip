@@ -175,18 +175,22 @@ describe('wallet activity', () => {
     expect(mocks.receipt).toHaveBeenCalledTimes(3)
   })
 
-  it('distinguishes a cash-only redemption from a full-price pool withdrawal', async () => {
+  it.each([
+    [{ cashOnly: true }, 'Cash-only withdrawal'],
+    [{ partialFill: true }, 'Partial withdrawal'],
+  ] as const)('reports the selected withdrawal mode %o and nets out the share carrier', async (mode, label) => {
     const request = funding('2', descriptor.liquidity, 330, LIQUIDITY_ORDER_PACKET, encodeLiquidityOrder({
-      kind: 'withdraw', cashOnly: true, payout: hex.decode(owner.slice(4)), amount: 5_000n,
+      kind: 'withdraw', ...mode, payout: hex.decode(owner.slice(4)), amount: 5_000n,
       minimum: 100n, expires: 1_798_000_000, nonce: new Uint8Array(16),
     }))
     mocks.source.mockImplementation(async id => id === request.id ? request : undefined)
-    mocks.liquidity.mockResolvedValue({ txid: '1'.repeat(64), memberSats: 4830n, refunded: false })
+    mocks.liquidity.mockResolvedValue({ txid: '1'.repeat(64), memberSats: 4830n, refunded: false, burnShares: 4500n, memberShares: 500n })
     const history = [activity('withdrawal', '1', 4830), activity('request', '2', -330)]
     const rows = await readWalletActivity(wallet, history)
-    expect(walletActivityRows(history, rows)).toMatchObject([{ act: { amount: 4500 }, detail: { label: 'Cash-only withdrawal' } }])
-    expect(rows.get('request')?.label).toBe('Shares sent for cash-only withdrawal')
-    expect(rows.get('withdrawal')?.label).toBe('Cash-only withdrawal')
+    expect(walletActivityRows(history, rows)).toMatchObject([{ act: { amount: 4500 }, detail: { label } }])
+    expect(rows.get('request')?.label).toBe('Shares sent for ' + label.toLowerCase())
+    expect(rows.get('withdrawal')?.label).toBe(label)
+    expect(rows.get('withdrawal')?.partial).toEqual('partialFill' in mode ? { burnShares: 4500n, returnedShares: 500n } : undefined)
     expect(mocks.liquidity).toHaveBeenCalledExactlyOnceWith(expect.anything(), descriptor, request.id)
   })
 

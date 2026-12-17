@@ -68,6 +68,7 @@
         {{ lost ? 'The pool gains your stake.' : '500 × 1.98 = 990 sats back, including your stake.' }}
       </p>
       <p v-else-if="flow === 'Deposit'"><strong>50 sats stay in the pool</strong>Shares minted = 9,950 × existing supply ÷ 100,000.</p>
+      <p v-else-if="flow === 'Partial fill'"><strong>20,001 shares returned</strong>19,999 sats of equity − 150 sats in fees = 19,849 sats.</p>
       <p v-else-if="final && flow === 'Withdraw'"><strong>Zero shares left</strong>All five controls burn. The five 330-sat reserves return to the operator.</p>
       <p v-else-if="flow === 'Withdraw'"><strong>75 sats stay in the pool</strong>10,000 sats of equity − 75 sats in fees = 9,925 sats.</p>
       <p v-else><strong>Same stake, same round</strong>Renewal extends the output’s lifetime. It cannot change a draw or settle a wager.</p>
@@ -75,7 +76,7 @@
     </div>
     <details class="trace">
       <summary>Trace the transaction inputs and outputs</summary>
-      <p>These independent examples start with 100,000 sats of equity. For games, each vault and the treasury hold 20,000 sats. For transfers, the treasury holds all equity. Each contract also holds a 330-sat reserve.</p>
+      <p>Each example starts with 100,000 sats of equity. The treasury and all four vaults hold 20,000 sats each during play. For deposits and standard withdrawals, the treasury holds all equity. Each contract also holds a 330-sat reserve.</p>
       <div v-for="tx in transactions" :key="tx.name" class="transaction">
         <h4>{{ tx.name }}</h4>
         <div class="sides">
@@ -96,15 +97,16 @@
 import { computed, ref } from 'vue'
 
 const props = defineProps<{ game: string; bank: string }>()
-const flows = ['Wager', 'Deposit', 'Withdraw', 'Renew'] as const
+const flows = ['Wager', 'Deposit', 'Withdraw', 'Partial fill', 'Renew'] as const
 const flow = ref<typeof flows[number]>('Wager')
 const lost = ref(false)
 const final = ref(false)
 const currentCode = computed(() => ({
-  Wager: { label: 'direct() → settleDraw()', href: props.game + '#L95-L174' },
-  Deposit: { label: 'liquidity()', href: props.bank + '#L74-L99' },
-  Withdraw: { label: 'liquidity()', href: props.bank + '#L99-L136' },
-  Renew: { label: 'renew()', href: props.game + '#L176' },
+  Wager: { label: 'direct() → settleDraw()', href: props.game + '#L124-L204' },
+  Deposit: { label: 'liquidity()', href: props.bank + '#L90-L114' },
+  Withdraw: { label: 'liquidity()', href: props.bank + '#L114-L174' },
+  'Partial fill': { label: 'carry() → liquidity()', href: props.bank + '#L79-L152' },
+  Renew: { label: 'renew()', href: props.game + '#L206' },
 }[flow.value]))
 
 type Coin = [name: string, sats: number]
@@ -115,6 +117,7 @@ const transactions = computed<ExampleTx[]>(() => {
   const bank: Coin = ['Treasury', 100_330]
   const reserves: Coin[] = Array.from('ABCD', id => ['Parked vault ' + id, 330])
   const order: Coin = ['Order + LP shares', 330]
+  const active: Coin[] = [funded, ...Array.from('BCD', (id): Coin => ['Vault ' + id, 20_330])]
   switch (flow.value) {
     case 'Wager': return [
       { name: '1 · Admission', inputs: [a, ['Wallet', 500]], outputs: [funded],
@@ -127,6 +130,12 @@ const transactions = computed<ExampleTx[]>(() => {
       name: 'Fill deposit', inputs: [bank, ['Deposit order', 10_330]],
       outputs: [['Treasury', 110_330], ['Wallet + new shares', 330]],
       rule: 'The order includes 330 sats for the share output and enforces a minimum return. The treasury records the new share supply in packet 32.',
+    }]
+    case 'Partial fill': return [{
+      name: 'Redeem while Vault A waits for the draw',
+      inputs: [['Treasury', 20_330], order, ...active],
+      outputs: [['Treasury', 481], ['Wallet + 20,001 shares', 20_179], ...active],
+      rule: 'The treasury keeps 1 sat of equity, the 150-sat fee and its reserve. The wallet receives 19,849 sats plus its 330-sat carrier. The four replacement outputs keep their controls, balances and pending game records.',
     }]
     case 'Withdraw': return [{
       name: final.value ? 'Final redemption' : 'Partial redemption',
@@ -154,6 +163,11 @@ const steps = computed(() => {
       { icon: 'wallet', title: 'Fund an order', value: '10,000 sats', body: 'Set a minimum number of shares, a receiving address and a deadline. Your order locks funds until the fill or a refund.' },
       { icon: 'vault', title: 'Price the pool', value: '100,000 sats of equity', body: 'The keeper returns idle funds to the treasury. Once all four vaults are parked, the treasury and your order can be spent together.' },
       { icon: 'shares', title: 'Receive shares', value: '9,950 sats toward shares', body: 'A 0.5% deposit fee stays in the pool. Your shares cover all four vaults. Pool equity rises to 110,000 sats.' },
+    ]
+    case 'Partial fill': return [
+      { icon: 'shares', title: 'Allow a partial fill', value: '40,000 shares requested', body: 'You sign for 40,000 of the 100,000 shares. You set a minimum of 39,699 sats for the full request.' },
+      { icon: 'vault', title: 'Price all four vaults', value: '1 sat per share', body: 'The treasury has 20,000 sats and the vaults have 80,000. Vault A also holds a pending 500-sat stake, excluded from equity. The treasury keeps at least 1 sat.' },
+      { icon: 'wallet', title: 'Redeem 19,999 shares', value: '19,849 sats after fees', body: 'The minimum scales to 39,699 × 19,999 ÷ 40,000, rounded up to 19,849 sats. The remaining shares return to your wallet. Vault A keeps its ticket and draw.' },
     ]
     case 'Withdraw': return [
       { icon: 'shares', title: 'Lock your shares', value: final.value ? '100% of all shares' : '10% of all shares', body: 'Choose a spendable lot. The order fixes how many shares to redeem, your minimum payout, destination and deadline.' },

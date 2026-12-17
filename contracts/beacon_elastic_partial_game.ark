@@ -1,0 +1,221 @@
+pragma arkade ^0.3.0;
+import { Evmnet } from "@arkade-os/spellbook/lib/evmnet.ark";
+
+contract BeaconElasticGame(
+  AssetId controlId, AssetId shareId, ScriptPubKey reservePayout,
+  int depositFeeBps, int withdrawalFeeBps, int recoveryMargin, int edgeBps, int maxStakeBps, pubkey intake,
+  AssetId treasuryId
+) {
+  @allow(output-script-unchecked, "only the zero value extension and anchor")
+  private function tail(int n) {
+    require(tx.numOutputs == n + 2 && tx.outputs[n].value == 0 && tx.outputs[n + 1].value == 0, "exact outputs");
+  }
+
+  private function controlInput(int i, AssetId id) {
+    require(tx.inputs[i].assets.length == 1 && tx.inputs[i].assets.lookup(id) == 1, "vault input");
+    let token = tx.assetGroups.lookup(id);
+    require(!token.isFresh && !token.hasControl && token.numInputs == 1 && token.sumInputs == 1, "singleton");
+    require(token.inputs[0].type == 1 && token.inputs[0].index == i, "local control");
+  }
+
+  private function controlOutput(int i, AssetId id) {
+    let token = tx.assetGroups.lookup(id);
+    require(token.numOutputs == 1 && token.sumOutputs == 1 && token.outputs[0].index == i, "control returned");
+    require(tx.outputs[i].assets.length == 1 && tx.outputs[i].assets.lookup(id) == 1, "sole control");
+  }
+
+  private function control() {
+    require(this.activeInputIndex == 0 && tx.assetGroups.length == 1, "lane transition");
+    require(tx.outputs[0].script == tx.inputs[0].script, "continuation");
+    controlInput(0, controlId);
+    controlOutput(0, controlId);
+    require(tx.packet(32) == tx.inputs[0].packet(32) && tx.packet(33) == 0x00000000 && tx.packet(34) == 0x00000000 && !tx.packet.has(46) && !tx.packet.has(47), "supply");
+  }
+
+  private function record(int i) bytes {
+    if (tx.inputs[i].packet(34) == 0x01000000) {
+      return substr(tx.inputs[i].packet(47), (controlId.gidx - 2) * 62, 62);
+    }
+    if (tx.inputs[i].packet(35) == 0x01) {
+      return tx.inputs[i].packet(36) + tx.inputs[i].packet(37);
+    }
+    return 0x0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000;
+  }
+
+  private function idle(int i) bool {
+    return record(i) == 0x0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000;
+  }
+
+  @allow(output-script-unchecked, "treasury checks the withdrawal, all four continuations and the LP change")
+  function carry() {
+    int i = this.activeInputIndex;
+    require(i == controlId.gidx && i >= 2 && i <= 5 && tx.numInputs == 6, "known slot");
+    require(!checkTime(this.expiry - max(6000, recoveryMargin + 3600)), "vault lifetime");
+    controlInput(0, treasuryId);
+    controlInput(i, controlId);
+    controlOutput(0, treasuryId);
+    controlOutput(i, controlId);
+    require(tx.outputs[0].script == tx.inputs[0].script && tx.outputs[i].script == tx.inputs[i].script, "same vaults");
+    require(tx.outputs[0].value > 330 && tx.outputs[i].value == tx.inputs[i].value, "locked game value");
+    require(tx.packet(34) == 0x01000000 && substr(tx.packet(47), (i - 2) * 62, 62) == record(i), "same ticket and draw");
+    tail(6);
+  }
+
+  // Only the intake may put cash back at risk. Returning it stays public.
+  function split(signature intakeSig, signature operatorSig) tapscript {
+    require(checkMultisig([intake, tweak(operator, split)], [intakeSig, operatorSig]));
+  }
+
+  function split() {
+    resize();
+    require(tx.inputs[1].value == 330 && tx.outputs[1].value > 330, "open a parked game");
+  }
+
+  function scale() {
+    resize();
+    require(tx.inputs[1].value > 330 && tx.outputs[1].value == 330, "return all equity");
+  }
+
+  private function resize() {
+    require(depositFeeBps >= 0 && depositFeeBps <= 1000 && withdrawalFeeBps >= 0 && withdrawalFeeBps <= 1000, "LP fee limits");
+    require(tx.numInputs == 2 && this.activeInputIndex == 1 && tx.assetGroups.length == 2, "one game");
+    require(idle(1) && tx.packet(35) == 0x00, "idle game");
+    require(!checkTime(this.expiry - max(6000, recoveryMargin + 3600)), "vault lifetime");
+    controlInput(0, treasuryId);
+    controlInput(1, controlId);
+    controlOutput(0, treasuryId);
+    controlOutput(1, controlId);
+    require(tx.outputs[0].script == tx.inputs[0].script && tx.outputs[1].script == tx.inputs[1].script, "continuations");
+    require(tx.outputs[1].value >= 330 && tx.outputs[0].value + tx.outputs[1].value == tx.inputs[0].value + tx.inputs[1].value, "balance");
+    tail(2);
+  }
+
+  @allow(output-script-unchecked, "treasury verifies the final payout and reserve destination")
+  function close() {
+    int i = this.activeInputIndex;
+    require(tx.numInputs == 6 && i >= 2 && i <= 5 && tx.numOutputs == 4, "final redemption");
+    require(idle(i) && tx.inputs[i].value == 330, "parked");
+    controlInput(0, treasuryId);
+    controlInput(i, controlId);
+    require(tx.assetGroups.lookup(treasuryId).numOutputs == 0 && tx.assetGroups.lookup(controlId).numOutputs == 0, "retired");
+    require(tx.outputs[0].script == reservePayout && tx.outputs[0].value == 1650, "return reserves");
+    require(tx.assetGroups.lookup(shareId).numOutputs == 0, "retire LP token");
+    tail(2);
+  }
+
+  private function prize(int code, int sats) int {
+    int chances = code % 64;
+    if (code <= 1) { chances = 32; }
+    if (code == 2) { chances = 4; }
+    if (code >= 8 && code <= 15) { chances = 8; }
+    if (code >= 128 && code <= 191) { chances = 1; }
+    return sats * 64 * (10000 - edgeBps) / (10000 * chances);
+  }
+
+  private function wins(int code, int roll) bool {
+    return (code <= 1 && roll % 2 == code) ||
+      (code == 2 && roll % 21 == 0) ||
+      (code >= 8 && code <= 15 && roll % 8 == code - 8) ||
+      (code >= 128 && code <= 191 && roll == code - 128) ||
+      (((code >= 65 && code <= 127) || code >= 193) && roll < code % 64);
+  }
+
+  // The relay signs the exact transaction after validating all player signatures.
+  function direct(signature intakeSig, signature operatorSig) tapscript {
+    require(checkMultisig([intake, tweak(operator, direct)], [intakeSig, operatorSig]));
+  }
+
+  function direct(int round) {
+    control();
+    Evmnet.verify(22936000, 0x0da66d02924dc2a9ae06fe60b5239afba88d0d839fab40c57f40d0f56336fa220d4619940f87043a239eb80bc266c12606cbc158fc34f2d46f685f393f595f32);
+    require(tx.numInputs >= 2 && tx.numInputs <= 5, "wallet inputs");
+    require(idle(0) && tx.packet(35) == 0x01, "idle to funded");
+    require(!checkTime(this.expiry - max(6000, recoveryMargin + 3600)), "vault lifetime");
+    require(edgeBps >= 0 && edgeBps <= 1000 && maxStakeBps > 0 && maxStakeBps <= 2000, "immutable game rules");
+    int scheduled = Evmnet.timeOfRound(round);
+    require(checkTime(scheduled - 12) && !checkTime(scheduled - 1), "upcoming round");
+    require(tx.packet(37) == int2bytes(round, 4), "round commitment");
+    bytes ticket = tx.packet(36);
+    require(size(ticket) == 58 && tx.packet(44) == ticket, "single ticket");
+    require(substr(ticket, 37, 5) == int2bytes(scheduled, 5), "ticket expiry");
+    ScriptPubKey player = {version: 1, program: left(ticket, 32)};
+    int paid = 0;
+    for (i) in 1..5 {
+      if (i < tx.numInputs) {
+        require(tx.inputs[i].script == player && tx.inputs[i].assets.length == 0, "wallet only");
+        paid = paid + tx.inputs[i].value;
+      }
+    }
+    int stake = bytes2int(substr(ticket, 32, 4));
+    require(stake >= 500 && stake <= 1000000 && stake <= paid, "stake");
+    int code = bytes2uint(substr(ticket, 36, 1));
+    require(code <= 2 || (code >= 8 && code <= 15) || (code >= 65 && code <= 191) || code >= 193, "selection");
+    int gross = prize(code, stake);
+    int nav = tx.inputs[0].value - 330;
+    require(gross > stake && max(stake, gross - stake) <= nav * maxStakeBps / 10000, "exposure");
+    require(nav + stake <= 1000000 && tx.outputs[0].value == tx.inputs[0].value + stake, "escrow stake");
+    if (paid == stake) {
+      tail(1);
+    } else {
+      tail(2);
+      require(tx.outputs[1].script == player && tx.outputs[1].value == paid - stake, "wallet change");
+    }
+  }
+
+  function settle(bytes proof) {
+    settleDraw(proof);
+  }
+
+  function settleFast(signature intakeSig, signature operatorSig) tapscript {
+    require(checkMultisig([intake, tweak(operator, settleFast)], [intakeSig, operatorSig]));
+  }
+
+  function settleFast(bytes proof) {
+    settleDraw(proof);
+  }
+
+  private function settleDraw(bytes proof) {
+    control();
+    require(tx.numInputs == 1 && !idle(0) && tx.packet(35) == 0x00, "funded to idle");
+    require(!tx.packet.has(36) && !tx.packet.has(37), "clear batch");
+    bytes entry = record(0);
+    bytes orders = left(entry, 58);
+    int round = bytes2int(substr(entry, 58, 4));
+    Evmnet.verify(round, proof);
+    require(tx.packet(45) == proof, "publish proof");
+    int payouts = 0;
+    int output = 1;
+    for (i) in 0..1 {
+      if (size(orders) > 58 * i) {
+        bytes ticket = substr(orders, 58 * i, 58);
+        bytes32 draw = sha256("coinflip/evmnet/v1" + proof + ticket + int2bytes(i, 1));
+        int code = bytes2uint(substr(ticket, 36, 1));
+        if (wins(code, bytes2uint(left(draw, 1)) % 64)) {
+          int payout = prize(code, bytes2int(substr(ticket, 32, 4)));
+          ScriptPubKey winner = {version: 1, program: left(ticket, 32)};
+          require(tx.outputs[output].script == winner && tx.outputs[output].value == payout, "winner payment");
+          payouts = payouts + payout;
+          output = output + 1;
+        }
+      }
+    }
+    require(tx.outputs[0].value == tx.inputs[0].value - payouts, "all remainder stays in vault");
+    tail(output);
+  }
+
+  function renew() {
+    requireRenewal(max(7200, recoveryMargin + 4800));
+    require(!tx.packet.has(46), "no LP terms");
+    int i = this.activeInputIndex;
+    require(tx.assetGroups.length == 1 && tx.inputs[i].assets.length == 1 && tx.inputs[i].assets.lookup(controlId) == 1, "renew control");
+    for (p) in 32..36 { require(tx.packet(p) == tx.inputs[i].packet(p), "preserve accounting"); }
+    if (tx.inputs[i].packet(34) == 0x01000000) {
+      require(tx.packet(47) == tx.inputs[i].packet(47) && !tx.packet.has(36) && !tx.packet.has(37), "preserve carry");
+    } else if (tx.inputs[i].packet(35) == 0x01) {
+      require(!tx.packet.has(47), "no carry");
+      require(tx.packet(36) == tx.inputs[i].packet(36) && tx.packet(37) == tx.inputs[i].packet(37), "preserve tickets");
+    } else {
+      require(!tx.packet.has(36) && !tx.packet.has(37) && !tx.packet.has(47), "idle");
+    }
+  }
+}

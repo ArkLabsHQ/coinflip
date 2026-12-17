@@ -2,6 +2,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { createApp } from 'vue'
 import type { Wallet } from '@arkade-os/sdk'
 import policy from '@/services/mutinynet.json'
+import { MUTINYNET_PARTIAL_FILL } from '@/services/mutinynet'
 import WalletPositions from './WalletPositions.vue'
 
 const mocks = vi.hoisted(() => {
@@ -21,7 +22,7 @@ const host = document.createElement('div')
 const request = vi.fn<typeof fetch>()
 const descriptor = { network: 'mutinynet', operatorUrl: policy.operator, bootstrapTxid: policy.activations.elastic,
   controlAssetId: policy.shareAssets.elastic.slice(0, 64) + '0000', shareAssetId: policy.shareAssets.elastic,
-  beacon: { games: 2, elasticDirect: 1 } }
+  beacon: { games: 2, elasticDirect: 1, partialFill: MUTINYNET_PARTIAL_FILL } }
 let app: ReturnType<typeof createApp>
 
 beforeEach(() => {

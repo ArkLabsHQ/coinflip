@@ -5,6 +5,25 @@ import { elasticDescriptors } from 'arkade-coinflip/dist/pool-protocol.js'
 import type { PoolBootstrapJournal, PoolRenewalJournal, PoolRenewalReceipt } from 'arkade-coinflip/dist/pool-game-vault.js'
 import type { SQLExecutor } from '../db.js'
 
+export const ARCHIVE_SCHEMA = `
+CREATE TABLE IF NOT EXISTS arcade_retired_pools (
+  control_asset TEXT PRIMARY KEY,
+  retirement_txid TEXT NOT NULL UNIQUE,
+  request_json TEXT NOT NULL,
+  descriptor_json TEXT NOT NULL,
+  journal_json TEXT,
+  created_at INTEGER NOT NULL,
+  retired_at INTEGER NOT NULL
+);
+CREATE TRIGGER IF NOT EXISTS archive_retired_bootstrap
+AFTER INSERT ON arcade_retired_pools
+BEGIN
+  DELETE FROM arcade_bootstrap
+   WHERE id=1 AND status='ready' AND descriptor_json=NEW.descriptor_json;
+  SELECT CASE WHEN changes() <> 1 THEN RAISE(ABORT, 'Pool changed during retirement') END;
+END;
+`
+
 export const POOL_SCHEMA = `
 CREATE TABLE IF NOT EXISTS arcade_bootstrap (
   id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -35,6 +54,7 @@ CREATE TABLE IF NOT EXISTS arcade_scale_policy (
   id INTEGER PRIMARY KEY CHECK (id = 1),
   desired TEXT NOT NULL CHECK (json_valid(desired))
 );
+${ARCHIVE_SCHEMA}
 `
 
 export interface PoolBootstrapRow {
@@ -91,6 +111,18 @@ export class SQLitePoolRepository {
       return { ...saved, journal_json: null, descriptor_json: JSON.stringify(game) }
     }
     return this.db.get<PoolBootstrapRow>('SELECT * FROM arcade_bootstrap WHERE id = 1')
+  }
+  async archiveRetired(control: string, txid: string): Promise<boolean> {
+    if (this.primary || !/^[0-9a-f]{64}0000$/.test(control) || !/^[0-9a-f]{64}$/.test(txid)) return false
+    // The trigger frees the singleton in the same statement that saves the full bootstrap journal.
+    return !!await this.db.get(`INSERT INTO arcade_retired_pools
+      SELECT ?,?,request_json,descriptor_json,journal_json,created_at,? FROM arcade_bootstrap
+      WHERE id=1 AND status='ready' AND json_extract(descriptor_json,'$.controlAssetId')=?
+        AND json_extract(descriptor_json,'$.beacon.partialFill') IS NULL
+        AND EXISTS(SELECT 1 FROM beacon_redemptions WHERE control_asset=?)
+        AND EXISTS(SELECT 1 FROM arcade_scale_policy WHERE id=1 AND desired='[false,false,false,false]')
+        AND NOT EXISTS(SELECT 1 FROM arcade_renewals WHERE status IN ('submitting','pending','unknown'))
+      RETURNING control_asset`, [control, txid, Date.now(), control, control])
   }
   async beginBootstrap(request: unknown): Promise<boolean> {
     return !!await this.db.get(`INSERT OR IGNORE INTO arcade_bootstrap(id,status,request_json,created_at)

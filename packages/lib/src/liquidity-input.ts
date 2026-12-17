@@ -1,5 +1,5 @@
 import {
-  arkade, asset, buildOffchainTx, Extension, getAllNormalizedVtxos, isVtxoSpent, Transaction, UnknownPacket, VtxoScript,
+  arkade, asset, buildOffchainTx, Extension, getAllNormalizedVtxos, isVtxoSpent, P2A, Transaction, UnknownPacket, VtxoScript,
   type VirtualCoin, type Wallet,
 } from '@arkade-os/sdk'
 import { hex } from '@scure/base'
@@ -10,21 +10,25 @@ import { compareFunding } from './beacon-scheduling'
 import { MAX_BEACON_FUNDING_INPUTS, MAX_BATCH, fundedBeaconExposure } from './beacon-market'
 import liquidityArtifact from './artifact/beacon_liquidity.json'
 import elasticLiquidityArtifact from './artifact/beacon_elastic_liquidity.json'
+import partialLiquidityArtifact from './artifact/beacon_elastic_partial_liquidity.json'
 import {
-  LIQUIDITY_ORDER_PACKET, decodeLiquidityOrder, encodeLiquidityOrder, quoteElasticLiquidityOrder, quoteLiquidityOrder,
+  LIQUIDITY_ORDER_PACKET, decodeLiquidityOrder, encodeLiquidityOrder, quoteElasticLiquidityOrder, quoteElasticPartialFill, quoteLiquidityOrder,
   type LiquidityOrder,
 } from './liquidity-order'
 import {
-  assetFields, createPoolGameVault, poolGamePositionFromSource, poolGameSnapshot, poolInputPolicy, readPoolGamePosition, signPoolWalletStage, submitPoolWalletStage, verifyPoolBootstrap,
-  type PoolBootstrapStage, type PoolGameDescriptor,
+  assetFields, carryStatePackets, createPoolGameVault, createPoolSourceInspector, poolGamePositionFromSource, poolGameSnapshot, poolInputPolicy,
+  readElasticPoolSnapshots, readPoolGamePosition, signPoolWalletStage, submitPoolWalletStage, verifyPoolBootstrap,
+  type PoolBootstrapStage, type PoolGameDescriptor, type PoolGameState,
 } from './pool-game-vault'
 import { assertVaultFundingAllowed, elasticDescriptors, POOL_RESERVE_SATS, validateBeaconVaultPolicy } from './pool-protocol'
 import { createOrderSourceReader, createPoolTransactionReader, indexedPoolSpendInputs } from './pool-transactions'
+import { checkGroup, sameBytes } from './shared-pool-history'
 
 export { LIQUIDITY_ORDER_PACKET } from './liquidity-order'
 
 const program = arkade.programFromArtifact(liquidityArtifact, { singleOperatorKey: true })
 const elasticProgram = arkade.programFromArtifact(elasticLiquidityArtifact, { singleOperatorKey: true })
+const partialProgram = arkade.programFromArtifact(partialLiquidityArtifact, { singleOperatorKey: true })
 const clock = () => Math.floor(Date.now() / 1000)
 type Client = arkade.Arkade
 type Point = Pick<VirtualCoin, 'txid' | 'vout'>
@@ -40,7 +44,8 @@ export function liquidityOrderContract(client: Client, descriptor: PoolGameDescr
   }
   const elastic = descriptor.beacon.elasticDirect === 1
   const control = (elastic ? elasticDescriptors(descriptor)[0] : descriptor).controlAssetId
-  return new arkade.ArkadeContract(client, elastic ? elasticProgram : program, {
+  const gate = descriptor.beacon.partialFill === 1 ? partialProgram : elastic ? elasticProgram : program
+  return new arkade.ArkadeContract(client, gate, {
     operatorKey: client.operatorKey, controlId: assetFields(control), shareId: assetFields(descriptor.shareAssetId),
     recoveryMargin: BigInt(poolInputPolicy(client).recoveryMarginSeconds),
   })
@@ -72,21 +77,21 @@ function shareTransfer(descriptor: PoolGameDescriptor, shares: bigint) {
 
 export async function stageLiquidityOrder(wallet: Wallet, client: Client, descriptor: PoolGameDescriptor,
   kind: LiquidityOrder['kind'], amount: bigint, minimum: bigint, save: (stage: PoolBootstrapStage) => Promise<void>,
-  validFor = 120, shareLot?: Point, beforeSend?: () => void, available?: (point: Point) => boolean, cashOnly?: true): Promise<string> {
+  validFor = 120, shareLot?: Point, beforeSend?: () => void, available?: (point: Point) => boolean, pricing?: true | 'partial'): Promise<string> {
   const gate = liquidityOrderContract(client, descriptor)
   if (kind === 'deposit') assertVaultFundingAllowed(descriptor, client.network.name, wallet.network.name)
   if (!Number.isInteger(validFor) || validFor < 3 || validFor > 120) throw new Error('Liquidity order lifetime is out of range')
   if (wallet.network.name !== client.network.name || client.network.name !== descriptor.network) throw new Error('Liquidity order network mismatch')
   const elastic = descriptor.beacon.elasticDirect === 1
-  if (cashOnly !== undefined && (!elastic || kind !== 'withdraw' || cashOnly !== true)) {
-    throw new Error('Cash-only exits require an elastic pool withdrawal')
+  if (pricing !== undefined && (!elastic || kind !== 'withdraw' || pricing !== (descriptor.beacon.partialFill === 1 ? 'partial' : true))) {
+    throw new Error('Withdrawal pricing does not match the vault contract')
   }
-  // Only the treasury has authoritative supply. A stalled game must not gate a cash exit.
   const pool = elastic ? elasticDescriptors(descriptor)[0] : descriptor
   const vault = createPoolGameVault(client, pool)
-  const [, position] = await Promise.all([
+  const [, [position, ...games]] = await Promise.all([
     verifyPoolBootstrap(vault, pool, index(client)),
-    readPoolGamePosition(vault, pool, index(client)),
+    pricing === 'partial' ? readElasticPoolSnapshots(client, pool, index(client))
+      : readPoolGamePosition(vault, pool, index(client)).then(head => [head && poolGameSnapshot(head)]),
   ])
   if (!position) throw new Error('Liquidity orders require an active vault')
   const expires = clock() + validFor, horizon = (expires + poolInputPolicy(client).minTTL + 60) * 1000
@@ -97,7 +102,7 @@ export async function stageLiquidityOrder(wallet: Wallet, client: Client, descri
     throw new Error('Invalid liquidity order amount')
   }
   if (!elastic && kind === 'withdraw' && minimum > 1_000_000n) throw new RangeError('Invalid liquidity order minimum')
-  if (cashOnly && amount >= position.state.supply) throw new Error('A cash-only exit must leave shares outstanding')
+  if (pricing === true && amount >= BigInt(position.supply)) throw new Error('A cash-only exit must leave shares outstanding')
   const member = kind === 'withdraw' ? coins.find(coin =>
     (!shareLot || samePoint(coin, shareLot)) && (sharesAt(coin, descriptor) ?? 0n) >= amount) : undefined
   const funding = kind === 'deposit' ? selectFunding(coins.filter(coin => !coin.assets?.length), Number(amount) + carrier,
@@ -109,7 +114,8 @@ export async function stageLiquidityOrder(wallet: Wallet, client: Client, descri
   if (script.length !== 34 || script[0] !== 0x51 || script[1] !== 0x20 || hex.encode(script) !== funding[0].script ||
       funding[0].script === hex.encode(gate.pkScript) ||
       funding[0].script === hex.encode(vault.pkScript)) throw new Error('Invalid liquidity order payout')
-  const order: LiquidityOrder = { kind, ...(cashOnly && { cashOnly }), payout: script.slice(2), amount, minimum, expires,
+  const order: LiquidityOrder = { kind, ...(pricing === true && { cashOnly: true }), ...(pricing === 'partial' && { partialFill: true }),
+    payout: script.slice(2), amount, minimum, expires,
     nonce: crypto.getRandomValues(new Uint8Array(16)) }
   const ticket = encodeLiquidityOrder(order)
   if (expires <= clock()) throw new Error('Liquidity order expired during preparation')
@@ -119,9 +125,16 @@ export async function stageLiquidityOrder(wallet: Wallet, client: Client, descri
   const change = surplus >= POOL_RESERVE_SATS ? surplus : 0n
   const value = total - change
   if (elastic) {
-    const bank = position.state
-    // The keeper can return idle capital before filling the signed minimum.
+    const bank = { ...position, supply: BigInt(position.supply), navSats: BigInt(position.navSats) }
     if (bank.activeCount === 0) quoteElasticLiquidityOrder(descriptor.beacon, bank, order, { value, shares: held })
+    else if (order.partialFill) {
+      if (!bank.readyForOperations) throw new Error('Partial redemption requires a fresh treasury')
+      const slots = games.map(game => {
+        if (!game?.readyForOperations) throw new Error('Partial redemption requires four fresh game heads')
+        return { navSats: BigInt(game.navSats) }
+      })
+      quoteElasticPartialFill(descriptor.beacon, bank, slots, order, { value, shares: held })
+    }
   }
   const packets = [...(held ? [shareTransfer(descriptor, held)] : []), new UnknownPacket(LIQUIDITY_ORDER_PACKET, ticket)]
   const outputs = [{ script: gate.pkScript, amount: value }, ...(change ? [{ script, amount: change }] : []), Extension.create(packets).txOut()]
@@ -151,6 +164,7 @@ function fromSource(coin: VirtualCoin, tx: Transaction | undefined, script: stri
     const packet = extension.getPacketByType(LIQUIDITY_ORDER_PACKET)?.serialize()
     if (!packet) return
     const order = decodeLiquidityOrder(packet)
+    if ((order.partialFill && descriptor.beacon.partialFill !== 1) || (order.cashOnly && descriptor.beacon.partialFill === 1)) return
     if (descriptor.beacon.elasticDirect !== 1 && (order.cashOnly || (order.kind === 'withdraw' && order.minimum > 1_000_000n))) return
     return { coin: { ...coin, sourceTx: tx.toBytes() }, order }
   } catch { return }
@@ -193,6 +207,35 @@ async function traceLiquidityOrder(client: Client, descriptor: PoolGameDescripto
   if (latest && successor && samePoint(latest, successor.coin)) return successor
 }
 
+function isControl(coin: VirtualCoin, id: string) {
+  return coin.assets?.length === 1 && coin.assets[0].assetId === id && coin.assets[0].amount === 1n
+}
+
+export function verifyCarry(ext: Extension, tx: Transaction, vaults: readonly arkade.ArkadeContract[],
+  inputs: readonly VirtualCoin[], supply: bigint, activeCount: number, games: readonly PoolGameState[]) {
+  const entries = ext.getEmulatorPacket()?.entries
+  if (tx.inputsLength !== 6 || tx.outputsLength !== 8 || vaults.length !== 6 || inputs.length !== 6 ||
+      entries?.length !== 6 || ext.getPacketByType(36) || ext.getPacketByType(37) ||
+      tx.getOutput(6).amount !== 0n || !Extension.isExtension(tx.getOutput(6).script!) ||
+      tx.getOutput(7).amount !== 0n || !sameBytes(tx.getOutput(7).script, P2A.script)) {
+    throw new Error('Invalid game carry extension')
+  }
+  for (const packet of carryStatePackets(supply, activeCount, games)) {
+    if (!sameBytes(ext.getPacketByType(packet.type())?.serialize(), packet.serialize())) {
+      throw new Error('Game carry changed the committed state')
+    }
+  }
+  for (const [vin, vault] of vaults.entries()) {
+    const leaf = vin === 0 ? vault.unlock.liquidity() : vin === 1 ? vault.unlock.fill() : vault.unlock.carry()
+    const matches = entries.filter(entry => entry.vin === vin)
+    if (matches.length !== 1 || !sameBytes(matches[0].script, leaf.fn.arkadeScript)) {
+      throw new Error('Partial fill used an unexpected contract action')
+    }
+    if (vin >= 2 && (tx.getOutput(vin).amount !== BigInt(inputs[vin].value) ||
+        !sameBytes(tx.getOutput(vin).script, vault.pkScript))) throw new Error('Game carry changed the vault output')
+  }
+}
+
 /** A missing order is not a receipt. Follow its renewal chain and prove the indexed spend paid its exact owner. */
 export async function recoverLiquidityOutcome(client: Client, descriptor: PoolGameDescriptor, orderTxid: string) {
   const funded = await traceLiquidityOrder(client, descriptor, orderTxid)
@@ -215,46 +258,58 @@ export async function recoverLiquidityOutcome(client: Client, descriptor: PoolGa
   if (!samePoint(inputs[orderIndex], coin)) throw new Error('Wrong liquidity checkpoint')
   const vout = refunded ? 0 : 1, point = { txid: tx.id, vout }
   let memberSats = BigInt(coin.value), memberShares = sharesAt(coin, descriptor)!
+  let burnShares: bigint | undefined
+  const controls: (Point & { assetId: string })[] = []
   if (elastic && !refunded) {
     const [bank, ...games] = elasticDescriptors(descriptor)
     const contract = createPoolGameVault(client, bank)
-    const [source] = await Promise.all([read(inputs[0].txid), verifyPoolBootstrap(contract, bank, indexer)])
-    if (!source) return
-    const before = poolGamePositionFromSource(contract, bank, inputs[0], source, inputs[0]).state
-    const quote = quoteElasticLiquidityOrder(bank.beacon, before, order, { value: memberSats, shares: memberShares })
+    const [sources] = await Promise.all([
+      Promise.all(inputs.map((input, i) => i === 1 ? undefined : read(input.txid))),
+      verifyPoolBootstrap(contract, bank, indexer),
+    ])
+    const vaults = [contract, liquidityOrderContract(client, bank)]
+    const states: PoolGameState[] = []
+    for (const [vin, input] of inputs.entries()) {
+      if (vin === 1) continue
+      const source = sources[vin]
+      if (!source) return
+      const lane = vin === 0 ? bank : games[vin - 2]
+      const vault = vin === 0 ? contract : createPoolGameVault(client, lane)
+      if (!isControl(input, lane.controlAssetId) || input.script !== hex.encode(vault.pkScript)) {
+        throw new Error('Incorrect indexed vault control')
+      }
+      vaults[vin] = vault
+      states.push(createPoolSourceInspector(vault, lane)(source, input).state)
+    }
+    const [before, ...slots] = states
+    const carry = order.partialFill && before.activeCount !== 0
+    const member = { value: memberSats, shares: memberShares }
+    const quote = carry ? quoteElasticPartialFill(bank.beacon, before, slots, order, member)
+      : quoteElasticLiquidityOrder(bank.beacon, before, order, member)
     const retired = quote.nextSupply === 0n
     const ext = Extension.fromTx(tx), groups = ext.getAssetPacket()?.groups
-    if (tx.outputsLength !== 4 || tx.inputsLength !== (retired ? 6 : 2) || groups?.length !== tx.inputsLength ||
-        ext.getPacketByType(LIQUIDITY_ORDER_PACKET)) throw new Error('Invalid elastic liquidity spend')
+    if (tx.outputsLength !== (carry ? 8 : 4) || tx.inputsLength !== (retired || carry ? 6 : 2) ||
+        groups?.length !== tx.inputsLength || ext.getPacketByType(LIQUIDITY_ORDER_PACKET) ||
+        (!carry && ext.getPacketByType(47))) throw new Error('Invalid elastic liquidity spend')
     const verifyGroup = (assetId: string, slot: number, input: bigint, output: bigint) => {
-      const group = groups.find(g => g.assetId?.toString() === assetId)
-      if (!group || group.controlAsset || group.inputs.length !== Number(input > 0n) ||
-          (input && (group.inputs[0].input.type !== asset.AssetInputType.Local ||
-            group.inputs[0].vin !== slot || group.inputs[0].amount !== input)) ||
-          group.outputs.length !== Number(output > 0n) ||
-          (output && (group.outputs[0].vout !== slot || group.outputs[0].amount !== output))) {
-        throw new Error('Incorrect elastic asset accounting')
-      }
+      checkGroup(groups.find(g => g.assetId?.toString() === assetId), slot, input, slot, output)
+      if (carry && slot !== 1) controls.push({ txid: tx.id, vout: slot, assetId })
     }
     verifyGroup(bank.controlAssetId, 0, 1n, retired ? 0n : 1n)
     verifyGroup(bank.shareAssetId, 1, memberShares, quote.memberShares)
+    if (carry || retired) games.forEach((game, i) => verifyGroup(game.controlAssetId, i + 2, 1n, retired ? 0n : 1n))
     if (retired) {
       const reserve = tx.getOutput(0)
       if (reserve.amount !== 5n * POOL_RESERVE_SATS || !reserve.script || hex.encode(reserve.script) !== bank.operatorPayoutPkScript ||
           [32, 33, 34, 35, 36, 37].some(type => ext.getPacketByType(type))) throw new Error('Incorrect treasury retirement')
-      const sources = await Promise.all(inputs.slice(2).map(input => read(input.txid)))
-      for (const [i, game] of games.entries()) {
-        const prior = sources[i], coin = inputs[i + 2]
-        if (!prior) return
-        const parked = poolGamePositionFromSource(createPoolGameVault(client, game), game, coin, prior, coin)
-        if (parked.state.phase !== 'idle' || parked.state.navSats !== 0n) throw new Error('Retirement consumed an active game')
-        verifyGroup(game.controlAssetId, i + 2, 1n, 0n)
-      }
+      if (slots.some(slot => slot.phase !== 'idle' || slot.navSats !== 0n)) throw new Error('Retirement consumed an active game')
     } else {
+      if (carry) verifyCarry(ext, tx, vaults, inputs, quote.nextSupply, before.activeCount!, slots)
       const after = poolGamePositionFromSource(contract, bank, { txid: tx.id, vout: 0 }, tx).state
       if (after.phase !== 'idle' || after.supply !== quote.nextSupply || after.navSats !== quote.nextNavSats ||
           after.activeCount !== before.activeCount) throw new Error('Incorrect treasury liquidity accounting')
     }
+    if (order.partialFill) burnShares = memberShares - quote.memberShares
     memberSats = quote.memberSats
     memberShares = quote.memberShares
   } else if (!refunded) {
@@ -278,11 +333,17 @@ export async function recoverLiquidityOutcome(client: Client, descriptor: PoolGa
   if (payout.amount !== memberSats || !payout.script || hex.encode(payout.script) !== script || (memberShares === 0n ?
     transfers.length !== 0 : transfers.length !== 1 || transfers[0].assetId !== descriptor.shareAssetId ||
       transfers[0].amount !== memberShares)) throw new Error('Incorrect liquidity payment')
-  const coins = (await indexer.getVtxos({ outpoints: [point], spendableOnly: false })).vtxos
+  const outpoints = [point, ...controls.map(({ txid, vout }) => ({ txid, vout }))]
+  const coins = (await indexer.getVtxos({ outpoints, spendableOnly: false })).vtxos
+  for (const control of controls) {
+    const matches = coins.filter(c => samePoint(c, control)), expected = tx.getOutput(control.vout)
+    if (matches.length !== 1 || !isControl(matches[0], control.assetId) ||
+        matches[0].script !== hex.encode(expected.script!) || BigInt(matches[0].value) !== expected.amount) return
+  }
   const indexed = coins.filter(c => samePoint(c, point))
   if (indexed.length !== 1 || indexed[0].script !== script || BigInt(indexed[0].value) !== memberSats ||
       sharesAt(indexed[0], descriptor) !== memberShares) return
-  return { txid: tx.id, refunded, order, memberSats, memberShares }
+  return { txid: tx.id, refunded, order, memberSats, memberShares, ...(burnShares !== undefined && { burnShares }) }
 }
 
 export async function discoverLiquidityOrders(client: Client, descriptor: PoolGameDescriptor): Promise<FundedLiquidityOrder[]> {

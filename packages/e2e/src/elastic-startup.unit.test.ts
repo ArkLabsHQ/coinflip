@@ -580,6 +580,36 @@ it.each([false, true])('keeps every game offline during wallet startup and handl
   }
 }, 10_000)
 
+it('archives only a closed founder pool once and keeps its wallet and journal after restart', async () => {
+  await seedElastic()
+  const bank = storage.openElasticDb()
+  const id = fundedVault.controlAssetId
+  const txid = '11'.repeat(32)
+  try {
+    const repo = new server.SQLitePoolRepository(bank.executor)
+    await bank.executor.run("UPDATE arcade_bootstrap SET journal_json='{}' WHERE id=1")
+    await repo.saveScalePolicy([false, false, false, false])
+    expect(await repo.archiveRetired(id, txid)).toBe(false)
+    await bank.executor.run("INSERT INTO beacon_redemptions VALUES(?,'{}')", [id])
+    await repo.saveScalePolicy([false, false, true, false])
+    expect(await repo.archiveRetired(id, txid)).toBe(false)
+    await repo.saveScalePolicy([false, false, false, false])
+    expect(await repo.archiveRetired(gameControl, txid)).toBe(false)
+    expect(await repo.archiveRetired(id, txid)).toBe(true)
+    expect(await repo.bootstrap()).toBeUndefined()
+    expect(await repo.beginBootstrap({ name: 'Next' })).toBe(true)
+    expect(await repo.archiveRetired(id, txid)).toBe(false)
+  } finally { bank.close() }
+  const restart = storage.openElasticDb()
+  try {
+    expect(await restart.executor.get('SELECT public_key_hex FROM house_wallet')).toEqual({ public_key_hex: 'elastic' })
+    expect(await restart.executor.get('SELECT * FROM arcade_retired_pools')).toMatchObject({
+      control_asset: id, retirement_txid: txid, descriptor_json: JSON.stringify(fundedVault), journal_json: '{}',
+    })
+    expect((await new server.SQLitePoolRepository(restart.executor).bootstrap())?.status).toBe('creating')
+  } finally { restart.close() }
+})
+
 it('refuses to open a different vault descriptor in the Elastic wallet', async () => {
   const { open } = await seedElastic()
   const bank = storage.openElasticDb()

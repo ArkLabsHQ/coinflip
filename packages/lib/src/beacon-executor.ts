@@ -5,6 +5,7 @@ import memberArtifact from './artifact/beacon_member.json'
 import wagerArtifact from './artifact/beacon_wager.json'
 import liquidityArtifact from './artifact/beacon_liquidity.json'
 import elasticLiquidityArtifact from './artifact/beacon_elastic_liquidity.json'
+import partialLiquidityArtifact from './artifact/beacon_elastic_partial_liquidity.json'
 import { liquidityOrderContract } from './liquidity-input'
 import { LIQUIDITY_ORDER_PACKET } from './liquidity-order'
 import orderArtifact from './artifact/beacon_order.json'
@@ -40,12 +41,18 @@ export async function registerBeaconRenewals(client: arkade.Arkade, descriptor: 
   }
   const atomic = descriptor.beacon.atomicLiquidity === 1
   const liquidity = atomic && (!elastic || bank)
+  const partial = descriptor.beacon.partialFill === 1
+  const lpArtifact = partial ? partialLiquidityArtifact : bank ? elasticLiquidityArtifact : liquidityArtifact
+  const ordinary = partial ? [{ type: 34, value: new Uint8Array(4) }] : []
   const watches = await registerExecutorRenewals<string>({
     network: descriptor.network, operatorKey: client.operatorKey, executor, registry, signal: AbortSignal.timeout(45_000),
   }, {
-    ...(!bank && { funded: { ...vault, packetTypes: [32, 33, 34, 35, 36, 37], packetGuard: { type: 35, value: Uint8Array.of(1) } } }),
-    idle: { ...vault, packetTypes: [32, 33, 34, 35], packetGuard: { type: 35, value: Uint8Array.of(0) } },
-    ...(liquidity && { liquidity: { artifact: bank ? elasticLiquidityArtifact : liquidityArtifact,
+    ...(!bank && { funded: { ...vault, packetTypes: [32, 33, 34, 35, 36, 37],
+      packetGuards: [...ordinary, { type: 35, value: Uint8Array.of(1) }] } }),
+    idle: { ...vault, packetTypes: [32, 33, 34, 35], packetGuards: [...ordinary, { type: 35, value: Uint8Array.of(0) }] },
+    ...(partial && { carried: { ...vault, packetTypes: [32, 33, 34, 35, 47],
+      packetGuards: [{ type: 34, value: Uint8Array.of(1, 0, 0, 0) }, { type: 35, value: Uint8Array.of(0) }] } }),
+    ...(liquidity && { liquidity: { artifact: lpArtifact,
       contract: liquidityOrderContract(client, descriptor), beforeExpirySeconds, packetTypes: [LIQUIDITY_ORDER_PACKET] } }),
     ...(!elastic && {
       orders: { artifact: atomic ? wagerArtifact : orderArtifact, contract: beaconOrderContract(client, descriptor), beforeExpirySeconds, packetTypes: [44] },
@@ -55,6 +62,7 @@ export async function registerBeaconRenewals(client: arkade.Arkade, descriptor: 
   const registration = (watch: ExecutorRenewalRegistration) => ({ ...watch, id: String(watch.id) })
   return {
     idle: registration(watches.idle), funded: registration(bank ? watches.idle : watches.funded),
+    ...(partial && { carried: registration(watches.carried) }),
     ...(!elastic && { orders: registration(watches.orders), members: registration(watches.members) }),
     ...(liquidity && watches.liquidity && { liquidity: registration(watches.liquidity) }),
   }

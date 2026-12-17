@@ -15,7 +15,7 @@
     <dl class="settlement-transactions">
       <div><dt>Admission transaction</dt><dd><code>{{ evidence.admissionTxid }}</code></dd></div>
       <div v-if="evidence.headTxid !== evidence.admissionTxid">
-        <dt>Renewed vault transaction</dt><dd><code>{{ evidence.headTxid }}</code></dd>
+        <dt>{{ evidence.headVout ? 'Carried vault output' : 'Renewed vault transaction' }}</dt><dd><code>{{ evidence.headTxid }}{{ evidence.headVout ? ':' + evidence.headVout : '' }}</code></dd>
       </div>
     </dl>
   </section>

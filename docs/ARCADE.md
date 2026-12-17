@@ -143,7 +143,7 @@ Open [Liquidity pool](https://coinflip.mutinynet.arkade.sh/pool) without a walle
 
 When you connect your wallet, **Your position** shows your share of the pool, the current value of your holdings and estimated withdrawal proceeds. The estimate redeems one lot at a time in the order shown, updating equity and supply after each withdrawal. Fees left in the pool and whole-sat rounding can change the next lot’s value. The last outstanding share receives the remaining equity without a withdrawal fee. A lot that cannot pay a whole sat after fees prevents a full exit estimate.
 
-A standard withdrawal waits for idle equity to return to the treasury. If a game stalls, **cash-only withdrawal** lets you redeem part of your position against available treasury cash. The redeemed shares permanently lose their claim on any equity still in game vaults. Wait for a standard withdrawal if you want the full pool value.
+With **partial withdrawal**, the treasury pays as many shares as it can at the full pool price, less the withdrawal fee. Your wallet gets the unfilled shares back. The price excludes unsettled bets. Those results affect the shares still in the pool when the games settle. Final redemption requires all games to finish.
 
 Select **Check my return** to compare estimated proceeds with the original deposits for the shares you still hold. The browser checks the vault history and looks up share outputs directly with the Arkade indexer. It can match a full deposit lot and the wallet’s subsequent split returning its extra sats to the same script. It checks the complete history even when the deposit is older than the 60 displayed events.
 

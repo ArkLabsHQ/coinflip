@@ -1,6 +1,6 @@
 # Beacon liquidity vault
 
-The Beacon table at `/` takes wagers against a shared Bitcoin pool. Liquidity providers add Bitcoin and receive one Arkade share token at `/pool`. Each share represents a fraction of the combined equity. The [Spellbook vault module](https://github.com/arkade-os/ts-sdk/blob/01932b4598facf6cbcb33ac8f684237defb725e3/packages/spellbook/src/elastic-vault.ts) supplies the funded order codec, share quotes and split and merge planner. The [history module](https://github.com/arkade-os/ts-sdk/blob/01932b4598facf6cbcb33ac8f684237defb725e3/packages/spellbook/src/elastic-history.ts) groups shared transactions and checks combined equity. Applications supply their own slot contract and verify each spend. See the [contract layout](../contracts/README.md#beacon).
+The Beacon table at `/` takes wagers against a shared Bitcoin pool. Liquidity providers add Bitcoin and receive one Arkade share token at `/pool`. Each share represents a fraction of the combined equity. The [Spellbook vault module](https://github.com/arkade-os/ts-sdk/blob/8e3c4df7493db6f92de75dddf4224d522b0bad84/packages/spellbook/src/elastic-vault.ts) supplies the funded order codec, share quotes and split and merge planner. The [history module](https://github.com/arkade-os/ts-sdk/blob/8e3c4df7493db6f92de75dddf4224d522b0bad84/packages/spellbook/src/elastic-history.ts) groups shared transactions and checks combined equity. Applications supply their own slot contract and verify each spend. See the [contract layout](../contracts/README.md#beacon).
 
 ## What a share represents
 
@@ -22,13 +22,17 @@ Fees are immutable whole basis points between 0 and 1,000 per operation. One bas
 
 ### Elastic transactions
 
-Opening a game vault splits treasury cash into one parked game output. Closing an idle vault merges its equity back into the treasury. Neither changes total NAV or issues shares. A funded game can only renew or settle against its committed round before merging.
+Opening a game vault splits treasury cash into one parked game output. Closing an idle vault merges its equity back into the treasury. Neither changes total NAV or issues shares. A funded game can renew or move through a partial withdrawal. It must settle its original round before merging.
 
 CoinFlip reads the controls spent by each transaction directly from its asset packet. It uses Spellbook to apply all participating control changes together. If the indexer has only reported the treasury side of a split, the pool cannot publish that incomplete snapshot as a change in LP value.
 
-The [liquidity order](https://github.com/arkade-os/ts-sdk/blob/01932b4598facf6cbcb33ac8f684237defb725e3/packages/spellbook/lib/beacon_elastic_liquidity.ark) fixes the destination, amount, minimum return, deadline and pricing method. The keeper collects idle equity first. Standard deposits and withdrawals require all game vaults parked. The [fill](../packages/lib/src/elastic-liquidity.ts) spends the treasury and the order atomically. A final withdrawal also consumes the four game control outputs.
+The [liquidity order](https://github.com/arkade-os/ts-sdk/blob/8e3c4df7493db6f92de75dddf4224d522b0bad84/packages/spellbook/lib/beacon_elastic_partial_liquidity.ark) fixes the destination, amount, minimum return, deadline and pricing method. Deposits, all-or-nothing orders and final redemption require parked games. A withdrawal with partial-fill consent (order kind `0x04`) can proceed with active games. The [builder](../packages/lib/src/elastic-liquidity.ts) spends treasury, LP order and the four current game heads together. Each game checks its own control, value, script, ticket and round on the corresponding output. Packet 47 holds four 62-byte records. A zero record identifies an idle game. The bank excludes every player stake and control carrier from the price.
 
-A **cash-only withdrawal** uses the same partial burn formula with treasury cash in place of total NAV. With 100,000 sats of total equity, 80,000 sats in the treasury and a 0.75% fee, burning 10% of supply returns 7,940 sats. A standard burn at the same total equity would return 9,925 sats. The remaining LPs keep the claim on game funds. Cash-only pricing requires explicit approval and cannot retire the pool.
+For a request of `Q` units, use the whole request when its gross claim fits below treasury cash. Otherwise burn `floor((cash − 1) × supply / NAV)` units. Calculate the withdrawal fee on the gross value of that burn. The LP gate requires `paid × Q ≥ signedMinimum × burned` and returns all unburned units plus the original carrier to the wallet. A changed head invalidates the proposed transaction. The keeper rereads and requotes before another attempt. The original refund path remains available after expiry.
+
+For example, four open games hold 80,000 sats of equity, the treasury holds 20,000 sats and there are 100,000 shares. A request to redeem 40,000 shares at 1 sat per share burns 19,999 shares. The fee rounds up to 150 sats. The LP receives 19,849 sats and keeps the remaining 20,001 requested shares plus any excess shares on the input. All four games continue. The 151 sats left in the treasury include the retained fee.
+
+**Settlement risk.** NAV uses booked equity. A published draw affects the price only once its payout settles. Gains and losses from still-open tickets accrue to the shares remaining after the withdrawal. A stalled game can be carried while its head is valid, readable and fresh. A missing head, a renewal window or a concurrent spend can delay the fill.
 
 ### Orders and recovery
 
@@ -84,4 +88,4 @@ Use the same data directory and operator for a configured Arcade vault. Restore 
 
 ## Validation
 
-The [quote tests](../packages/e2e/src/token-vault.unit.test.ts) cover gain and rounding for remaining shareholders, fee bounds and retirement math. The [funded Elastic test](../packages/e2e/src/elastic-direct.test.ts) checks four simultaneous wagers, cash-only redemption during a delay, settlement and the fee-free final withdrawal on [regtest](REGTEST_BEACON.md#funded-checks).
+The [funded test](../packages/e2e/src/elastic-partial.test.ts) checks four simultaneous wagers, two withdrawals, an unresolved game, a new admission from a carried output, all five receipts and final redemption. The [model](../spec/tla/ElasticPartial.tla) checks the bounded accounting and progress assumptions.

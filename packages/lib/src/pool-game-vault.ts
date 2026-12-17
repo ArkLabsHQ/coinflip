@@ -13,6 +13,9 @@ import { assertRecentQuicknetCheck } from './quicknet-check'
 import { sha256 } from '@scure/btc-signer/utils.js'
 import arcadeArtifact from './artifact/beacon_arcade.json'
 import evmnetArtifact from './artifact/beacon_arcade_evmnet.json'
+import partialBankArtifact from './artifact/beacon_elastic_partial_bank.json'
+import partialGameArtifact from './artifact/beacon_elastic_partial_game.json'
+import partialLiquidityArtifact from './artifact/beacon_elastic_partial_liquidity.json'
 import elasticBankArtifact from './artifact/beacon_elastic_bank.json'
 import elasticGameArtifact from './artifact/beacon_elastic_game.json'
 import elasticLiquidityArtifact from './artifact/beacon_elastic_liquidity.json'
@@ -132,11 +135,14 @@ const checkedProgram = arkade.programFromArtifact(checkedArtifact, programOption
 const atomicOptions = { singleOperatorKey: true, contracts: [memberArtifact, wagerArtifact, liquidityArtifact] }
 const atomicProgram = arkade.programFromArtifact(atomicArtifact, atomicOptions)
 const evmnetProgram = arkade.programFromArtifact(evmnetArtifact, atomicOptions)
+const partialBankProgram = arkade.programFromArtifact(partialBankArtifact, { singleOperatorKey: true, contracts: [partialLiquidityArtifact] })
+const partialGameProgram = arkade.programFromArtifact(partialGameArtifact, { singleOperatorKey: true })
 const elasticBankProgram = arkade.programFromArtifact(elasticBankArtifact, { singleOperatorKey: true, contracts: [elasticLiquidityArtifact] })
 const elasticGameProgram = arkade.programFromArtifact(elasticGameArtifact, { singleOperatorKey: true })
 
 export function beaconVaultArtifact(policy: BeaconVaultPolicy, bank = false) {
   validateBeaconVaultPolicy(policy)
+  if (policy.partialFill === 1) return bank ? partialBankArtifact : partialGameArtifact
   if (policy.elasticDirect === 1) return bank ? elasticBankArtifact : elasticGameArtifact
   if (policy.drand === 'evmnet') return evmnetArtifact
   if (policy.atomicLiquidity === 1) return atomicArtifact
@@ -162,12 +168,12 @@ export function createPoolGameVault(client: arkade.Arkade, descriptor: PoolGameD
   if (descriptor.beacon.elasticDirect === 1) {
     const [bank, a, b, c, d] = elasticDescriptors(descriptor)
     if (descriptor.controlAssetId === bank.controlAssetId) {
-      return new arkade.ArkadeContract(client, elasticBankProgram, {
+      return new arkade.ArkadeContract(client, descriptor.beacon.partialFill ? partialBankProgram : elasticBankProgram, {
         ...common, gameA: assetFields(a.controlAssetId), gameB: assetFields(b.controlAssetId),
         gameC: assetFields(c.controlAssetId), gameD: assetFields(d.controlAssetId),
       })
     }
-    return new arkade.ArkadeContract(client, elasticGameProgram, {
+    return new arkade.ArkadeContract(client, descriptor.beacon.partialFill ? partialGameProgram : elasticGameProgram, {
       ...common, intake: toXOnly(hex.decode(descriptor.operatorPubkey)), ...terms, treasuryId: assetFields(bank.controlAssetId),
     })
   }
@@ -190,6 +196,24 @@ export function poolStatePackets(state: Pick<PoolGameState, 'supply' | 'phase' |
     packet(34, new Uint8Array(4)), packet(35, Uint8Array.of(phase))]
 }
 
+export function carryStatePackets(supply: bigint, activeCount: number, games: readonly PoolGameState[]): UnknownPacket[] {
+  if (games.length !== 4 || !activeCount || games.filter(game => game.navSats > 0n).length !== activeCount) {
+    throw new Error('Invalid partial fill participants')
+  }
+  const records = new Uint8Array(248)
+  for (const [lane, game] of games.entries()) {
+    if (game.phase === 'idle' && !game.batch) continue
+    const batch = game.batch
+    if (game.phase !== 'funded' || !batch || batch.ticketsHex.length !== 116 ||
+        !Number.isInteger(batch.round) || batch.round < 1 || batch.round > 0x7fffffff) throw new Error('Invalid carried game')
+    records.set(hex.decode(batch.ticketsHex), lane * 62)
+    new DataView(records.buffer).setUint32(lane * 62 + 58, batch.round, true)
+  }
+  const packets = poolStatePackets({ supply, activeCount, phase: 'idle' })
+  packets[2] = packet(34, Uint8Array.of(1, 0, 0, 0))
+  return [...packets, packet(47, records)]
+}
+
 function readState(tx: Transaction, value: bigint, descriptor: PoolGameDescriptor, ext = Extension.fromTx(tx)): PoolGameState {
   const read = (type: number) => {
     const result = ext.getPacketByType(type)?.serialize()
@@ -199,15 +223,31 @@ function readState(tx: Transaction, value: bigint, descriptor: PoolGameDescripto
   const issued = read(32), supply = arkade.BigNum.decode(issued)
   bound(supply, 1n, MAX_SUPPLY, 'supply')
   if (!same(issued, arkade.BigNum.encode(supply)) || issued.length > 6) throw new Error('Non-minimal pool supply')
-  const phase = Number(readFixed(read(35), 1))
+  let phase = Number(readFixed(read(35), 1))
   const elastic = descriptor.beacon.elasticDirect === 1, bank = isElasticBank(descriptor)
   const activeCount = Number(readFixed(read(33), 4))
-  if (phase > 1 || (phase && bank) || activeCount > (elastic && !phase ? 4 : 0) || readFixed(read(34), 4)) {
+  const marker = readFixed(read(34), 4)
+  const carried = descriptor.beacon.partialFill === 1 && marker === 1n
+  if (phase > 1 || (phase && bank) || activeCount > (elastic && !phase ? 4 : 0) || (marker && !carried)) {
     throw new Error('Invalid Beacon vault accounting')
   }
   let navSats = value - POOL_RESERVE_SATS
+  let record: Uint8Array | undefined
+  if (descriptor.beacon.partialFill === 1 && !carried && ext.getPacketByType(47)) throw new Error('Unmarked partial fill')
+  if (carried) {
+    const records = read(47)
+    if (phase !== 0 || !activeCount || records.length !== 248 || ext.getPacketByType(36) || ext.getPacketByType(37)) {
+      throw new Error('Invalid partial fill records')
+    }
+    if (!bank) {
+      const start = (ids(descriptor).control.groupIndex - 2) * 62
+      record = records.subarray(start, start + 62)
+      if (record.some(Boolean)) phase = 1
+    }
+  }
   if (phase === 1) {
-    const tickets = read(36), round = Number(readFixed(read(37), 4))
+    const tickets = record ? record.subarray(0, 58) : read(36)
+    const round = Number(readFixed(record ? record.subarray(58) : read(37), 4))
     if (round < 1 || !tickets.length || tickets.length > (elastic ? 58 : 348) || tickets.length % 58) throw new Error('Invalid funded orders')
     for (let i = 0; i < tickets.length; i += 58) navSats -= readFixed(tickets.slice(i + 32, i + 36), 4)
     bound(navSats, 1n, MAX_NAV, 'NAV')
@@ -230,7 +270,9 @@ export function createPoolSourceInspector(contract: Contract, descriptor: PoolGa
   const slot = descriptor.beacon.elasticDirect ? ids(descriptor).control.groupIndex : undefined
   return (tx: Transaction, coin: { txid: string; vout: number; value: number }): PoolSourceEvidence => {
     const id = tx.id, output = tx.getOutput(coin.vout)
-    const validOutput = coin.vout === 0 || (slot !== undefined && slot >= 2 && (coin.vout === 1 || (coin.vout === slot && id === descriptor.bootstrapTxid)))
+    const validOutput = coin.vout === 0 || (slot !== undefined && slot >= 2 && (coin.vout === 1 || (coin.vout === slot && (id === descriptor.bootstrapTxid ||
+        descriptor.beacon.partialFill === 1 && tx.inputsLength === 6 && tx.outputsLength === 8 &&
+        same(Extension.fromTx(tx).getPacketByType(34)?.serialize(), Uint8Array.of(1, 0, 0, 0))))))
     if (!validOutput || coin.txid !== id || !Number.isSafeInteger(coin.value) ||
         output.amount !== BigInt(coin.value) || output.amount < 0n || output.amount > MAX_MONEY || !same(output.script, script)) {
       throw new Error('Pool position is not the canonical control output')
@@ -263,7 +305,7 @@ export function poolGameSnapshot(position: PoolGamePosition): PoolGameSnapshot {
   const coin = position.coin as arkade.Utxo & Partial<Pick<VirtualCoin, 'createdAt' | 'isPreconfirmed'>> & { expiresAtHeight?: number }
   // Admission spends the vault and at least one ticket. Renewal preserves the
   // round but its replacement coin's creation time says nothing about admission.
-  const admittedAt = position.state.phase === 'funded' && coin.isPreconfirmed && coin.createdAt instanceof Date &&
+  const admittedAt = position.state.phase === 'funded' && coin.vout === 0 && coin.isPreconfirmed && coin.createdAt instanceof Date &&
     Transaction.fromRaw(position.sourceTx).inputsLength > 1 ? coin.createdAt.getTime() / 1000 : 0
   const expiresAt = coin.expiresAt?.getTime() ?? null, expiresAtHeight = coin.expiresAtHeight ?? null
   const requiredLifetimeSeconds = position.minimumInputLifetimeSeconds ?? POOL_FRESH_MIN_TTL, recoveryMarginSeconds = position.recoveryMarginSeconds ?? 2400
@@ -702,7 +744,7 @@ export async function bootstrapPool(wallet: Wallet, options: PoolBootstrapReques
     const games = elastic ? elasticDescriptors(preview).slice(1).map(lane => hex.encode(createPoolGameVault(client!, lane).pkScript)) : []
     optionsHash = hex.encode(sha256(new TextEncoder().encode(JSON.stringify({ initialNavSats: String(initialNavSats), descriptor: preview,
       walletPubkey: hex.encode(await wallet.identity.xOnlyPublicKey()), memberScript: hex.encode(script), script: hex.encode(previewContract.pkScript),
-      artifact: beaconVaultArtifact(preview.beacon, elastic), ...(elastic && { games, gameArtifact: elasticGameArtifact }) }))))
+      artifact: beaconVaultArtifact(preview.beacon, elastic), ...(elastic && { games, gameArtifact: beaconVaultArtifact(preview.beacon) }) }))))
     journal = await persistence.load()
     if (info.network === 'mutinynet' && !journal?.genesis && preview.beacon.atomicLiquidity !== 1) {
       throw new Error('New MutinyNet vaults require batched liquidity transfers')
@@ -909,7 +951,7 @@ export interface PoolRenewalReceipt {
 }
 
 function preservedPoolPackets(tx: Transaction): ExtensionPacket[] {
-  return Extension.fromTx(tx).getPackets().filter(entry => entry.type() >= 32 && entry.type() <= 37)
+  return Extension.fromTx(tx).getPackets().filter(entry => entry.type() >= 32 && entry.type() <= 37 || entry.type() === 47)
 }
 
 function samePoolPackets(first: Transaction, second: Transaction): boolean {

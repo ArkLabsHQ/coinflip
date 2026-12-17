@@ -91,6 +91,7 @@
             <p v-if="liquidityOrder.cashRelease">Collect the withdrawal sats into your spendable balance.</p>
             <p v-else-if="!liquidityOrder.confirmed">Check the saved request to finish funding it.</p>
             <p v-else-if="!remainingSeconds">If the request is still open, you can return the funds to your wallet.</p>
+            <p v-else-if="liquidityOrder.partialFill">The pool can redeem fewer shares at full pool value. Your minimum scales with the shares redeemed, rounded up. The rest return to your wallet.</p>
             <p v-else-if="liquidityOrder.cashOnly">This withdrawal uses treasury cash at settlement. Your signed minimum still applies.</p>
             <p v-else>The pool can fill this request while your wallet is offline. Your minimum still applies.</p>
           </div>
@@ -103,7 +104,7 @@
               <dd>{{ transferAmount(liquidityOrder.amount, liquidityOrder.kind === 'withdraw') }}</dd>
             </div>
             <div>
-              <dt>Minimum return</dt>
+              <dt>{{ liquidityOrder.partialFill ? 'Minimum for all requested shares' : 'Minimum return' }}</dt>
               <dd>{{ transferAmount(liquidityOrder.minimum, liquidityOrder.kind === 'deposit') }}</dd>
             </div>
           </dl>
@@ -141,7 +142,15 @@
             </div>
           </div>
 
-          <div v-if="cashOnlyOffered" class="cash-exit">
+          <div v-if="partialOffered" class="partial-exit">
+            <label>
+              <input v-model="partialConsent" type="checkbox" :disabled="pending || renewing" />
+              Allow a partial fill at full pool value
+            </label>
+            <p>The price includes treasury cash and all four vaults, excluding pending stakes. Gains and losses from unsettled games stay with the remaining shares.</p>
+            <p>The treasury pays up to its available cash. Unredeemed shares return to your wallet. Closing the pool requires all four vaults to be parked.</p>
+          </div>
+          <div v-else-if="cashOnlyOffered" class="cash-exit">
             <label>
               <input v-model="cashConsent" type="checkbox" :disabled="pending || renewing" />
               Accept a cash-only withdrawal
@@ -150,12 +159,20 @@
             <p>Redeemed shares give up their claim on any funds still in game vaults at payout. This can permanently reduce your return.</p>
           </div>
           <dl class="casino-quote">
+            <template v-if="projection">
+              <div><dt>Shares to redeem now</dt><dd>{{ formatShares(projection.burnShares) }}</dd></div>
+              <div><dt>Shares back to wallet</dt><dd>{{ formatShares(projection.returnedShares) }}</dd></div>
+              <div><dt>Minimum for all requested shares</dt><dd>{{ formatAmount(projection.minimum) }} sats</dd></div>
+              <div><dt>Minimum for this fill</dt><dd>{{ formatAmount(projection.fillMinimum) }} sats</dd></div>
+            </template>
             <div v-if="cashOnly && status?.bankCashSats"><dt>Treasury cash</dt><dd>{{ formatAmount(status.bankCashSats) }} sats</dd></div>
             <div v-if="cashOnly && fullQuote"><dt>At full equity</dt><dd>{{ formatAmount(fullQuote.outcome) }} sats</dd></div>
             <div><dt>Fee kept by the pool</dt><dd>{{ feePreview }}</dd></div>
             <div><dt>{{ cashOnly ? 'Minimum cash payout' : withdrawing ? 'Estimated payout' : 'Estimated shares' }}</dt><dd>{{ outcomePreview }}</dd></div>
           </dl>
-          <p v-if="cashOnly" class="casino-muted">The pool returns idle vault funds to the treasury before payment. You may receive more than this minimum.</p>
+          <p v-if="projection" class="casino-muted">The fill can change before payment. Your signed minimum scales with the shares redeemed, rounded up to a whole sat.</p>
+          <p v-else-if="partialFill && fullQuote" class="casino-muted">This fill can’t pay a whole sat after fees. Increase the amount or wait for more treasury cash.</p>
+          <p v-else-if="cashOnly" class="casino-muted">The pool returns idle vault funds to the treasury before payment. You may receive more than this minimum.</p>
           <p v-if="!withdrawing" class="casino-muted">
             <strong v-if="depositAmount">Minimum balance {{ formatAmount(BigInt(depositAmount) + POOL_RESERVE_SATS) }} sats.</strong>
             At least {{ formatAmount(POOL_RESERVE_SATS) }} extra sats go into the new share lot. Redeem the lot in full to release its held sats.
@@ -170,7 +187,7 @@
           <p v-if="withdrawing && quote?.outcome === 0n" class="casino-muted">Increase the share amount to reach a whole-sat payout.</p>
           <p v-if="quoteChanged" class="casino-message" role="status">The pool quote changed. Review it before signing.</p>
           <p v-if="review" class="casino-muted">
-            The treasury collects funds from idle vaults. If your minimum isn't met within two minutes, you can reclaim your {{ withdrawing ? 'shares' : 'deposit' }}.
+            <template v-if="!partialFill">The treasury collects funds from idle vaults. </template>If the request doesn't fill within two minutes, you can reclaim your {{ withdrawing ? 'shares' : 'deposit' }}.
           </p>
           <button type="submit" class="casino-primary" :disabled="button.disabled">{{ button.label }}</button>
           <button v-if="review" type="button" class="casino-secondary" :disabled="pending" @click="review = undefined">Cancel review</button>
@@ -183,14 +200,19 @@
         <p v-else-if="!poolNotice && !liquidityOrder && status?.cashOnlyReady && !withdrawing" class="casino-message" role="status">
           Deposits are paused. Choose Withdraw to review a partial cash-only exit.
         </p>
-        <p v-else-if="!poolNotice && !liquidityOrder && liquidityBusy && !cashOnlyOffered" class="casino-message" role="status">
+        <p v-else-if="!poolNotice && !liquidityOrder && activePartialPool && !liquidityAvailable && !partialOffered" class="casino-message" role="status">
+          <template v-if="status?.partialFillReady">Deposits wait for games to settle. Choose Withdraw to redeem shares at full pool value.</template>
+          <template v-else-if="!status?.partialFillReady && (status?.bankCashSats ?? 0) <= 1">The treasury needs more cash before it can redeem shares. Idle vaults can return funds.</template>
+          <template v-else-if="!status?.partialFillReady">Waiting for the pool to verify all four vaults.</template>
+        </p>
+        <p v-else-if="!poolNotice && !liquidityOrder && liquidityBusy && !cashOnlyOffered && !activePartialPool" class="casino-message" role="status">
           Full-value transfers reopen when all active games have settled.
         </p>
-        <p v-else-if="!poolNotice && !cashOnlyOffered && status?.settlementDelayed" class="casino-message" role="status">{{ status.reason }}</p>
+        <p v-else-if="!poolNotice && !cashOnlyOffered && !activePartialPool && status?.settlementDelayed" class="casino-message" role="status">{{ status.reason }}</p>
         <p v-else-if="!poolNotice && status?.admissionPause" class="casino-message" role="status">
           New wagers and deposits are paused. You can still withdraw shares when the pool is ready.
         </p>
-        <p v-else-if="!poolNotice && !cashOnlyOffered && status?.reason" class="casino-message" role="status">{{ status.reason }}</p>
+        <p v-else-if="!poolNotice && !cashOnlyOffered && !partialOffered && status?.reason" class="casino-message" role="status">{{ status.reason }}</p>
         <p v-if="!poolNotice && !liquidityOrder" class="casino-muted casino-form-note">{{ withdrawing ? 'Share value changes with the pool’s results.' : 'Shares gain value when the pool wins and can lose value when players win.' }}</p>
         <div v-if="txid" class="casino-transaction" role="status">
           <strong>{{ completion }}</strong>
@@ -233,7 +255,8 @@ import LiveDrawStatus from '@/components/arcade/LiveDrawStatus.vue'
 import { formatAmount, needsCoinRenewal, parseSats, percentage, useBeaconTable, type TableAction } from '@/composables/useBeaconTable'
 import { formatShares, shareDecimal } from '@/utils/formatShares'
 import { totalShareLotSats } from '@/utils/shareLotSats'
-import type { QueuedLiquidity, ShareLotOutpoint } from '@/services/beaconLiquidity'
+import type { LiquidityOutcome, QueuedLiquidity, ShareLotOutpoint } from '@/services/beaconLiquidity'
+import { previewPartialWithdrawal } from '@/services/partialWithdrawal'
 import { requestRetiredPoolCheck, type RetiredPoolActivity } from '@/services/poolCheck'
 import { quoteVaultDeposit, quoteVaultWithdrawal } from 'arkade-coinflip/token-vault'
 import { POOL_SHARE_UNITS_PER_SAT } from 'arkade-coinflip'
@@ -257,6 +280,11 @@ const cashOnlyOffered = computed(() => withdrawing.value && !!status.value?.cash
   !!status.value.bankCashSats && !status.value.savedVault)
 const cashOnly = computed(() => cashOnlyOffered.value && cashConsent.value)
 watch([cashOnlyOffered, owner, () => status.value?.shareAssetId], () => { cashConsent.value = false })
+const partialConsent = ref(false)
+const activePartialPool = computed(() => status.value?.receiptVault?.beacon.partialFill === 1 &&
+  (status.value.activeCount ?? 0) > 0 && !status.value.savedVault)
+const partialOffered = computed(() => activePartialPool.value && withdrawing.value && !!status.value?.partialFillReady)
+const partialFill = computed(() => partialOffered.value && partialConsent.value)
 const amount = ref('')
 const review = ref<string>()
 const quoteChanged = ref(false)
@@ -283,6 +311,7 @@ const transferLabel = computed(() => {
   if (order?.cashRelease) return 'Withdrawal verified'
   if (!order?.confirmed) return 'Transfer funding needs confirmation'
   if (!remainingSeconds.value) return 'Transfer deadline reached'
+  if (order.partialFill) return 'Partial withdrawal queued'
   return order.kind === 'deposit' ? 'Deposit queued' : order.cashOnly ? 'Cash-only withdrawal queued' : 'Withdrawal queued'
 })
 const transferAction = computed(() => {
@@ -398,6 +427,7 @@ const poolNotice = computed(() => {
 const poolLabel = computed(() => {
   if (poolNotice.value) return poolNotice.value.label
   if (status.value?.cashOnlyReady) return 'Cash-only exits'
+  if (status.value?.partialFillReady && !liquidityAvailable.value) return 'Partial withdrawals open'
   if (status.value?.settlementDelayed) return 'Settlement delayed'
   if (status.value?.admissionPause === 'recovery-only') return 'Recovery only'
   if (status.value?.admissionPause) return 'Wagers paused'
@@ -423,6 +453,7 @@ const selectedLotKey = computed({
     actionError.value = ''
   },
 })
+watch([partialOffered, selectedLotKey, owner, () => status.value?.shareAssetId], () => { partialConsent.value = false })
 const depositAmount = computed(() => parseSats(amount.value))
 const depositNeedsFunding = computed(() => !withdrawing.value && balance.value !== null &&
   (balance.value === 0 || (depositAmount.value !== undefined && depositAmount.value + Number(POOL_RESERVE_SATS) > balance.value)))
@@ -449,10 +480,13 @@ function quoteAt(navSats?: number) {
   return { fee: feeSats, outcome: mintedShares }
 }
 const fullQuote = computed(() => quoteAt(status.value?.navSats))
-const quote = computed(() => !cashOnly.value ? fullQuote.value : withdrawalAmount.value === status.value?.supply
+const projection = computed(() => partialFill.value && fullQuote.value && selectedLot.value && status.value
+  ? previewPartialWithdrawal(status.value, withdrawalAmount.value, selectedLot.value.shares, fullQuote.value.outcome)
+  : undefined)
+const quote = computed(() => partialFill.value ? projection.value : !cashOnly.value ? fullQuote.value : withdrawalAmount.value === status.value?.supply
   ? undefined : quoteAt(status.value?.bankCashSats))
 const releasedLotSats = computed(() => withdrawing.value && quote.value && quote.value.outcome > 0n &&
-  withdrawalAmount.value === selectedLot.value?.shares ? selectedLotSats.value : undefined)
+  (projection.value?.burnShares ?? withdrawalAmount.value) === selectedLot.value?.shares ? selectedLotSats.value : undefined)
 const feePreview = computed(() => {
   if (quote.value) return `${formatAmount(quote.value.fee)} sats`
   if (!status.value) return '—'
@@ -465,6 +499,7 @@ const outcomePreview = computed(() => {
 const quoteKey = computed(() => quote.value && JSON.stringify({
   action: withdrawing.value ? 'withdraw' : 'deposit',
   cashOnly: cashOnly.value,
+  partial: projection.value && [projection.value.minimum, projection.value.burnShares, projection.value.returnedShares].map(String),
   comparedPayout: cashOnly.value ? fullQuote.value?.outcome.toString() : undefined,
   input: withdrawing.value ? String(withdrawalAmount.value) : depositAmount.value,
   fee: String(quote.value.fee),
@@ -494,10 +529,15 @@ const button = computed(() => {
   if (pending.value) return { disabled: true, label: progress.value || 'Waiting for wallet…' }
   if (transferPending.value) return { disabled: true, label: 'Transfer in progress' }
   if (cashOnlyOffered.value && !cashOnly.value) return { disabled: true, label: 'Full-value withdrawals paused' }
-  if (status.value?.settlementDelayed && !cashOnly.value) return { disabled: true, label: 'Transfers paused' }
-  if (liquidityBusy.value && !cashOnly.value) return { disabled: true, label: 'Waiting for games…' }
+  if (partialOffered.value && !partialFill.value && !liquidityAvailable.value) return { disabled: true, label: 'Allow a partial fill or wait' }
+  if (activePartialPool.value && withdrawing.value && !liquidityAvailable.value && (status.value?.bankCashSats ?? 0) <= 1) {
+    return { disabled: true, label: 'Waiting for treasury cash' }
+  }
+  const needsIdle = !cashOnly.value && !partialFill.value
+  if (status.value?.settlementDelayed && needsIdle) return { disabled: true, label: 'Transfers paused' }
+  if (liquidityBusy.value && needsIdle) return { disabled: true, label: 'Waiting for games…' }
   if (status.value?.admissionPause && !withdrawing.value) return { disabled: true, label: 'Deposits paused' }
-  if ((!liquidityAvailable.value && !cashOnly.value) || poolNotice.value) return { disabled: true, label: 'Transfers paused' }
+  if ((!liquidityAvailable.value && needsIdle) || poolNotice.value) return { disabled: true, label: 'Transfers paused' }
   if (!initialized.value) return { disabled: false, label: 'Set up wallet' }
   if (!wallet.value) return { disabled: false, label: 'Connect wallet' }
   if (!withdrawing.value && balance.value === null) return { disabled: true, label: 'Syncing balance…' }
@@ -508,10 +548,12 @@ const button = computed(() => {
     return { disabled: true, label: 'Renew share lot first' }
   }
   if (needsRenewal.value) return { disabled: true, label: 'Renew wallet coins first' }
-  if (withdrawing.value && withdrawalAmount.value === status.value?.supply && !status.value.finalWithdrawalReady) {
+  if (withdrawing.value && !partialFill.value && withdrawalAmount.value === status.value?.supply && !status.value.finalWithdrawalReady) {
     return { disabled: true, label: cashOnly.value ? 'Leave some shares outstanding' : 'Waiting for all vaults to renew' }
   }
+  if (partialFill.value && fullQuote.value && !projection.value) return { disabled: true, label: 'No payable fill available' }
   if (!quote.value || quote.value.outcome <= 0n) return { disabled: true, label: withdrawing.value ? 'Enter a valid share amount' : 'Enter a valid deposit' }
+  if (partialFill.value) return { disabled: false, label: review.value ? 'Confirm partial withdrawal' : 'Review partial withdrawal' }
   if (cashOnly.value) return { disabled: false, label: review.value ? 'Confirm cash-only withdrawal' : 'Review cash-only withdrawal' }
   return { disabled: false, label: review.value ? (withdrawing.value ? 'Confirm withdrawal' : 'Confirm deposit') : (withdrawing.value ? 'Review withdrawal' : 'Review deposit') }
 })
@@ -519,6 +561,7 @@ const button = computed(() => {
 function setAction(value: boolean) {
   withdrawing.value = value
   cashConsent.value = false
+  partialConsent.value = false
   chosenLotKey.value = ''
   amount.value = ''
   review.value = undefined
@@ -544,14 +587,16 @@ function currentTransferContext() {
   return () => generation === transferGeneration && wallet.value === connected && owner.value === key
 }
 
-function finishTransfer(result: { txid: string; refunded: boolean }, order?: QueuedLiquidity) {
+function finishTransfer(result: LiquidityOutcome, order?: QueuedLiquidity) {
   if (order) {
     finishedOrderId.value = order.orderTxid
     savedOrder.value = undefined
   }
   actionError.value = ''
   txid.value = result.txid
-  completion.value = result.refunded ? 'Pool transfer refunded' :
+  const fill = result.partial
+  completion.value = result.refunded ? 'Pool transfer refunded' : fill ?
+    `Withdrawal complete · ${formatAmount(fill.payoutSats)} sats · ${formatShares(fill.burnShares)} shares redeemed · ${formatShares(fill.returnedShares)} shares returned` :
     order?.kind === 'deposit' ? 'Deposit complete' : order?.kind === 'withdraw' ? 'Withdrawal complete' : 'Pool transfer complete'
 }
 
@@ -607,7 +652,7 @@ async function submit() {
     return
   }
   const key = quoteKey.value
-  const minimum = quote.value?.outcome
+  const minimum = projection.value?.minimum ?? quote.value?.outcome
   if (!key || minimum === undefined) return
   if (review.value !== key) {
     review.value = key
@@ -621,8 +666,9 @@ async function submit() {
   let action: TableAction<QueuedLiquidity>
   if (isWithdrawal) {
     if (!lot) return
-    action = cashOnly.value
-      ? (connected, api) => api.withdrawTable(connected, shares, minimum, lot, true)
+    const mode = partialFill.value ? 'partial' : cashOnly.value ? true : undefined
+    action = mode
+      ? (connected, api) => api.withdrawTable(connected, shares, minimum, lot, mode)
       : (connected, api) => api.withdrawTable(connected, shares, minimum, lot)
   } else {
     if (sats === 0) return
@@ -634,6 +680,7 @@ async function submit() {
   const result = await perform(action, 'Funding transfer request…')
   if (result && current()) {
     cashConsent.value = false
+    partialConsent.value = false
     savedOrder.value = result
     amount.value = ''
   }
@@ -648,10 +695,11 @@ async function submit() {
 .vault-allocation dl > div { background: #192139; border-radius: 9px; padding: 10px 12px; }
 .vault-allocation dd:first-of-type { margin: 3px 0; color: var(--ink); font-weight: 600; }
 .vault-allocation .is-open { color: #77e7c0; }
-.cash-exit { padding: 14px; border: 1px solid #6c5842; border-radius: 10px; background: #2b2630; }
-.cash-exit label { display: flex; align-items: start; gap: 9px; color: #ffda84; cursor: pointer; }
-.cash-exit input { accent-color: #ffcd64; width: 18px; height: 18px; flex: none; }
-.cash-exit p { margin-top: 9px; font-size: .84rem; line-height: 1.45; color: #dfd6d3; }
+.cash-exit, .partial-exit { padding: 14px; border: 1px solid #6c5842; border-radius: 10px; background: #2b2630; color: #ffda84; }
+.partial-exit { background: #172f36; border-color: #326056; color: #83e5c4; }
+.cash-exit label, .partial-exit label { display: flex; align-items: start; gap: 9px; color: inherit; cursor: pointer; }
+.cash-exit input, .partial-exit input { accent-color: currentColor; width: 18px; height: 18px; flex: none; color: inherit; }
+.cash-exit p, .partial-exit p { margin-top: 9px; font-size: .84rem; line-height: 1.45; color: var(--ink); }
 .casino-controls:empty { display: none; }
 .casino-pool-waiting { display: grid; align-content: start; justify-items: start; gap: 14px; }
 .casino-pool-waiting.is-full-width { grid-column: 1 / -1; }

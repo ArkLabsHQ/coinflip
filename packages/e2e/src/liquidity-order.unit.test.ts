@@ -29,6 +29,8 @@ describe('liquidity order encoding', () => {
     const maximums: LiquidityOrder[] = [
       { ...deposit, amount: 1_000_000n, minimum: 1_000_000_000_000n, expires: 0xffffffff },
       { ...withdraw, amount: 1_000_000_000_000n, minimum: 1_000_000n, expires: 0xffffffff },
+      { ...withdraw, cashOnly: true, amount: 1_000_000_000_000n, minimum: 5_000_000n, expires: 0xffffffff },
+      { ...withdraw, partialFill: true, amount: 1_000_000_000_000n, minimum: 5_000_000n, expires: 0xffffffff },
     ]
     for (const [i, order] of maximums.entries()) {
       const bytes = encodeLiquidityOrder(order)
@@ -41,7 +43,7 @@ describe('liquidity order encoding', () => {
     const bytes = encodeLiquidityOrder(deposit)
     expect(() => decodeLiquidityOrder(bytes.subarray(1))).toThrow(/size/)
     expect(() => decodeLiquidityOrder(Buffer.concat([bytes, Buffer.alloc(1)]))).toThrow(/size/)
-    for (const [i, value, field] of [[0, 4, 'kind'], [38, 1, 'amount'], [44, 1, 'minimum'], [49, 1, 'expiry']] as const) {
+    for (const [i, value, field] of [[0, 5, 'kind'], [38, 1, 'amount'], [44, 1, 'minimum'], [49, 1, 'expiry']] as const) {
       const malformed = bytes.slice()
       malformed[i] = value
       expect(() => decodeLiquidityOrder(malformed)).toThrow(field)

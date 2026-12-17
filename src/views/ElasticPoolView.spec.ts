@@ -5,7 +5,7 @@ import { afterEach, expect, it, vi } from 'vitest'
 import type { TableStatus } from '@/services/beaconMarket'
 import BeaconPoolView from './BeaconPoolView.vue'
 
-const api = vi.hoisted(() => ({ readTable: vi.fn(), withdrawTable: vi.fn(), depositTable: vi.fn() }))
+const api = vi.hoisted(() => ({ readTable: vi.fn(), withdrawTable: vi.fn(), depositTable: vi.fn(), checkLiquidity: vi.fn(), resumeLiquidity: vi.fn() }))
 const wallet = {}
 vi.mock('@/store/modules/ark/walletRuntime', () => ({ getSDKWallet: () => wallet, walletTable: () => api }))
 vi.mock('@/components/arcade/PoolActivity.vue', () => ({ default: { render: () => null } }))
@@ -27,6 +27,12 @@ function market(stalled: boolean) {
       head: String(i).repeat(64), navSats, available: navSats > 0 && (!stalled || i !== 0), busy: stalled && i === 0,
     })),
   } satisfies TableStatus
+}
+
+function partialPool(): TableStatus {
+  const state = market(true)
+  return { ...state, cashOnlyReady: false, partialFillReady: true, shareLots: [{ ...lot, value: 330 }],
+    receiptVault: { ...state.receiptVault, beacon: { ...state.receiptVault.beacon, partialFill: 1 } } }
 }
 
 let dispose: () => void
@@ -60,7 +66,7 @@ async function mount(state: TableStatus) {
     input.dispatchEvent(new Event('input', { bubbles: true }))
     await nextTick()
   }
-  await click('Withdraw')
+  if (!state.liquidityOrder) await click('Withdraw')
   return { view, amount, button, click }
 }
 
@@ -99,4 +105,69 @@ it('offers the full combined value with the original withdrawal signature when t
   expect(view.textContent).toContain('within two minutes, you can reclaim your shares')
   await click('Confirm withdrawal')
   expect(api.withdrawTable).toHaveBeenCalledExactlyOnceWith(wallet, 10_000_000_000n, 9925n, lot)
+})
+
+it('signs the proportional minimum and returns the unpaid shares even when requesting the whole supply during a stall', async () => {
+  const state = partialPool()
+  state.settlementDelayed = true
+  const { view, button, click } = await mount(state)
+  expect(view.querySelector('.cash-exit')).toBeNull()
+  const consent = view.querySelector<HTMLInputElement>('.partial-exit input')!
+  expect(consent.checked).toBe(false)
+  await click('Max this lot')
+  expect(button('Allow a partial fill or wait')?.disabled).toBe(true)
+  consent.click()
+  await nextTick()
+  const summary = view.querySelector('.casino-quote')!.textContent
+  expect(summary).toContain('Shares to redeem now39,999')
+  expect(summary).toContain('Shares back to wallet60,001')
+  expect(summary).toContain('Minimum for all requested shares99,249 sats')
+  expect(summary).toContain('Minimum for this fill39,699 sats')
+  expect(summary).toContain('Fee kept by the pool300 sats')
+  expect(summary).toContain('Estimated payout39,699 sats')
+  expect(view.textContent).not.toContain('Estimated total to wallet')
+  await click('Review partial withdrawal')
+  consent.click()
+  await nextTick()
+  expect(button('Confirm partial withdrawal')).toBeUndefined()
+  expect(api.withdrawTable).not.toHaveBeenCalled()
+  consent.click()
+  await click('Review partial withdrawal')
+  api.withdrawTable.mockResolvedValueOnce({ revision: 'v1', orderTxid: 'aa'.repeat(32), kind: 'withdraw', partialFill: true,
+    confirmed: true, expires: Math.floor(Date.now() / 1000) + 60, amount: String(lot.shares), minimum: '99249' })
+  await click('Confirm partial withdrawal')
+  expect(api.withdrawTable).toHaveBeenCalledExactlyOnceWith(wallet, lot.shares, 99_249n, state.shareLots[0], 'partial')
+  await vi.waitFor(() => expect(view.textContent).toContain('Partial withdrawal queued'))
+  expect(view.textContent).toContain('Minimum for all requested shares99,249 sats')
+})
+
+it('prices a smaller withdrawal against every vault with no treasury discount', async () => {
+  const state = partialPool()
+  const { view, amount, click } = await mount(state)
+  view.querySelector<HTMLInputElement>('.partial-exit input')!.click()
+  await amount('10000')
+  expect(view.textContent).toContain('Shares back to wallet90,000')
+  expect(view.textContent).toContain('Estimated payout9,925 sats')
+  await click('Review partial withdrawal')
+  await click('Confirm partial withdrawal')
+  expect(api.withdrawTable).toHaveBeenCalledExactlyOnceWith(wallet, 10_000_000_000n, 9_925n, state.shareLots[0], 'partial')
+})
+
+it('never funds a withdrawal when the treasury only has the reserve left', async () => {
+  const { view, button, click } = await mount({ ...partialPool(), bankCashSats: 1, navSats: 60_001, partialFillReady: false })
+  await click('Max this lot')
+  expect(view.querySelector('.partial-exit')).toBeNull()
+  expect(button('Waiting for treasury cash')?.disabled).toBe(true)
+  expect(api.withdrawTable).not.toHaveBeenCalled()
+})
+
+it('uses the verified burn and returned shares in the completed transfer', async () => {
+  const state = partialPool()
+  state.liquidityOrder = { revision: 'v1', orderTxid: 'aa'.repeat(32), kind: 'withdraw', partialFill: true,
+    confirmed: true, expires: Math.floor(Date.now() / 1000) + 60, amount: String(lot.shares), minimum: '99249', cashRelease: true }
+  api.resumeLiquidity.mockResolvedValueOnce({ txid: 'bb'.repeat(32), refunded: false,
+    partial: { payoutSats: 39_700n, burnShares: 40_000_000_000n, returnedShares: 60_000_000_000n } })
+  const { view, click } = await mount(state)
+  await click('Collect sats')
+  await vi.waitFor(() => expect(view.textContent).toContain('Withdrawal complete · 39,700 sats · 40,000 shares redeemed · 60,000 shares returned'))
 })

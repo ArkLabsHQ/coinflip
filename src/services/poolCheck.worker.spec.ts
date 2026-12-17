@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import type { PoolCheckRequest, PoolEvidence } from './poolCheck'
 import policy from './mutinynet.json'
+import { MUTINYNET_PARTIAL_FILL } from './mutinynet'
 
 const mocks = vi.hoisted(() => ({
   operator: vi.fn(),
@@ -45,7 +46,7 @@ const outpoint = { txid: 'a'.repeat(64), vout: 0 }
 const evidence = {
   descriptor: { network: 'mutinynet', operatorUrl: policy.operator, bootstrapTxid: policy.activations.elastic,
     controlAssetId: policy.shareAssets.elastic.slice(0, 64) + '0200', shareAssetId: policy.shareAssets.elastic,
-    beacon: { games: 2, admissionProof: 1, directAdmission: 1, pairedDirect: 1, fastSettlement: 1, elasticDirect: 1 } },
+    beacon: { games: 2, admissionProof: 1, directAdmission: 1, pairedDirect: 1, fastSettlement: 1, elasticDirect: 1, partialFill: MUTINYNET_PARTIAL_FILL } },
   snapshot: { phase: 'idle', outpoint, readyForOperations: true, navSats: '50000', supply: '1000000' },
 } as PoolEvidence
 const admissionRecovery = { outpoint: outpoint.txid + ':0', rejectedAt: 1000, fundedAt: 2000, resumedAt: 3000 }

@@ -64,11 +64,11 @@ describe('public Arcade table', () => {
     expect(await readTable()).toMatchObject({ available: false, missingSnapshot: 'indexing' })
   })
 
-  it('keeps three other game controls independent of a late or inconsistent funded head', async () => {
+  it.each([false, true])('isolates a late or inconsistent funded head with partial fills enabled = %s', async partial => {
     const round = 23225211, due = timeOfRound(round) * 1000
     const now = vi.spyOn(Date, 'now').mockReturnValue(due - 1)
     const ticketsHex = hex.encode(encodeBeaconTicket(hex.decode('5120' + 'aa'.repeat(32)), 500, 0, due / 1000 + 30, new Uint8Array(16)))
-    const state = elasticState()
+    const state = elasticState(partial)
     const slot = state.games[0]
     slot.snapshot = { ...slot.snapshot, outpoint: point, valueSats: '15830', phase: 'funded', batch: { round, ticketsHex }, admittedAt: due / 1000 - 5 }
     serve(state)
@@ -77,13 +77,39 @@ describe('public Arcade table', () => {
     now.mockReturnValue(due + 12_000)
     expect(drawProgress(round, Date.now(), 'evmnet')).toMatch(/Settlement delayed/)
     const delayed = await readTable()
-    expect(delayed).toMatchObject({ available: true, liquidityReady: false, cashOnlyReady: true, wagerNavSats: [20_000, 5_000] })
+    expect(delayed).toMatchObject({ available: true, navSats: 90_000, liquidityReady: false, cashOnlyReady: !partial,
+      partialFillReady: partial, wagerNavSats: [20_000, 5_000] })
     expect(delayed.games?.[0].draw).toMatchObject({ round, delayed: true, exposure: { count: 1, stakeSats: 500 } })
     slot.snapshot.batch!.ticketsHex = '00'
     const inconsistent = await readTable()
     expect(inconsistent.games?.[0].draw).toMatchObject({ round, exposure: undefined })
     expect(inconsistent.games?.[0].available).toBe(false)
+    expect(inconsistent.partialFillReady).toBe(false)
     expect(inconsistent.available).toBe(true)
+  })
+
+  it('recognizes two pending games carried under the same withdrawal transaction and rejects a substituted output', async () => {
+    const round = 23225211, due = timeOfRound(round), txid = '32'.repeat(32)
+    const original = elasticState(true)
+    const state = { ...original, snapshot: { ...original.snapshot, outpoint: { txid, vout: 0 } } }
+    vi.spyOn(Date, 'now').mockReturnValue((due + 60) * 1000)
+    const ticketsHex = hex.encode(encodeBeaconTicket(hex.decode('5120' + 'aa'.repeat(32)), 500, 0, due + 30, new Uint8Array(16)))
+    state.games.forEach(({ snapshot }, i) => {
+      snapshot.outpoint = { txid, vout: i + 2 }
+      if (i !== 0 && i !== 2) return
+      snapshot.phase = 'funded'
+      snapshot.valueSats = String(Number(snapshot.valueSats) + 500)
+      snapshot.batch = { round, ticketsHex }
+      snapshot.admittedAt = due - 5
+    })
+    serve(state)
+    const carried = await readTable()
+    expect(carried).toMatchObject({ navSats: 90_000, partialFillReady: true, cashOnlyReady: false, wagerNavSats: [5_000] })
+    expect(carried.games?.map(game => game.renewal?.vout)).toEqual([2, 3, 4, 5])
+    state.games[2].snapshot.outpoint.vout = 2
+    const stale = await readTable()
+    expect(stale.partialFillReady).toBe(false)
+    expect(stale.poolEvidence).toBeUndefined()
   })
 
   it('rejects a vault outside the Elastic policy even when it reports ready', async () => {

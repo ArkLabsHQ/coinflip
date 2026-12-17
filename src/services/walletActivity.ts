@@ -18,6 +18,7 @@ export interface WalletActivityDetails {
   game?: ArcadeGame
   outcome?: 'won' | 'lost' | 'pending' | 'refunded'
   fundingTxid?: string
+  partial?: { burnShares: bigint; returnedShares: bigint }
 }
 
 type WalletTx = { direction: TxType; amount: number }
@@ -154,7 +155,8 @@ export async function readWalletActivity(wallet: Wallet, history: readonly Activ
       await treasury.verify()
       const detail: WalletActivityDetails = {
         kind: isDeposit ? 'pool-deposit' : 'pool-withdrawal',
-        label: isDeposit ? 'Pool deposit' : terms.cashOnly ? 'Shares sent for cash-only withdrawal' : 'Shares sent for withdrawal',
+        label: isDeposit ? 'Pool deposit' : terms.partialFill ? 'Shares sent for partial withdrawal'
+          : terms.cashOnly ? 'Shares sent for cash-only withdrawal' : 'Shares sent for withdrawal',
         outcome: 'pending',
       }
       addMatch(matches, source.id, TxType.TxSent, sent, detail)
@@ -164,7 +166,9 @@ export async function readWalletActivity(wallet: Wallet, history: readonly Activ
       addMatch(matches, result.txid, TxType.TxReceived, Number(result.memberSats), {
         ...detail, kind: result.refunded ? 'refund' : detail.kind,
         label: result.refunded ? 'Pool transfer refund' : isDeposit ? 'Pool shares issued'
-          : terms.cashOnly ? 'Cash-only withdrawal' : 'Pool withdrawal',
+          : terms.partialFill ? 'Partial withdrawal' : terms.cashOnly ? 'Cash-only withdrawal' : 'Pool withdrawal',
+        ...(!result.refunded && terms.partialFill && result.burnShares !== undefined &&
+          { partial: { burnShares: result.burnShares, returnedShares: result.memberShares } }),
         fundingTxid: source.id,
       })
     }

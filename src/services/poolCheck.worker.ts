@@ -78,7 +78,7 @@ async function verify(request: PoolCheckRequest): Promise<PoolCheckResult | Posi
     if ('ticket' in request) {
       const { ticket } = request
       if (snapshot.phase !== 'funded' || snapshot.batch?.round !== ticket.admission.round ||
-          snapshot.outpoint.txid !== ticket.timeline.headTxid) return 'mismatch'
+          snapshot.outpoint.txid !== ticket.timeline.headTxid || snapshot.outpoint.vout !== (ticket.timeline.headVout ?? 0)) return 'mismatch'
       const observed = await readIndexedPendingTicket(client, descriptor, snapshot, ticket.admission.orderTxid)
       if (observed === 'changed') return 'changed'
       if (!observed) return 'unavailable'

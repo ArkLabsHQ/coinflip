@@ -2,6 +2,21 @@
 
 Elastic has a treasury and four game controls. A player can disconnect after submitting a complete wager. Only the committed round can settle that wager. A missing proof holds the affected game control and delays standard liquidity operations. The other eligible game controls can continue while the shared operator, indexer and beacon serve them. See the [Elastic model](#elastic-vaults) for the exact progress assumptions. The other models isolate specific protocol steps and failure cases. The bounds and actors apply to each model. Mixed-batch and queue models explore separate scheduling problems. Elastic admits a single wager per game and queues only LP orders.
 
+## Partial withdrawals
+
+[ElasticPartial](ElasticPartial.tla) starts four funded games. One never settles. The other three can settle on either side of a quote. Under weak fairness of quoting, repricing, filling and expiry, the LP eventually receives payment and change or an expired-order refund. The invariants check the surviving ticket, value and share conservation, the signed proportional minimum and the current price. Seven configurations deliberately break these assumptions. This small model abstracts signer availability, transaction propagation and renewal. The [funded test](../../packages/e2e/src/elastic-partial.test.ts) checks the actual scripts and receipts.
+
+```mermaid
+flowchart LR
+  A[Funded LP order] --> B[Read treasury and four game heads]
+  B --> C{Current quote}
+  C -->|A game settled| B
+  C -->|Signed minimum met| D[Atomic burn and payment]
+  C -->|Expired| E[Return original order]
+  D --> F[Unburned shares to LP]
+  D --> G[Same tickets and rounds on four outputs]
+```
+
 ## Reproduce the checks
 
 Run `npm run test:models` with Node 22+ and Java 21. It runs the same checks as the **Pool model checks** CI job. The runner checks the SHA-256 of TLC 1.7.4 from the local cache, `TLA_JAR` or the official release download. It rejects missing expected failures, unexpected failures, unexercised actions and timeouts. Simulation configurations are separate.

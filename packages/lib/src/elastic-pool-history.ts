@@ -5,8 +5,9 @@ import { composeVaultTransitions, traceVaultLineage, type VaultHead } from '@ark
 import { hex } from '@scure/base'
 import { MAX_DIRECT_WAGER_INPUTS, quoteBeaconBatch, timeOfBeaconRound } from './beacon-market'
 import { decodeArcadeTicket, drawFlip, MAX_BATCH, verifyArcadeRound } from './beacon-receipt'
-import { requireFundedLiquidityOrder } from './liquidity-input'
-import { decodeLiquidityOrder, LIQUIDITY_ORDER_PACKET, quoteElasticLiquidityOrder } from './liquidity-order'
+import { carryCommitment } from './carried-game'
+import { requireFundedLiquidityOrder, verifyCarry } from './liquidity-input'
+import { decodeLiquidityOrder, LIQUIDITY_ORDER_PACKET, quoteElasticLiquidityOrder, quoteElasticPartialFill } from './liquidity-order'
 import {
   checkCheckpoint, checkGroup, currentHead, event, finalHead, independent, PoolHeadChanged, PoolReportMismatch,
   sameBytes, sameSnapshot, type PoolHistoryPoint, type ReportEvent,
@@ -19,7 +20,7 @@ import { createPoolInputReader, createPoolTransactionReader } from './pool-trans
 
 type Indexer = NonNullable<arkade.Arkade['indexer']>
 type SourceReader = ReturnType<typeof createPoolTransactionReader>
-type Entry = { coin: VirtualCoin; point: PoolHistoryPoint; participants: number[]; event?: ReportEvent }
+type Entry = { coin: VirtualCoin; point: PoolHistoryPoint; participants: number[]; carry?: string; event?: ReportEvent }
 type Move = ElasticMove<Entry>
 type Vault = ReturnType<typeof createPoolGameVault>
 const verified = new WeakMap<Indexer, { policy: string; lanes: Entry[][] }>()
@@ -41,7 +42,7 @@ async function rereadHeads(indexer: Indexer, heads: VirtualCoin[]) {
 
 // Follow spent tips by exact outpoint. A batch renewal needs a commitment lookup,
 // and a long offline interval is cheaper to read in one paged script query.
-async function appendHistory(indexer: Indexer, lanes: Entry[][]) {
+async function appendHistory(indexer: Indexer, lanes: Entry[][], partial: boolean) {
   const tips = await rereadHeads(indexer, lanes.map(entries => last(entries).coin))
   const tails = tips.map(coin => [coin])
   for (let depth = 0; depth < 12; depth++) {
@@ -49,7 +50,13 @@ async function appendHistory(indexer: Indexer, lanes: Entry[][]) {
     if (!spent.length) return tails
     if (spent.some(tail => !last(tail).arkTxId)) return
     const ids = new Set(spent.map(tail => last(tail).arkTxId!))
-    const outpoints = [...ids].flatMap(txid => [{ txid, vout: 0 }, { txid, vout: 1 }])
+    const outpoints = [...ids].flatMap(txid => {
+      const slots = [0, 1]
+      if (partial) tails.forEach((tail, lane) => {
+        if (lane && last(tail).arkTxId === txid) slots.push(lane + 1)
+      })
+      return slots.map(vout => ({ txid, vout }))
+    })
     const { vtxos } = await indexer.getVtxos({ outpoints, spendableOnly: false })
     for (const tail of spent) {
       const previous = last(tail)
@@ -90,7 +97,7 @@ async function scale(tx: Transaction, bank: Move, slot: Move, descriptors: PoolG
   requireLeaf(ext, 0, vaults[0].unlock.scale().fn.arkadeScript)
   requireLeaf(ext, 1, (next.slotNav ? game.unlock.split() : game.unlock.scale()).fn.arkadeScript)
   await Promise.all([bank, slot].map(async ({ lane, before, after }, i) => {
-    if (after.coin.vout !== i || after.point.phase !== 'idle' || after.point.supply !== bank.before.point.supply) {
+    if (after.carry || after.coin.vout !== i || after.point.phase !== 'idle' || after.point.supply !== bank.before.point.supply) {
       throw new PoolReportMismatch('Elastic allocation changed supply, phase or output order')
     }
     checkGroup(groups.find(group => group.assetId?.toString() === descriptors[lane].controlAssetId), i, 1n, i, 1n)
@@ -98,12 +105,14 @@ async function scale(tx: Transaction, bank: Move, slot: Move, descriptors: PoolG
   }))
 }
 
-async function liquidity(client: arkade.Arkade, descriptors: PoolGameDescriptor[], tx: Transaction, read: SourceReader,
-  readCoin: ReturnType<typeof createPoolInputReader>, bank: Entry, after?: Entry, parked?: Entry[]) {
+async function liquidity(client: arkade.Arkade, descriptors: PoolGameDescriptor[], vaults: Vault[], tx: Transaction, read: SourceReader,
+  readCoin: ReturnType<typeof createPoolInputReader>, bank: Entry, after?: Entry, games?: Entry[]) {
   const [treasury] = descriptors
   const ext = checkedExtension(tx), groups = ext.getAssetPacket()?.groups
   const orderInput = tx.getInput(1)
-  if (tx.inputsLength !== (after ? 2 : 6) || tx.outputsLength !== 4 || !orderInput.txid || groups?.length !== tx.inputsLength) {
+  const carry = after && games
+  if (tx.inputsLength !== (games ? 6 : 2) || tx.outputsLength !== (carry ? 8 : 4) || !orderInput.txid ||
+      groups?.length !== tx.inputsLength || !!after?.carry !== !!carry || (!carry && ext.getPacketByType(47))) {
     throw new PoolReportMismatch('Invalid treasury liquidity structure')
   }
   const [checkpoint] = await read.requireAll([hex.encode(orderInput.txid)])
@@ -112,11 +121,14 @@ async function liquidity(client: arkade.Arkade, descriptors: PoolGameDescriptor[
   const point = { txid: hex.encode(prior.txid), vout: prior.index }
   const [member, [source]] = await Promise.all([readCoin(point), read.requireAll([point.txid])])
   if (!member || !isVtxoSpent(member)) throw new PoolReportMismatch('Missing indexed treasury order')
-  const inputs = [bank.coin, member, ...(parked ?? []).map(entry => entry.coin)]
+  const inputs = [bank.coin, member, ...(games ?? []).map(entry => entry.coin)]
   await Promise.all(inputs.map((coin, vin) => checkCheckpoint(tx, vin, coin, read)))
   const terms = decodeLiquidityOrder(Extension.fromTx(source).getPacketByType(LIQUIDITY_ORDER_PACKET)?.serialize() ?? new Uint8Array())
-  const { script, held } = requireFundedLiquidityOrder(client, treasury, { coin: { ...member, sourceTx: source.toBytes() }, order: terms })
-  const quote = quoteElasticLiquidityOrder(treasury.beacon, bank.point, terms, { value: BigInt(member.value), shares: held })
+  const { script, held, contract } = requireFundedLiquidityOrder(client, treasury, { coin: { ...member, sourceTx: source.toBytes() }, order: terms })
+  const funds = { value: BigInt(member.value), shares: held }
+  const slots = carry?.map(game => game.point)
+  const quote = slots ? quoteElasticPartialFill(treasury.beacon, bank.point, slots, terms, funds)
+    : quoteElasticLiquidityOrder(treasury.beacon, bank.point, terms, funds)
   const payout = tx.getOutput(1)
   if (!sameBytes(payout.script, script) || payout.amount !== quote.memberSats || (quote.nextSupply > 0n) !== !!after) {
     throw new PoolReportMismatch('Invalid treasury order payout or retirement')
@@ -124,14 +136,15 @@ async function liquidity(client: arkade.Arkade, descriptors: PoolGameDescriptor[
   const group = (id: string) => groups.find(candidate => candidate.assetId?.toString() === id)
   checkGroup(group(treasury.controlAssetId), 0, 1n, 0, after ? 1n : 0n)
   checkGroup(group(treasury.shareAssetId), 1, held, 1, quote.memberShares)
+  if (games) descriptors.slice(1).forEach((game, i) => checkGroup(group(game.controlAssetId), i + 2, 1n, i + 2, after ? 1n : 0n))
+  if (slots) verifyCarry(ext, tx, [vaults[0], contract, ...vaults.slice(1)], inputs, quote.nextSupply, bank.point.activeCount!, slots)
   if (!after) {
     const reserve = tx.getOutput(0)
-    if (parked?.length !== 4 || parked.some(slot => slot.point.phase !== 'idle' || slot.point.navSats !== 0n) ||
+    if (games?.length !== 4 || games.some(slot => slot.point.phase !== 'idle' || slot.point.navSats !== 0n) ||
         reserve.amount !== POOL_RESERVE_SATS * 5n || !sameBytes(reserve.script, hex.decode(treasury.operatorPayoutPkScript)) ||
         [32, 33, 34, 35, 36, 37].some(type => ext.getPacketByType(type))) {
       throw new PoolReportMismatch('Final redemption must close all four parked games and return all reserves')
     }
-    for (const [i, game] of descriptors.slice(1).entries()) checkGroup(group(game.controlAssetId), i + 2, 1n, i + 2, 0n)
     return
   }
   if (after.coin.vout !== 0 || after.point.phase !== 'idle' || after.point.supply !== quote.nextSupply ||
@@ -182,7 +195,8 @@ export async function readElasticPoolHistory(client: arkade.Arkade, descriptor: 
   const read = shared ?? createPoolTransactionReader(indexer)
   const readCoin = createPoolInputReader(indexer)
   const retired = snapshot === 'retired'
-  const tails = !retired && prior?.policy === policy ? await appendHistory(indexer, prior.lanes) : undefined
+  const partial = descriptor.beacon.partialFill === 1
+  const tails = !retired && prior?.policy === policy ? await appendHistory(indexer, prior.lanes, partial) : undefined
   const cache = tails && prior?.lanes
   const [bootstrap, coins] = cache ? [undefined, []] : await Promise.all([
     readPoolBootstrapSources(vaults[0], descriptors[0], read),
@@ -222,9 +236,11 @@ export async function readElasticPoolHistory(client: arkade.Arkade, descriptor: 
         }
         return { ...known, coin }
       }
-      const { state } = inspect(sources.get(coin.txid)!, coin)
+      const source = sources.get(coin.txid)!
+      const { state } = inspect(source, coin)
+      const carry = partial ? carryCommitment(source) : undefined
       const point = { ...state, txid: coin.txid, lockedStakeSats: BigInt(coin.value) - POOL_RESERVE_SATS - state.navSats }
-      return { coin, point, participants: participants.get(coin.txid) ?? [] }
+      return { coin, point, participants: participants.get(coin.txid) ?? [], carry }
     })
   })
   if (!retired) sameSnapshot({ entries: lanes[local] }, snapshot, client)
@@ -236,7 +252,7 @@ export async function readElasticPoolHistory(client: arkade.Arkade, descriptor: 
   const first = lanes[0][0].point, initial = first.navSats, initialSupply = first.supply
   if (bootstrap) {
     const founder = bootstrap.activation.getOutput(1)
-    if (!founder.script || !founder.amount || lanes.some(([{ coin, point }], i) =>
+    if (!founder.script || !founder.amount || lanes.some(([{ coin, point, carry }], i) => carry ||
       coin.vout !== (i === 0 ? 0 : i + 1) || point.supply !== bootstrap.supply ||
       point.phase !== 'idle' || point.navSats !== (i === 0 ? bootstrap.navSats : 0n))) {
       throw new PoolReportMismatch('Elastic history does not start with the verified activation')
@@ -267,12 +283,18 @@ export async function readElasticPoolHistory(client: arkade.Arkade, descriptor: 
     const { lane, before, after } = move
     const tx = sources.get(after.coin.txid)
     if (!tx) return
+    if (partial && step.length === 5 && step.every((m, i) => m.lane === i && m.after.coin.vout === (i ? i + 1 : 0))) {
+      return liquidity(client, descriptors, vaults, tx, read, readCoin, before, after, step.slice(1).map(m => m.before))
+    }
     if (step.length > 2) throw new PoolReportMismatch('Unexpected shared vault spend')
     if (other) return scale(tx, move, other, descriptors, vaults, read)
     if (!lane && Extension.fromTx(tx).getAssetPacket()?.groups.length === 2) {
-      return liquidity(client, descriptors, tx, read, readCoin, before, after)
+      return liquidity(client, descriptors, vaults, tx, read, readCoin, before, after)
     }
     const row = await independent(descriptors[lane], before, { ...after, source: tx }, read)
+    if (after.carry !== (row.kind === 'renewal' ? before.carry : undefined)) {
+      throw new PoolReportMismatch('Unverified game carry state')
+    }
     if (row.kind !== 'renewal') checkGame(vaults[lane], descriptors[lane], tx, move, row)
     after.event = row
   }))
@@ -284,7 +306,7 @@ export async function readElasticPoolHistory(client: arkade.Arkade, descriptor: 
     const burn = end[0].coin.arkTxId
     if (!burn || locked || end.some(entry => entry.coin.arkTxId !== burn)) throw new PoolReportMismatch('Missing atomic retirement')
     const [tx] = await read.requireAll([burn])
-    await liquidity(client, descriptors, tx, read, readCoin, end[0], undefined, end.slice(1))
+    await liquidity(client, descriptors, vaults, tx, read, readCoin, end[0], undefined, end.slice(1))
   } else if (!cache || ids.size) {
     const latest = await rereadHeads(indexer, end.map(entry => entry.coin))
     if (latest.some(isVtxoSpent)) throw new PoolHeadChanged('A vault moved during history verification')

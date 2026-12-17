@@ -5,7 +5,15 @@ import type { SQLExecutor } from '../db.js'
 import { FINALIZATION_SCHEMA, SQLiteFinalizations } from './finalization-store.js'
 import { REJECTION_HISTORY_SCHEMA, readRejections, saveRejection } from './rejection-history.js'
 
+export const RETIREMENT_SCHEMA = `
+CREATE TABLE IF NOT EXISTS beacon_redemptions (
+  control_asset TEXT PRIMARY KEY,
+  journal TEXT NOT NULL CHECK (json_valid(journal))
+);
+`
+
 export const BEACON_SCHEMA = `
+${RETIREMENT_SCHEMA}
 ${FINALIZATION_SCHEMA}
 CREATE TABLE IF NOT EXISTS beacon_operator_check (
   slot INTEGER PRIMARY KEY CHECK (slot = 1),
@@ -92,6 +100,22 @@ export class SQLiteBeaconReceipts {
 
   constructor(private readonly db: SQLExecutor) {
     this.keeperFinalizations = new SQLiteFinalizations(db)
+  }
+
+  readonly redemptions = {
+    load: async (id: string) => (await this.db.get<{ journal: string }>(
+      'SELECT journal FROM beacon_redemptions WHERE control_asset=?', [id]))?.journal,
+    save: async (id: string, previous: string | undefined, journal: string) => {
+      const saved = previous === undefined
+        ? await this.db.get('INSERT OR IGNORE INTO beacon_redemptions VALUES (?,?) RETURNING control_asset', [id, journal])
+        : await this.db.get('UPDATE beacon_redemptions SET journal=? WHERE control_asset=? AND journal=? RETURNING control_asset',
+          [journal, id, previous])
+      if (!saved) throw new Error('Retirement journal changed')
+    },
+  }
+
+  async hasPendingFinalizations(): Promise<boolean> {
+    return !!await this.db.get('SELECT 1 FROM beacon_finalizations LIMIT 1')
   }
 
   readonly proofStore = {

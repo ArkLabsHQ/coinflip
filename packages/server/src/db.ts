@@ -3,8 +3,8 @@ import fs from 'fs'
 import path from 'path'
 import type { SQLExecutor } from '@arkade-os/sdk/repositories/sqlite'
 export type { SQLExecutor } from '@arkade-os/sdk/repositories/sqlite'
-import { POOL_SCHEMA } from './pool/repository.js'
-import { BEACON_SCHEMA } from './beacon/repository.js'
+import { ARCHIVE_SCHEMA, POOL_SCHEMA } from './pool/repository.js'
+import { BEACON_SCHEMA, RETIREMENT_SCHEMA } from './beacon/repository.js'
 
 const LANES_DIR = path.join(process.env.DATA_DIR || './data', 'lanes')
 const ELASTIC_DIR = path.join(LANES_DIR, 'lane-elastic')
@@ -97,6 +97,7 @@ function openDatabase(filename: string, fresh = false): PoolStorage {
       if (filename === BANK && !connection.prepare('SELECT 1 FROM house_wallet WHERE id = 1').get()) {
         throw new PrimaryDatabaseMissing('Existing Elastic wallet required. Restore the original volume.')
       }
+      if (filename === BANK) connection.exec(RETIREMENT_SCHEMA + ARCHIVE_SCHEMA)
       // Never replace a missing settlement journal with an empty table on restart.
       connection.prepare('SELECT scope FROM beacon_finalizations LIMIT 0')
       connection.prepare('SELECT receipt_json FROM beacon_receipts LIMIT 0')

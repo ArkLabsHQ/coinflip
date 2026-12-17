@@ -9,7 +9,7 @@ import type { BeaconAdmission, BeaconReceiptEvidence } from 'arkade-coinflip/bea
 import type { PoolGameDescriptor } from 'arkade-coinflip/dist/pool-game-vault.js'
 import { gameForBet, MAX_BATCH, MIN_STAKE, timeOfBeaconRound, variantCode, type FlipReceipt } from 'arkade-coinflip/beacon-market'
 
-type Observations = Pick<BeaconReceiptEvidence, 'headTxid' | 'orderedAt' | 'admittedAt'> & {
+type Observations = Pick<BeaconReceiptEvidence, 'headTxid' | 'headVout' | 'orderedAt' | 'admittedAt'> & {
   drawProof?: unknown
   drand?: DrandChain
 }
@@ -48,13 +48,14 @@ function pending(orderTxid: string, details?: BeaconAdmission, observations?: Ob
   const admission = { orderTxid, round, slot, stakeSats, code, ...chain,
     ...(variant && { variant: { game: variant.game, wins: variant.wins, start: variant.start } }) }
   if (!observations) return { status: 'pending', admission }
-  const { headTxid, orderedAt, admittedAt } = observations
+  const { headTxid, headVout, orderedAt, admittedAt } = observations
   if (observations.drand !== drand || typeof headTxid !== 'string' || !/^[a-f0-9]{64}$/.test(headTxid) ||
+      (headVout !== undefined && ![0, 2, 3, 4, 5].includes(headVout)) ||
       [orderedAt, admittedAt].some(t => t !== null && (!Number.isSafeInteger(t) || t <= 0 || t > 8640000000000))) {
     throw new Error('Invalid wager timeline.')
   }
   const drawProof = drawProofFor(round, observations.drawProof, drand)
-  return { status: 'pending', admission, timeline: { headTxid, orderedAt, admittedAt, round, ...chain,
+  return { status: 'pending', admission, timeline: { headTxid, ...(headVout && { headVout }), orderedAt, admittedAt, round, ...chain,
     drawAt: timeOfBeaconRound(round, drand), drawProof } }
 }
 

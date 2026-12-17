@@ -2,9 +2,9 @@
 
 ## Beacon
 
-On MutinyNet, Elastic uses one [treasury](https://github.com/arkade-os/ts-sdk/blob/01932b4598facf6cbcb33ac8f684237defb725e3/packages/spellbook/lib/beacon_elastic_bank.ark), four [game vaults](beacon_elastic_game.ark) and one LP token. A split or merge spends the treasury and one idle game control. The intake key authorizes allocating equity to a game. Anyone can submit a valid merge returning idle equity. Each game admits and settles independently with the pinned drand evmnet key. [evmnet_check.ark](evmnet_check.ark) verifies a published proof with the same BN254 pairing.
+On MutinyNet, Elastic uses one [treasury](https://github.com/arkade-os/ts-sdk/blob/8e3c4df7493db6f92de75dddf4224d522b0bad84/packages/spellbook/lib/beacon_elastic_partial_bank.ark), four [game vaults](beacon_elastic_partial_game.ark) and one LP token. A split or merge spends the treasury and one idle game control. The intake key authorizes allocating equity to a game. Anyone can submit a valid merge returning idle equity. Each game admits and settles independently with the pinned drand evmnet key. [evmnet_check.ark](evmnet_check.ark) verifies a published proof with the same BN254 pairing.
 
-An [Elastic liquidity order](https://github.com/arkade-os/ts-sdk/blob/01932b4598facf6cbcb33ac8f684237defb725e3/packages/spellbook/lib/beacon_elastic_liquidity.ark) fixes the LP destination, minimum, amount, deadline and pricing method. Standard fills require all games parked. A partial cash-only withdrawal uses the treasury balance and relinquishes claims on funds still in games. The last withdrawal also consumes the four parked game outputs, burns all controls and shares and returns 1,650 reserve sats to the designated operator output.
+An [Elastic liquidity order](https://github.com/arkade-os/ts-sdk/blob/8e3c4df7493db6f92de75dddf4224d522b0bad84/packages/spellbook/lib/beacon_elastic_partial_liquidity.ark) fixes the LP destination, minimum, amount, deadline and pricing method. Partial withdrawals preserve all four game outputs while burning only shares the treasury can pay at full booked NAV. Deposits and final redemption require parked games. Final redemption burns all controls and shares and returns 1,650 reserve sats to the designated operator output.
 
 ### Admission and settlement
 
@@ -12,7 +12,7 @@ The [MutinyNet compatibility check](../docs/BEACON.md#mutinynet-compatibility-ch
 
 The same Arkade operator key authorizes script execution and cosigns spends. Game vaults require the pool wallet’s intake signature for the `direct` leaf. That leaf spends one idle vault together with fully signed player inputs and commits one ticket. See the [wager transaction layout and signing rules](../docs/BEACON.md#wager-admission).
 
-[Elastic](beacon_elastic_game.ark) supports one-call settlement. Both settlement leaves verify the proof for the round stored on the funded vault, enforce exact winner payments and return the remainder to the same vault with its control token. The public leaf is available to any keeper. The fast leaf uses the pool intake key to presign the checkpoint so Arkade can finalize in the submit call.
+[Elastic](beacon_elastic_partial_game.ark) supports one-call settlement. Both settlement leaves verify the proof for the round stored on the funded vault, enforce exact winner payments and return the remainder to the same vault with its control token. The public leaf is available to any keeper. The fast leaf uses the pool intake key to presign the checkpoint so Arkade can finalize in the submit call.
 
 ```mermaid
 flowchart LR

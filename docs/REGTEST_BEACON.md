@@ -80,7 +80,7 @@ npm run test -w arkade-coinflip-e2e -- --runTestsByPath src/elastic-direct.test.
 npm run test:live -- --run src/services/beaconQueuedLiquidity.live.spec.ts
 ```
 
-The [Elastic test](../packages/e2e/src/elastic-direct.test.ts) exercises four simultaneous admissions, a partial cash-only withdrawal during a stalled game, later settlement and fee-free retirement of all five controls. It uses isolated test wallets and local regtest balances.
+The [partial withdrawal test](../packages/e2e/src/elastic-partial.test.ts) keeps one ticket open across two redemptions, settles another game on a carried output and reconciles final retirement. The [original Elastic test](../packages/e2e/src/elastic-direct.test.ts) covers the earlier contract.
 
 The [funded wallet test](../src/services/beaconQueuedLiquidity.live.spec.ts) opens four games against a treasury, queues a deposit and confirms its fill, then redeems the new shares after reconnecting.
 

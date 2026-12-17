@@ -45,7 +45,7 @@ const active = new Set<string>()
 const changedWager = 'The saved wager changed. Refresh before resuming.'
 const table = new WeakMap<Wallet, PoolGameDescriptor>()
 type LiquidityPolicy = Pick<TableStatus,
-  'supply' | 'liquidityReady' | 'cashOnlyReady' | 'finalWithdrawalReady'>
+  'supply' | 'liquidityReady' | 'cashOnlyReady' | 'partialFillReady' | 'finalWithdrawalReady'>
 const liquidityPolicy = new WeakMap<Wallet, LiquidityPolicy>()
 async function orderKey(wallet: Wallet) {
   return wagerJournalKey(wallet.network.name, hex.encode(await wallet.identity.xOnlyPublicKey()))
@@ -222,13 +222,14 @@ function assertFundingDeployment(wallet: Wallet, descriptor: PoolGameDescriptor)
   }
 }
 
-function elasticWithdrawalReady(policy: LiquidityPolicy | undefined, shares: bigint, cashOnly?: true) {
+function elasticWithdrawalReady(policy: LiquidityPolicy | undefined, shares: bigint, mode?: true | 'partial') {
   if (!policy || shares <= 0n || shares > policy.supply) return false
-  if (cashOnly) return policy.cashOnlyReady && shares < policy.supply
+  if (mode === 'partial') return policy.partialFillReady
+  if (mode === true) return policy.cashOnlyReady && shares < policy.supply
   return policy.liquidityReady && (shares < policy.supply || policy.finalWithdrawalReady)
 }
 
-async function fundingClient(wallet: Wallet, descriptor: PoolGameDescriptor, withdrawal?: { shares: bigint; cashOnly?: true }) {
+async function fundingClient(wallet: Wallet, descriptor: PoolGameDescriptor, withdrawal?: { shares: bigint; mode?: true | 'partial' }) {
   assertFundingDeployment(wallet, descriptor)
   const [connected, market] = await Promise.allSettled([connect(wallet), publicState()])
   if (connected.status === 'rejected') throw connected.reason
@@ -240,7 +241,7 @@ async function fundingClient(wallet: Wallet, descriptor: PoolGameDescriptor, wit
       throw new Error('Pool changed. Refresh before funding.')
     }
     const status = projectTable(state)
-    const ready = withdrawal ? elasticWithdrawalReady(status, withdrawal.shares, withdrawal.cashOnly)
+    const ready = withdrawal ? elasticWithdrawalReady(status, withdrawal.shares, withdrawal.mode)
       : status.liquidityReady && !status.admissionPause
     if (!ready) throw new Error('Pool changed. Refresh your transfer quote.')
     return client
@@ -382,10 +383,12 @@ async function observeOrder(wallet: Wallet, client: arkade.Arkade, key: string, 
     // A racing keeper could still settle. Check the index *after* our own rejection.
     const failure = rejected
     let headTxid: string | undefined
+    let headVout = 0
     let retryAt = 0
     const receipt = await readSavedReceipt(client, descriptor, stage.arkTxid, event => {
       round = event.round
       headTxid = event.headTxid
+      headVout = event.headVout ?? 0
       // The signed spend fixes the draw before its new vault output exists.
       // Let the keeper start settlement once that output is actually usable.
       if (event.phase !== 'accepted') fundedAt ??= Date.now()
@@ -458,7 +461,7 @@ async function observeOrder(wallet: Wallet, client: arkade.Arkade, key: string, 
       await wake.wait(Math.min(wake.subscribed ? 750 : 350, remaining))
       continue
     }
-    if (failure && failure.round === round && failure.txid === headTxid && failure.vout === 0) {
+    if (failure && failure.round === round && failure.txid === headTxid && failure.vout === headVout) {
       throw new Error('The operator could not verify the draw signature. Your wager is saved and will be checked automatically.')
     }
     // The operator's timestamp is the request start. A slow submit can use up
@@ -689,11 +692,11 @@ export async function depositTable(wallet: Wallet, sats: number, minimum?: bigin
     return await queueVaultLiquidity(wallet, client, descriptor, 'deposit', BigInt(sats), minimum)
   } finally { client.dispose() }
 }
-export async function withdrawTable(wallet: Wallet, shares: bigint, minimum: bigint, shareLot: ShareLotOutpoint, cashOnly?: true) {
+export async function withdrawTable(wallet: Wallet, shares: bigint, minimum: bigint, shareLot: ShareLotOutpoint, mode?: true | 'partial') {
   const descriptor = selected(wallet), policy = liquidityPolicy.get(wallet)
-  if (!elasticWithdrawalReady(policy, shares, cashOnly)) throw new Error('Refresh your withdrawal quote before funding.')
-  const client = await fundingClient(wallet, descriptor, { shares, cashOnly })
-  try { return await queueVaultLiquidity(wallet, client, descriptor, 'withdraw', shares, minimum, shareLot, cashOnly) }
+  if (!elasticWithdrawalReady(policy, shares, mode)) throw new Error('Refresh your withdrawal quote before funding.')
+  const client = await fundingClient(wallet, descriptor, { shares, mode })
+  try { return await queueVaultLiquidity(wallet, client, descriptor, 'withdraw', shares, minimum, shareLot, mode) }
   finally { client.dispose() }
 }
 

@@ -6,7 +6,7 @@ Elastic wagers and single-player practice use the live [drand evmnet mainnet](ht
 
 For a two-player practice round, open **Coinflip → Challenge a friend**, choose your side and send the invitation. Your opponent takes the other side. Both browsers independently verify [one shared Quicknet draw](docs/ARCADE.md#two-player-coinflip). Duels require no wallet or sats.
 
-At [Liquidity pool](https://coinflip.mutinynet.arkade.sh/pool), one transferable Arkade token represents shares of the treasury and four game vaults. Game payouts and retained fees affect the value of every share. Standard deposits and withdrawals use the whole pool’s equity after the keeper returns idle funds to the treasury. A [cash-only withdrawal](docs/BEACON.md#elastic) can release part of a position during a delay, at the cost of giving up the redeemed shares’ claim on outstanding funds.
+At [Liquidity pool](https://coinflip.mutinynet.arkade.sh/pool), one transferable Arkade token represents shares of the treasury and four game vaults. Game payouts and retained fees affect every share. A [partial withdrawal](docs/TOKEN_VAULT.md#elastic-transactions) prices redeemed shares against the entire pool while games remain open. The treasury pays the portion it can cover and the wallet gets the other shares back.
 
 The Arkade operator still controls the signing key and clock and must enforce the VM. Public randomness does not provide a unilateral Bitcoin exit or guarantee availability. Executor watches require an online operator and a compatible fee policy.
 
@@ -47,9 +47,9 @@ npm run test:packages:unit
 
 The public table reads odds, funding limits and delay rules from `arkade-coinflip/beacon-market` and schedules from the vault’s pinned Spellbook clock. For receipt checks, import `verifyFlipReceipt` from `arkade-coinflip/beacon-receipt`. A guest can see the table before loading the BLS verifier, wallet recovery tools or Lightning invoice decoder. The receipt and pool share a verified round for the same chain within the same tab. Each ticket, quoted payout and settlement still needs its own checks. The connected wallet loads the signing path in parallel with the network check and restores reserved inputs before enabling transactions.
 
-The [Spellbook package](https://github.com/arkade-os/ts-sdk/blob/01932b4598facf6cbcb33ac8f684237defb725e3/packages/spellbook/README.md) supplies the treasury and LP order contracts, token pricing, split and merge planning, multi-vault accounting, and drand clocks and proofs. CoinFlip defines the game covenant, odds, routing policy and wallet transactions.
+The [Spellbook package](https://github.com/arkade-os/ts-sdk/blob/8e3c4df7493db6f92de75dddf4224d522b0bad84/packages/spellbook/README.md) supplies the treasury and LP order contracts, token pricing, split and merge planning, multi-vault accounting, and drand clocks and proofs. CoinFlip defines the game covenant, odds, routing policy and wallet transactions.
 
-The root lockfile pins the [local Spellbook package archive](vendor/arkade-os-spellbook-0.1.0-29ca3968c830.tgz). This unpublished build comes from [Spellbook PR #1379](https://github.com/arkade-os/ts-sdk/pull/1379) at [01932b45](https://github.com/arkade-os/ts-sdk/commit/01932b4598facf6cbcb33ac8f684237defb725e3). npm installs the archive from this checkout. See the installed package's README at `node_modules/@arkade-os/spellbook/README.md` for its imports and compiler compatibility.
+The root lockfile pins the [local Spellbook package archive](vendor/arkade-os-spellbook-0.1.0-e544adc998dd.tgz). This unpublished build comes from [Spellbook PR #1379](https://github.com/arkade-os/ts-sdk/pull/1379) at [8e3c4df7](https://github.com/arkade-os/ts-sdk/commit/8e3c4df7493db6f92de75dddf4224d522b0bad84). npm installs the archive from this checkout. See the installed package's README at `node_modules/@arkade-os/spellbook/README.md` for its imports and compiler compatibility.
 
 | Path | Responsibility |
 | --- | --- |
@@ -95,7 +95,11 @@ The public API serves network configuration at `GET /api/network`, the treasury,
 
 The [games](https://coinflip.mutinynet.arkade.sh/), [liquidity page](https://coinflip.mutinynet.arkade.sh/pool) and `GET /api/beacon` use the [same activation](https://explorer.mutinynet.arkade.sh/tx/5d675f9787e83488f69dd95a233e6203ed175ca34d0c0901725ca89ca0aad3a2). Automatic scaling targets four open game vaults during play and two after ten quiet minutes, subject to available funds. Opening or closing a game vault moves equity within the pool and preserves all LP shares.
 
-A delayed draw ties up one game vault. Other eligible vaults can keep taking wagers. Standard liquidity operations need all four games parked. An outage at the shared operator, indexer or beacon can affect the entire pool.
+A delayed draw ties up one game vault. Other eligible vaults can keep taking wagers. Deposits and final retirement require parked games. A partial withdrawal needs five readable controls, available treasury cash and a working signer. An outage at the common operator or indexer can affect the entire pool.
+
+### Replace a founder-owned test pool
+
+On the authenticated console, close all four games and wait for pending orders and renewals to clear. The retirement review checks that the founder owns the entire supply in one spendable output. Confirm the reviewed heads and LP amount. The keeper must complete the fee-free withdrawal before the console can archive the verified burn and its bootstrap journal. This permanently ends the old series. Keep the same volume, run a new compatibility check, create the replacement, verify its activation and share ID, then update [the public pin](src/services/mutinynet.json) and explicitly resume automatic scaling. A retry uses the saved withdrawal until the index proves its outcome.
 
 `GET /live` checks the HTTP listener. `GET /health` checks wallet readiness. Check the treasury, each game and their renewal watches separately before opening play. See [restart checks](docs/BEACON.md#checking-restart-readiness).
 

@@ -23,8 +23,15 @@ export function canReplayRejectedBatch(snapshot: WatchTarget & { batch?: { round
   const validId = (id: string) => typeof id === 'string' && id.length === 64 && /^[a-f0-9]{64}$/.test(id)
   // A keeper can merge or reopen a settled game before the next recovery poll.
   if (snapshot.outpoint.vout !== 0) {
-    if (snapshot.outpoint.vout !== 1 || snapshot.phase !== 'idle' || descriptor?.beacon.elasticDirect !== 1) return false
-    try { if (isElasticBank(descriptor)) return false } catch { return false }
+    if (descriptor?.beacon.elasticDirect !== 1) return false
+    try {
+      if (isElasticBank(descriptor)) return false
+      const { vout } = snapshot.outpoint
+      if (vout === 1) {
+        if (snapshot.phase !== 'idle') return false
+      } else if (descriptor.beacon.partialFill !== 1 || ![2, 3, 4, 5].includes(vout) ||
+          elasticDescriptors(descriptor)[vout - 1]?.controlAssetId !== descriptor.controlAssetId) return false
+    } catch { return false }
   }
   if (!validId(snapshot.outpoint.txid) || !validId(failed.txid) ||
       snapshot.outpoint.txid === failed.txid || !Number.isSafeInteger(failed.round) ||
@@ -79,6 +86,7 @@ export interface BeaconVaultPolicy extends TokenVaultFees {
   pairedDirect?: 1
   fastSettlement?: 1
   elasticDirect?: 1
+  partialFill?: 1
   drand?: 'evmnet'
 }
 
@@ -127,7 +135,11 @@ export function validateBeaconVaultPolicy(policy: BeaconVaultPolicy): BeaconVaul
   if (flags.some(flag => flag !== undefined) && (flags.some(flag => flag !== 1) || policy.drand !== 'evmnet')) {
     throw new Error('Unsupported vault policy. Atomic admission requires an Elastic evmnet vault')
   }
+  if (policy.partialFill !== undefined && (policy.partialFill !== 1 || policy.elasticDirect !== 1)) {
+    throw new Error('Partial fills require an Elastic vault')
+  }
   return { ...validateTokenVaultFees(policy), games: 2,
+    ...(policy.partialFill === 1 ? { partialFill: 1 } as const : {}),
     ...(policy.elasticDirect === 1 ? { elasticDirect: 1, fastSettlement: 1, pairedDirect: 1, directAdmission: 1 } as const : {}),
     ...(policy.drand === 'evmnet' ? { drand: 'evmnet' as const } : {}),
     ...(policy.admissionProof === 1 ? { admissionProof: 1 as const } : {}),

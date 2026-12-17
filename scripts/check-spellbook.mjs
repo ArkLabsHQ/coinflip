@@ -66,7 +66,7 @@ const entrypoints = {
   vault: ['vaultBalance', 'vaultProRata', 'assertVaultControl', 'assertVaultSupply', 'composeVaultTransitions', 'advanceVaultSubmission'],
   drand: ['createDrandVerifier', 'verifyStoredDrandProof'],
   'drand-clock': ['drandClock', 'drandProofUrl', 'drandFundingWindow', 'drandAdmissionWindow', 'parseDrandProofRecord'],
-  'elastic-vault': ['encodeLiquidityOrder', 'decodeLiquidityOrder', 'quoteElasticLiquidityOrder', 'quoteElasticScale', 'planElasticVault', 'orderElasticMoves', 'elasticEquity'],
+  'elastic-vault': ['encodeLiquidityOrder', 'decodeLiquidityOrder', 'quoteElasticLiquidityOrder', 'quoteElasticPartialFill', 'quoteElasticScale', 'planElasticVault', 'orderElasticMoves', 'elasticEquity'],
   quicknet: ['verifyQuicknet', 'verifyStoredQuicknetProof', 'createQuicknetVerifier', 'deriveQuicknetDraw', 'fetchRound', 'QuicknetProofUnavailableError', 'quicknetOrderTiming', 'waitForQuicknetRound'],
   'txid-reader': ['createTxidBatchReader', 'withTxidPrefetch'],
   'token-vault': ['quoteVaultDeposit', 'quoteVaultWithdrawal', 'summarizeVaultActivity', 'assertVaultActivityTotals', 'vaultSharePerformance', 'traceVaultLineage', 'pinVaultLineage', 'quoteVaultPosition'],
@@ -283,7 +283,7 @@ for (const { createQuicknetVerifier, verifyStoredQuicknetProof, fetchRound: fetc
 
 const book = await import(name)
 const common = require(name)
-for (const key of ['DIA', 'Quicknet', 'Evmnet', 'TokenVault', 'ElasticBank', 'ElasticLiquidity', 'BeaconBatch', 'BeaconMember', 'BeaconOrder']) {
+for (const key of ['DIA', 'Quicknet', 'Evmnet', 'TokenVault', 'ElasticBank', 'ElasticLiquidity', 'ElasticPartialBank', 'ElasticPartialLiquidity', 'BeaconBatch', 'BeaconMember', 'BeaconOrder']) {
   const { path, files } = book[key]
   assert.deepEqual(book[key], common[key])
   const source = readFileSync(new URL('../node_modules/' + path, import.meta.url), 'utf8').replaceAll('\r\n', '\n')
@@ -480,4 +480,4 @@ for (const select of [selectPagesEsm, selectPagesCjs]) {
   assert.deepEqual(await select([pagedQueue.slice(0, 4)], pageLimits), [pagedQueue[0], ...pagedQueue.slice(2, 4)])
   assert.deepEqual(await select([pagedQueue.slice(0, 4), pagedQueue.slice(4)], pageLimits), preferred)
 }
-console.log('Verified standalone Arcade receipts, Spellbook ESM and CommonJS, drand, Elastic vaults, tickets, settlement outputs, batched index reads, renewal history, fixed-odds capacity, paged batch selection and nine compiler sources')
+console.log('Verified standalone Arcade receipts, Spellbook ESM and CommonJS, drand, Elastic vaults, tickets, settlement outputs, batched index reads, renewal history, fixed-odds capacity, paged batch selection and eleven compiler sources')

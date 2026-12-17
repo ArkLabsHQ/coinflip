@@ -37,18 +37,18 @@
           <h3>What happens if one game stalls?</h3>
           <p>Your wallet and one open vault commit the stake and future round in a single transaction. A delayed proof holds that vault. Other eligible vaults can keep taking wagers.</p>
           <p><strong>No penalty for a delay.</strong> After admission, nobody needs the player online. Settlement still requires the original proof and pays the agreed result. A timeout cannot cancel the wager or forfeit the stake.</p>
-          <a :href="vault" target="_blank" rel="noopener noreferrer">beacon_elastic_game.ark ↗</a>
-          <small>direct · settle · settleFast · renew</small>
-          <a :href="bank" target="_blank" rel="noopener noreferrer">beacon_elastic_bank.ark ↗</a>
+          <a :href="vault" target="_blank" rel="noopener noreferrer">beacon_elastic_partial_game.ark ↗</a>
+          <small>direct · settle · settleFast · carry · renew</small>
+          <a :href="bank" target="_blank" rel="noopener noreferrer">beacon_elastic_partial_bank.ark ↗</a>
           <small>scale · liquidity · renew</small>
-          <a :href="liquidity" target="_blank" rel="noopener noreferrer">beacon_elastic_liquidity.ark ↗</a>
+          <a :href="liquidity" target="_blank" rel="noopener noreferrer">beacon_elastic_partial_liquidity.ark ↗</a>
           <small>fill · refund · renew</small>
         </div>
       </div>
       <ol class="checks">
-        <li><h3>Full-value pricing</h3><p>Deposits and normal withdrawals wait until all four slots are parked. Your price uses total equity divided by outstanding shares, with the pool’s usual fees.</p></li>
-        <li><h3>Optional cash-only exit</h3><p>If a game stalls, you can explicitly accept a discounted withdrawal. You receive your share of treasury cash at payment, less the fee. You permanently give up any claim those shares had on funds still in game vaults.</p></li>
-        <li><h3>Final redemption</h3><p>Cash-only exits must leave shares outstanding. The final normal withdrawal burns all five control assets and pays all remaining equity without a withdrawal fee. The five reserves return separately to the operator.</p></li>
+        <li><h3>Price per share</h3><p>Divide treasury cash plus all four vaults’ equity by the outstanding shares. This net asset value (NAV) excludes pending stakes and reserves. Gains and losses from unsettled games stay with the remaining shares.</p></li>
+        <li><h3>Withdraw during play</h3><p>Allow a partial fill to redeem as many shares as treasury cash covers at full NAV, less the withdrawal fee. The transaction preserves all four games and returns unpaid shares to your wallet. You can redeem them later.</p></li>
+        <li><h3>Final redemption</h3><p>Deposits and standard withdrawals wait until all four slots are parked. Redeeming the last shares burns all five control assets and pays the remaining equity without a withdrawal fee. The operator gets the five reserves back.</p></li>
       </ol>
     </section>
     <ContractWalkthrough :game="vault" :bank="bank" />
@@ -57,11 +57,11 @@
       <h2>Where the randomness comes from</h2>
       <p class="lead">The unpredictable input, or entropy, comes from a future round of drand’s public evmnet beacon. The player and casino agree on the ticket before the signature is available. Neither needs to reveal a secret afterward.</p>
       <ol class="checks">
-        <li><h3>Commit first</h3><p>The <a :href="vault + '#L99-L112'" target="_blank" rel="noopener noreferrer">admission contract</a> locks the ticket and round number together. A delayed draw must still use that round. The ticket ID distinguishes wagers, even on the same pick.</p></li>
+        <li><h3>Commit first</h3><p>The <a :href="vault + '#L128-L164'" target="_blank" rel="noopener noreferrer">admission contract</a> locks the ticket and round number together. A delayed draw must still use that round. The ticket ID distinguishes wagers, even on the same pick.</p></li>
         <li><h3>Combine signatures</h3><p>Every three seconds, drand nodes sign a round with separate key shares. Once enough nodes contribute, <a href="https://docs.drand.love/docs/cryptography/" target="_blank" rel="noopener noreferrer">threshold BLS</a> combines their contributions into one signature for that round.</p></li>
         <li><h3>Verify and hash</h3><p>Relays deliver the proof. The contract checks it against the fixed evmnet public key on BN254, then hashes it with the ticket and slot. The browser independently reproduces the calculation.</p></li>
       </ol>
-      <EntropyTrace :repo="repo" :settlement="vault + '#L148-L174'" />
+      <EntropyTrace :repo="repo" :settlement="vault + '#L177-L204'" />
       <p class="assumption">Fairness depends on fewer than the threshold of drand participants colluding to sign early, the signature scheme remaining secure and the Arkade operator enforcing the admission clock. A valid signature alone cannot prove when someone first saw it.</p>
     </section>
 
@@ -76,7 +76,7 @@
       <div class="trust">
         <h3>What you still trust</h3>
         <p>CoinFlip can delay or refuse new wagers. The fast path uses the casino intake key, but public settlement can use the same proof without that key. The Arkade operator still has to run the contract checks honestly and cosign. Bitcoin alone cannot enforce the LP ledger or redeem shares unilaterally.</p>
-        <p>All four games depend on the same operator, indexer and drand. A shared outage can disrupt every game. Even a cash-only exit needs a usable treasury and operator. MutinyNet uses test sats. Read the <a href="https://blog.ethereum.org/en/2026/12/06/bn254-security-warning" target="_blank" rel="noopener noreferrer">BN254 security warning ↗</a>.</p>
+        <p>All four games depend on the same operator, indexer and drand. A shared outage can disrupt every game. A partial fill still needs cash, a responsive operator and four current vault outputs. MutinyNet uses test sats. Read the <a href="https://blog.ethereum.org/en/2026/12/06/bn254-security-warning" target="_blank" rel="noopener noreferrer">BN254 security warning ↗</a>.</p>
       </div>
     </section>
 
@@ -114,7 +114,8 @@
       </details>
       <details>
         <summary>My deposit or withdrawal hasn’t filled</summary>
-        <p>The keeper returns available idle equity before filling an order. It cannot change a normal withdrawal to cash-only or pay less than your minimum. Share value can change before redemption. After the deadline, an unfilled order’s <a :href="liquidity + '#L40-L54'">refund path</a> returns your original sats or share lot to the destination you specified.</p>
+        <p>Only a signed partial withdrawal can redeem fewer shares than requested. Its minimum payout scales with the fraction redeemed, rounded up to a whole sat. After the deadline, an unfilled order’s <a :href="liquidity + '#L45-L59'">refund path</a> returns your original sats or share lot to the destination you specified.</p>
+        <p v-if="!MUTINYNET_PARTIAL_FILL">Earlier pools may offer a cash-only withdrawal. Accepting it gives up your redeemed shares’ claim on game vault funds. You can wait for standard redemption instead.</p>
         <p>Your browser saves the verified vault rules so the wallet can check pending transfers against Arkade during a casino API outage.</p>
       </details>
       <details>
@@ -131,12 +132,13 @@ import ContractWalkthrough from '@/components/arcade/ContractWalkthrough.vue'
 import EntropyTrace from '@/components/arcade/EntropyTrace.vue'
 import GameIcon from '@/components/arcade/GameIcon.vue'
 import { games, menu } from '@/components/arcade/games'
+import { MUTINYNET_PARTIAL_FILL } from '@/services/mutinynet'
 
 const repo = 'https://github.com/ArkLabsHQ/coinflip/blob/master/'
-const vault = repo + 'contracts/beacon_elastic_game.ark'
-const spellbook = 'https://github.com/arkade-os/ts-sdk/blob/01932b4598facf6cbcb33ac8f684237defb725e3/packages/spellbook/lib/'
-const bank = spellbook + 'beacon_elastic_bank.ark'
-const liquidity = spellbook + 'beacon_elastic_liquidity.ark'
+const vault = repo + 'contracts/beacon_elastic_partial_game.ark'
+const spellbook = 'https://github.com/arkade-os/ts-sdk/blob/8e3c4df7493db6f92de75dddf4224d522b0bad84/packages/spellbook/lib/'
+const bank = spellbook + 'beacon_elastic_partial_bank.ark'
+const liquidity = spellbook + 'beacon_elastic_partial_liquidity.ark'
 const rules = {
   slots: 'Three of a kind, first two matching or any pair wins on 4, 16 or 40 of the 64 combinations respectively.',
   coin: 'Choose heads or tails. Each side wins on half the rolls.',

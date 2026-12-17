@@ -12,6 +12,7 @@ import { readPoolActivity, readRetiredPoolActivity } from 'arkade-coinflip/dist/
 import { isRecoveryOnlyVault, poolKeeperPriorityAt, poolRenewalSchedule, WATCH_REFRESH_MS, type PoolRenewalWatch, type PoolGameDescriptor, type PoolGameSnapshot } from 'arkade-coinflip'
 import { canReplayRejectedBatch, isElasticBank, isElasticGame } from 'arkade-coinflip/dist/pool-protocol.js'
 import { ElasticControl } from './elastic-control.js'
+import { founderRedemption, RetirementError, type RetirementAction } from './retire.js'
 import type { OperatorProofGate } from './operator-proof.js'
 import { BeaconOrderRetries, beaconOrderContract, executeBeaconStep, refundNextBeaconOrder, recoverCheckedAdmission, recoverIndexedBeaconBatch, recoverRetiredBeaconBatch, settlementDelayed, type BeaconSettlementAttempt, type FlipReceipt } from 'arkade-coinflip/dist/beacon-vault.js'
 import { liquidityOrderContract } from 'arkade-coinflip/dist/liquidity-input.js'
@@ -101,7 +102,7 @@ export class BeaconService {
     private readonly pool: Pick<SQLitePoolRepository, 'bootstrap' | 'activeRenewal'> &
       Partial<Pick<SQLitePoolRepository, 'readScalePolicy' | 'saveScalePolicy'>>,
     private readonly reader: Pick<PoolAdapter, 'read'>,
-    private readonly receipts: Pick<SQLiteBeaconReceipts, 'receipt' | 'recent' | 'save'> & Partial<Pick<SQLiteBeaconReceipts, 'keeperFinalizations' | 'proofStore' | 'recordSettlementAttempt' | 'settlementAttempts' | 'rejectionHistory' | 'setAdmissionHeld' | 'rejectedBatch' | 'admissionHold' | 'clearReplayedAdmission' | 'clearReplayedBatch'>>,
+    private readonly receipts: Pick<SQLiteBeaconReceipts, 'receipt' | 'recent' | 'save'> & Partial<Pick<SQLiteBeaconReceipts, 'keeperFinalizations' | 'proofStore' | 'recordSettlementAttempt' | 'settlementAttempts' | 'rejectionHistory' | 'setAdmissionHeld' | 'rejectedBatch' | 'admissionHold' | 'clearReplayedAdmission' | 'clearReplayedBatch' | 'redemptions' | 'hasPendingFinalizations'>>,
     private readonly maintain: (canStart?: PoolRenewalGate) => Promise<void>,
     private readonly executor?: BeaconExecutorConfig & { fetch?: typeof globalThis.fetch },
     private readonly proofGate?: OperatorProofGate,
@@ -490,6 +491,48 @@ export class BeaconService {
   private scale?: ElasticControl
   private lane?: number
 
+  async retireFounder(games: BeaconService[], action?: RetirementAction, archive?: (id: string, txid: string) => Promise<void>) {
+    const bank = await this.descriptor()
+    if (!bank || !this.receipts.redemptions || games.length !== 4 || !this.scale) throw new RetirementError('No active Elastic bank.')
+    const control = await this.scale.ready()
+    const lanes = [this, ...games]
+    const checkIdle = async () => {
+      const desired = await this.pool.readScalePolicy?.()
+      if (control.status().auto || control.targets().some(Boolean) || desired?.length !== 4 || desired.some(Boolean)) {
+        throw new RetirementError('Close all four vaults manually before retiring.')
+      }
+      await Promise.all(lanes.map(async lane => {
+        if (lane.closed || lane.stopped || lane.directWork.size || lane.directHead || lane.journalWrites.size ||
+            await lane.pool.activeRenewal() || !lane.receipts.hasPendingFinalizations || await lane.receipts.hasPendingFinalizations()) {
+          throw new RetirementError('Wait for game, transfer or renewal reservations to clear.')
+        }
+      }))
+      if (JSON.stringify(await this.descriptor()) !== JSON.stringify(bank)) throw new RetirementError('The bank changed during review.')
+    }
+    const result = await founderRedemption(this.wallet, await this.connect('guest'), bank, this.receipts.redemptions,
+      checkIdle, action, archive)
+    if (result.status === 'archived') {
+      control.drain(false)
+      control.report('Pool archived. All game vaults remain closed.')
+      for (const lane of lanes) lane.resetArchived()
+    } else if (result.status === 'pending') this.wakeKeeper?.()
+    return result
+  }
+
+  private registrationEpoch = 0
+  private resetArchived() {
+    this.registrationEpoch++
+    this.nextRegistration = this.registeredCount = this.nextMaintenance = 0
+    this.lastRegisteredAt = null
+    this.renewalWatchIds = []
+    this.registrationDelay = 5000
+    this.registeredPolicy = this.admissionHold = this.ledger = this.retiredLedger = this.view = undefined
+    this.observedDirect = this.lastAttempt = this.verifiedDraw = this.drawAtMs = undefined
+    this.keeperTimings = []
+    this.watchOrders()
+    this.wakeKeeper?.()
+  }
+
   attachGames(games: BeaconService[]) {
     if (games.length !== 4) throw new Error('Expected four Elastic game vaults')
     const control = this.scale ??= new ElasticControl(
@@ -765,8 +808,11 @@ export class BeaconService {
   private registerRenewals(descriptor: PoolGameDescriptor, executor: BeaconExecutorConfig): void {
     if (this.registering || Date.now() < this.nextRegistration) return
     this.registering = true
+    const epoch = this.registrationEpoch
     void this.connect().then(client => registerBeaconRenewals(client, descriptor, executor)).then(registrations => {
-      this.renewalWatchIds = [registrations.idle.id, registrations.funded.id]
+      if (epoch !== this.registrationEpoch) return
+      this.renewalWatchIds = [registrations.idle.id, registrations.funded.id,
+        ...(registrations.carried ? [registrations.carried.id] : [])]
       if (!this.nextRegistration || this.registrationDelay > 5000) {
         console.log('[beacon] Executor watches active:', Object.values(registrations).map(({ id }) => id).join(', '))
       }
@@ -776,6 +822,7 @@ export class BeaconService {
       this.registeredPolicy = JSON.stringify(descriptor)
       this.nextRegistration = this.lastRegisteredAt + WATCH_REFRESH_MS
     }).catch(error => {
+      if (epoch !== this.registrationEpoch) return
       this.logError(error)
       // Keep the last known IDs for the fallback intent check while registration retries.
       this.registeredCount = 0

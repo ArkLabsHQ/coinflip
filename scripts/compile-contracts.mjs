@@ -8,6 +8,8 @@ const root = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const compilerCommit = 'e8a463b13e907c86359873f19dd9a1ebb0b1df5e'
 const spellbook = 'node_modules/@arkade-os/spellbook'
 const spellbookSources = {
+  beacon_elastic_partial_bank: `${spellbook}/lib`,
+  beacon_elastic_partial_liquidity: `${spellbook}/lib`,
   beacon_elastic_bank: `${spellbook}/lib`,
   beacon_elastic_liquidity: `${spellbook}/lib`,
   beacon_member: `${spellbook}/contracts`,
@@ -15,6 +17,9 @@ const spellbookSources = {
 }
 // Changes to a funded program require a new version and a recovery path.
 const fundedPrograms = {
+  beacon_elastic_partial_bank: 'sha256:fbad0afd4bf65e37d43617171b6c8a3cc0bc0072cbc81b66dc43d70095595d93',
+  beacon_elastic_partial_liquidity: 'sha256:55505485c1f5ecb38a16c9d49fae1632b82f67023cd9e39f967cbd285560cd8f',
+  beacon_elastic_partial_game: 'sha256:3a8c2569a3cd96845f691e9a5a14ee61e2f4b50d27ab7c5379ec0e6c8ed284ea',
   beacon_elastic_bank: 'sha256:545ca6f4fc92f0fcae3eab18451849a1c10adab6a8342a46007a3a0c4a869336',
   beacon_elastic_game: 'sha256:ae794f2b29bada624ce626a61923877fbcea8908d94d487d8c2ce7ab66284887',
   beacon_elastic_liquidity: 'sha256:cc47b843306c48e398a97264ea4e3d55e49ff539f7d5a7b1b3b2238fcc4ebef6',

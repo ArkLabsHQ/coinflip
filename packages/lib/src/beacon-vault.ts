@@ -7,6 +7,7 @@ import { tapLeafHash } from '@scure/btc-signer/payment.js'
 import { base64, hex } from '@scure/base'
 import { EvmnetProofUnavailableError, QuicknetProofUnavailableError } from '@arkade-os/spellbook/drand'
 import { DRAW_PUBLICATION_TIMEOUT_MS } from './drand-chain'
+import { carriedState, carryIndex, traceCarriedGame } from './carried-game'
 import { assertBeaconSettlement, createTxidBatchReader, encodeBeaconBatch, decodeBeaconBatch, identifyBeaconAdmission, planBeaconSettlement } from '@arkade-os/spellbook/beacon-order'
 import { withTxidPrefetch } from '@arkade-os/spellbook/txid-reader'
 import { settledBatchSources, withCurrentPoolHistory } from './pool-activity'
@@ -328,8 +329,16 @@ export async function followBeaconRenewals(client: Client, point: { txid: string
 }
 
 function proofRenewal(position: PoolGamePosition, descriptor: PoolGameDescriptor) {
-  return Extension.fromTx(Transaction.fromRaw(position.sourceTx)).getAssetPacket()
-    ?.groups.find(g => g.assetId?.toString() === descriptor.controlAssetId)?.inputs[0]?.input.type === asset.AssetInputType.Proof
+  const groups = Extension.fromTx(Transaction.fromRaw(position.sourceTx)).getAssetPacket()?.groups
+  const group = groups?.find(g => g.assetId?.toString() === descriptor.controlAssetId)
+  const input = group?.inputs[0]
+  if (!group || input?.input.type !== asset.AssetInputType.Proof) return false
+  if (descriptor.beacon.partialFill === 1 && (position.coin.vout !== 0 || groups?.length !== 1 || group.controlAsset ||
+      group.inputs.length !== 1 || input.vin !== 0 || input.amount !== 0n ||
+      group.outputs.length !== 1 || group.outputs[0].vout !== 0 || group.outputs[0].amount !== 1n)) {
+    throw new Error('Invalid game renewal control')
+  }
+  return true
 }
 
 async function traverseRenewals(client: Client, descriptor: PoolGameDescriptor, head: PoolGamePosition, forward: boolean) {
@@ -344,6 +353,7 @@ async function traverseRenewals(client: Client, descriptor: PoolGameDescriptor, 
     if (cached) return cached
     const next = await readPoolGamePositionAt(vault, descriptor, { txid: coin.txid, vout: coin.vout }, index(client))
     if (next.coin.value !== head.coin.value || next.state.supply !== head.state.supply || next.state.phase !== head.state.phase ||
+        (descriptor.beacon.partialFill === 1 && carriedState(next) !== carriedState(head)) ||
         next.state.batch?.round !== head.state.batch?.round || next.state.batch?.ticketsHex !== head.state.batch?.ticketsHex) {
       throw new Error('Renewal did not conserve the batch')
     }
@@ -383,6 +393,14 @@ function isDirectLeaf(vault: ReturnType<typeof createPoolGameVault>, admission: 
 }
 
 type ReadInput = ReturnType<typeof createPoolInputReader>
+
+async function gamePath(client: Client, descriptor: PoolGameDescriptor, start: PoolGamePosition, forward: boolean,
+  read: ReadTransaction, load?: ReadInput) {
+  const path = await traceCarriedGame(client, descriptor, start, forward,
+    head => traverseRenewals(client, descriptor, head, forward), read, load)
+  if (!path) throw new PendingRenewal('Waiting for the indexed game carry')
+  return path
+}
 
 /** Resolve the actual checkpoint spends. A stale or merely proposed transaction is not an admission. */
 async function directAdmission(client: Client, descriptor: PoolGameDescriptor, admission: Transaction,
@@ -426,7 +444,7 @@ async function directAdmission(client: Client, descriptor: PoolGameDescriptor, a
       throw new Error('Wager admission differs from indexed spends')
     }
     if (vin === 0) {
-      if ((coin.vout !== 0 && coin.vout !== 1) ||
+      if ((coin.vout !== 0 && coin.vout !== 1 && coin.vout !== carryIndex(descriptor)) ||
           coin.script !== hex.encode(vault.pkScript) ||
           coin.assets?.length !== 1 || coin.assets[0].assetId !== descriptor.controlAssetId ||
           coin.assets[0].amount !== 1n || BigInt(position.coin.value) !== prev.amount + BigInt(stakeSats)) {
@@ -472,7 +490,7 @@ async function receipts(client: Client, descriptor: PoolGameDescriptor, head: Po
   // Replay already walked forward from the admission. Only a keeper starting at the head needs its ancestry.
   const read = transactionReader(client)
   const origin = original ?? (!indexedCheckpoints || descriptor.beacon.directAdmission === 1
-    ? Transaction.fromRaw((await traverseRenewals(client, descriptor, head, false)).sourceTx) : undefined)
+    ? Transaction.fromRaw((await gamePath(client, descriptor, head, false, read)).head.sourceTx) : undefined)
   const ticket = origin && directTicket(descriptor, origin)
   if (origin && ticket) {
     const vault = createPoolGameVault(client, descriptor)
@@ -525,7 +543,10 @@ async function replaySettledBatch(client: Client, descriptor: PoolGameDescriptor
   if (!sources) return
   const { admission, head, settlement, read, round, admittedAt } = sources
   const vault = createPoolGameVault(client, descriptor)
-  const position = poolGamePositionFromSource(vault, descriptor, { txid: head.id, vout: 0 }, head)
+  const vout = Extension.fromTx(head).getAssetPacket()?.groups
+    .find(g => g.assetId?.toString() === descriptor.controlAssetId)?.outputs[0]?.vout
+  if (vout === undefined || (vout !== 0 && vout !== carryIndex(descriptor))) throw new Error('Invalid funded control output')
+  const position = poolGamePositionFromSource(vault, descriptor, { txid: head.id, vout }, head)
   if (!position.state.batch || position.state.batch.round !== round) return
   if ('admittedAfter' in target) {
     const draw = timeOfBeaconRound(round, descriptor.beacon.drand) * 1000
@@ -548,12 +569,13 @@ async function replaySettledBatch(client: Client, descriptor: PoolGameDescriptor
 
 export type BeaconAdmission = Pick<FlipReceipt, 'orderTxid' | 'round' | 'slot' | 'stakeSats' | 'code' | 'drand'> & { variant?: ArcadeVariant }
 /** Admission identifies the funded order. Only a settled receipt proves an outcome. */
-export type BeaconReceiptProgress = { phase: 'accepted' | 'admitted' | 'verifying'; round: number; drand?: BeaconDrand; admission?: BeaconAdmission; headTxid?: string; ticketHex?: string }
+export type BeaconReceiptProgress = { phase: 'accepted' | 'admitted' | 'verifying'; round: number; drand?: BeaconDrand; admission?: BeaconAdmission; headTxid?: string; headVout?: number; ticketHex?: string }
 
 /** One proof read. Renewal changes the current head, never the original admission time. */
 export type BeaconReceiptEvidence = BeaconAdmission & ReturnType<ReturnType<typeof beaconClock>['orderTiming']> & {
   admissionTxid: string
   headTxid: string
+  headVout?: number
   settlementTxid: string | null
 }
 type ObserveReceipt = (evidence: BeaconReceiptEvidence) => void
@@ -596,12 +618,14 @@ export async function readIndexedPendingTicket(client: Client, descriptor: PoolG
   if (snapshot.phase !== 'funded' || !snapshot.batch) return 'changed'
   fundedBeaconExposure(descriptor, snapshot)
   const ids = [orderTxid, snapshot.outpoint.txid]
+  const firstOutputs = snapshot.outpoint.vout === 0 ? ids : [orderTxid]
   return withCurrentPoolHistory(client, descriptor, snapshot, read =>
-    withTxidPrefetch(read, ids, readTx => withTxidPrefetch(orderOutputReader(client), ids, async load => {
+    withTxidPrefetch(read, ids, readTx => withTxidPrefetch(orderOutputReader(client), firstOutputs, async load => {
       let observed: BeaconReceiptEvidence | undefined
       const receipt = await indexedReceipt(client, descriptor, orderTxid, load, readTx, undefined, undefined,
         evidence => { observed = evidence })
-      if (receipt || (observed && observed.headTxid !== snapshot.outpoint.txid)) return 'changed' as const
+      if (receipt || (observed && (observed.headTxid !== snapshot.outpoint.txid ||
+          (observed.headVout ?? 0) !== snapshot.outpoint.vout))) return 'changed' as const
       return observed
     })))
 }
@@ -707,28 +731,29 @@ async function indexedDirectReceipt(client: Client, descriptor: PoolGameDescript
     ? JSON.stringify([descriptor, first.txid, first.vout, first.script, first.value, first.createdAt]) : undefined
   const cached = key !== undefined && watch?.direct?.key === key ? structuredClone(watch.direct.details) : undefined
   if (watch && !cached) watch.direct = undefined
-  const [details, head] = await Promise.all([
+  const [details, { head, settlement: indexedSpend, checkpoint: proof }] = await Promise.all([
     cached ?? directAdmission(client, descriptor, admission, initial, ticket, readTx, readInput),
-    traverseRenewals(client, descriptor, initial, true),
+    gamePath(client, descriptor, initial, true, readTx, readInput),
   ])
   if (!details) return
   if (watch && key !== undefined && !cached) watch.direct = { key, details: structuredClone(details) }
   const spent = head.coin as VirtualCoin, ticketHex = hex.encode(ticket)
+  const current = { headTxid: head.coin.txid, ...(head.coin.vout !== 0 && { headVout: head.coin.vout }) }
   const evidence = (settlement?: VirtualCoin): BeaconReceiptEvidence => ({
-    ...details, admissionTxid: admission.id, headTxid: head.coin.txid, settlementTxid: settlement?.txid ?? null,
+    ...details, admissionTxid: admission.id, ...current, settlementTxid: settlement?.txid ?? null,
     ...beaconClock('evmnet').orderTiming(details.round, { order: first.createdAt, admission: first.createdAt, settlement: settlement?.createdAt }),
   })
   observe?.(evidence())
   report?.({ phase: spent.arkTxId ? 'verifying' : 'admitted', round: details.round, drand: 'evmnet',
-    headTxid: head.coin.txid, admission: details, ticketHex })
+    ...current, admission: details, ticketHex })
   if (!spent.arkTxId) return
   const [indexedSettlement, settlement, checkpoint] = await Promise.all([
-    load(spent.arkTxId), readTx(spent.arkTxId), spent.spentBy ? readTx(spent.spentBy) : undefined,
+    load(spent.arkTxId), indexedSpend ?? readTx(spent.arkTxId), proof ?? (spent.spentBy ? readTx(spent.spentBy) : undefined),
   ])
   if (!indexedSettlement || !settlement || !checkpoint) return
   const input = settlement.getInput(0), source = checkpoint.getInput(0)
   if (settlement.inputsLength !== 1 || !input.txid || hex.encode(input.txid) !== checkpoint.id || input.index !== 0 ||
-      checkpoint.inputsLength !== 1 || !source.txid || hex.encode(source.txid) !== head.coin.txid || source.index !== 0 ||
+      checkpoint.inputsLength !== 1 || !source.txid || hex.encode(source.txid) !== head.coin.txid || source.index !== head.coin.vout ||
       !source.witnessUtxo || source.witnessUtxo.amount !== BigInt(head.coin.value) ||
       hex.encode(source.witnessUtxo.script) !== spent.script ||
       indexedSettlement.script !== spent.script || indexedSettlement.assets?.length !== 1 ||
@@ -975,7 +1000,7 @@ async function elasticStep(client: Client, descriptor: PoolGameDescriptor, bank:
       } catch { return undefined }
     },
   })
-  keeper.drain(plan.action === 'fill' || (plan.action === 'scale' && plan.draining))
+  keeper.drain((plan.action === 'fill' && !plan.order.order.partialFill) || (plan.action === 'scale' && plan.draining))
   if (plan.action === 'wait') {
     keeper.report(plan.reason === 'stable' ? 'Capacity stable' : plan.reason === 'insufficient'
       ? 'Insufficient liquid equity to open another vault' : 'Waiting for an idle vault')

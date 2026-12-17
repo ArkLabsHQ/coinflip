@@ -178,6 +178,32 @@ it('requires explicit partial cash-only consent while a game cannot be merged', 
   await expect(withdrawTable(wallet, table.supply / 2n, 24000n, lot, true)).rejects.toThrow('Refresh')
 })
 
+it('requires a current full pool snapshot and explicit partial consent to sign during a stall', async () => {
+  const state = elasticState(true), wallet = elasticWallet(state)
+  const lot = { txid: '22'.repeat(32), vout: 1 }
+  const game = state.games[0].snapshot
+  game.phase = 'funded'
+  game.outpoint.vout = 0
+  game.batch = { round: drawRound, ticketsHex: ticketHex }
+  game.valueSats = String(Number(game.navSats) + 330 + 500)
+  game.admittedAt = 1797196706
+  const table = await readTable(wallet)
+  expect(table).toMatchObject({ partialFillReady: true, liquidityReady: false, cashOnlyReady: false })
+  await expect(depositTable(wallet, 1000, 500n)).rejects.toThrow('Refresh')
+  await expect(withdrawTable(wallet, table.supply / 2n, 44000n, lot)).rejects.toThrow('Refresh')
+  await expect(withdrawTable(wallet, table.supply / 2n, 24000n, lot, true)).rejects.toThrow('Refresh')
+  expect(api.queueVaultLiquidity).not.toHaveBeenCalled()
+  await withdrawTable(wallet, table.supply, 89324n, lot, 'partial')
+  expect(api.queueVaultLiquidity).toHaveBeenCalledExactlyOnceWith(wallet, expect.anything(), state.descriptor, 'withdraw',
+    table.supply, 89324n, lot, 'partial')
+  state.games[1].snapshot.readyForOperations = false
+  await expect(withdrawTable(wallet, table.supply, 89324n, lot, 'partial')).rejects.toThrow('Refresh')
+  state.games[1].snapshot.readyForOperations = true
+  state.snapshot.activeCount = 2
+  await expect(withdrawTable(wallet, table.supply, 89324n, lot, 'partial')).rejects.toThrow('Refresh')
+  expect(api.queueVaultLiquidity).toHaveBeenCalledTimes(1)
+})
+
 it.each(['confirmed', 'declined'])('overlaps an Elastic proof with submission and only reveals after indexed admission (%s)', async mode => {
   const state = elasticState(), wallet = elasticWallet(state)
   const admitted = Promise.withResolvers<string>(), payout = Promise.withResolvers<object>()

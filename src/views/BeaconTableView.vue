@@ -734,27 +734,27 @@ const pendingAdmission = shallowRef<BeaconAdmission>()
 const lookupStale = ref(false)
 const proofRetry = ref(0)
 const roundProof = useWagerProof(timeline, inspecting, proofRetry)
+const ticketHead = (item: WagerTimelineData) => item.headTxid + ':' + (item.headVout ?? 0)
+const receiptHeads = computed(() => {
+  const market = status.value
+  return market?.games?.map(slot => slot.head && slot.head + ':' + (slot.evidence?.snapshot.outpoint.vout ?? slot.renewal?.vout ?? 0))
+    ?? [market?.poolHead && market.poolHead + ':0']
+})
 const inspectedVault = computed(() => {
   const market = status.value
-  const headTxid = timeline.value?.headTxid
-  if (!market || !headTxid) return undefined
-  if (market.poolHead === headTxid && market.draw) {
+  if (!market || !timeline.value) return undefined
+  if (market.poolHead === timeline.value.headTxid && !timeline.value.headVout && market.draw) {
     return { draw: market.draw, evidence: market.poolEvidence, renewal: market.renewal }
   }
-  return market.games?.find(slot => slot.head === headTxid)
+  return market.games?.[receiptHeads.value.indexOf(ticketHead(timeline.value))]
 })
 const receiptDraw = computed(() => {
   const draw = inspectedVault.value?.draw
   return !lookupStale.value && timeline.value && draw?.round === timeline.value.round &&
     draw.drand === timeline.value.drand ? draw : undefined
 })
-const receiptHeads = computed(() => {
-  const market = status.value
-  return market?.games?.map(slot => slot.head) ?? [market?.poolHead]
-})
 const receiptHeadChanged = computed(() => {
-  const head = timeline.value?.headTxid
-  return !!head && receiptHeads.value.some(Boolean) && !receiptHeads.value.includes(head)
+  return !!timeline.value && receiptHeads.value.some(Boolean) && !receiptHeads.value.includes(ticketHead(timeline.value))
 })
 
 // Recheck on a new head, including renewal. Only a new receipt can replace
@@ -905,7 +905,7 @@ async function lookup(attempt = 0) {
     let result = await lookupBeaconReceipt(orderTxid, connected, controller?.signal)
     if (!isCurrent()) return
     if (inspecting.value && receiptHeads.value.some(Boolean) && receiptHeads.value.join(',') !== heads &&
-      result.status === 'pending' && (!result.timeline || !receiptHeads.value.includes(result.timeline.headTxid))) {
+      result.status === 'pending' && (!result.timeline || !receiptHeads.value.includes(ticketHead(result.timeline)))) {
       result = await lookupBeaconReceipt(orderTxid, connected, controller?.signal)
       if (!isCurrent() || !inspecting.value) return
     }

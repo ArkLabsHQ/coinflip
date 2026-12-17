@@ -66,6 +66,7 @@ export interface TableStatus {
   bankCashSats?: number
   activeCount?: number
   cashOnlyReady?: boolean
+  partialFillReady?: boolean
   games?: Array<{ renewal?: VaultRenewalInfo; draw?: TableStatus['draw']; evidence?: PoolEvidence; head?: string; navSats: number; available: boolean; busy: boolean }>
   supply: bigint
   shareLots: ShareLot[]
@@ -234,7 +235,9 @@ function projectElastic(state: PublicState, main: TableStatus, bank: PoolGameDes
     navSats: equity ? Number(equity.navSats) : 0,
     shareLots: account?.shareLots ?? [], funding: account?.funding,
     liquidityReady, liquidityBusy, finalWithdrawalReady: liquidityReady && games.every(game => game.available),
-    cashOnlyReady: bankReady && stalled && snapshot.activeCount! > 0 && main.supply > 1n,
+    cashOnlyReady: bank.beacon.partialFill !== 1 && bankReady && stalled && snapshot.activeCount! > 0 && main.supply > 1n,
+    partialFillReady: bank.beacon.partialFill === 1 && bankReady && !!evidence && snapshot.activeCount! > 0 &&
+      main.navSats > 1 && main.supply > 1n && games.every(game => game.poolEvidence?.snapshot.readyForOperations),
     available: usable.length > 0, busy: !eligible.length && liquidityBusy,
     wagerNavSats: eligible.map(game => game.navSats),
     maxStakeSats: Math.max(0, ...eligible.map(game => game.maxStakeSats)),
@@ -304,7 +307,8 @@ function projectVault(state: PublicState, snapshot: PoolGameSnapshot | null, acc
     poolEvidence: snapshot.outpoint && !inconsistent ? { descriptor, snapshot } : undefined,
     available: snapshot.readyForOperations && !delayed && !inconsistent, settlementDelayed: delayed,
     draw: round ? { round, ...(drand && { drand }), admittedAt: snapshot.admittedAt, issue, issueAt, delayed, exposure,
-      drawProof: sameBatch && snapshot.outpoint?.vout === 0 ? drawProofFor(round, state.drawProof, drand) : undefined } : undefined,
+      drawProof: sameBatch && (snapshot.outpoint?.vout === 0 || descriptor.beacon.partialFill === 1)
+        ? drawProofFor(round, state.drawProof, drand) : undefined } : undefined,
     reason: inconsistent ? 'The pending stakes could not be reconciled. Saved wagers can still be checked.'
       : delayed ? reason : snapshot.recoveryReason ??
       (offline ? 'Using your saved vault. Your wallet connects directly to Arkade.' : undefined),
